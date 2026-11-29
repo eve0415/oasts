@@ -428,7 +428,7 @@ jobs:
       - name: Setup pnpm and Node
         uses: pnpm/setup@c9883cc79df532ad1a7b81bf9ab944ceb090d65c # v2.0.0
         with:
-          version: 11.18.0
+          version: 12.24.0
           runtime: node@24.18.1
           install: false
 
