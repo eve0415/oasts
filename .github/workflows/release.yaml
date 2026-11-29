@@ -176,7 +176,7 @@ jobs:
       # action installs the workspace's dependencies itself. Its store cache stays off,
       # which is the default.
       - name: Setup pnpm and Node
-        uses: pnpm/setup@c9883cc79df532ad1a7b81bf9ab944ceb090d65c # v2.0.0
+        uses: pnpm/setup@731dfb6463bbd11c11fd0ee11fe00ed0e36d48a1 # v3.2.0
 
       # rustup installs the rust-toolchain.toml pin on first use; the target is the
       # only thing that pin does not already name.
@@ -189,7 +189,7 @@ jobs:
       # one more third-party build script off a release runner.
       - name: Install cargo-zigbuild
         if: matrix.flags == '--cross-compile'
-        uses: taiki-e/install-action@cb33e69fad06166ca28a42b2575e4dadabf62ee8 # v2.85.8
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-zigbuild
 
@@ -237,7 +237,7 @@ jobs:
         run: node scripts/binding-smoke.mjs
 
       - name: Upload the binary
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: binding-${{ matrix.target }}
           path: packages/oasts/napi/oasts.*.node
@@ -248,7 +248,7 @@ jobs:
       # `stage` needs one copy of it to bundle the CLI, so one leg publishes it.
       - name: Upload the loader
         if: matrix.target == 'x86_64-unknown-linux-gnu'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: loader
           path: |
@@ -276,14 +276,14 @@ jobs:
           persist-credentials: false
 
       - name: Setup pnpm and Node
-        uses: pnpm/setup@c9883cc79df532ad1a7b81bf9ab944ceb090d65c # v2.0.0
+        uses: pnpm/setup@731dfb6463bbd11c11fd0ee11fe00ed0e36d48a1 # v3.2.0
 
       # tsdown bundles the generated config surface into the public entry.
       - name: Generate the config surface
         run: cargo run -p oasts-gen
 
       - name: Download the loader
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: loader
           path: packages/oasts/napi/
@@ -310,7 +310,7 @@ jobs:
         run: pnpm -C packages/oasts build
 
       - name: Download the bindings
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: binding-*
           merge-multiple: true
@@ -386,7 +386,7 @@ jobs:
           fi
 
       - name: Upload the staged packages
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release
           path: |
@@ -426,14 +426,14 @@ jobs:
       # Nothing is checked out here, so the versions devEngines would supply are given
       # directly, and there is no workspace to install.
       - name: Setup pnpm and Node
-        uses: pnpm/setup@c9883cc79df532ad1a7b81bf9ab944ceb090d65c # v2.0.0
+        uses: pnpm/setup@731dfb6463bbd11c11fd0ee11fe00ed0e36d48a1 # v3.2.0
         with:
           version: 12.24.0
           runtime: node@26.13.1
           install: false
 
       - name: Download the staged packages
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release
           # upload-artifact roots an artifact at the least common ancestor of the paths
@@ -495,14 +495,14 @@ jobs:
           persist-credentials: false
 
       - name: Setup pnpm and Node
-        uses: pnpm/setup@c9883cc79df532ad1a7b81bf9ab944ceb090d65c # v2.0.0
+        uses: pnpm/setup@731dfb6463bbd11c11fd0ee11fe00ed0e36d48a1 # v3.2.0
         with:
           cache: true
 
       # What this job builds gets published, so it must not restore cache state a pull
       # request could have written. Lookup-only checks the key without downloading it.
       - name: Cache Rust build
-        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           lookup-only: true
 
@@ -544,7 +544,7 @@ jobs:
 
     steps:
       - name: Download the staged packages
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release
           # upload-artifact roots an artifact at the least common ancestor of the paths
