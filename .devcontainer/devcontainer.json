@@ -1,11 +1,11 @@
 {
   "features": {
-    "ghcr.io/devcontainers/features/github-cli:1.1.0": {
+    "ghcr.io/devcontainers/features/github-cli:1.1.3": {
       "extensions": "github/gh-stack",
       "installDirectlyFromGitHubRelease": true,
       "version": "latest"
     },
-    "ghcr.io/devcontainers/features/node:2.1.0": {
+    "ghcr.io/devcontainers/features/node:2.1.2": {
       "installYarnUsingApt": false,
       "nodeGypDependencies": false,
       "npmVersion": "none",
@@ -15,7 +15,7 @@
       "version": "lts"
     }
   },
-  "image": "mcr.microsoft.com/devcontainers/rust:2.0.14-trixie",
+  "image": "mcr.microsoft.com/devcontainers/rust:2.1.7-trixie",
   "name": "oasts",
   "postCreateCommand": "pnpm install --frozen-lockfile && cargo run -p oasts-gen && pnpm -C packages/oasts build:napi"
 }
