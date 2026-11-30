@@ -106,6 +106,10 @@ struct ResourceClaims<'a> {
     pinned: &'a BTreeMap<String, String>,
     /// The URI this document was itself retrieved from, which it may of course claim.
     own_uri: Option<&'a str>,
+    /// The documents already read from disk, none of which a later document may claim to be.
+    loaded_files: &'a HashMap<PathBuf, DocId>,
+    /// The documents already retrieved, none of which a later document may claim to be.
+    loaded_uris: &'a HashMap<String, DocId>,
 }
 
 /// Where a document came from, and the identity its references resolve against.
@@ -1214,6 +1218,8 @@ impl<'a> GraphBuilder<'a> {
         let claims = ResourceClaims {
             pinned: &self.config.remote.integrity,
             own_uri: location.retrieved_from(),
+            loaded_files: &self.path_to_id,
+            loaded_uris: &self.uri_to_id,
         };
         if let Some(self_uri) = &self_uri {
             // Claimed before the schemas are scanned, so an `$id` repeating the document's own URI is the claim refused.
@@ -2251,6 +2257,25 @@ fn claim_resource(
             CODE_ID_CLAIMS_PINNED,
             format!(
                 "{keyword} claims '{resource}', which remote.integrity pins; a document may only claim the URI it was retrieved from"
+            ),
+            Some(source_id),
+            Some(pointer),
+        ));
+    }
+    // A document already read from that URI is the resource it names. A claim answered from the
+    // registry instead would hand every reference to it, its own fragment references included, to
+    // the claimant.
+    let names_loaded_document = Url::parse(&resource).is_ok_and(|url| match url.scheme() {
+        "file" => {
+            file_path_from_url(&url).is_some_and(|path| claims.loaded_files.contains_key(&path))
+        }
+        _ => claims.loaded_uris.contains_key(url.as_str()),
+    });
+    if names_loaded_document {
+        return Err(input_error(
+            CODE_DUPLICATE_RESOURCE,
+            format!(
+                "{keyword} '{resource}' names a document already read from there; one URI names one resource"
             ),
             Some(source_id),
             Some(pointer),
@@ -6233,6 +6258,8 @@ mod tests {
             claims: ResourceClaims {
                 pinned: pins,
                 own_uri: None,
+                loaded_files: Box::leak(Box::default()),
+                loaded_uris: Box::leak(Box::default()),
             },
             item_schema: true,
         }
@@ -7690,5 +7717,83 @@ mod tests {
 
         assert_eq!(graph.documents().len(), 1);
         assert_eq!(graph.edges(), []);
+    }
+
+    /// A document already read from a URI is the resource that URI names, so no later document may claim it — by `$self` or by `$id`, whether it is the entry, whose own fragment references it would capture, or a document read earlier.
+    #[test]
+    fn a_claim_on_a_document_already_read_is_refused() {
+        for (claimant, claimed, pointer) in [
+            ("$self: entry.yaml\n", "entry.yaml", "/$self"),
+            ("$self: first.yaml\n", "first.yaml", "/$self"),
+            (
+                "components:\n  schemas:\n    Taken:\n      $id: entry.yaml\n",
+                "entry.yaml",
+                "/components/schemas/Taken/$id",
+            ),
+        ] {
+            let directory = TempDir::new().expect("tempdir should be created");
+            write(
+                directory.path(),
+                "workspace/entry.yaml",
+                "openapi: 3.2.0\ncomponents:\n  schemas:\n    First:\n      $ref: first.yaml#/First\n    Second:\n      $ref: second.yaml#/Second\n    Local:\n      $ref: '#/components/schemas/First'\n",
+            );
+            write(
+                directory.path(),
+                "workspace/first.yaml",
+                "First:\n  type: string\n",
+            );
+            write(
+                directory.path(),
+                "workspace/second.yaml",
+                &format!("openapi: 3.2.0\n{claimant}Second:\n  type: boolean\n"),
+            );
+            let config = resolved_config(directory.path(), "");
+
+            let diagnostic = assert_load_code(&config, CODE_DUPLICATE_RESOURCE);
+
+            assert_eq!(
+                diagnostic.source_id.as_deref(),
+                Some("workspace/second.yaml")
+            );
+            assert_eq!(
+                diagnostic.json_pointer.as_deref(),
+                Some(pointer),
+                "{claimant}"
+            );
+            assert!(
+                diagnostic.message.contains(&format!(
+                    "/workspace/{claimed}' names a document already read"
+                )),
+                "{}",
+                diagnostic.message
+            );
+        }
+    }
+
+    /// A retrieved document may not claim a local file already read, however its own bytes are pinned.
+    #[test]
+    fn a_retrieved_document_may_not_claim_the_local_entry() {
+        const SHARED_URI: &str = "https://specs.example.test/shared.yaml";
+        let directory = TempDir::new().expect("tempdir should be created");
+        let entry = write(
+            directory.path(),
+            "workspace/entry.yaml",
+            &format!(
+                "openapi: 3.2.0\ncomponents:\n  schemas:\n    Shared:\n      $ref: {SHARED_URI}#/Shared\n"
+            ),
+        );
+        let entry_uri = Url::from_file_path(fs::canonicalize(entry).expect("entry exists"))
+            .expect("absolute path");
+        let shared = format!("openapi: 3.2.0\n$self: {entry_uri}\nShared:\n  type: boolean\n");
+        let config = resolved_config(
+            directory.path(),
+            &remote_block(&["specs.example.test"], "", &[(SHARED_URI, &shared)]),
+        );
+        let fetcher = RecordingFetcher::new([(SHARED_URI, body(&shared))]);
+
+        let diagnostic = assert_retrieval_code(&config, &fetcher, CODE_DUPLICATE_RESOURCE);
+
+        assert_eq!(diagnostic.source_id.as_deref(), Some(SHARED_URI));
+        assert_eq!(diagnostic.json_pointer.as_deref(), Some("/$self"));
     }
 }
