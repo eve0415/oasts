@@ -96,7 +96,7 @@ Four things disqualify an operation, and each emits an `OASTS6301` warning namin
 - **A success branch with no payload.** A `HEAD`, a 204-only `GET`, and a `GET` returning 200 *or* 204 all fail this — the last one is the easy one to miss, because it only resolves `undefined` on the days the server picks the 204, and TanStack rejects a `queryFn` that resolves `undefined`.
 - **No documented success response at all.** There is nothing for a query function to resolve.
 - **[Streaming](/guides/streaming), in either direction.** A stream is consumable once: a response stream cannot be handed to two cache readers, and a request stream cannot survive a retry.
-- **A `QUERY` body that can be binary or multipart.** TanStack hashes a key with `JSON.stringify`, which writes a `Blob` or `FormData` as `{}`, so two different bodies would share one cache entry.
+- **A `QUERY` body that can carry a multipart upload.** The client takes an upload field as a `Blob` or `File`, and TanStack hashes a key with `JSON.stringify`, which writes either as `{}`, so two bodies differing only in the upload would share one cache entry. A binary body is a `Uint8Array`, which hashes byte by byte, so it is keyed like any other body.
 
 The first two are read-only concerns — a 204 `DELETE` still gets a mutation descriptor, because mutations may resolve `undefined`.
 Streaming is not: a streaming operation gets no descriptor on either side.

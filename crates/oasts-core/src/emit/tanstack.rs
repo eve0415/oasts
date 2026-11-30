@@ -22,7 +22,9 @@ use super::{
     render_ts_string, source_diagnostic, uppercase_first, warning_diagnostic,
     write_source_metadata,
 };
-use crate::client_model::{BodyPlan, ClientModel, DecoderClass, OperationPlan, PayloadDisposition};
+use crate::client_model::{
+    BodyPlan, ClientModel, DecoderClass, FormFieldPlan, OperationPlan, PayloadDisposition,
+};
 use crate::ir::{
     MethodKind, Operation, ParamLocation, QUERY_METHOD, Segment, SegmentPart, SourceRef,
 };
@@ -1040,18 +1042,20 @@ fn is_query_method(operation: &Operation) -> bool {
     matches!(operation.method_kind, MethodKind::Fixed(_)) && operation.method == QUERY_METHOD
 }
 
-/// Whether every arm of a request body tells two bodies apart once hashed into a key. TanStack hashes a key with `JSON.stringify`, which writes a `Blob`, a `File` or a `FormData` as `{}`, so two different binary or multipart bodies would share one cache entry.
+/// Whether every arm of a request body tells two bodies apart once hashed into a key. TanStack hashes a key with `JSON.stringify`, which writes the `Blob | File` the client takes for a multipart upload field as `{}`, so two bodies differing only in an upload would share one cache entry.
+/// A binary body is typed `Uint8Array`, which `JSON.stringify` writes byte by byte, and every other field the client takes is a plain value, so those stay keyable.
 fn body_is_keyable(plan: &BodyPlan) -> bool {
     match plan {
         BodyPlan::ContentTypeDiscriminated { arms, .. } => {
             arms.iter().all(|arm| body_is_keyable(&arm.plan))
         }
-        BodyPlan::Json { .. } | BodyPlan::TopLevelText { .. } | BodyPlan::FormUrlencoded { .. } => {
+        BodyPlan::Json { .. } | BodyPlan::TopLevelText { .. } | BodyPlan::TopLevelBinary { .. } => {
             true
         }
-        BodyPlan::TopLevelBinary { .. }
-        | BodyPlan::Multipart { .. }
-        | BodyPlan::TopLevelStream { .. } => false,
+        BodyPlan::FormUrlencoded { fields, .. } | BodyPlan::Multipart { fields, .. } => {
+            !fields.iter().any(FormFieldPlan::is_binary_upload)
+        }
+        BodyPlan::TopLevelStream { .. } => false,
     }
 }
 
@@ -1322,7 +1326,7 @@ fn emit_operation(
                 .is_some_and(|body| !body_is_keyable(body));
         let eligibility = if unkeyable_body {
             Err(
-                "its QUERY request body can be binary or multipart, which a query key hashes as an empty object and so cannot tell apart",
+                "its QUERY request body can carry a multipart upload, a Blob or File that a query key hashes as an empty object and so cannot tell apart",
             )
         } else {
             is_query_eligible(plan)
@@ -2779,6 +2783,25 @@ paths:
             application/json:
               schema:
                 type: object
+  /notes:
+    query:
+      operationId: notesQuery
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                note:
+                  type: string
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema:
+                type: object
 "#;
         let (files, diagnostics) = emit(METHODS, TANSTACK_CONFIG);
         let get = emitted(&files, "tanstack/operations/listresults.ts");
@@ -2805,27 +2828,34 @@ paths:
             "{copy}"
         );
         assert!(!copy.contains("queryKey"), "{copy}");
-        for (operation, file) in [
-            ("uploadQuery", "tanstack/operations/uploadquery.ts"),
-            ("formQuery", "tanstack/operations/formquery.ts"),
+        // The client takes a binary body as a `Uint8Array` and a multipart body without an upload field as plain values, and a key hashes both by content.
+        for (file, path_key) in [
+            ("tanstack/operations/uploadquery.ts", "apiUploadAll"),
+            ("tanstack/operations/notesquery.ts", "apiNotesAll"),
         ] {
+            let keyed = emitted(&files, file);
             assert!(
-                files
-                    .iter()
-                    .all(|generated| generated.relative_path != file)
-            );
-            let refusal = diagnostics
-                .iter()
-                .find(|diagnostic| diagnostic.message.contains(&format!("'{operation}'")))
-                .expect("refusal");
-            assert_eq!(refusal.code, CODE_INELIGIBLE_QUERY);
-            assert!(
-                refusal
-                    .message
-                    .contains("its QUERY request body can be binary or multipart"),
-                "{refusal:?}"
+                keyed.contains(&format!(
+                    "    queryKey: withInput([...{path_key}, [\"QUERY\"]] as const, {{ body: input.body }}),\n"
+                )),
+                "{keyed}"
             );
         }
+        assert!(
+            files
+                .iter()
+                .all(|generated| generated.relative_path != "tanstack/operations/formquery.ts")
+        );
+        assert_eq!(
+            diagnostics
+                .iter()
+                .map(|diagnostic| (diagnostic.code, diagnostic.message.as_str()))
+                .collect::<Vec<_>>(),
+            [(
+                CODE_INELIGIBLE_QUERY,
+                "operation 'formQuery' emits no query descriptor: its QUERY request body can carry a multipart upload, a Blob or File that a query key hashes as an empty object and so cannot tell apart"
+            )]
+        );
     }
 
     #[test]
