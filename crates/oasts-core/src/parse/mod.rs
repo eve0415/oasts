@@ -1,5 +1,7 @@
 //! OpenAPI 3.0/3.1/3.2 parsing into the version-neutral IR.
 
+use std::collections::hash_map::Entry;
+
 use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use rayon::prelude::*;
 use serde_json::{Map, Value};
@@ -100,6 +102,47 @@ struct ReservedSchemeNames<'names> {
     entry: DocId,
     component_names: &'names HashSet<&'names str>,
     unresolved: &'names HashSet<String>,
+}
+
+/// The names given so far to the schemes security requirements reach, by the scheme's source, and the same names as a set for checking whether a candidate is taken.
+#[derive(Default)]
+struct AssignedSchemeNames {
+    by_source: HashMap<SourceRef, String>,
+    taken: HashSet<String>,
+}
+
+impl AssignedSchemeNames {
+    /// Gives the scheme at `source` the name `name`, unless it already has one.
+    fn assign(&mut self, source: SourceRef, name: &str) {
+        if let Entry::Vacant(slot) = self.by_source.entry(source) {
+            slot.insert(name.to_owned());
+            self.taken.insert(name.to_owned());
+        }
+    }
+}
+
+/// Merges the entries of `requirement` that renaming gave one name into the first of them, appending the scopes it does not already list, in first-seen order.
+fn merge_repeated_scheme_names(requirement: &mut SecurityRequirement) {
+    let mut positions: HashMap<String, usize> = HashMap::with_capacity(requirement.len());
+    let mut listed: HashMap<usize, HashSet<String>> = HashMap::new();
+    let mut merged: SecurityRequirement = Vec::with_capacity(requirement.len());
+    for (name, scopes) in requirement.drain(..) {
+        let Some(&position) = positions.get(&name) else {
+            positions.insert(name.clone(), merged.len());
+            merged.push((name, scopes));
+            continue;
+        };
+        let target = &mut merged[position].1;
+        let seen = listed
+            .entry(position)
+            .or_insert_with(|| target.iter().cloned().collect());
+        for scope in scopes {
+            if seen.insert(scope.clone()) {
+                target.push(scope);
+            }
+        }
+    }
+    *requirement = merged;
 }
 
 /// Collects the security requirements every operation in `operations` overrides, and those of its callbacks' operations, in source order.
@@ -2507,11 +2550,9 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 }
             }
         }
-        let mut names: HashMap<SourceRef, String> = HashMap::new();
+        let mut names = AssignedSchemeNames::default();
         for scheme in schemes.iter() {
-            names
-                .entry(scheme.source.clone())
-                .or_insert_with(|| scheme.name.clone());
+            names.assign(scheme.source.clone(), &scheme.name);
         }
         let taken = ReservedSchemeNames {
             entry: root.doc_id,
@@ -2520,29 +2561,26 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
         };
         for (doc_id, _, requirements) in sites.iter_mut() {
             for requirement in requirements.iter_mut() {
-                let mut renamed: SecurityRequirement = Vec::with_capacity(requirement.len());
-                for (key, scopes) in requirement.drain(..) {
-                    let reached = if component_names.contains(key.as_str()) {
-                        None
-                    } else {
-                        resolved.get(&(*doc_id, key.clone())).cloned().flatten()
+                let mut renamed = false;
+                for (key, _) in requirement.iter_mut() {
+                    if component_names.contains(key.as_str()) {
+                        continue;
+                    }
+                    let Some(reached) = resolved.get(&(*doc_id, key.clone())).cloned().flatten()
+                    else {
+                        continue;
                     };
-                    let name = reached
-                        .and_then(|reached| {
-                            self.name_reached_scheme(&reached, &taken, &mut names, schemes)
-                        })
-                        .unwrap_or(key);
-                    if let Some((_, merged)) = renamed.iter_mut().find(|(seen, _)| *seen == name) {
-                        for scope in scopes {
-                            if !merged.contains(&scope) {
-                                merged.push(scope);
-                            }
-                        }
-                    } else {
-                        renamed.push((name, scopes));
+                    if let Some(name) =
+                        self.name_reached_scheme(&reached, &taken, &mut names, schemes)
+                        && name != *key
+                    {
+                        *key = name;
+                        renamed = true;
                     }
                 }
-                *requirement = renamed;
+                if renamed {
+                    merge_repeated_scheme_names(requirement);
+                }
             }
         }
     }
@@ -2590,7 +2628,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
         &mut self,
         reached: &ReachedScheme<'graph>,
         taken: &ReservedSchemeNames<'_>,
-        names: &mut HashMap<SourceRef, String>,
+        names: &mut AssignedSchemeNames,
         schemes: &mut Vec<NamedSecurityScheme>,
     ) -> Option<String> {
         let ReachedScheme { target, scheme } = reached;
@@ -2603,13 +2641,13 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             return Some(base);
         }
         let identity = self.source(scheme.doc_id, &scheme.pointer);
-        if let Some(name) = names.get(&identity) {
+        if let Some(name) = names.by_source.get(&identity) {
             return Some(name.clone());
         }
         let is_taken = |candidate: &str| {
             taken.component_names.contains(candidate)
                 || taken.unresolved.contains(candidate)
-                || names.values().any(|name| name == candidate)
+                || names.taken.contains(candidate)
         };
         let mut name = base.clone();
         let mut suffix = 1_u64;
@@ -2619,21 +2657,20 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
         }
         let parsed = self.parse_security_scheme(&name, scheme)?;
         schemes.push(parsed);
-        names.insert(identity, name.clone());
+        names.assign(identity, &name);
         Some(name)
     }
 
     /// The name the target of a security requirement URI has where it is declared: its component name under `components/securitySchemes`, otherwise the last token of its pointer, or the file stem of a document that is the scheme itself.
     fn reached_scheme_base_name(&self, target: &NodeView<'graph>) -> String {
-        let tokens = target.pointer.split('/').skip(1).collect::<Vec<_>>();
-        let token = match tokens.as_slice() {
-            [] => self
+        let token = match target.pointer.rsplit_once('/') {
+            None => self
                 .graph
                 .document(target.doc_id)
                 .and_then(|document| document.location.file_stem())
                 .unwrap_or_default()
                 .to_owned(),
-            [.., last] => last.replace("~1", "/").replace("~0", "~"),
+            Some((_, last)) => last.replace("~1", "/").replace("~0", "~"),
         };
         if token.is_empty() {
             "securityScheme".to_owned()
