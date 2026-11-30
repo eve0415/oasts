@@ -22,6 +22,9 @@ Each axis takes `include` and `exclude` lists.
 A pattern is either **exact string equality** or a **slash-delimited regex** with an optional trailing `i` flag.
 Exclude beats include.
 
+The `methods` axis matches an operation's method as the document spells it: a fixed field name such as `get`, `post` or, in OpenAPI 3.2, `query`, or an `additionalOperations` key such as `COPY` or `X-PURGE`.
+An exact methods pattern ignores case, so `GET` and `get` select the same operations; a regex needs its `i` flag for that.
+
 <Aside type="caution" title="A regex matches the whole subject">
   `"/^\\/pets/"` matches the path `/pets` and nothing else — not `/pets/{petId}`.
   Add `.*` when you mean a prefix.

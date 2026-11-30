@@ -213,6 +213,7 @@ zod:
 Narrows what gets generated.
 Each axis takes `include` and `exclude` pattern lists; a pattern is exact string equality or a slash-delimited regex that must match the **whole** subject, with an optional trailing `i` flag.
 Exclude beats include.
+A `methods` pattern matches a fixed method (`query` included, in OpenAPI 3.2) or an `additionalOperations` key as written, and an exact one ignores case.
 
 ```yaml
 filters:

@@ -50,6 +50,19 @@ An optional path parameter you leave `undefined` contributes `[]`, which is a se
 Every path node is also exported as a flat binding (`apiPetsAll`, `apiPetsByPetId`).
 A query module imports one leaf, and a mutation imports only the chain it invalidates, so bundling a single descriptor does not drag in the rest of the spec's key data; import the composed `keys` object when you want the whole tree.
 
+## QUERY is a read
+
+An OpenAPI 3.2 `query` operation gets a query descriptor like a `GET`, because RFC 10008 defines `QUERY` as safe and idempotent.
+Its input travels in the request body, so the body is part of its key, after a `["QUERY"]` element that keeps it apart from a `GET` on the same path:
+
+```ts
+searchItemsQuery(transport, { body: { term: "lamp" } }).queryKey;
+// ["api", "items", ["QUERY"], { body: { term: "lamp" } }]
+```
+
+Invalidating the path key by prefix still reaches every `QUERY` entry beneath it; `exact: true` against the path key does not.
+An `additionalOperations` method promises neither safety nor idempotence, so it gets a mutation descriptor.
+
 ## Invalidating after a mutation
 
 Each mutation exports a companion that takes the same input and returns the keys it structurally affects, broadest first:
@@ -78,11 +91,12 @@ It is a structural derivation from the path template, never a claim about what y
 ## What does not get a descriptor
 
 A read gets one only when **every** documented success response carries a buffered body.
-Three things disqualify an operation, and each emits an `OASTS6301` warning naming it rather than a descriptor that fails at runtime:
+Four things disqualify an operation, and each emits an `OASTS6301` warning naming it rather than a descriptor that fails at runtime:
 
 - **A success branch with no payload.** A `HEAD`, a 204-only `GET`, and a `GET` returning 200 *or* 204 all fail this — the last one is the easy one to miss, because it only resolves `undefined` on the days the server picks the 204, and TanStack rejects a `queryFn` that resolves `undefined`.
 - **No documented success response at all.** There is nothing for a query function to resolve.
 - **[Streaming](/guides/streaming), in either direction.** A stream is consumable once: a response stream cannot be handed to two cache readers, and a request stream cannot survive a retry.
+- **A `QUERY` body that can be binary or multipart.** TanStack hashes a key with `JSON.stringify`, which writes a `Blob` or `FormData` as `{}`, so two different bodies would share one cache entry.
 
 The first two are read-only concerns — a 204 `DELETE` still gets a mutation descriptor, because mutations may resolve `undefined`.
 Streaming is not: a streaming operation gets no descriptor on either side.
