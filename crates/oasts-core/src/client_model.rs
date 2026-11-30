@@ -10379,12 +10379,16 @@ mod tests {
     }
 
     /// The client model for one 3.2 operation whose only parameter is a querystring with `content`,
-    /// under `security` and a query API key scheme named `queryKey` whose wire name is `api_key`.
+    /// under `security`, with a query API key scheme `queryKey` sent as `api_key` and a header API
+    /// key scheme `headerKey` sent as `term`.
     fn querystring_model(content: Value, security: Value) -> (ClientModel, DiagnosticSink) {
         let document = json!({
             "openapi": "3.2.0",
             "components": {
-                "securitySchemes": { "queryKey": { "type": "apiKey", "in": "query", "name": "api_key" } }
+                "securitySchemes": {
+                    "queryKey": { "type": "apiKey", "in": "query", "name": "api_key" },
+                    "headerKey": { "type": "apiKey", "in": "header", "name": "term" }
+                }
             },
             "paths": {
                 "/items": {
@@ -10415,6 +10419,14 @@ mod tests {
             .expect("querystring plan")
     }
 
+    fn querystring_fields(plan: &QuerystringPlan) -> Option<&[FormFieldPlan]> {
+        if let QuerystringEncoding::FormUrlencoded { fields } = &plan.encoding {
+            Some(fields)
+        } else {
+            None
+        }
+    }
+
     fn diagnostic_codes(sink: &DiagnosticSink) -> Vec<(&str, Severity)> {
         sink.as_slice()
             .iter()
@@ -10443,12 +10455,7 @@ mod tests {
         let plan = querystring_plan(&model);
         assert_eq!((plan.name.as_str(), plan.required), ("filter", true));
         assert!(!plan.caller_serialized());
-        let QuerystringEncoding::FormUrlencoded { fields } = &plan.encoding else {
-            panic!(
-                "expected a form-urlencoded querystring, got {:?}",
-                plan.encoding
-            );
-        };
+        let fields = querystring_fields(plan).expect("a form-urlencoded querystring");
         assert_eq!(
             fields
                 .iter()
@@ -10498,6 +10505,10 @@ mod tests {
                 sink.as_slice()
             );
             assert_eq!(querystring_plan(&model).encoding, expected, "{content}");
+            assert!(
+                querystring_fields(querystring_plan(&model)).is_none(),
+                "{content}"
+            );
         }
     }
 
@@ -10529,6 +10540,9 @@ mod tests {
         let (_model, sink) = querystring_model(form("api_key"), json!([{ "queryKey": [] }]));
         assert_eq!(diagnostic_codes(&sink), [("OASTS5003", Severity::Error)]);
         let (_model, sink) = querystring_model(form("term"), json!([{ "queryKey": [] }]));
+        assert!(sink.as_slice().is_empty(), "{:#?}", sink.as_slice());
+        // A header API key never shares a wire key with a query field, whatever it is named.
+        let (_model, sink) = querystring_model(form("term"), json!([{ "headerKey": [] }]));
         assert!(sink.as_slice().is_empty(), "{:#?}", sink.as_slice());
         // A JSON querystring names no fields statically.
         let (_model, sink) = querystring_model(

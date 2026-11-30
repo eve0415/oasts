@@ -1045,6 +1045,14 @@ mod tests {
             allow_reserved: false,
             source: meta("/operation/parameter").source,
         });
+        operation.querystring = Some(crate::ir::QuerystringParam {
+            name: "filter".to_owned(),
+            required: false,
+            deprecated: false,
+            description: None,
+            media: media_type("/operation/querystring", true),
+            source: meta("/operation/querystring").source,
+        });
         operation.request_body = Some(Body {
             required: false,
             description: None,
