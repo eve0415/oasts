@@ -3946,6 +3946,72 @@ mod tests {
     }
 
     #[test]
+    fn structural_form_property_equality_holds_where_optional_children_are_absent() {
+        let sourced = |source: &str, pointer: &str| SchemaMeta {
+            source: SourceRef::new(source, pointer),
+            ..SchemaMeta::default()
+        };
+        let string_schema = |source: &str, pointer: &str| SchemaNode::Primitive {
+            ty: PrimitiveType::String,
+            format: None,
+            enum_values: None,
+            const_value: None,
+            meta: sourced(source, pointer),
+        };
+        let conditional = |source: &str, then_schema, else_schema| SchemaNode::Any {
+            meta: SchemaMeta {
+                validation_applicators: Some(Box::new(ValidationApplicators {
+                    conditional: Some(Box::new(ConditionalApplicator {
+                        condition: Box::new(string_schema(source, "/if")),
+                        then_schema,
+                        else_schema,
+                    })),
+                    ..ValidationApplicators::default()
+                })),
+                ..sourced(source, "/conditional")
+            },
+        };
+        let build = |source: &str, additional_properties: AdditionalProperties| SchemaNode::AllOf {
+            branches: vec![
+                SchemaNode::Object {
+                    properties: vec![(
+                        "field".to_owned(),
+                        string_schema(source, "/object/properties/field"),
+                        PropMeta {
+                            required: true,
+                            read_only: false,
+                            write_only: false,
+                        },
+                    )],
+                    additional_properties,
+                    dependent_required: Vec::new(),
+                    finite: None,
+                    extra_required: Vec::new(),
+                    meta: sourced(source, "/object"),
+                },
+                SchemaNode::Tuple {
+                    prefix_items: vec![string_schema(source, "/tuple/prefixItems/0")],
+                    rest: TupleRest::Forbidden,
+                    finite: None,
+                    meta: sourced(source, "/tuple"),
+                },
+                conditional(source, Some(Box::new(string_schema(source, "/then"))), None),
+                conditional(source, None, Some(Box::new(string_schema(source, "/else")))),
+            ],
+            meta: sourced(source, "/root"),
+        };
+        let left = build("left.yaml", AdditionalProperties::Forbidden);
+        let right = build("right.yaml", AdditionalProperties::Forbidden);
+
+        assert_ne!(left, right, "the two sides differ in provenance");
+        assert!(schemas_structurally_equal(&left, &right));
+        assert!(!schemas_structurally_equal(
+            &left,
+            &build("right.yaml", AdditionalProperties::Allowed(None))
+        ));
+    }
+
+    #[test]
     fn form_property_ref_collection_cycle_and_missing_edges_are_total() {
         let missing = SchemaNode::Ref {
             target: SchemaRef {
@@ -6294,15 +6360,12 @@ mod tests {
                 }
             }
         });
-        let codes = client_diagnostics(&document)
-            .iter()
-            .map(|diagnostic| diagnostic.code)
-            .collect::<Vec<_>>();
+        let diagnostics = client_diagnostics(&document);
 
         // Nothing is refused: the marked `+json` response streams, and the marked `+xml` one has a
         // schema needing no structural mapping, so it is opaque bytes the mark can legitimately
         // claim rather than a class the XML rule owns.
-        assert!(codes.is_empty(), "{codes:?}");
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
     }
 
     #[test]

@@ -2294,6 +2294,99 @@ mod union_tests {
     }
 
     #[test]
+    fn a_nested_union_that_converts_nothing_does_not_tell_branches_apart() {
+        // Only the first branch holds a nested union, and nothing in it converts, so both branches
+        // convert exactly `at` and the outer union shares one conversion.
+        let d = dispatch(
+            doc(json!({
+                "Outer": {
+                    "oneOf": [
+                        {
+                            "type": "object",
+                            "properties": {
+                                "at": { "type": "string", "format": "date-time" },
+                                "tag": { "anyOf": [{ "type": "string" }, { "type": "integer" }] }
+                            }
+                        },
+                        {
+                            "type": "object",
+                            "properties": {
+                                "at": { "type": "string", "format": "date-time" },
+                                "note": { "type": "string" }
+                            }
+                        }
+                    ]
+                }
+            })),
+            "Outer",
+            date_mode(),
+        );
+        assert_eq!(d, UnionDispatch::Shared);
+    }
+
+    #[test]
+    fn tuples_whose_rest_carries_no_schema_convert_only_at_their_positions() {
+        let tuple = |items: Value| {
+            let mut schema = json!({
+                "type": "array",
+                "prefixItems": [{ "type": "string", "format": "date-time" }]
+            });
+            schema["items"] = items;
+            schema
+        };
+        let closed = tuple(json!(false));
+        let open = json!({
+            "type": "array",
+            "prefixItems": [{ "type": "string", "format": "date-time" }]
+        });
+        let converting_rest = tuple(json!({ "type": "string", "format": "date-time" }));
+
+        let d = dispatch(
+            doc(json!({ "Either": { "oneOf": [closed.clone(), open] } })),
+            "Either",
+            date_mode(),
+        );
+        assert_eq!(d, UnionDispatch::Shared);
+
+        let d = dispatch(
+            doc(json!({ "Either": { "oneOf": [closed, converting_rest] } })),
+            "Either",
+            date_mode(),
+        );
+        assert_eq!(d, UnionDispatch::Indistinguishable { left: 0, right: 1 });
+    }
+
+    #[test]
+    fn optionality_is_compared_beneath_array_items() {
+        let listed = |item: Value| json!({ "type": "array", "items": item });
+        let fx = fixture(
+            doc(json!({
+                "Required": listed(json!({
+                    "type": "object",
+                    "required": ["at"],
+                    "properties": { "at": { "type": "string", "format": "date-time" } }
+                })),
+                "Optional": listed(timed()),
+                "Elsewhere": listed(json!({
+                    "type": "object",
+                    "properties": { "when": { "type": "string", "format": "date-time" } }
+                }))
+            })),
+            date_mode(),
+        );
+        let facts = fx.facts();
+
+        assert!(facts.branches_differ_only_in_optionality(&[
+            fx.root("Required").clone(),
+            fx.root("Optional").clone(),
+        ]));
+        assert!(!facts.branches_differ_only_in_optionality(&[
+            fx.root("Required").clone(),
+            fx.root("Elsewhere").clone(),
+        ]));
+    }
+
+    #[test]
     fn a_reference_cycle_admits_every_kind_rather_than_none() {
         let d = dispatch(
             doc(json!({

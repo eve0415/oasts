@@ -324,6 +324,23 @@ mod tests {
             Severity::Error,
         );
         assert_eq!((diagnostic.line, diagnostic.col), (Some(7), Some(9)));
+
+        // A source with only half a position carries none, rather than a made-up column.
+        let unpositioned = SourceRef {
+            col: None,
+            ..source
+        };
+        let diagnostic = source_diagnostic(
+            "OASTS5201",
+            "unsupported response",
+            &unpositioned,
+            Severity::Error,
+        );
+        assert_eq!((diagnostic.line, diagnostic.col), (None, None));
+        assert_eq!(
+            diagnostic.json_pointer.as_deref(),
+            Some("/paths/~1items/get/responses/200")
+        );
     }
 
     #[test]
