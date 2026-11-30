@@ -358,6 +358,9 @@ pub enum ParamStyle {
     SpaceDelimited,
     PipeDelimited,
     DeepObject,
+    /// OpenAPI 3.2 `style: cookie`: RFC 6265 `name=value` pairs joined by `; `, with no
+    /// percent-encoding. Legal only with `in: cookie`.
+    Cookie,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

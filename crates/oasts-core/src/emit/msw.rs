@@ -1226,7 +1226,10 @@ fn write_urlencoded_field_descriptor(
                 ParamStyle::SpaceDelimited => "query-space-delimited",
                 ParamStyle::PipeDelimited => "query-pipe-delimited",
                 ParamStyle::DeepObject => "query-deep-object-extended",
-                ParamStyle::Simple | ParamStyle::Label | ParamStyle::Matrix => {
+                ParamStyle::Simple
+                | ParamStyle::Label
+                | ParamStyle::Matrix
+                | ParamStyle::Cookie => {
                     return Err((
                         field.source.clone(),
                         format!(
@@ -1669,6 +1672,7 @@ fn parameter_style_name(style: ParamStyle) -> &'static str {
         ParamStyle::SpaceDelimited => "spaceDelimited",
         ParamStyle::PipeDelimited => "pipeDelimited",
         ParamStyle::DeepObject => "deepObject",
+        ParamStyle::Cookie => "cookie",
     }
 }
 
@@ -3604,8 +3608,8 @@ paths:
     #[test]
     fn every_serialization_helper_has_a_projection_name() {
         let names = HelperId::ALL.map(HelperId::region_id);
-        assert_eq!(names.len(), 20);
-        assert_eq!(names.into_iter().collect::<BTreeSet<_>>().len(), 20);
+        assert_eq!(names.len(), 21);
+        assert_eq!(names.into_iter().collect::<BTreeSet<_>>().len(), 21);
         assert_eq!(parameter_location_name(ParamLocation::Cookie), "cookie");
         for (style, expected) in [
             (ParamStyle::Form, "form"),
@@ -3615,6 +3619,7 @@ paths:
             (ParamStyle::SpaceDelimited, "spaceDelimited"),
             (ParamStyle::PipeDelimited, "pipeDelimited"),
             (ParamStyle::DeepObject, "deepObject"),
+            (ParamStyle::Cookie, "cookie"),
         ] {
             assert_eq!(parameter_style_name(style), expected);
         }

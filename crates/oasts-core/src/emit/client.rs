@@ -3880,6 +3880,7 @@ fn style_name(style: ParamStyle) -> &'static str {
         ParamStyle::SpaceDelimited => "spaceDelimited",
         ParamStyle::PipeDelimited => "pipeDelimited",
         ParamStyle::DeepObject => "deepObject",
+        ParamStyle::Cookie => "cookie",
     }
 }
 
@@ -4043,6 +4044,7 @@ fn helper_export_name(helper: HelperId) -> &'static str {
         HelperId::ContentJsonQuery => "serializeContentJsonQuery",
         HelperId::ContentJsonHeader => "serializeContentJsonHeader",
         HelperId::CookieForm => "serializeCookieForm",
+        HelperId::CookieStyle => "serializeCookieStyle",
     }
 }
 
@@ -6008,6 +6010,7 @@ mod tests {
             (ParamStyle::SpaceDelimited, "spaceDelimited"),
             (ParamStyle::PipeDelimited, "pipeDelimited"),
             (ParamStyle::DeepObject, "deepObject"),
+            (ParamStyle::Cookie, "cookie"),
         ] {
             assert_eq!(style_name(style), expected);
         }

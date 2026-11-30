@@ -32,7 +32,7 @@ use crate::semantic::Analyzed;
 
 const CODE_DEEP_OBJECT_FALSE_EXPLODE: &str = "OASTS5005";
 const CODE_CONTENT_CALLER_SERIALIZED: &str = "OASTS5006";
-/// An `in: cookie` parameter declaring `explode: false`. A non-exploded form value joins with `,`, which a Cookie header cannot carry unencoded, so OAS 3.2 §4.12.2.2 makes the combination invalid.
+/// An `in: cookie` parameter declaring `explode: false`, in the form or the cookie style. A non-exploded value joins with `,`, which a Cookie header cannot carry unencoded, so OAS 3.2 §4.12.2.2 makes the combination invalid.
 const CODE_COOKIE_FALSE_EXPLODE: &str = "OASTS5007";
 /// An OpenAPI 3.2 `form` cookie parameter whose schema admits or may admit an array or an object and that declares `allowReserved: true`. The flag is ignored, because the Cookie header cannot carry the list separator raw and an encoded one is indistinguishable from a value's own comma.
 const CODE_COOKIE_COLLECTION_ALLOW_RESERVED_IGNORED: &str = "OASTS5008";
@@ -1785,13 +1785,13 @@ fn plan_parameters(
             }
             if version >= OasVersion::V3_2
                 && plan.resolved.location == ParamLocation::Cookie
-                && plan.resolved.style == ParamStyle::Form
+                && matches!(plan.resolved.style, ParamStyle::Form | ParamStyle::Cookie)
                 && parameter.explode == Some(false)
             {
                 sink.push(source_diagnostic(
                     CODE_COOKIE_FALSE_EXPLODE,
                     format!(
-                        "cookie parameter '{}' declares explode: false, which OpenAPI 3.2 makes invalid for cookies because the non-exploded form joins values with ',', a character a Cookie header cannot carry unencoded",
+                        "cookie parameter '{}' declares explode: false, which OpenAPI 3.2 makes invalid for cookies because a non-exploded value joins with ',', a character a Cookie header cannot carry unencoded",
                         parameter.name
                     ),
                     &parameter.source,
@@ -1865,8 +1865,9 @@ fn invalid_style_combination(
                 | ParamStyle::DeepObject
         ),
         ParamLocation::Header => style == ParamStyle::Simple,
-        // OAS 3.1 §4.8.12: `form` is the only style defined for `in: cookie`.
-        ParamLocation::Cookie => style == ParamStyle::Form,
+        // OAS 3.1 §4.8.12: `form` is the only style defined for `in: cookie`; OAS 3.2 §4.12.3 adds
+        // `cookie`, which parsing admits from 3.2 on only.
+        ParamLocation::Cookie => matches!(style, ParamStyle::Form | ParamStyle::Cookie),
     };
     if !legal {
         return true;
@@ -10142,5 +10143,89 @@ mod tests {
                 .count();
             assert_eq!(hits, expected, "version {version}: {diagnostics:#?}");
         }
+    }
+
+    #[test]
+    fn a_3_2_cookie_style_parameter_selects_the_cookie_serializer_exploded_by_default() {
+        let (model, sink) = parameter_model(
+            "3.2.0",
+            json!([
+                { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } },
+                {
+                    "name": "color",
+                    "in": "cookie",
+                    "style": "cookie",
+                    "allowReserved": true,
+                    "schema": { "type": "array", "items": { "type": "string" } }
+                },
+                { "name": "session", "in": "cookie", "schema": { "type": "string" } }
+            ]),
+        );
+        assert!(sink.as_slice().is_empty(), "{:#?}", sink.as_slice());
+        assert_eq!(
+            model.operations[0]
+                .param_plans
+                .iter()
+                .map(|plan| (
+                    plan.resolved.style,
+                    plan.resolved.explode,
+                    plan.resolved.allow_reserved,
+                    plan.resolved.helper
+                ))
+                .collect::<Vec<_>>(),
+            [
+                (ParamStyle::Simple, false, false, HelperId::PathSimple),
+                (ParamStyle::Cookie, true, false, HelperId::CookieStyle),
+                (ParamStyle::Form, true, false, HelperId::QueryForm),
+            ]
+        );
+    }
+
+    #[test]
+    fn cookie_style_outside_in_cookie_is_an_unsupported_combination() {
+        for (location, name) in [("query", "q"), ("header", "x-color"), ("path", "id")] {
+            let mut parameters = vec![
+                json!({ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }),
+            ];
+            let styled = json!({
+                "name": name,
+                "in": location,
+                "required": true,
+                "style": "cookie",
+                "schema": { "type": "string" }
+            });
+            if location == "path" {
+                parameters[0] = styled;
+            } else {
+                parameters.push(styled);
+            }
+            let (_model, sink) = parameter_model("3.2.0", Value::Array(parameters));
+            assert_eq!(
+                sink.as_slice()
+                    .iter()
+                    .map(|diagnostic| (diagnostic.code, diagnostic.severity))
+                    .collect::<Vec<_>>(),
+                [("OASTS5004", Severity::Error)],
+                "{location}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_cookie_style_parameter_rejects_an_explicit_false_explode() {
+        let (_model, sink) = parameter_model(
+            "3.2.0",
+            json!([
+                { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } },
+                { "name": "color", "in": "cookie", "style": "cookie", "explode": false, "schema": { "type": "string" } }
+            ]),
+        );
+        assert_eq!(
+            sink.as_slice()
+                .iter()
+                .map(|diagnostic| (diagnostic.code, diagnostic.severity))
+                .collect::<Vec<_>>(),
+            [("OASTS5007", Severity::Error)]
+        );
     }
 }

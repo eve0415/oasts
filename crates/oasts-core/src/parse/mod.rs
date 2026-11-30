@@ -2011,6 +2011,11 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             Some("spaceDelimited") => ParamStyle::SpaceDelimited,
             Some("pipeDelimited") => ParamStyle::PipeDelimited,
             Some("deepObject") => ParamStyle::DeepObject,
+            // OAS 3.2 §4.12.3 adds `cookie` for Parameter Objects only; an Encoding Object takes
+            // the query styles.
+            Some("cookie") if kind == "parameter" && self.version >= OasVersion::V3_2 => {
+                ParamStyle::Cookie
+            }
             _ => {
                 self.shape_error(
                     node.doc_id,
@@ -12621,5 +12626,55 @@ mod tests {
             )]
         );
         assert!(ir.operations[0].querystring.is_none());
+    }
+
+    #[test]
+    fn cookie_style_is_read_for_3_2_parameters_only() {
+        let cookie = json!([
+            { "name": "color", "in": "cookie", "style": "cookie", "schema": { "type": "string" } }
+        ]);
+        let (_temp, ir, sink) =
+            parse_value(&querystring_operation("3.2.0", json!([]), cookie.clone()));
+        assert!(sink.as_slice().is_empty(), "{:#?}", sink.as_slice());
+        assert_eq!(
+            ir.operations[0].parameters[0].style,
+            Some(ParamStyle::Cookie)
+        );
+
+        let (_temp, ir, sink) = parse_value(&querystring_operation("3.1.1", json!([]), cookie));
+        assert_eq!(
+            diagnostic_sites(&sink),
+            [(
+                CODE_SHAPE,
+                Severity::Error,
+                "/paths/~1items/get/parameters/0/style"
+            )]
+        );
+        assert_eq!(ir.operations[0].parameters[0].style, None);
+
+        let (_temp, _ir, sink) = parse_value(&method_document(
+            "3.2.0",
+            json!({
+                "post": {
+                    "requestBody": {
+                        "content": {
+                            "application/x-www-form-urlencoded": {
+                                "schema": { "type": "object", "properties": { "color": { "type": "string" } } },
+                                "encoding": { "color": { "style": "cookie" } }
+                            }
+                        }
+                    },
+                    "responses": { "200": { "description": "ok" } }
+                }
+            }),
+        ));
+        assert_eq!(
+            diagnostic_sites(&sink),
+            [(
+                CODE_SHAPE,
+                Severity::Error,
+                "/paths/~1items/post/requestBody/content/application~1x-www-form-urlencoded/encoding/color/style"
+            )]
+        );
     }
 }
