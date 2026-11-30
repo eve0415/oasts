@@ -1159,10 +1159,8 @@ function decodeQuerystring(search: string, descriptor: QuerystringDescriptor): u
     }
     return decodeUrlencodedPairs(pairs, descriptor.fields);
   }
-  if (search === "" && (!descriptor.required || descriptor.kind === "json")) {
-    if (descriptor.required) {
-      throw new TypeError("required querystring parameter is absent");
-    }
+  // A required JSON querystring has no empty value, so an empty one fails to parse below.
+  if (search === "" && !descriptor.required) {
     return undefined;
   }
   const text = decodeComponent(search);
