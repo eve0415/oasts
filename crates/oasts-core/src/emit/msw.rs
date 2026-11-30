@@ -4732,7 +4732,7 @@ paths:
         let bound = ["renamepet", "listpets", "searchpets"]
             .into_iter()
             .flat_map(|file| {
-                helper_bindings(&generated(&files, &format!("msw/handlers/{file}.ts")))
+                helper_bindings(generated(&files, &format!("msw/handlers/{file}.ts")))
             })
             .collect::<BTreeSet<_>>();
         assert_eq!(
