@@ -5329,10 +5329,16 @@ paths:
   /pets:
     get: { operationId: listPets, responses: { "204": { description: ok } } }
     query: { operationId: searchPets, responses: { "204": { description: ok } } }
+  /search:
+    get:
+      operationId: findPets
+      parameters:
+        - { name: q, in: querystring, content: { text/plain: { schema: { type: string } } } }
+      responses: { "204": { description: ok } }
 "#;
         let (files, diagnostics) = generate_with_diagnostics(document, MSW_CONFIG);
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
-        let bound = ["renamepet", "listpets", "searchpets"]
+        let bound = ["renamepet", "listpets", "searchpets", "findpets"]
             .into_iter()
             .flat_map(|file| helper_bindings(generated(&files, &format!("msw/handlers/{file}.ts"))))
             .collect::<BTreeSet<_>>();
