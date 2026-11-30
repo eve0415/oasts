@@ -306,8 +306,8 @@ struct Parser<'graph, 'sink> {
     version: OasVersion,
     sink: &'sink mut DiagnosticSink,
     entry_defs_referenced: bool,
-    /// Diagnostics from parsing the per-item schemas of sequential media types. Those subtrees are often parsed elsewhere too, as the enclosing array schema, a named schema, or another use of the same component, so these are reported at the end of parsing, each only if no other parse reported it.
-    item_diagnostics: Vec<Diagnostic>,
+    /// Diagnostics from parsing the per-item schemas of sequential media types and the Media Type Objects a `content` entry references. Those subtrees are often parsed elsewhere too, as the enclosing array schema, a named schema, or another use of the same component, so these are reported at the end of parsing, each only if no other parse reported it.
+    held_diagnostics: Vec<Diagnostic>,
     /// Set by a dispatch branch that has proven the schema it is parsing admits no instance, and
     /// read by `parse_schema` once the dispatch returns. It is a one-schema channel: `parse_schema`
     /// saves and restores it around the call, so a nested subschema's emptiness cannot escape into
@@ -576,7 +576,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             version,
             sink,
             entry_defs_referenced: false,
-            item_diagnostics: Vec::new(),
+            held_diagnostics: Vec::new(),
             admits_no_instance: false,
         }
     }
@@ -632,7 +632,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
         }
         let mut schemas = self.parse_named_schemas(root);
         self.materialize_external_schemas(&mut schemas, &operations, &webhooks);
-        self.report_item_diagnostics();
+        self.report_held_diagnostics();
         Ir {
             operations,
             webhooks,
@@ -859,21 +859,21 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 let mut parser = Parser::new(self.graph, self.version, &mut sink);
                 let operations = parser.parse_path_operations(root.doc_id, path, raw_path_item);
                 let entry_defs_referenced = parser.entry_defs_referenced;
-                let item_diagnostics = std::mem::take(&mut parser.item_diagnostics);
+                let held_diagnostics = std::mem::take(&mut parser.held_diagnostics);
                 (
                     operations,
                     sink.into_vec(),
                     entry_defs_referenced,
-                    item_diagnostics,
+                    held_diagnostics,
                 )
             })
             .collect::<Vec<_>>();
         let mut operations = Vec::new();
-        for (mut path_operations, diagnostics, entry_defs_referenced, item_diagnostics) in parsed {
+        for (mut path_operations, diagnostics, entry_defs_referenced, held_diagnostics) in parsed {
             operations.append(&mut path_operations);
             self.sink.extend(diagnostics);
             self.entry_defs_referenced |= entry_defs_referenced;
-            self.item_diagnostics.extend(item_diagnostics);
+            self.held_diagnostics.extend(held_diagnostics);
         }
         operations
     }
@@ -1562,8 +1562,15 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             pointer: media_pointer,
             value,
         });
-        let (schema, _, _) =
-            self.parse_media_object_schema(&media, &canonical.essence, ContentOwner::WholeValue);
+        let parse = |parser: &mut Self| {
+            parser.parse_media_object_schema(&media, &canonical.essence, ContentOwner::WholeValue)
+        };
+        // A referenced Media Type Object is parsed once for each place that names it.
+        let (schema, _, _) = if std::ptr::eq(media.value, value) {
+            parse(self)
+        } else {
+            self.parse_held(parse)
+        };
         ContentSchema::Parsed {
             media_type: canonical.full,
             schema: Box::new(schema),
@@ -1992,24 +1999,34 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 continue;
             }
             canonical_keys.insert(canonical.full.clone(), (parsed.len(), raw_name.clone()));
-            let (schema, schema_present, sequence) =
-                self.parse_media_object_schema(&media, &canonical.essence, owner);
-            let encodings = if parse_encodings
-                && (canonical.essence == "application/x-www-form-urlencoded"
-                    || canonical.essence.starts_with("multipart/"))
-            {
-                media
-                    .value
-                    .get("encoding")
-                    .map_or_else(Vec::new, |encoding| {
-                        self.parse_encodings(NodeView {
-                            doc_id: media.doc_id,
-                            pointer: append_pointer(&media.pointer, "encoding"),
-                            value: encoding,
+            let parse = |parser: &mut Self| {
+                let (schema, schema_present, sequence) =
+                    parser.parse_media_object_schema(&media, &canonical.essence, owner);
+                let encodings = if parse_encodings
+                    && (canonical.essence == "application/x-www-form-urlencoded"
+                        || canonical.essence.starts_with("multipart/"))
+                {
+                    media
+                        .value
+                        .get("encoding")
+                        .map_or_else(Vec::new, |encoding| {
+                            parser.parse_encodings(NodeView {
+                                doc_id: media.doc_id,
+                                pointer: append_pointer(&media.pointer, "encoding"),
+                                value: encoding,
+                            })
                         })
-                    })
+                } else {
+                    Vec::new()
+                };
+                (schema, schema_present, sequence, encodings)
+            };
+            // A referenced Media Type Object is parsed once for each place that names it.
+            let (schema, schema_present, sequence, encodings) = if std::ptr::eq(media.value, value)
+            {
+                parse(self)
             } else {
-                Vec::new()
+                self.parse_held(parse)
             };
             parsed.push(Some(MediaType {
                 essence: canonical.essence,
@@ -2188,27 +2205,32 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
         Some((node.clone(), self.parse_item_schema(node)))
     }
 
-    /// Parses a per-item schema, holding its diagnostics back for `report_item_diagnostics`.
+    /// Parses a per-item schema, holding its diagnostics back for `report_held_diagnostics`.
     fn parse_item_schema(&mut self, node: NodeView<'graph>) -> SchemaNode {
-        let reported = std::mem::take(&mut *self.sink);
-        let schema = self.parse_schema(node);
-        let item = std::mem::replace(&mut *self.sink, reported);
-        self.item_diagnostics.extend(item.into_vec());
-        schema
+        self.parse_held(|parser| parser.parse_schema(node))
     }
 
-    /// Reports each held-back per-item schema diagnostic that no other parse reported.
-    fn report_item_diagnostics(&mut self) {
-        let held = std::mem::take(&mut self.item_diagnostics);
+    /// Runs a parse of a node that may be parsed more than once, holding its diagnostics back for `report_held_diagnostics`.
+    fn parse_held<T>(&mut self, parse: impl FnOnce(&mut Self) -> T) -> T {
+        let reported = std::mem::take(&mut *self.sink);
+        let parsed = parse(self);
+        let held = std::mem::replace(&mut *self.sink, reported);
+        self.held_diagnostics.extend(held.into_vec());
+        parsed
+    }
+
+    /// Reports each held-back diagnostic that no other parse reported.
+    fn report_held_diagnostics(&mut self) {
+        let held = std::mem::take(&mut self.held_diagnostics);
         let fresh = {
             let mut seen = self
                 .sink
                 .as_slice()
                 .iter()
-                .map(diagnostic_identity)
+                .map(Diagnostic::identity)
                 .collect::<HashSet<_>>();
             held.iter()
-                .map(|diagnostic| seen.insert(diagnostic_identity(diagnostic)))
+                .map(|diagnostic| seen.insert(diagnostic.identity()))
                 .collect::<Vec<_>>()
         };
         self.sink.extend(
@@ -5695,16 +5717,6 @@ fn render_exclusive_bound(bound: &ExclusiveBound) -> String {
         ExclusiveBound::Boolean(value) => value.to_string(),
         ExclusiveBound::Number(value) => value.to_string(),
     }
-}
-
-/// What makes two diagnostics the same report: one code, at one place, saying one thing.
-fn diagnostic_identity(diagnostic: &Diagnostic) -> (&str, Option<&str>, Option<&str>, &str) {
-    (
-        diagnostic.code,
-        diagnostic.source_id.as_deref(),
-        diagnostic.json_pointer.as_deref(),
-        diagnostic.message.as_str(),
-    )
 }
 
 fn media_type_examples(value: &Value) -> Vec<(String, Value)> {
@@ -13703,6 +13715,54 @@ mod tests {
                 Severity::Error,
                 "/components/mediaTypes/Missing"
             )]
+        );
+    }
+
+    #[test]
+    fn a_media_type_referenced_from_several_places_reports_each_diagnostic_once() {
+        let operation = |operation_id: &str| {
+            json!({
+                "operationId": operation_id,
+                "parameters": [
+                    { "name": "q", "in": "query", "content": { "application/json": { "$ref": "#/components/mediaTypes/Query" } } }
+                ],
+                "responses": { "200": { "description": "ok", "content": {
+                    "application/jsonl": { "$ref": "#/components/mediaTypes/Feed" },
+                    "application/json": { "$ref": "#/components/mediaTypes/Body" }
+                } } }
+            })
+        };
+        let (_temp, _ir, sink) = parse_value(&json!({
+            "openapi": "3.2.0",
+            "paths": {
+                "/a": { "get": operation("getA") },
+                "/b": { "get": operation("getB") }
+            },
+            "components": { "mediaTypes": {
+                "Feed": { "schema": { "type": "object" } },
+                "Body": { "schema": 5 },
+                "Query": { "schema": 5 }
+            } }
+        }));
+        assert_eq!(
+            diagnostic_sites(&sink),
+            [
+                (
+                    "OASTS2201",
+                    Severity::Warning,
+                    "/components/mediaTypes/Query/schema"
+                ),
+                (
+                    "OASTS2118",
+                    Severity::Warning,
+                    "/components/mediaTypes/Feed/schema"
+                ),
+                (
+                    "OASTS2201",
+                    Severity::Warning,
+                    "/components/mediaTypes/Body/schema"
+                )
+            ]
         );
     }
 
