@@ -221,10 +221,13 @@ fn compile(
     };
     tracked.workspace.record(&workspace.config_path);
     // `watch` is a root-only key, so every spec resolved the same block and the first one answers
-    // for the file. A file that declared no spec at all keeps the defaults seeded above.
-    if let Some(spec) = workspace.specs.first() {
-        tracked.settings = spec.config.watch;
-    }
+    // for the file. A loaded workspace always has one: an empty `specs` block fails to load.
+    tracked.settings = workspace
+        .specs
+        .first()
+        .expect("a loaded workspace declares at least one spec")
+        .config
+        .watch;
     sink.extend(std::mem::take(&mut workspace.diagnostics));
 
     let chosen = match select(&workspace, selection) {
@@ -615,6 +618,55 @@ validation:
             render_to_string(second.diagnostics)
         );
     }
+
+    #[test]
+    fn generate_warns_about_an_out_of_range_msw_and_still_writes() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        fs::write(
+            root.join("openapi.json"),
+            r#"{"openapi":"3.1.0","paths":{},"components":{"schemas":{"Thing":{"type":"string"}}}}"#,
+        )
+        .expect("OpenAPI document");
+        fs::write(
+            root.join("oasts.json"),
+            r#"{"schemaVersion":1,"input":{"path":"./openapi.json"},"output":"./generated","filters":{"orphans":true},"artifacts":{"types":true,"msw":true}}"#,
+        )
+        .expect("config");
+        fs::create_dir_all(root.join("node_modules/msw")).expect("peer directory");
+        fs::write(
+            root.join("node_modules/msw/package.json"),
+            r#"{"name":"msw","version":"2.12.0"}"#,
+        )
+        .expect("peer manifest");
+
+        let outcome = run(
+            Command::Generate { check: false },
+            ConfigSource::Path {
+                explicit: None,
+                cwd: root,
+            },
+            &[],
+            FetcherHandle::None,
+            Tracking::Off,
+        );
+
+        assert_eq!(outcome.exit_code, 0, "{:#?}", outcome.diagnostics);
+        assert!(root.join("generated").is_dir());
+        assert_eq!(
+            outcome
+                .diagnostics
+                .iter()
+                .map(|diagnostic| diagnostic.code)
+                .collect::<Vec<_>>(),
+            ["OASTS0242"]
+        );
+        let warning = &outcome.diagnostics[0];
+        assert_eq!(warning.severity, crate::diag::Severity::Warning);
+        assert!(warning.message.contains("msw 2.12.0"), "{warning:?}");
+        assert!(warning.message.contains("^3.0.0"), "{warning:?}");
+    }
+
     /// One tree exercising every family of input a compile can depend on.
     fn tracked_workspace() -> tempfile::TempDir {
         let temp = tempfile::tempdir().expect("tempdir");

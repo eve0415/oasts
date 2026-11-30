@@ -3062,6 +3062,24 @@ mod tests {
                 "{raw}"
             );
         }
+
+        // Parsing folds a `localhost` file host to an empty one, but setting it does not, so this
+        // is the only way the explicit `localhost` host reaches the conversion.
+        let mut localhost = Url::parse("file:///workspace/openapi.yaml").expect("parsable URL");
+        localhost
+            .set_host(Some("localhost"))
+            .expect("a file URL accepts a host");
+        assert_eq!(localhost.host(), Some(url::Host::Domain("localhost")));
+        assert_eq!(
+            portable_file_path_from_url(&localhost).ok_or(()),
+            localhost.to_file_path(),
+            "{localhost}"
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            portable_file_path_from_url(&localhost),
+            Some(PathBuf::from("/workspace/openapi.yaml"))
+        );
     }
 
     use super::*;
