@@ -10,6 +10,9 @@ import type { Item } from "../generated/types/components/item.js";
 import type { Webhooks } from "../generated/types/webhooks/index.js";
 import type { SearchItemsInput } from "../generated/client/operations/searchitems.js";
 import { copyItemsHandler } from "../generated-msw/msw/handlers/copyitems.js";
+import { httpHandler, type HttpResponse } from "../generated-msw/msw/handlers/http.js";
+import { methodHandler } from "../generated-msw/msw/handlers/method.js";
+import { pathTemplateHandler } from "../generated-msw/msw/handlers/pathtemplate.js";
 import { purgeItemsByItemIdHandler } from "../generated-msw/msw/handlers/purgeitemsbyitemid.js";
 import { queryItemHandler } from "../generated-msw/msw/handlers/queryitem.js";
 import {
@@ -63,7 +66,20 @@ type AssertHandlers = Expect<
   >
 >;
 
-// 4. QUERY is a read: a query descriptor whose key puts the body after a `["QUERY"]` element, so it can never equal the GET key on the same path. GET keys are untouched.
+// 4. An operation may take the name of a helper its handler module imports: these modules compile, and each export is the operation's own.
+type AssertShadowingHandlers = Expect<
+  Equal<
+    [
+      ReturnType<typeof methodHandler>,
+      ReturnType<typeof pathTemplateHandler>,
+      ReturnType<typeof httpHandler>,
+    ],
+    [HttpHandler, HttpHandler, HttpHandler]
+  >
+>;
+type AssertShadowingResponse = Expect<Equal<HttpResponse["status"], 200>>;
+
+// 5. QUERY is a read: a query descriptor whose key puts the body after a `["QUERY"]` element, so it can never equal the GET key on the same path. GET keys are untouched.
 type AssertListKey = Expect<Equal<ListItemsQueryKey, readonly ["api", "items"]>>;
 type AssertSearchKey = Expect<
   Equal<
@@ -77,7 +93,7 @@ type AssertSearchResolves = Expect<
   Equal<Awaited<ReturnType<ReturnType<typeof searchItemsQuery>["queryFn"]>>, Item[]>
 >;
 
-// 5. Custom methods promise neither safety nor idempotence, so they stay mutations.
+// 6. Custom methods promise neither safety nor idempotence, so they stay mutations.
 type AssertCopyMutationKey = Expect<
   Equal<ReturnType<typeof copyItemsMutation>["mutationKey"], readonly ["api", "copyItems"]>
 >;
@@ -105,6 +121,8 @@ export type {
   AssertQueryItemMarker,
   AssertSearchKey,
   AssertSearchResolves,
+  AssertShadowingHandlers,
+  AssertShadowingResponse,
   AssertWebhookBody,
   AssertWebhookMethod,
 };

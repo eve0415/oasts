@@ -90,6 +90,39 @@ const MAX_PARAMETER_SHAPE_DEPTH: usize = 10;
 /// product rather than either factor.
 const MAX_PARAMETER_SHAPE_NODES: usize = 20_000;
 
+/// The binding a handler module gives MSW's `HttpHandler` type (see [`HANDLER_MODULE_IMPORTS`]).
+const HTTP_HANDLER_BINDING: &str = "HttpHandlerType";
+/// The binding a handler module gives MSW's `HttpResponse` type (see [`HANDLER_MODULE_IMPORTS`]).
+const HTTP_RESPONSE_BINDING: &str = "HttpResponseType";
+/// The binding a handler module gives the runtime's `methodHandler` (see [`HANDLER_MODULE_IMPORTS`]).
+const METHOD_HANDLER_BINDING: &str = "matchMethod";
+/// The binding a handler module gives the runtime's `pathTemplateHandler` (see [`HANDLER_MODULE_IMPORTS`]).
+const PATH_TEMPLATE_HANDLER_BINDING: &str = "matchPathTemplate";
+
+/// Every name a handler module imports from `msw`, `../runtime` or `../project`, as the module binds it.
+///
+/// The module declares `<name>Handler`, `<Name>Response`, `<Name>ResolverInput` and `<Name>ResponseBody` for its operation, whose name can be any identifier once an override supplies it, so an imported binding of one of those shapes could be taken by an operation (`operationId: method` declares `methodHandler`).
+/// The four imports whose own names have such a shape are bound under the aliases above instead, and a test checks every binding here against the shapes.
+/// The same list is reserved against component imports, which are aliased away from it.
+const HANDLER_MODULE_IMPORTS: [&str; 16] = [
+    "AsyncResponseResolverReturnType",
+    HTTP_HANDLER_BINDING,
+    HTTP_RESPONSE_BINDING,
+    "NoPayloadGuard",
+    "PathTemplate",
+    "Projected",
+    "ProjectionContext",
+    "RequestBodyDescriptor",
+    "SendableBody",
+    "StrictRequest",
+    "http",
+    METHOD_HANDLER_BINDING,
+    PATH_TEMPLATE_HANDLER_BINDING,
+    "projectParameter",
+    "projectRequestBody",
+    "respondWith",
+];
+
 /// The state one parameter's shape rendering carries: the reference path being walked, for cycle
 /// detection, and the node budget above.
 struct ProjectionLimits {
@@ -543,26 +576,8 @@ fn emit_operation(
             resolver_input_name.clone(),
             handler_name.clone(),
         ]);
-        let reserved = BTreeSet::from([
-            "AsyncResponseResolverReturnType",
-            "HttpHandler",
-            "HttpResponse",
-            "NoPayloadGuard",
-            "PathTemplate",
-            "ProjectionContext",
-            "Record",
-            "RequestBodyDescriptor",
-            "SendableBody",
-            "StrictRequest",
-            "http",
-            "methodHandler",
-            "pathTemplateHandler",
-            "projectParameter",
-            "projectRequestBody",
-            "requestBody",
-            "respondWith",
-        ]);
-        let mut reserved = reserved;
+        let mut reserved = BTreeSet::from(HANDLER_MODULE_IMPORTS);
+        reserved.extend(["Record", "requestBody"]);
         reserved.extend(super::representation_globals(&model.config.types));
         let (aliases, diagnostics) =
             assign_import_aliases(&declared, &reserved, &component_imports, &operation.source);
@@ -614,16 +629,21 @@ fn emit_operation(
     if uses_http_factory {
         output.push_str("import { http } from \"msw\";\n");
     }
-    output.push_str(
-        "import type { AsyncResponseResolverReturnType, HttpHandler, HttpResponse, StrictRequest } from \"msw\";\n\n",
-    );
+    output.push_str("import type { AsyncResponseResolverReturnType, HttpHandler as ");
+    output.push_str(HTTP_HANDLER_BINDING);
+    output.push_str(", HttpResponse as ");
+    output.push_str(HTTP_RESPONSE_BINDING);
+    output.push_str(", StrictRequest } from \"msw\";\n\n");
     output.push_str("import { respondWith, type NoPayloadGuard } from ");
     output.push_str(&render_ts_string(&format!("../runtime{extension}")));
     output.push_str(";\n");
     let has_projected_body = projected_body.is_some();
+    let method_handler_import = format!("methodHandler as {METHOD_HANDLER_BINDING}");
+    let path_template_handler_import =
+        format!("pathTemplateHandler as {PATH_TEMPLATE_HANDLER_BINDING}");
     let project_imports: Vec<&str> = [
-        (uses_method_handler, "methodHandler"),
-        (has_path_parameters, "pathTemplateHandler"),
+        (uses_method_handler, method_handler_import.as_str()),
+        (has_path_parameters, path_template_handler_import.as_str()),
         (has_projected_parameters, "projectParameter"),
         (has_projected_body, "projectRequestBody"),
         (has_projected_parameters, "type Projected"),
@@ -701,7 +721,9 @@ fn emit_operation(
     output.push_str(&response_name);
     output.push_str(">(\n    response: T & NoPayloadGuard<T, ");
     output.push_str(&no_payload_match_union(operation));
-    output.push_str(">,\n  ) => HttpResponse<");
+    output.push_str(">,\n  ) => ");
+    output.push_str(HTTP_RESPONSE_BINDING);
+    output.push('<');
     output.push_str(&response_body_name);
     output.push_str(">;\n};\n\n");
 
@@ -720,7 +742,9 @@ fn emit_operation(
     if default_base_url.is_some() {
         output.push('?');
     }
-    output.push_str(": string },\n): HttpHandler {\n  const resolvedBaseUrl = options");
+    output.push_str(": string },\n): ");
+    output.push_str(HTTP_HANDLER_BINDING);
+    output.push_str(" {\n  const resolvedBaseUrl = options");
     if let Some(default_base_url) = default_base_url {
         output.push_str("?.baseUrl ?? ");
         output.push_str(&render_ts_string(&default_base_url));
@@ -745,7 +769,9 @@ fn emit_operation(
         output.push_str(";\n");
     }
     if has_path_parameters {
-        output.push_str("  return pathTemplateHandler<Record<string, string>, never, ");
+        output.push_str("  return ");
+        output.push_str(PATH_TEMPLATE_HANDLER_BINDING);
+        output.push_str("<Record<string, string>, never, ");
         output.push_str(&response_body_name);
         output.push_str(">(");
         output.push_str(&method.literal);
@@ -757,7 +783,9 @@ fn emit_operation(
         output.push_str(&response_body_name);
         output.push_str(">(`${resolvedBaseUrl}${pathPattern}`, ");
     } else {
-        output.push_str("  return methodHandler<never, never, ");
+        output.push_str("  return ");
+        output.push_str(METHOD_HANDLER_BINDING);
+        output.push_str("<never, never, ");
         output.push_str(&response_body_name);
         output.push_str(">(");
         output.push_str(&method.literal);
@@ -4458,14 +4486,14 @@ paths:
           description: first
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/HttpResponse' }
+              schema: { $ref: '#/components/schemas/HttpResponseType' }
             application/problem+json:
-              schema: { $ref: '#/components/schemas/HttpResponse' }
+              schema: { $ref: '#/components/schemas/HttpResponseType' }
             application/vnd.api+json:
               schema: { $ref: '#/components/schemas/GetValueResponseBody' }
 components:
   schemas:
-    HttpResponse:
+    HttpResponseType:
       type: object
       required: [ok]
       properties:
@@ -4480,18 +4508,18 @@ components:
         let handler = generated(&files, "msw/handlers/getvalue.ts");
         assert_eq!(
             handler
-                .matches("import type { HttpResponse as HttpResponseBody }")
+                .matches("import type { HttpResponseType as HttpResponseTypeBody }")
                 .count(),
             1
         );
-        assert_eq!(handler.matches("body: HttpResponseBody").count(), 2);
+        assert_eq!(handler.matches("body: HttpResponseTypeBody").count(), 2);
         assert!(handler.contains("body: GetValueResponseBody"));
         // The private marker moved aside because an imported component already binds the compact
         // name. It still holds the real union, deduplicated: the two JSON-decoding arms share one
         // body type and collapse to a single member.
         assert!(
             handler.contains(
-                "type GetValueResponseBodyValue = SendableBody<HttpResponseBody | GetValueResponseBody>;"
+                "type GetValueResponseBodyValue = SendableBody<HttpResponseTypeBody | GetValueResponseBody>;"
             ),
             "{handler}"
         );
@@ -4645,6 +4673,124 @@ paths:
         }
     }
 
+    /// The names a handler module's `msw`, `../runtime` and `../project` imports bind, read off its source.
+    fn helper_bindings(handler: &str) -> BTreeSet<String> {
+        let mut bindings = BTreeSet::new();
+        for line in handler.lines().filter(|line| {
+            line.starts_with("import ")
+                && [
+                    " from \"msw\";",
+                    " from \"../runtime.js\";",
+                    " from \"../project.js\";",
+                ]
+                .iter()
+                .any(|source| line.ends_with(source))
+        }) {
+            let (_, list) = line.split_once('{').expect("named imports");
+            let (list, _) = list.split_once('}').expect("named imports end");
+            for specifier in list.split(',') {
+                let specifier = specifier.trim().trim_start_matches("type ");
+                let binding = specifier
+                    .split_once(" as ")
+                    .map_or(specifier, |(_, alias)| alias);
+                bindings.insert(binding.to_owned());
+            }
+        }
+        bindings
+    }
+
+    #[test]
+    fn handler_modules_bind_only_the_listed_helper_names() {
+        let document = r#"
+openapi: 3.2.0
+info: { title: Bindings, version: 1.0.0 }
+servers: [{ url: https://api.example.test }]
+paths:
+  /pets/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+      - { name: limit, in: query, schema: { type: integer } }
+    put:
+      operationId: renamePet
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, properties: { name: { type: string } } }
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: { type: object, properties: { name: { type: string } } }
+  /pets:
+    get: { operationId: listPets, responses: { "204": { description: ok } } }
+    query: { operationId: searchPets, responses: { "204": { description: ok } } }
+"#;
+        let (files, diagnostics) = generate_with_diagnostics(document, MSW_CONFIG);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        let bound = ["renamepet", "listpets", "searchpets"]
+            .into_iter()
+            .flat_map(|file| {
+                helper_bindings(&generated(&files, &format!("msw/handlers/{file}.ts")))
+            })
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            bound,
+            BTreeSet::from(HANDLER_MODULE_IMPORTS.map(str::to_owned))
+        );
+    }
+
+    #[test]
+    fn no_imported_binding_has_the_shape_of_a_name_a_handler_module_declares() {
+        for binding in HANDLER_MODULE_IMPORTS {
+            assert!(
+                !["Handler", "Response", "ResolverInput"]
+                    .iter()
+                    .any(|suffix| binding.ends_with(suffix))
+                    && !binding.contains("ResponseBody"),
+                "{binding}"
+            );
+        }
+    }
+
+    #[test]
+    fn operations_named_after_an_imported_helper_keep_their_handler_names() {
+        let document = r#"
+openapi: 3.2.0
+info: { title: Shadowing, version: 1.0.0 }
+servers: [{ url: https://api.example.test }]
+paths:
+  /search:
+    query: { operationId: method, responses: { "204": { description: ok } } }
+  /pets/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get: { operationId: pathTemplate, responses: { "204": { description: ok } } }
+  /status:
+    get: { operationId: http, responses: { "204": { description: ok } } }
+"#;
+        let (files, diagnostics) = generate_with_diagnostics(document, MSW_CONFIG);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        let method = generated(&files, "msw/handlers/method.ts");
+        assert!(
+            method.contains("import { methodHandler as matchMethod } from \"../project.js\";\n")
+        );
+        assert!(method.contains("export function methodHandler(\n"));
+        assert!(
+            method.contains("  return matchMethod<never, never, MethodResponseBody>(\"QUERY\", ")
+        );
+        let path_template = generated(&files, "msw/handlers/pathtemplate.ts");
+        assert!(path_template.contains("import { pathTemplateHandler as matchPathTemplate, "));
+        assert!(path_template.contains("export function pathTemplateHandler(\n"));
+        assert!(path_template.contains("  return matchPathTemplate<Record<string, string>, never, PathTemplateResponseBody>(\"GET\", "));
+        let http = generated(&files, "msw/handlers/http.ts");
+        assert!(http.contains("import type { AsyncResponseResolverReturnType, HttpHandler as HttpHandlerType, HttpResponse as HttpResponseType, StrictRequest } from \"msw\";\n"));
+        assert!(http.contains("export type HttpResponse =\n"));
+        assert!(http.contains("  ) => HttpResponseType<HttpResponseBody>;\n"));
+        assert!(http.contains("): HttpHandlerType {\n"));
+    }
+
     #[test]
     fn query_and_additional_methods_match_through_http_handler_with_their_wire_spelling() {
         let document = r#"
@@ -4664,16 +4810,19 @@ paths:
 "#;
         let (files, diagnostics) = generate_with_diagnostics(document, MSW_CONFIG);
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
-        for (file, method) in [("searchcall", "QUERY"), ("purgecall", "X-PURGE")] {
+        for (file, file_stem, method) in [
+            ("searchcall", "SearchCall", "QUERY"),
+            ("purgecall", "PurgeCall", "X-PURGE"),
+        ] {
             let handler = generated(&files, &format!("msw/handlers/{file}.ts"));
             assert!(
                 handler.contains(&format!(
-                    "ResponseBody>(\"{method}\", `${{resolvedBaseUrl}}${{pathPattern}}`, "
+                    "  return matchMethod<never, never, {file_stem}ResponseBody>(\"{method}\", `${{resolvedBaseUrl}}${{pathPattern}}`, "
                 )),
                 "{handler}"
             );
             assert!(
-                handler.contains("import { methodHandler } from \"../project.js\";"),
+                handler.contains("import { methodHandler as matchMethod } from \"../project.js\";"),
                 "{handler}"
             );
             assert!(!handler.contains("import { http }"), "{handler}");
@@ -4758,8 +4907,8 @@ paths:
 "#;
         let files = generate(document, MSW_CONFIG);
         let parameterised = generated(&files, "msw/handlers/renamepet.ts");
-        assert!(parameterised.contains("import { pathTemplateHandler, "));
-        assert!(parameterised.contains("return pathTemplateHandler<"));
+        assert!(parameterised.contains("import { pathTemplateHandler as matchPathTemplate, "));
+        assert!(parameterised.contains("return matchPathTemplate<"));
         assert!(parameterised.contains("({ request, params, cookies: rawCookies }) => {"));
         assert!(parameterised.contains("      pathParameters: params,\n"));
         assert!(!parameterised.contains("baseUrl: resolvedBaseUrl"));

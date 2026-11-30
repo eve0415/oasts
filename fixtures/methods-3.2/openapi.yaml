@@ -2,7 +2,7 @@ openapi: 3.2.1
 info:
   title: OpenAPI 3.2 HTTP methods
   version: 1.0.0
-  description: A QUERY beside a GET on the same path, a templated QUERY, additionalOperations keys in three spellings, a webhook and a callback declared with QUERY or a custom method, and a link whose operationRef points into additionalOperations.
+  description: A QUERY beside a GET on the same path, a templated QUERY, additionalOperations keys in three spellings, a webhook and a callback declared with QUERY or a custom method,, a link whose operationRef points into additionalOperations, and operations named after the helpers a generated handler imports.
 servers:
   - url: https://methods.example.test/v1
 components:
@@ -130,6 +130,42 @@ paths:
         responses:
           '204':
             description: purged everywhere
+  /lookups:
+    query:
+      operationId: method
+      responses:
+        '200':
+          description: an operation named after the runtime's method helper
+          content:
+            application/json:
+              schema:
+                type: string
+  /lookups/{lookupId}:
+    parameters:
+      - name: lookupId
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      operationId: pathTemplate
+      responses:
+        '200':
+          description: an operation named after the runtime's path template helper
+          content:
+            application/json:
+              schema:
+                type: string
+  /status:
+    get:
+      operationId: http
+      responses:
+        '200':
+          description: an operation named after MSW's http namespace
+          content:
+            application/json:
+              schema:
+                type: string
 webhooks:
   itemChanged:
     additionalOperations:
