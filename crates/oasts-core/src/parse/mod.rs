@@ -87,7 +87,8 @@ struct PathItemContext<'context> {
 ///
 /// The key is the method with the capitalization the request sends, and OpenAPI 3.2 forbids only the methods the fixed fields define, which a request sends uppercase (`PATCH`).
 /// Fetch uppercases six methods itself, so every spelling of those (`post`) is sent as the fixed method too.
-/// Any other spelling of a fixed field's name (`patch`, `Query`) is a method of its own, since methods are case-sensitive (RFC 9110 §9.1).
+/// Runtimes uppercase `QUERY` as well, although Fetch does not, so every spelling of `query` (`Query`) is sent as the fixed method too.
+/// Any other spelling of a fixed field's name (`patch`, `Patch`) is a method of its own, since methods are case-sensitive (RFC 9110 §9.1).
 fn additional_method_rejection(key: &str) -> Option<String> {
     if key.is_empty() || !key.bytes().all(crate::media::is_tchar) {
         return Some("is not an HTTP method token (RFC 9110 §9.1)".to_owned());
@@ -103,6 +104,11 @@ fn additional_method_rejection(key: &str) -> Option<String> {
     if let Some(sent) = crate::fetch_method::normalized(key) {
         return Some(format!(
             "is sent as '{sent}', because Fetch uppercases that method; '{sent}' is the method a fixed '{field}' path item field defines, which OpenAPI 3.2 forbids here"
+        ));
+    }
+    if let Some(sent) = crate::fetch_method::runtime_normalized(key) {
+        return Some(format!(
+            "is sent as '{sent}', because runtimes uppercase that method; '{sent}' is the method a fixed '{field}' path item field defines, which OpenAPI 3.2 forbids here"
         ));
     }
     None
@@ -11930,6 +11936,7 @@ mod tests {
                     "Track": operation,
                     "patch": operation,
                     "query": operation,
+                    "Query": operation,
                     "move": operation,
                     "MOVE": operation,
                     "LOCK": operation,
@@ -11973,6 +11980,17 @@ mod tests {
                 "{key}"
             );
         }
+        // Runtimes uppercase `QUERY` in any spelling, although Fetch does not, so these keys are sent as the fixed method too.
+        for key in ["Query", "query"] {
+            assert_eq!(
+                messages(key),
+                [(
+                    CODE_ADDITIONAL_METHOD,
+                    format!("additionalOperations key '{key}' is sent as 'QUERY', because runtimes uppercase that method; 'QUERY' is the method a fixed 'query' path item field defines, which OpenAPI 3.2 forbids here").as_str()
+                )],
+                "{key}"
+            );
+        }
         for (key, field) in [("QUERY", "query"), ("PATCH", "patch"), ("TRACE", "trace")] {
             assert_eq!(
                 messages(key),
@@ -11983,8 +12001,8 @@ mod tests {
                 "{key}"
             );
         }
-        // Fetch refuses to send `CONNECT` and `TRACK`, `patch` and `query` are sent lowercase, so they are not the fixed methods, and `move` and `MOVE` differ only by case, but OpenAPI 3.2 allows all of them, so each is an operation.
-        for key in ["connect", "Track", "patch", "query", "move", "MOVE"] {
+        // Fetch refuses to send `CONNECT` and `TRACK`, `patch` is sent lowercase, so it is not the fixed method, and `move` and `MOVE` differ only by case, but OpenAPI 3.2 allows all of them, so each is an operation.
+        for key in ["connect", "Track", "patch", "move", "MOVE"] {
             assert_eq!(messages(key), [], "{key}");
         }
         assert_eq!(
@@ -12024,11 +12042,6 @@ mod tests {
                     "patch",
                     MethodKind::Additional(AdditionalMethod::Plain),
                     "/paths/~1items/additionalOperations/patch"
-                ),
-                (
-                    "query",
-                    MethodKind::Additional(AdditionalMethod::Plain),
-                    "/paths/~1items/additionalOperations/query"
                 ),
                 (
                     "move",

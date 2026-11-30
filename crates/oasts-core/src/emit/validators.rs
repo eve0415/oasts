@@ -4411,8 +4411,8 @@ mod tests {
             "paths": {},
             "webhooks": {
                 "audit": {
-                    "query": operation,
-                    "additionalOperations": { "query": operation }
+                    "patch": operation,
+                    "additionalOperations": { "patch": operation }
                 }
             }
         }));
@@ -4423,9 +4423,9 @@ mod tests {
             .expect("webhooks descriptor")
             .content
             .as_str();
-        assert!(webhooks.contains("\n    query: {\n"), "{webhooks}");
+        assert!(webhooks.contains("\n    patch: {\n"), "{webhooks}");
         assert!(
-            webhooks.contains("\n    \"additionalOperations/query\": {\n"),
+            webhooks.contains("\n    \"additionalOperations/patch\": {\n"),
             "{webhooks}"
         );
     }
