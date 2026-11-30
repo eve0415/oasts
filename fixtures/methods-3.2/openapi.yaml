@@ -2,10 +2,7 @@ openapi: 3.2.1
 info:
   title: OpenAPI 3.2 HTTP methods
   version: 1.0.0
-  description: >-
-    A QUERY beside a GET on the same path, a templated QUERY, additionalOperations keys in three
-    spellings, a webhook and a callback declared with QUERY or a custom method, and a link whose
-    operationRef points into additionalOperations.
+  description: A QUERY beside a GET on the same path, a templated QUERY, additionalOperations keys in three spellings, a webhook and a callback declared with QUERY or a custom method, and a link whose operationRef points into additionalOperations.
 servers:
   - url: https://methods.example.test/v1
 components:
