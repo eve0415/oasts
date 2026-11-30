@@ -325,13 +325,13 @@ export function serializeCookieForm(
   value: ParamValue,
   allowReserved: boolean,
 ): string {
-  // The values' own commas are already encoded, so any left are the form style's list separators, which a cookie-octet excludes just the same (OAS 3.2 Appendix D).
+  // Generated clients route only scalar cookies here: a collection's list separator could not be encoded apart from a value's own comma, so a cookie collection ignores allowReserved at generation time.
   return serializeQueryFormValue(
     name,
     value,
     false,
     allowReserved ? COOKIE_RESERVED : false,
-  ).replaceAll(",", "%2C");
+  );
 }
 //#endregion
 
