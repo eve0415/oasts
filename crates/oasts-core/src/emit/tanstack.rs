@@ -2870,6 +2870,16 @@ paths:
     }
 
     #[test]
+    fn a_stream_body_is_never_keyable() {
+        // The streaming refusal runs first, so no emitted operation reaches this arm; the answer still has to be the safe one.
+        let stream = BodyPlan::TopLevelStream {
+            media: "application/octet-stream".to_owned(),
+            source: SourceRef::default(),
+        };
+        assert!(!body_is_keyable(&stream));
+    }
+
+    #[test]
     fn a_method_fetch_forbids_gets_no_descriptor_on_either_side() {
         const FORBIDDEN: &str = r#"
 openapi: 3.2.0
