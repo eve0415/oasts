@@ -403,7 +403,7 @@ fn write_paths_operation(
     projector: &PrimitiveDomainProjector<'_>,
 ) {
     output.push_str("    ");
-    output.push_str(&render_property_key(&operation.method));
+    output.push_str(&render_property_key(&operation.method_map_key()));
     output.push_str(": {\n      parameters: {");
     let mut wrote_parameter_group = false;
     for (location, name) in [

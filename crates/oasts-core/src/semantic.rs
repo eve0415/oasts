@@ -6448,6 +6448,32 @@ mod tests {
     }
 
     #[test]
+    fn only_a_key_spelled_like_a_fixed_field_moves_off_its_map_key() {
+        let mut fixed = operation(Vec::new());
+        fixed.method = "patch".to_owned();
+        let keys = [
+            &fixed,
+            &additional_operation("patch", Vec::new(), "/a/patch"),
+            &additional_operation("query", Vec::new(), "/a/query"),
+            &additional_operation("trace", Vec::new(), "/a/trace"),
+            &additional_operation("Patch", Vec::new(), "/a/Patch"),
+            &additional_operation("COPY", Vec::new(), "/a/COPY"),
+        ]
+        .map(|operation| operation.method_map_key().into_owned());
+        assert_eq!(
+            keys,
+            [
+                "patch",
+                "additionalOperations/patch",
+                "additionalOperations/query",
+                "additionalOperations/trace",
+                "Patch",
+                "COPY"
+            ]
+        );
+    }
+
+    #[test]
     fn a_fixed_method_joins_the_case_only_group_of_the_keys_spelled_like_it() {
         let fixed = |method: &str| {
             let mut fixed = operation(Vec::new());

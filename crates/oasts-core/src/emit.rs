@@ -980,7 +980,7 @@ impl<'model, 'input> Emitter<'model, 'input> {
                     &mut imports,
                     file_base,
                     &allocated.stem,
-                    &operation.method,
+                    &operation.method_map_key(),
                     4,
                 );
             }
@@ -1073,7 +1073,7 @@ impl<'model, 'input> Emitter<'model, 'input> {
                             &mut imports,
                             file_base,
                             &entry.stem,
-                            &operation.method,
+                            &operation.method_map_key(),
                             6,
                         );
                     }

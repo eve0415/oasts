@@ -1,5 +1,7 @@
 //! Version-neutral intermediate representation for OpenAPI input.
 
+use std::borrow::Cow;
+
 use serde_json::{Number, Value};
 
 /// Whether a JSON Pointer addresses a `components/schemas` entry itself, rather than something
@@ -164,6 +166,14 @@ pub struct NamedSchema {
 /// The fixed method field OpenAPI 3.2 adds beside the earlier ones (RFC 10008), as `Operation::method` spells it.
 pub const QUERY_METHOD: &str = "query";
 
+/// The Path Item Object's fixed method fields every OpenAPI line defines, in the order they are read; [`QUERY_METHOD`] joins them in OpenAPI 3.2.
+pub const FIXED_METHODS: [&str; 8] = [
+    "get", "put", "post", "delete", "options", "head", "patch", "trace",
+];
+
+/// The prefix of the map key an `additionalOperations` entry takes where its key is spelled exactly like a fixed method field (see [`Operation::method_map_key`]).
+const ADDITIONAL_OPERATIONS_KEY_PREFIX: &str = "additionalOperations/";
+
 /// Where an operation's HTTP method came from, which decides how its `method` string is spelled.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MethodKind {
@@ -267,6 +277,20 @@ impl Operation {
         match self.method_kind {
             MethodKind::Fixed(_) => self.method.to_ascii_uppercase(),
             MethodKind::Additional(_) => self.method.clone(),
+        }
+    }
+
+    /// The key the operation takes in an emitted map of the methods of its path item, webhook or callback expression.
+    /// A fixed method is its field name and an `additionalOperations` key is written as declared, except a key spelled exactly like a fixed field (`patch`), which would share that field's key, so it is keyed `additionalOperations/patch` instead.
+    /// The key alone decides it, so excluding the fixed sibling never moves it, and `/` is not a method token character, so no declared key can take the same spelling.
+    #[must_use]
+    pub fn method_map_key(&self) -> Cow<'_, str> {
+        let shadows_fixed_field = matches!(self.method_kind, MethodKind::Additional(_))
+            && (FIXED_METHODS.contains(&self.method.as_str()) || self.method == QUERY_METHOD);
+        if shadows_fixed_field {
+            Cow::Owned(format!("{ADDITIONAL_OPERATIONS_KEY_PREFIX}{}", self.method))
+        } else {
+            Cow::Borrowed(&self.method)
         }
     }
 }

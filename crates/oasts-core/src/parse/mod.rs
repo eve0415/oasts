@@ -8,10 +8,10 @@ use crate::diag::{Diagnostic, DiagnosticSink, Severity};
 use crate::ir::{
     AdditionalMethod, AdditionalProperties, ArrayConstraints, Body, Callback, CallbackExpression,
     ConditionalApplicator, ContainsApplicator, Discriminator, EncodingHeader, EncodingObject,
-    EnumExtensionData, ExclusiveBound, FiniteConstraint, FixedMethod, Ir, Link, LinkTarget,
-    MediaType, MethodKind, NamedSchema, NamedSecurityScheme, NumericConstraints, OAuthFlow,
-    OAuthFlows, OasVersion, ObjectConstraints, Operation, Param, ParamLocation, ParamStyle,
-    PatternProperty, PatternPropertyKey, PrimitiveType, PropMeta, QUERY_METHOD,
+    EnumExtensionData, ExclusiveBound, FIXED_METHODS, FiniteConstraint, FixedMethod, Ir, Link,
+    LinkTarget, MediaType, MethodKind, NamedSchema, NamedSecurityScheme, NumericConstraints,
+    OAuthFlow, OAuthFlows, OasVersion, ObjectConstraints, Operation, Param, ParamLocation,
+    ParamStyle, PatternProperty, PatternPropertyKey, PrimitiveType, PropMeta, QUERY_METHOD,
     RemovedDeclarations, ResponseEntry, ResponseHeader, ResponseStatus, SchemaDocs, SchemaMeta,
     SchemaNode, SchemaRef, SecKind, SecurityRequirement, Segment, SegmentPart, ServerEntry,
     ServerVariable, SourceRef, StringConstraints, TupleRest, ValidationApplicators, Webhook,
@@ -75,10 +75,6 @@ const CODE_MAPPING_VALUE_SHAPE: &str = "OASTS2221";
 const CODE_LINK_TARGET: &str = "OASTS3204";
 const CODE_SECURITY_FLOWS_SHAPE: &str = "OASTS5406";
 
-const METHODS: [&str; 8] = [
-    "get", "put", "post", "delete", "options", "head", "patch", "trace",
-];
-
 /// What a path item hands every operation it declares.
 #[derive(Clone, Copy)]
 struct PathItemContext<'context> {
@@ -93,7 +89,7 @@ fn additional_method_rejection(key: &str) -> Option<String> {
         return Some("is not an HTTP method token (RFC 9110 §9.1)".to_owned());
     }
     let folded = key.to_ascii_lowercase();
-    if METHODS.contains(&folded.as_str()) || folded == QUERY_METHOD {
+    if FIXED_METHODS.contains(&folded.as_str()) || folded == QUERY_METHOD {
         return Some(format!(
             "names the method of the path item's fixed '{folded}' field, which OpenAPI 3.2 forbids here"
         ));
@@ -762,7 +758,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             servers: &path_servers,
         };
         let mut operations = Vec::new();
-        for method in METHODS {
+        for method in FIXED_METHODS {
             let Some(value) = path_item.value.get(method) else {
                 continue;
             };

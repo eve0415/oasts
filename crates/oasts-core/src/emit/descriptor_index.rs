@@ -379,7 +379,7 @@ fn write_request_descriptor_method(
     let entry = imports.entry(file_base.to_owned()).or_default();
     push_indent(body, indent);
     // A value literal, so the key goes through the value-position renderer: `__proto__` is a legal `additionalOperations` key, and only a computed key makes it an own property.
-    body.push_str(&render_literal_key(&operation.method));
+    body.push_str(&render_literal_key(&operation.method_map_key()));
     body.push_str(": {\n");
     if !operation.parameters.is_empty() {
         push_indent(body, indent + 2);
