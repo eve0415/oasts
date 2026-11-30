@@ -11195,7 +11195,7 @@ mod tests {
                 },
                 DocExample {
                     label: None,
-                    body: DocExampleBody::Raw("first\r\n```\r\n*/ last"),
+                    body: DocExampleBody::Raw("first\r\n```\r*/ last"),
                 },
             ],
             ..TsDoc::default()
