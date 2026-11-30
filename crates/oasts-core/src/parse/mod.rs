@@ -1748,11 +1748,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                     return None;
                 };
                 if self.version >= OasVersion::V3_2 {
-                    self.diagnose_repeated_server_variables(
-                        node.doc_id,
-                        &append_pointer(&pointer, "url"),
-                        url,
-                    );
+                    self.diagnose_repeated_server_variables(node.doc_id, &pointer, url);
                 }
                 let variables = server.get("variables").map_or_else(Vec::new, |variables| {
                     self.parse_server_variables(NodeView {
@@ -1771,7 +1767,12 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
     }
 
     /// Reports each variable a server URL template names more than once. The template grammar (`server-variable = "{" server-variable-name "}"`, where a name is anything but a brace) makes every brace pair one variable expression.
-    fn diagnose_repeated_server_variables(&mut self, doc_id: DocId, pointer: &str, url: &str) {
+    fn diagnose_repeated_server_variables(
+        &mut self,
+        doc_id: DocId,
+        server_pointer: &str,
+        url: &str,
+    ) {
         let mut seen: Vec<&str> = Vec::new();
         let mut reported: Vec<&str> = Vec::new();
         let mut rest = url;
@@ -1789,7 +1790,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                     self.sink.push(self.input_diagnostic(
                         CODE_SERVER_VAR_REPEATED,
                         doc_id,
-                        pointer,
+                        &append_pointer(server_pointer, "url"),
                         format!(
                             "server URL '{url}' names variable '{name}' more than once; OpenAPI 3.2 allows each variable once per URL template"
                         ),
