@@ -9163,4 +9163,65 @@ mod tests {
             )
         );
     }
+
+    #[test]
+    fn a_form_querystring_with_a_wrapped_field_also_gets_one_validator_per_field() {
+        let form = |encoding: Value| {
+            json!({
+                "post": {
+                    "parameters": [{
+                        "name": "terms",
+                        "in": "querystring",
+                        "content": {
+                            "application/x-www-form-urlencoded": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "note": { "type": "string" },
+                                        "limit": { "type": "integer" }
+                                    }
+                                },
+                                "encoding": encoding
+                            }
+                        }
+                    }],
+                    "responses": { "204": { "description": "ok" } }
+                }
+            })
+        };
+        let (files, diagnostics) = compile(json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "webhooks": {
+                "wrapped": form(json!({ "note": { "contentType": "text/plain, application/json" } })),
+                "plain": form(json!({}))
+            }
+        }));
+        assert_clean(&diagnostics);
+        let exports = |path: &str| {
+            generated(&files, path)
+                .lines()
+                .filter_map(|line| line.strip_prefix("export function "))
+                .filter_map(|line| line.split_once('('))
+                .map(|(name, _)| name.to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            exports("validators/webhooks/wrappedpost.ts"),
+            [
+                "validateWrappedPostQuerystring",
+                "validateWrappedPostQuerystringNote",
+                "validateWrappedPostQuerystringLimit",
+            ]
+        );
+        assert_eq!(
+            exports("validators/webhooks/plainpost.ts"),
+            ["validatePlainPostQuerystring"]
+        );
+        // A receiver holds the decoded querystring, so the index keeps the whole-value check.
+        assert!(
+            generated(&files, "validators/webhooks/index.ts")
+                .contains("        querystring: {\n          \"terms\": wrappedPostQuerystringValidator,\n        },\n"),
+        );
+    }
 }

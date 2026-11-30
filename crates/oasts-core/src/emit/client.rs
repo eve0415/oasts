@@ -9915,6 +9915,45 @@ mod tests {
     }
 
     #[test]
+    fn a_form_querystring_with_a_wrapped_field_is_checked_field_by_field() {
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "test", "version": "1" },
+            "paths": {
+                "/search": {
+                    "get": {
+                        "operationId": "search",
+                        "parameters": [{
+                            "name": "terms",
+                            "in": "querystring",
+                            "content": {
+                                "application/x-www-form-urlencoded": {
+                                    "schema": {
+                                        "type": "object",
+                                        "required": ["term"],
+                                        "properties": {
+                                            "term": { "type": "string" },
+                                            "note": { "type": "string" }
+                                        }
+                                    },
+                                    "encoding": { "note": { "contentType": "text/plain, application/json" } }
+                                }
+                            }
+                        }],
+                        "responses": { "204": { "description": "ok" } }
+                    }
+                }
+            }
+        });
+        let (files, _) = emit_validated_files(&document, true, false);
+        let search = operation_file(&files, "search");
+        assert!(
+            search.contains("  const requestIssues: Issue[] = [];\n  if (input.querystring?.term !== undefined) {\n    validateSearchQuerystringTerm(input.querystring?.term, [\"querystring\", \"term\"], requestIssues);\n  }\n  if (input.querystring?.note?.body !== undefined) {\n    validateSearchQuerystringNote(input.querystring?.note?.body, [\"querystring\", \"note\", \"body\"], requestIssues);\n  }\n  if (requestIssues.length > 0) {\n"),
+            "{search}"
+        );
+    }
+
+    #[test]
     fn a_querystring_is_typed_described_and_sent_by_its_media_encoder() {
         let (files, diagnostics) = emit_validated_files(&querystring_client_document(), true, true);
         assert_eq!(
