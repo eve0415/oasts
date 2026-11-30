@@ -4685,7 +4685,8 @@ mod tests {
             "info": { "title": "t", "version": "1" },
             "paths": {
                 "/json": operation("filter", "application/json"),
-                "/raw": operation("path", "application/jsonpath")
+                "/raw": operation("path", "application/jsonpath"),
+                "/form": operation("terms", "application/x-www-form-urlencoded")
             }
         });
         let (files, diagnostics) = compile(document);
@@ -4703,6 +4704,20 @@ mod tests {
             !files
                 .iter()
                 .any(|file| file.relative_path == "zod/operations/getraw.ts")
+        );
+        // A form querystring also gets one schema per field, which the client checks a wrapped field's body against.
+        let form = generated(&files, "zod/operations/getform.ts");
+        assert!(
+            form.contains("export const getFormQuerystringSchema = "),
+            "{form}"
+        );
+        assert!(
+            form.contains("export const getFormQuerystringLimitSchema = z.number().check(integer());"),
+            "{form}"
+        );
+        assert!(
+            form.contains("export function validateGetFormQuerystringLimit(value: unknown, path: readonly (string | number)[], issues: Issue[]): void {"),
+            "{form}"
         );
     }
 }
