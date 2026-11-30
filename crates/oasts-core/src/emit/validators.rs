@@ -3987,6 +3987,9 @@ fn emit_operation_file(
     {
         positions.push((export_type, &parameter.schema, TypePosition::Request));
     }
+    if let Some((export_type, schema)) = querystring_validator_position(model, operation, &stem) {
+        positions.push((export_type, schema, TypePosition::Request));
+    }
     if let Some(body) = &operation.request_body {
         for position in request_body_validator_positions(body, body_plan.as_ref(), &stem) {
             positions.push((position.name, position.schema, TypePosition::Request));
@@ -4190,13 +4193,40 @@ pub(super) fn operation_parameter_validator_names(
     operation: &Operation,
     stem: &str,
 ) -> Vec<String> {
-    let mut names = Vec::with_capacity(operation.parameters.len());
+    operation_request_validator_names(operation, stem).0
+}
+
+/// The validator export-type name for `operation`'s querystring parameter, allocated after its
+/// parameters' names: `{stem}Querystring`, the value standing where a `{stem}Query{Name}` would.
+fn operation_querystring_validator_name(operation: &Operation, stem: &str) -> Option<String> {
+    operation_request_validator_names(operation, stem).1
+}
+
+/// The querystring's validator export-type name and schema, when its value is typed. A
+/// caller-serialized querystring is the caller's own wire string, which its schema does not
+/// describe, so it has no validator.
+pub(super) fn querystring_validator_position<'operation>(
+    model: &EmissionModel<'_>,
+    operation: &'operation Operation,
+    stem: &str,
+) -> Option<(String, &'operation SchemaNode)> {
+    let querystring = operation
+        .querystring
+        .as_ref()
+        .filter(|querystring| !model.querystring_caller_serialized(querystring))?;
+    Some((
+        operation_querystring_validator_name(operation, stem)?,
+        &querystring.media.schema,
+    ))
+}
+
+/// Every parameter's validator name in declared order, then the querystring's, from one namespace.
+fn operation_request_validator_names(
+    operation: &Operation,
+    stem: &str,
+) -> (Vec<String>, Option<String>) {
     let mut used: HashSet<String> = HashSet::new();
-    for (index, parameter) in operation.parameters.iter().enumerate() {
-        let location = location_title(parameter.location);
-        let name_part = normalize_identifier(&parameter.name, TargetCase::Pascal)
-            .unwrap_or_else(|_| format!("Param{index}"));
-        let base = format!("{stem}{location}{name_part}");
+    let mut allocate = |index: usize, base: String| {
         let mut export_type = base.clone();
         // The disambiguation suffix must vary per attempt: a fixed `{base}{index}` can itself
         // collide with another parameter's base name (case-only names collapse under Pascal
@@ -4207,9 +4237,24 @@ pub(super) fn operation_parameter_validator_names(
             export_type = format!("{base}{suffix}");
             suffix += 1;
         }
-        names.push(export_type);
-    }
-    names
+        export_type
+    };
+    let parameters = operation
+        .parameters
+        .iter()
+        .enumerate()
+        .map(|(index, parameter)| {
+            let location = location_title(parameter.location);
+            let name_part = normalize_identifier(&parameter.name, TargetCase::Pascal)
+                .unwrap_or_else(|_| format!("Param{index}"));
+            allocate(index, format!("{stem}{location}{name_part}"))
+        })
+        .collect();
+    let querystring = operation
+        .querystring
+        .as_ref()
+        .map(|_| allocate(operation.parameters.len(), format!("{stem}Querystring")));
+    (parameters, querystring)
 }
 
 fn location_title(location: ParamLocation) -> &'static str {
@@ -9017,6 +9062,76 @@ mod tests {
         assert!(
             body.contains("issues.push(issue(path, \"shorter than minLength 3\"));"),
             "{body}"
+        );
+    }
+
+    /// A typed JSON querystring and a caller-serialized one, on two path operations and on two
+    /// webhooks, the typed webhook beside a header parameter.
+    fn querystring_validation_document() -> Value {
+        let filter = json!({ "type": "object", "properties": { "limit": { "type": "integer" } } });
+        let typed = json!({
+            "name": "filter",
+            "in": "querystring",
+            "content": { "application/json": { "schema": filter } }
+        });
+        let raw = json!({
+            "name": "path",
+            "in": "querystring",
+            "required": true,
+            "content": { "application/jsonpath": { "schema": filter } }
+        });
+        let operation = |method: &str, parameters: Value| {
+            json!({
+                method: {
+                    "parameters": parameters,
+                    "responses": { "204": { "description": "ok" } }
+                }
+            })
+        };
+        json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": {
+                "/json": operation("get", json!([typed])),
+                "/raw": operation("get", json!([raw]))
+            },
+            "webhooks": {
+                "typed": operation(
+                    "post",
+                    json!([typed, { "name": "trace", "in": "header", "schema": { "type": "string" } }])
+                ),
+                "only": operation("post", json!([typed])),
+                "raw": operation("post", json!([raw]))
+            }
+        })
+    }
+
+    #[test]
+    fn a_typed_querystring_gets_a_validator_and_a_caller_serialized_one_does_not() {
+        let (files, diagnostics) = compile(querystring_validation_document());
+        assert_clean(&diagnostics);
+        let typed = generated(&files, "validators/operations/getjson.ts");
+        assert!(
+            typed.contains("export function validateGetJsonQuerystring(value: unknown, path: readonly (string | number)[], issues: Issue[]"),
+            "{typed}"
+        );
+        assert!(
+            typed.contains("export const getJsonQuerystringValidator: SyncStandardSchemaV1<GetJsonQuerystring> = {"),
+            "{typed}"
+        );
+        // Nothing else on the caller-serialized operation carries a schema to check.
+        assert!(
+            !files
+                .iter()
+                .any(|file| file.relative_path == "validators/operations/getraw.ts")
+        );
+        assert_eq!(
+            generated(&files, "validators/webhooks/index.ts")
+                .split_once("export const webhooks")
+                .map(|(_, body)| body),
+            Some(
+                " = {\n  \"typed\": {\n    post: {\n      parameters: {\n        querystring: {\n          \"filter\": typedPostQuerystringValidator,\n        },\n        header: {\n          \"trace\": typedPostHeaderTraceValidator,\n        },\n      },\n    },\n  },\n  \"only\": {\n    post: {\n      parameters: {\n        querystring: {\n          \"filter\": onlyPostQuerystringValidator,\n        },\n      },\n    },\n  },\n  \"raw\": {},\n};\n"
+            )
         );
     }
 }

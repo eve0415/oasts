@@ -26,7 +26,7 @@ use super::descriptor_index::{
 use super::model::{EmissionModel, Registrar};
 use super::validators::{
     CODE_MEDIA_TAG_COLLISION, identical_component_delegate, operation_parameter_validator_names,
-    validator_wire_type_name,
+    querystring_validator_position, validator_wire_type_name,
 };
 use super::{
     Emission, Emitter, EmitterFactory, GeneratedFile, ObjectKeyMode, OperationModule, TypeAxis,
@@ -1861,6 +1861,9 @@ fn emit_operation_file(
         .zip(&operation.parameters)
     {
         positions.push((export_type, &parameter.schema, TypePosition::Request));
+    }
+    if let Some((export_type, schema)) = querystring_validator_position(model, operation, &stem) {
+        positions.push((export_type, schema, TypePosition::Request));
     }
     if let Some(body) = &operation.request_body {
         for position in request_body_validator_positions(body, body_plan.as_ref(), &stem) {
@@ -4647,5 +4650,46 @@ mod tests {
                 "predicate declaration '{name}' diverged"
             );
         }
+    }
+
+    #[test]
+    fn a_typed_querystring_gets_a_schema_and_a_caller_serialized_one_does_not() {
+        let filter = json!({ "type": "object", "properties": { "limit": { "type": "integer" } } });
+        let operation = |name: &str, media: &str| {
+            json!({
+                "get": {
+                    "parameters": [{
+                        "name": name,
+                        "in": "querystring",
+                        "content": { media: { "schema": filter } }
+                    }],
+                    "responses": { "204": { "description": "ok" } }
+                }
+            })
+        };
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": {
+                "/json": operation("filter", "application/json"),
+                "/raw": operation("path", "application/jsonpath")
+            }
+        });
+        let (files, diagnostics) = compile(document);
+        assert_clean(&diagnostics);
+        let typed = generated(&files, "zod/operations/getjson.ts");
+        assert!(
+            typed.contains("export const getJsonQuerystringSchema = "),
+            "{typed}"
+        );
+        assert!(
+            typed.contains("export function validateGetJsonQuerystring(value: unknown, path: readonly (string | number)[], issues: Issue[]): void {"),
+            "{typed}"
+        );
+        assert!(
+            !files
+                .iter()
+                .any(|file| file.relative_path == "zod/operations/getraw.ts")
+        );
     }
 }

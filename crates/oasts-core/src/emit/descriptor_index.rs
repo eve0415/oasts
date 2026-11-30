@@ -22,11 +22,12 @@ use crate::media::is_json;
 
 use super::model::{EmissionModel, Registrar};
 use super::runtime_assets::rewrite_relative_ts_imports;
-use super::validators::operation_parameter_validator_names;
+use super::validators::{operation_parameter_validator_names, querystring_validator_position};
 use super::{
-    Emitter, GeneratedFile, ObjectKeyMode, SchemaChildMode, TypePosition, callback_operation,
-    callback_parent_operation, import_extension, lowercase_first, push_indent, render_literal_key,
-    render_object_key, render_ts_string, uppercase_first,
+    Emitter, GeneratedFile, ObjectKeyMode, PARAMETER_GROUPS, ParameterGroup, SchemaChildMode,
+    TypePosition, callback_operation, callback_parent_operation, import_extension, lowercase_first,
+    parameter_group_name, push_indent, render_literal_key, render_object_key, render_ts_string,
+    uppercase_first,
 };
 
 /// Which artifact a shared emission is writing for.
@@ -229,7 +230,7 @@ pub(super) fn emit_webhooks_index(
                 continue;
             };
             let operation = &webhook.operations[allocated.operation_index];
-            if !operation_has_request_checks(operation) {
+            if !operation_has_request_checks(model, operation) {
                 continue;
             }
             if !wrote_method {
@@ -237,11 +238,14 @@ pub(super) fn emit_webhooks_index(
                 wrote_method = true;
             }
             write_request_descriptor_method(
+                model,
                 &mut body,
                 &mut imports,
-                file_base,
-                &allocated.stem,
-                operation,
+                RequestMethod {
+                    file_base,
+                    allocated_name: &allocated.stem,
+                    operation,
+                },
                 4,
                 target.export_suffix,
             );
@@ -276,7 +280,10 @@ pub(super) fn emit_callbacks_index(
     let mut entries_by_parent: HashMap<_, Vec<usize>> = HashMap::new();
     for (index, entry) in analyzed.callback_names.iter().enumerate() {
         if model.callback_files[index].is_some()
-            && operation_has_request_checks(callback_operation(ir, &analyzed.callback_names, entry))
+            && operation_has_request_checks(
+                model,
+                callback_operation(ir, &analyzed.callback_names, entry),
+            )
         {
             entries_by_parent
                 .entry(&entry.parent)
@@ -286,11 +293,10 @@ pub(super) fn emit_callbacks_index(
     }
     for (index, entry) in analyzed.callback_names.iter().enumerate() {
         if model.callback_files[index].is_none()
-            || !operation_has_request_checks(callback_operation(
-                ir,
-                &analyzed.callback_names,
-                entry,
-            ))
+            || !operation_has_request_checks(
+                model,
+                callback_operation(ir, &analyzed.callback_names, entry),
+            )
             || !seen_parents.insert(&entry.parent)
         {
             continue;
@@ -331,11 +337,14 @@ pub(super) fn emit_callbacks_index(
                     let file_base = model.callback_files[index].as_deref().unwrap_or_default();
                     let operation = callback_operation(ir, &analyzed.callback_names, allocated);
                     write_request_descriptor_method(
+                        model,
                         &mut body,
                         &mut imports,
-                        file_base,
-                        &allocated.stem,
-                        operation,
+                        RequestMethod {
+                            file_base,
+                            allocated_name: &allocated.stem,
+                            operation,
+                        },
                         6,
                         target.export_suffix,
                     );
@@ -355,41 +364,72 @@ pub(super) fn emit_callbacks_index(
     )
 }
 
-/// Whether an operation carries anything the request descriptor can point at: any parameter, or a
-/// JSON request body.
-fn operation_has_request_checks(operation: &Operation) -> bool {
+/// Whether an operation carries anything the request descriptor can point at: any parameter, a
+/// typed querystring, or a JSON request body.
+fn operation_has_request_checks(model: &EmissionModel<'_>, operation: &Operation) -> bool {
     !operation.parameters.is_empty()
+        || operation
+            .querystring
+            .as_ref()
+            .is_some_and(|querystring| !model.querystring_caller_serialized(querystring))
         || operation
             .request_body
             .as_ref()
             .is_some_and(|body| body.media_types.iter().any(|media| is_json(&media.essence)))
 }
 
+/// The operation one request-descriptor method describes, and the names it was filed under.
+struct RequestMethod<'a> {
+    file_base: &'a str,
+    allocated_name: &'a str,
+    operation: &'a Operation,
+}
+
 fn write_request_descriptor_method(
+    model: &EmissionModel<'_>,
     body: &mut String,
     imports: &mut BTreeMap<String, BTreeSet<String>>,
-    file_base: &str,
-    allocated_name: &str,
-    operation: &Operation,
+    method: RequestMethod<'_>,
     indent: usize,
     export_suffix: &str,
 ) {
+    let RequestMethod {
+        file_base,
+        allocated_name,
+        operation,
+    } = method;
     let stem = uppercase_first(allocated_name);
     let parameter_names = operation_parameter_validator_names(operation, &stem);
+    let querystring = querystring_validator_position(model, operation, &stem);
     let entry = imports.entry(file_base.to_owned()).or_default();
     push_indent(body, indent);
     // A value literal, so the key goes through the value-position renderer: `__proto__` is a legal `additionalOperations` key, and only a computed key makes it an own property.
     body.push_str(&render_literal_key(&operation.method_map_key()));
     body.push_str(": {\n");
-    if !operation.parameters.is_empty() {
+    if !operation.parameters.is_empty() || querystring.is_some() {
         push_indent(body, indent + 2);
         body.push_str("parameters: {\n");
-        for location in [
-            ParamLocation::Path,
-            ParamLocation::Query,
-            ParamLocation::Header,
-            ParamLocation::Cookie,
-        ] {
+        for group in PARAMETER_GROUPS {
+            let ParameterGroup::Location(location) = group else {
+                // The querystring keyed by its name, as each location's group keys its parameters.
+                if let (Some((export_type, _)), Some(declared)) =
+                    (&querystring, &operation.querystring)
+                {
+                    let export = format!("{}{export_suffix}", lowercase_first(export_type));
+                    entry.insert(export.clone());
+                    push_indent(body, indent + 4);
+                    body.push_str(parameter_group_name(group));
+                    body.push_str(": {\n");
+                    push_indent(body, indent + 6);
+                    body.push_str(&render_object_key(&declared.name, ObjectKeyMode::ProtoSafe));
+                    body.push_str(": ");
+                    body.push_str(&export);
+                    body.push_str(",\n");
+                    push_indent(body, indent + 4);
+                    body.push_str("},\n");
+                }
+                continue;
+            };
             let matching = operation
                 .parameters
                 .iter()
