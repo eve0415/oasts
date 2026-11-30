@@ -1439,8 +1439,17 @@ fn default_part_media_impl(
 /// the rule for a part naming none of them. A schema that is not object-shaped at all (an absent
 /// `schema` keyword, `type: string`, a broken `$ref`) declares no property to map onto, so every
 /// part falls to the open fallback and the emitted type is a bare index signature.
+///
+/// `encodings` are the Media Type Object's Encoding Objects, which OpenAPI 3.2 extends to responses
+/// (parse leaves them empty for an earlier document). A part's declared `contentType` replaces the
+/// schema-derived default media its payload is classified by. Only named properties can carry one:
+/// an Encoding Object is keyed by property name, and an `additionalProperties` part has none. The
+/// Encoding Object's `headers` describe part headers the decoder never surfaces, and its RFC 6570
+/// fields apply to urlencoded bodies, which the response decoder reads as text, so neither changes
+/// how a part decodes.
 fn multipart_response_plan(
     schema: &SchemaNode,
+    encodings: &[(String, EncodingObject)],
     version: OasVersion,
     projector: &PrimitiveDomainProjector<'_>,
 ) -> MultipartResponsePlan {
@@ -1468,16 +1477,22 @@ fn multipart_response_plan(
     };
     let parts = properties
         .iter()
-        .map(|(name, property, meta)| MultipartResponsePartPlan {
-            name: name.clone(),
-            required: meta.required,
-            shape: multipart_response_shape(property, version, projector),
+        .map(|(name, property, meta)| {
+            let declared = encodings
+                .iter()
+                .find(|(encoded, _)| encoded == name)
+                .and_then(|(_, encoding)| encoding.content_type.as_deref());
+            MultipartResponsePartPlan {
+                name: name.clone(),
+                required: meta.required,
+                shape: multipart_response_shape(property, declared, version, projector),
+            }
         })
         .collect();
     let (additional, open) = match additional_properties {
         AdditionalProperties::Schema(additional)
         | AdditionalProperties::Allowed(Some(additional)) => (
-            multipart_response_shape(additional, version, projector),
+            multipart_response_shape(additional, None, version, projector),
             true,
         ),
         AdditionalProperties::Allowed(None) => (open_fallback(schema), true),
@@ -1495,6 +1510,7 @@ fn multipart_response_plan(
 
 fn multipart_response_shape(
     schema: &SchemaNode,
+    declared: Option<&[String]>,
     version: OasVersion,
     projector: &PrimitiveDomainProjector<'_>,
 ) -> MultipartResponseShape {
@@ -1503,11 +1519,48 @@ fn multipart_response_shape(
         projector.resolve_schema(schema).unwrap_or(schema),
         SchemaNode::Array { .. }
     );
+    let payload = declared
+        .and_then(|declared| declared_response_payload(schema, declared, projector))
+        .unwrap_or_else(|| multipart_response_payload(schema, version, projector, &mut visited));
     MultipartResponseShape {
-        payload: multipart_response_payload(schema, version, projector, &mut visited),
+        payload,
         repeated,
         schema: schema.clone(),
     }
+}
+
+/// The payload a part's declared `contentType` decodes to, classified exactly as the request encoder
+/// classifies a declared media (`content_payload_kind`), so both directions agree on the part.
+///
+/// `None` keeps the schema-derived classification in two cases. An unconstrained schema stays
+/// `Wire`: its type is `unknown`, so the part's own `Content-Type` can pick the decoding without
+/// contradicting a declared shape. And a list whose alternatives classify differently cannot fix one
+/// decoding at generation time, while every one of them was declared acceptable.
+fn declared_response_payload(
+    schema: &SchemaNode,
+    declared: &[String],
+    projector: &PrimitiveDomainProjector<'_>,
+) -> Option<MultipartResponsePayload> {
+    let resolved = projector.resolve_schema(schema).unwrap_or(schema);
+    if matches!(
+        resolved,
+        SchemaNode::Any { .. } | SchemaNode::Unknown { .. }
+    ) {
+        return None;
+    }
+    let mut kinds = declared.iter().map(|value| {
+        let media = crate::media::canonical_encoding_content_type(value)
+            .map_or_else(|()| value.clone(), |parsed| parsed.full);
+        content_payload_kind(resolved, &media, projector, &mut HashSet::new())
+    });
+    let first = kinds.next()?;
+    if kinds.any(|kind| kind != first) {
+        return None;
+    }
+    Some(match first {
+        PayloadKind::Json => MultipartResponsePayload::Json,
+        PayloadKind::Text | PayloadKind::Binary => MultipartResponsePayload::Text,
+    })
 }
 
 /// Classifies one part's payload, descending through `$ref` and array `items` exactly as the
@@ -1581,7 +1634,12 @@ fn response_table(
                         media: media.full.clone(),
                         decoder,
                         multipart: (decoder == DecoderClass::Multipart).then(|| {
-                            multipart_response_plan(&media.schema, oas_version, projector)
+                            multipart_response_plan(
+                                &media.schema,
+                                &media.encodings,
+                                oas_version,
+                                projector,
+                            )
                         }),
                         schema: media.schema.clone(),
                         streaming_marked: media.streaming_marked,
@@ -3123,6 +3181,69 @@ mod tests {
         .multipart
         .expect("multipart plan");
         plan.parts[0].shape.payload
+    }
+
+    /// The payload kinds of `object`, `integer`, `unconstrained`, `mixed` and `extra`, planned from
+    /// one multipart response whose Encoding Object declares a `contentType` for each.
+    fn declared_part_payloads(version: &str) -> Vec<(String, MultipartResponsePayload)> {
+        let document = json!({
+            "openapi": version,
+            "info": { "title": "t", "version": "1" },
+            "paths": { "/bundle": { "get": {
+                "operationId": "getbundle",
+                "responses": { "200": { "description": "ok", "content": { "multipart/form-data": {
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            "object": { "type": "object" },
+                            "integer": { "type": "integer" },
+                            "unconstrained": {},
+                            "mixed": { "type": "integer" }
+                        },
+                        "additionalProperties": { "type": "integer" }
+                    },
+                    "encoding": {
+                        "object": { "contentType": "text/plain" },
+                        "integer": { "contentType": "Application/JSON; charset=utf-8" },
+                        "unconstrained": { "contentType": "application/json" },
+                        "mixed": { "contentType": "application/json, text/plain" },
+                        "extra": { "contentType": "application/json" }
+                    }
+                } } } }
+            } } }
+        });
+        let plan = response_media_plan(&document)
+            .multipart
+            .expect("multipart plan");
+        plan.parts
+            .iter()
+            .map(|part| (part.name.clone(), part.shape.payload))
+            .chain([("extra".to_owned(), plan.additional.payload)])
+            .collect()
+    }
+
+    #[test]
+    fn a_3_2_response_part_decodes_by_its_declared_content_type() {
+        assert_eq!(
+            declared_part_payloads("3.2.0"),
+            [
+                ("object".to_owned(), MultipartResponsePayload::Text),
+                ("integer".to_owned(), MultipartResponsePayload::Json),
+                ("unconstrained".to_owned(), MultipartResponsePayload::Wire),
+                ("mixed".to_owned(), MultipartResponsePayload::Text),
+                ("extra".to_owned(), MultipartResponsePayload::Text),
+            ]
+        );
+        assert_eq!(
+            declared_part_payloads("3.1.1"),
+            [
+                ("object".to_owned(), MultipartResponsePayload::Json),
+                ("integer".to_owned(), MultipartResponsePayload::Text),
+                ("unconstrained".to_owned(), MultipartResponsePayload::Wire),
+                ("mixed".to_owned(), MultipartResponsePayload::Text),
+                ("extra".to_owned(), MultipartResponsePayload::Text),
+            ]
+        );
     }
 
     #[test]

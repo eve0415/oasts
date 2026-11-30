@@ -1253,13 +1253,15 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                     summary,
                     media_types: response.get("content").map_or_else(Vec::new, |content| {
                         let content_pointer = append_pointer(&response_node.pointer, "content");
+                        // OpenAPI 3.2 extends the Encoding Object to multipart and urlencoded
+                        // responses; through 3.1 it applies to request bodies only.
                         self.parse_media_types(
                             NodeView {
                                 doc_id: response_node.doc_id,
                                 pointer: content_pointer,
                                 value: content,
                             },
-                            false,
+                            self.version >= OasVersion::V3_2,
                         )
                     }),
                     headers: response.get("headers").map_or_else(Vec::new, |headers| {
@@ -11423,6 +11425,59 @@ mod tests {
                 "{version}"
             );
             assert_eq!(ir.operations[0].responses[0].summary, None, "{version}");
+        }
+    }
+
+    #[test]
+    fn response_encoding_is_read_for_form_media_from_3_2_only() {
+        let response = json!({
+            "description": "ok",
+            "content": {
+                "multipart/form-data": {
+                    "schema": { "type": "object" },
+                    "encoding": { "photo": { "contentType": "image/png" } }
+                },
+                "application/x-www-form-urlencoded": {
+                    "schema": { "type": "object" },
+                    "encoding": { "tags": { "style": "form", "explode": false } }
+                },
+                "application/json": {
+                    "schema": { "type": "object" },
+                    "encoding": { "ignored": { "style": "form" } }
+                }
+            }
+        });
+        let encoded = |ir: &Ir, essence: &str| {
+            ir.operations[0].responses[0]
+                .media_types
+                .iter()
+                .find(|media| media.essence == essence)
+                .expect("media type")
+                .encodings
+                .iter()
+                .map(|(name, encoding)| (name.clone(), encoding.content_type.clone()))
+                .collect::<Vec<_>>()
+        };
+        let (_temp, ir, sink) =
+            parse_value(&versioned_response_document("3.2.0", response.clone()));
+        assert!(!sink.has_errors(), "{:#?}", sink.as_slice());
+        assert_eq!(
+            encoded(&ir, "multipart/form-data"),
+            [("photo".to_owned(), Some(vec!["image/png".to_owned()]))]
+        );
+        assert_eq!(
+            encoded(&ir, "application/x-www-form-urlencoded"),
+            [("tags".to_owned(), None)]
+        );
+        assert!(encoded(&ir, "application/json").is_empty());
+        for version in ["3.0.4", "3.1.2"] {
+            let (_temp, ir, _sink) =
+                parse_value(&versioned_response_document(version, response.clone()));
+            assert!(encoded(&ir, "multipart/form-data").is_empty(), "{version}");
+            assert!(
+                encoded(&ir, "application/x-www-form-urlencoded").is_empty(),
+                "{version}"
+            );
         }
     }
 }
