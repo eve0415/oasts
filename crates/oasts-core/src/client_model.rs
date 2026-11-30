@@ -1201,10 +1201,7 @@ fn field_plan(
     projector: &PrimitiveDomainProjector<'_>,
 ) -> FormFieldPlan {
     let style_applicable = encoding.is_some_and(|encoding| {
-        (!multipart || media.oas_version >= OasVersion::V3_1)
-            && (encoding.style.is_some()
-                || encoding.explode.is_some()
-                || encoding.allow_reserved_explicit)
+        (!multipart || media.oas_version >= OasVersion::V3_1) && encoding.has_rfc6570_fields()
     });
     let (serialization, wrapper) = if style_applicable {
         // `style_applicable` can be true only through `Option::is_some_and` above.
@@ -1490,11 +1487,7 @@ fn multipart_response_plan(
                 .iter()
                 .find(|(encoded, _)| encoded == name)
                 .map(|(_, encoding)| encoding)
-                .filter(|encoding| {
-                    encoding.style.is_none()
-                        && encoding.explode.is_none()
-                        && !encoding.allow_reserved_explicit
-                });
+                .filter(|encoding| !encoding.has_rfc6570_fields());
             let declared = encoding.and_then(|encoding| encoding.content_type.as_deref());
             let (shape, refused) = multipart_response_shape(property, declared, version, projector);
             if let (Some(encoding), Some(refused)) = (encoding, refused) {
@@ -2336,11 +2329,7 @@ fn diagnose_form_media(
             .map(|(_, encoding)| encoding);
         if multipart
             && media.oas_version == OasVersion::V3_0
-            && encoding.is_some_and(|encoding| {
-                encoding.style.is_some()
-                    || encoding.explode.is_some()
-                    || encoding.allow_reserved_explicit
-            })
+            && encoding.is_some_and(EncodingObject::has_rfc6570_fields)
         {
             // The enclosing condition reached this block through `encoding.is_some_and`.
             let encoding = encoding.expect("multipart style keywords require an Encoding Object");
@@ -2352,10 +2341,7 @@ fn diagnose_form_media(
             ));
         }
         let style_applicable = encoding.is_some_and(|encoding| {
-            (!multipart || media.oas_version >= OasVersion::V3_1)
-                && (encoding.style.is_some()
-                    || encoding.explode.is_some()
-                    || encoding.allow_reserved_explicit)
+            (!multipart || media.oas_version >= OasVersion::V3_1) && encoding.has_rfc6570_fields()
         });
         if style_applicable {
             // `style_applicable` can be true only through `Option::is_some_and` above.

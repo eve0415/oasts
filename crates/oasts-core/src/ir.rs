@@ -321,6 +321,14 @@ pub struct EncodingObject {
     pub source: SourceRef,
 }
 
+impl EncodingObject {
+    /// Whether the Encoding Object declares any RFC 6570 serialization field (`style`, `explode` or `allowReserved`), which on a multipart part means its `contentType` is ignored.
+    #[must_use]
+    pub fn has_rfc6570_fields(&self) -> bool {
+        self.style.is_some() || self.explode.is_some() || self.allow_reserved_explicit
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EncodingHeader {
     /// Whether callers must supply this header.
