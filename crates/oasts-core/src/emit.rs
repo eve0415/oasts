@@ -8710,7 +8710,7 @@ mod tests {
             .find(|diagnostic| diagnostic.code == "OASTS3101")
             .expect("empty enum diagnostic");
         assert_eq!(diagnostic.severity, Severity::Warning);
-        assert!(diagnostic.message.contains("OpenAPI 3.1 (SHOULD)"));
+        assert!(diagnostic.message.contains("OpenAPI 3.1 or later (SHOULD)"));
         assert!(generated_body(&files[0]).ends_with("export type Empty = never;\n"));
     }
 

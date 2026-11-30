@@ -2134,7 +2134,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             return self.unsupported_schema(
                 node.doc_id,
                 &node.pointer,
-                "schema must be an object or an OpenAPI 3.1 boolean schema",
+                "schema must be an object or a boolean schema (OpenAPI 3.1 or later)",
             );
         };
         let mut meta = self.schema_meta(&node, Some(object));
@@ -2176,7 +2176,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             let message = match self.version {
                 OasVersion::V3_0 => "enum must contain at least one member in OpenAPI 3.0 (MUST)",
                 OasVersion::V3_1 | OasVersion::V3_2 => {
-                    "enum should contain at least one member in OpenAPI 3.1 (SHOULD); the schema admits no value and is lowered to never"
+                    "enum should contain at least one member in OpenAPI 3.1 or later (SHOULD); the schema admits no value and is lowered to never"
                 }
             };
             let diagnostic = match self.version {
@@ -3316,7 +3316,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                     self.shape_error(
                         node.doc_id,
                         &append_pointer(&node.pointer, "examples"),
-                        "schema examples must be an array in OpenAPI 3.1",
+                        "schema examples must be an array in OpenAPI 3.1 or later",
                     );
                     Vec::new()
                 }
@@ -5282,7 +5282,7 @@ mod tests {
         assert!(sink.as_slice().iter().any(|diagnostic| {
             diagnostic.code == CODE_ENUM_RULE_14
                 && diagnostic.severity == Severity::Warning
-                && diagnostic.message.contains("OpenAPI 3.1 (SHOULD)")
+                && diagnostic.message.contains("OpenAPI 3.1 or later (SHOULD)")
         }));
         assert!(matches!(ir.schemas[0].schema, SchemaNode::Tuple { .. }));
         assert!(matches!(ir.schemas[1].schema, SchemaNode::Never { .. }));
@@ -5620,7 +5620,7 @@ mod tests {
     fn empty_schema_enum_obeys_version_rule_and_lowers_to_never() {
         for (version, severity, rule) in [
             ("3.0.3", Severity::Error, "OpenAPI 3.0 (MUST)"),
-            ("3.1.0", Severity::Warning, "OpenAPI 3.1 (SHOULD)"),
+            ("3.1.0", Severity::Warning, "OpenAPI 3.1 or later (SHOULD)"),
         ] {
             let document = schemas_doc(
                 version,
