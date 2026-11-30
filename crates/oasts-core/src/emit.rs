@@ -3643,11 +3643,12 @@ impl Emitter<'_, '_> {
                         TypeAxis::Application,
                         &mut imports,
                     );
+                    // The event schema is checked against the framed event before its `data` is decoded, unconverted, so it names the wire components.
                     if let Some(envelope) = sse_envelope(media_type) {
                         self.collect_operation_imports(
                             envelope,
                             TypePosition::Response,
-                            TypeAxis::Application,
+                            TypeAxis::Wire,
                             &mut imports,
                         );
                     }
@@ -3772,7 +3773,7 @@ impl Emitter<'_, '_> {
                     TypeAxis::Application,
                 );
             }
-            // The event schema each framed event of a JSON-data event stream is checked against, its `data` still text, under the name the validators and Zod artifacts give that check. Never converted, so it has one surface.
+            // The event schema each framed event of a JSON-data event stream is checked against, its `data` still text, under the name the validators and Zod artifacts give that check. The framed event is never converted, so it is declared in its wire form only.
             for (name, envelope, source) in response_envelopes(&response_name, response) {
                 write_source_metadata(&mut content, source, 0);
                 content.push_str("export type ");
@@ -3781,7 +3782,7 @@ impl Emitter<'_, '_> {
                 content.push_str(&self.render_type(
                     envelope,
                     TypePosition::Response,
-                    TypeAxis::Application,
+                    TypeAxis::Wire,
                     0,
                 ));
                 content.push_str(";\n\n");
@@ -13794,6 +13795,7 @@ mod tests {
                         "type": "object",
                         "required": ["data"],
                         "properties": {
+                            "id": { "type": "string", "format": "date-time" },
                             "meta": { "$ref": "#/components/schemas/Meta" },
                             "data": {
                                 "type": "string",
@@ -13810,7 +13812,12 @@ mod tests {
                     } } }
                 } } }
             }),
-            json!({}),
+            json!({
+                "types": { "dateTime": "date" },
+                "artifacts": { "types": true, "client": true },
+                "client": { "authEnforcement": "types", "baseUrl": { "source": "runtime" } },
+                "validation": { "engine": "off", "request": false, "response": false, "unchecked": "allow" }
+            }),
         );
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
         let ticks = &find_file(&files, "types/operations/watchticks.ts").content;
@@ -13819,15 +13826,21 @@ mod tests {
             ticks.contains("export type WatchTicksResponse200 = AsyncIterable<SseEvent<Tick>>;\n"),
             "{ticks}"
         );
+        // The framed event is checked before anything converts, so its `id` stays the string it is on the wire.
         assert!(
-            ticks.contains("export type WatchTicksResponse200Envelope = TickEventResponse;\n"),
+            ticks.contains("export type WatchTicksResponse200Envelope = TickEventResponseWire;\n"),
             "{ticks}"
         );
         assert!(
             ticks.contains(
-                "import type { TickEventResponse } from \"../components/tickevent.js\";\n"
+                "import type { TickEventResponseWire } from \"../components/tickevent.js\";\n"
             ),
             "{ticks}"
+        );
+        let tick_event = &find_file(&files, "types/components/tickevent.ts").content;
+        assert!(
+            tick_event.contains("export interface TickEventResponseWire {\n  id?: string;\n"),
+            "{tick_event}"
         );
     }
 
