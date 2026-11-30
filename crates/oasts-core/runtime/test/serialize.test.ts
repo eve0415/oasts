@@ -132,6 +132,11 @@ describe("allowReserved outside the query", () => {
     assert.equal(serializeCookieForm("c", RESERVED, true), "c=:/?#[]@!$&'()*+%2C%3B=");
   });
 
+  test("a cookie list keeps its separators encoded", () => {
+    assert.equal(serializeCookieForm("c", ["a,b", "c"], true), "c=a%2Cb%2Cc");
+    assert.equal(serializeCookieForm("c", { k: "v", j: "w" }, true), "c=k%2Cv%2Cj%2Cw");
+  });
+
   test("a cookie value still encodes what a cookie-octet excludes", () => {
     // Space, DQUOTE, backslash, a control character, "%", and a non-ASCII character.
     assert.equal(serializeCookieForm("c", 'a b"\\\x01%é', true), "c=a%20b%22%5C%01%25%C3%A9");

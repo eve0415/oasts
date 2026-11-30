@@ -327,12 +327,14 @@ export function serializeCookieForm(
   value: ParamValue,
   allowReserved: boolean,
 ): string {
+  // The values' own commas are already encoded, so any left are the form style's list separators,
+  // which a cookie-octet excludes just the same (OAS 3.2 Appendix D).
   return serializeQueryFormValue(
     name,
     value,
     false,
     allowReserved ? COOKIE_RESERVED : false,
-  );
+  ).replaceAll(",", "%2C");
 }
 //#endregion
 
