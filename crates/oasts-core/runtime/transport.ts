@@ -9,6 +9,7 @@ import {
   type UnknownHttpError,
 } from './result.ts';
 import {
+  encodeComponent,
   encodeFormUrlencodedBody,
   encodeMultipart,
   parseMediaType,
@@ -294,11 +295,24 @@ export type ServerTemplate = {
   readonly variables: readonly (readonly [string, string])[];
 };
 
+// Turns an OpenAPI 3.2 `in: querystring` value into the whole query string, chosen by the
+// parameter's content media type. Shipped as a function for the reason `BodyEncoder` is: only an
+// operation that declares a querystring links an encoder.
+export type QuerystringEncoder = (value: unknown) => string;
+
+export type QuerystringPlan = {
+  readonly required: boolean;
+  readonly encode: QuerystringEncoder;
+};
+
 export type OperationDescriptor = {
   readonly operationId: string;
   readonly method: string;
   readonly path: readonly (readonly PathPart[])[];
   readonly params: readonly ParamPlan[];
+  // Present only on an operation with a querystring parameter, so every other descriptor keeps its
+  // bytes.
+  readonly querystring?: QuerystringPlan;
   readonly body: BodyEncoder | null;
   readonly accept: string | null;
   readonly credentialHeaders: readonly string[];
@@ -1048,8 +1062,71 @@ function operationUrl(
     const prefix = url.search.length === 0 ? '' : `${url.search.slice(1)}&`;
     url.search = `${prefix}${query.join('&')}`;
   }
+  // A querystring parameter is the whole query string (OAS 3.2 §4.12.1), and no query parameter
+  // can sit beside it. The `?` is written explicitly because the setter strips one leading `?`
+  // from the value itself.
+  if (descriptor.querystring !== undefined) {
+    const value = input.querystring;
+    if (value === undefined) {
+      if (descriptor.querystring.required) {
+        throw new TypeError('required querystring parameter is missing');
+      }
+    } else {
+      const search = descriptor.querystring.encode(value);
+      url.search = search.length === 0 ? '' : `?${search}`;
+    }
+  }
   return url;
 }
+
+/** A form-urlencoded querystring: the fields serialize exactly as a urlencoded body's do. */
+export function urlencodedQuerystring(fields: readonly UrlencodedFieldPlan[]): QuerystringEncoder {
+  return (value) =>
+    encodeFormUrlencodedBody(urlencodedFields(fields, value, 'form-urlencoded querystring'));
+}
+
+function querystringJson(value: unknown): string {
+  const serialized = JSON.stringify(value);
+  if (serialized === undefined) {
+    throw new TypeError('querystring value is not JSON-serializable');
+  }
+  return serialized;
+}
+
+/** A JSON querystring: the JSON text, percent-encoded, with no `name=` (OAS 3.2 §4.12.8). */
+export const jsonQuerystring: QuerystringEncoder = (value) =>
+  encodeComponent(querystringJson(value), false);
+
+function querystringString(value: unknown): string {
+  if (typeof value !== 'string') {
+    throw new TypeError('querystring value must be a string');
+  }
+  return value;
+}
+
+// RFC 3986 §3.4: a query holds pchar, `/` and `?`, which leaves `#`, `[`, `]`, and a `%` that does
+// not start a percent-encoded triple as the reserved characters it cannot hold.
+const QUERY_RESERVED = "!$&'()*+,;=:@/?";
+const PERCENT_TRIPLE = /%[0-9A-Fa-f]{2}/gu;
+
+/**
+ * A text/plain querystring: the caller's string is the query string, kept as written except that
+ * every character a URL query cannot hold is percent-encoded. Percent-encoded triples pass through.
+ */
+export const textQuerystring: QuerystringEncoder = (value) => {
+  const text = querystringString(value);
+  let encoded = '';
+  let start = 0;
+  for (const triple of text.matchAll(PERCENT_TRIPLE)) {
+    encoded += encodeComponent(text.slice(start, triple.index), QUERY_RESERVED) + triple[0];
+    start = triple.index + triple[0].length;
+  }
+  return encoded + encodeComponent(text.slice(start), QUERY_RESERVED);
+};
+
+/** Any other media type: the caller's pre-serialized string, percent-encoded as one component. */
+export const serializedQuerystring: QuerystringEncoder = (value) =>
+  encodeComponent(querystringString(value), false);
 
 function sameParameters(left: ParsedMediaType, right: ParsedMediaType): boolean {
   if (left.parameters.length !== right.parameters.length) {
@@ -1183,8 +1260,19 @@ function serializeUrlencoded(
   plan: readonly UrlencodedFieldPlan[],
   input: unknown,
 ): SerializedBody {
+  return {
+    body: encodeFormUrlencodedBody(urlencodedFields(plan, input, 'form-urlencoded body')),
+    contentType,
+  };
+}
+
+function urlencodedFields(
+  plan: readonly UrlencodedFieldPlan[],
+  input: unknown,
+  subject: string,
+): UrlencodedField[] {
   if (!isRecord(input)) {
-    throw new TypeError('form-urlencoded body must be an object');
+    throw new TypeError(`${subject} must be an object`);
   }
   const fields: UrlencodedField[] = [];
   for (const field of plan) {
@@ -1245,7 +1333,7 @@ function serializeUrlencoded(
       ...(field.allowReserved === undefined ? {} : { allowReserved: field.allowReserved }),
     });
   }
-  return { body: encodeFormUrlencodedBody(fields), contentType };
+  return fields;
 }
 
 function urlencodedWrapper(value: unknown): {
