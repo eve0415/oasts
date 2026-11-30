@@ -567,10 +567,9 @@ test("a request no operation's exact template admits is unhandled, not passed th
   const originalConsoleError = console.error;
   console.error = () => undefined;
   try {
-    server.resetHandlers(
-      asHandler(getPetMockHandler(resolver)),
-      asHandler(getUserCommentsHandler(resolver)),
-    );
+    // With arguments, `resetHandlers` would replace the server's initial handlers for every later test.
+    server.resetHandlers();
+    server.use(asHandler(getPetMockHandler(resolver)), asHandler(getUserCommentsHandler(resolver)));
     for (const nearMiss of ["/pets/1/photos", "/users/a/b.json/comments"]) {
       await assert.rejects(fetch(`${BASE}${nearMiss}`), TypeError);
     }
@@ -579,10 +578,13 @@ test("a request no operation's exact template admits is unhandled, not passed th
     console.error = originalConsoleError;
     server.events.removeListener("request:unhandled", recordUnhandled);
     server.events.removeListener("request:match", recordMatched);
+    server.resetHandlers();
     server.close();
     server.listen({ onUnhandledFrame: "bypass" });
   }
 
+  // The server's initial handler set is still empty, so no later test inherits these handlers.
+  assert.deepEqual(server.listHandlers(), []);
   assert.deepEqual(unhandled, ["/v1/pets/1/photos", "/v1/users/a/b.json/comments"]);
   assert.deepEqual(matched, ["/v1/pets/1"]);
   assert.equal(resolverCalls, 1);
