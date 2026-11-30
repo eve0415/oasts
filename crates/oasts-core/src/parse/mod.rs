@@ -95,6 +95,8 @@ type SecuritySite<'ir> = (DocId, String, &'ir mut Vec<SecurityRequirement>);
 struct ReachedScheme<'graph> {
     target: NodeView<'graph>,
     scheme: NodeView<'graph>,
+    /// The members of `scheme`, which is always an object.
+    object: &'graph Map<String, Value>,
 }
 
 /// The names a scheme reached through a URI may not take: the entry document's component names, and the keys left unresolved, which the client model still looks up by name.
@@ -2405,6 +2407,16 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
         scheme_node: &NodeView<'graph>,
     ) -> Option<NamedSecurityScheme> {
         let scheme = scheme_node.value.as_object()?;
+        Some(self.parse_security_scheme_object(name, scheme_node, scheme))
+    }
+
+    /// [`Self::parse_security_scheme`] for a node already known to be an object, whose members are `scheme`.
+    fn parse_security_scheme_object(
+        &mut self,
+        name: &str,
+        scheme_node: &NodeView<'graph>,
+        scheme: &Map<String, Value>,
+    ) -> NamedSecurityScheme {
         let kind = match scheme.get("type").and_then(Value::as_str) {
             Some("http") => SecKind::Http {
                 scheme: string_field(scheme, "scheme").unwrap_or_default(),
@@ -2460,12 +2472,12 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             }
             _ => false,
         };
-        Some(NamedSecurityScheme {
+        NamedSecurityScheme {
             name: name.to_owned(),
             kind,
             deprecated,
             source: self.source(scheme_node.doc_id, &scheme_node.pointer),
-        })
+        }
     }
 
     /// Whether a Security Scheme Object field OpenAPI 3.2 introduced is read: in an earlier document it is diagnosed and ignored instead.
@@ -2570,12 +2582,8 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                     else {
                         continue;
                     };
-                    if let Some(name) =
-                        self.name_reached_scheme(&reached, &taken, &mut names, schemes)
-                    {
-                        *key = name;
-                        renamed = true;
-                    }
+                    *key = self.name_reached_scheme(&reached, &taken, &mut names, schemes);
+                    renamed = true;
                 }
                 if renamed {
                     merge_repeated_scheme_names(requirement);
@@ -2611,15 +2619,18 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
         let scheme = chained
             .entry((target.doc_id, target.pointer.clone()))
             .or_insert_with(|| self.resolve_object(target.clone(), "security scheme"))
-            .clone()
-            .filter(|scheme| {
-                scheme
-                    .value
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .is_some_and(|kind| SECURITY_SCHEME_TYPES.contains(&kind))
-            })?;
-        Some(ReachedScheme { target, scheme })
+            .clone()?;
+        let object = scheme.value.as_object().filter(|object| {
+            object
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| SECURITY_SCHEME_TYPES.contains(&kind))
+        })?;
+        Some(ReachedScheme {
+            target,
+            scheme,
+            object,
+        })
     }
 
     /// The name a security requirement key reaching `reached` takes, parsing the scheme the first time it is reached.
@@ -2629,19 +2640,23 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
         taken: &ReservedSchemeNames<'_>,
         names: &mut AssignedSchemeNames,
         schemes: &mut Vec<NamedSecurityScheme>,
-    ) -> Option<String> {
-        let ReachedScheme { target, scheme } = reached;
+    ) -> String {
+        let ReachedScheme {
+            target,
+            scheme,
+            object,
+        } = reached;
         let base = self.reached_scheme_base_name(target);
         // A key naming an entry component by its own pointer is that component, even when an earlier component is a Reference Object to the same scheme.
         if target.doc_id == taken.entry
             && target.pointer == append_pointer("/components/securitySchemes", &base)
             && taken.component_names.contains(base.as_str())
         {
-            return Some(base);
+            return base;
         }
         let identity = self.source(scheme.doc_id, &scheme.pointer);
         if let Some(name) = names.by_source.get(&identity) {
-            return Some(name.clone());
+            return name.clone();
         }
         let is_taken = |candidate: &str| {
             taken.component_names.contains(candidate)
@@ -2654,10 +2669,10 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             name = format!("{base}_{suffix}");
             suffix += 1;
         }
-        let parsed = self.parse_security_scheme(&name, scheme)?;
+        let parsed = self.parse_security_scheme_object(&name, scheme, object);
         schemes.push(parsed);
         names.assign(identity, &name);
-        Some(name)
+        name
     }
 
     /// The name the target of a security requirement URI has where it is declared: its component name under `components/securitySchemes`, otherwise the last token of its pointer, or the file stem of a document that is the scheme itself.
