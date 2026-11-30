@@ -7963,6 +7963,10 @@ mod operation_pair_tests {
                     "textSince",
                     json!({ "text/plain": { "schema": { "type": "string", "format": "date-time" } } })
                 ),
+                "/nullable-text": operation(
+                    "nullableSince",
+                    json!({ "text/plain": { "schema": { "type": ["string", "null"], "format": "date-time" } } })
+                ),
                 "/raw": operation("rawWindow", json!({ "application/jsonpath": { "schema": window } })),
                 "/mixed": {
                     "get": {
@@ -8028,6 +8032,20 @@ mod operation_pair_tests {
         assert!(
             text.contains("export type TextSinceInputWire = {\n  querystring: string;\n};\n"),
             "{text}"
+        );
+        // The caller passes no null, but the codec is the schema's, so the value it hands the encoder keeps the null branch.
+        let nullable = client_operation(&files, "nullablesince");
+        assert!(
+            nullable.contains(
+                "export type NullableSinceInput = {\n  querystring: NonNullable<Date | null>;\n};\n"
+            ),
+            "{nullable}"
+        );
+        assert!(
+            nullable.contains(
+                "export type NullableSinceInputWire = {\n  querystring: string | null;\n};\n"
+            ),
+            "{nullable}"
         );
         // A querystring that converts nothing keeps its one form beside a header that converts.
         let mixed = client_operation(&files, "mixedwindow");

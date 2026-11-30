@@ -3322,12 +3322,6 @@ impl<'model, 'input> Emitter<'model, 'input> {
     }
 }
 
-/// The TypeScript globals a configured date/time representation renders as.
-///
-/// An imported component of the same name silently retypes every occurrence of the global in that
-/// module — `at: Date` comes to mean the component rather than the built-in, which compiles and is
-/// wrong. Every emitter that renders the application axis reserves these so `assign_import_aliases`
-/// renames the import instead; the alias is file-local, so no exported name changes.
 /// The global generic a module names when it types a querystring without `null` (`render_querystring_value`).
 const NULL_EXCLUDING_GENERIC: &str = "NonNullable";
 
@@ -3343,6 +3337,12 @@ pub(super) fn querystring_globals(
         .map(|_| NULL_EXCLUDING_GENERIC)
 }
 
+/// The TypeScript globals a configured date/time representation renders as.
+///
+/// An imported component of the same name silently retypes every occurrence of the global in that
+/// module — `at: Date` comes to mean the component rather than the built-in, which compiles and is
+/// wrong. Every emitter that renders the application axis reserves these so `assign_import_aliases`
+/// renames the import instead; the alias is file-local, so no exported name changes.
 pub(super) fn representation_globals(types: &TypesConfig) -> BTreeSet<&'static str> {
     let mut globals = BTreeSet::new();
     if types.date_time == DateTimeRepresentation::Date {
@@ -3948,7 +3948,7 @@ impl Emitter<'_, '_> {
         output.push_str(";\n");
     }
 
-    /// A typed querystring's value: its schema, without `null` where the value is text (`querystring_excludes_null`). Every artifact that types the value renders it here.
+    /// A typed querystring's value: its schema, without `null` where the value is text (`querystring_excludes_null`). Every artifact that types the value renders it here. The wire form of a text value that converts keeps the null, because the codec that produces it is the schema's.
     pub(super) fn render_querystring_value(
         &self,
         querystring: &QuerystringParam,
@@ -3961,7 +3961,9 @@ impl Emitter<'_, '_> {
             axis,
             indent,
         );
-        if self.model.querystring_excludes_null(querystring) {
+        let converts = axis == TypeAxis::Wire
+            && client::reaches_non_integer_transform(self.model, &querystring.media.schema);
+        if self.model.querystring_excludes_null(querystring) && !converts {
             format!("{NULL_EXCLUDING_GENERIC}<{rendered}>")
         } else {
             rendered
