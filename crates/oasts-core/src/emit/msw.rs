@@ -2042,8 +2042,7 @@ fn write_projected_groups(
             output.push_str(&render_ts_string(helper.region_id()));
             output.push_str(",\n          required: ");
             output.push_str(if parameter.required { "true" } else { "false" });
-            // Query parameters that permit reserved delimiters are rejected before a handler is
-            // emitted, and the serialization resolver forces this off in every other location.
+            // Every `allowReserved` parameter that cannot be decoded losslessly is rejected before a handler is emitted, and the kernel decodes the path and cookie values that remain the same way whether their reserved characters arrived raw or encoded, so the kernel needs the flag for none of the parameters that get here.
             output.push_str(",\n          allowReserved: false");
             output.push_str(",\n          shape: ");
             output.push_str(&projected.shape);
