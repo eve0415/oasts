@@ -3234,7 +3234,7 @@ mod tests {
         plan.parts[0].shape.payload
     }
 
-    /// The payload kinds of `object`, `integer`, `unconstrained`, `mixed` and `extra`, planned from
+    /// The payload kinds of `object`, `integer`, `unconstrained`, `mixed`, `unparsable` and `extra`, planned from
     /// one multipart response whose Encoding Object declares a `contentType` for each.
     fn declared_part_payloads(version: &str) -> Vec<(String, MultipartResponsePayload)> {
         let document = json!({
@@ -3249,7 +3249,8 @@ mod tests {
                             "object": { "type": "object" },
                             "integer": { "type": "integer" },
                             "unconstrained": {},
-                            "mixed": { "type": "integer" }
+                            "mixed": { "type": "integer" },
+                            "unparsable": { "type": "object" }
                         },
                         "additionalProperties": { "type": "integer" }
                     },
@@ -3258,6 +3259,7 @@ mod tests {
                         "integer": { "contentType": "Application/JSON; charset=utf-8" },
                         "unconstrained": { "contentType": "application/json" },
                         "mixed": { "contentType": "application/json, text/plain" },
+                        "unparsable": { "contentType": "text/" },
                         "extra": { "contentType": "application/json" }
                     }
                 } } } }
@@ -3282,6 +3284,7 @@ mod tests {
                 ("integer".to_owned(), MultipartResponsePayload::Json),
                 ("unconstrained".to_owned(), MultipartResponsePayload::Wire),
                 ("mixed".to_owned(), MultipartResponsePayload::Text),
+                ("unparsable".to_owned(), MultipartResponsePayload::Text),
                 ("extra".to_owned(), MultipartResponsePayload::Text),
             ]
         );
@@ -3292,6 +3295,7 @@ mod tests {
                 ("integer".to_owned(), MultipartResponsePayload::Text),
                 ("unconstrained".to_owned(), MultipartResponsePayload::Wire),
                 ("mixed".to_owned(), MultipartResponsePayload::Text),
+                ("unparsable".to_owned(), MultipartResponsePayload::Json),
                 ("extra".to_owned(), MultipartResponsePayload::Text),
             ]
         );
