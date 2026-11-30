@@ -536,6 +536,7 @@ fn classify(code: &str) -> Outcome {
         // The document contradicts OpenAPI or JSON Schema. No generator change accepts these; the
         // fix belongs upstream, in the document.
         "OASTS2005"     // a $ref whose JSON pointer resolves to nothing
+        | "OASTS2109"   // an additionalOperations key OpenAPI 3.2 forbids
         | "OASTS3001"   // a duplicate operationId, which OpenAPI requires to be unique
         | "OASTS5106"   // a form media whose schema has no properties to name its fields with
         | "OASTS5402"   // a security requirement naming a scheme components never declares
@@ -1905,6 +1906,7 @@ mod tests {
     fn outcome_reads_the_classification_of_its_errors() {
         for (code, expected) in [
             ("OASTS5409", Outcome::InvalidDocument),
+            ("OASTS2109", Outcome::InvalidDocument),
             ("OASTS3002", Outcome::RefusedWithRemedy),
             ("OASTS5201", Outcome::Unsupported),
         ] {
