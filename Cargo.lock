@@ -1286,6 +1286,7 @@ dependencies = [
  "foldhash",
  "itoa",
  "json-strip-comments",
+ "libc",
  "memchr",
  "rayon",
  "regex-lite",

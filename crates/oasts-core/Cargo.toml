@@ -33,6 +33,9 @@ divan = "=0.1.21"
 syn = { version = "=3.0.10", features = ["full", "visit"] }
 tempfile = "=3.27.0"
 
+[target.'cfg(unix)'.dev-dependencies]
+libc = "=0.2.191"
+
 [[bench]]
 name = "stages"
 harness = false
