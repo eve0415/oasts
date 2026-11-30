@@ -6092,6 +6092,7 @@ mod tests {
         };
         let operation = Operation {
             method: "get".to_owned(),
+            method_kind: crate::ir::MethodKind::Fixed,
             path_template: Vec::new(),
             tags: Vec::new(),
             path: None,

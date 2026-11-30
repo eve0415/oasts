@@ -9,8 +9,8 @@ use crate::ir::{
     AdditionalProperties, ArrayConstraints, Body, Callback, CallbackExpression,
     ConditionalApplicator, ContainsApplicator, Discriminator, EncodingHeader, EncodingObject,
     EnumExtensionData, ExclusiveBound, FiniteConstraint, Ir, Link, LinkTarget, MediaType,
-    NamedSchema, NamedSecurityScheme, NumericConstraints, OAuthFlow, OAuthFlows, OasVersion,
-    ObjectConstraints, Operation, Param, ParamLocation, ParamStyle, PatternProperty,
+    MethodKind, NamedSchema, NamedSecurityScheme, NumericConstraints, OAuthFlow, OAuthFlows,
+    OasVersion, ObjectConstraints, Operation, Param, ParamLocation, ParamStyle, PatternProperty,
     PatternPropertyKey, PrimitiveType, PropMeta, RemovedDeclarations, ResponseEntry,
     ResponseHeader, ResponseStatus, SchemaDocs, SchemaMeta, SchemaNode, SchemaRef, SecKind,
     SecurityRequirement, Segment, SegmentPart, ServerEntry, ServerVariable, SourceRef,
@@ -27,6 +27,8 @@ const CODE_VERSION: &str = "OASTS2101";
 const CODE_SHAPE: &str = "OASTS2102";
 const CODE_RESPONSE_STATUS: &str = "OASTS2103";
 const CODE_OPERATION_REF: &str = "OASTS2104";
+/// An `additionalOperations` key no request can be sent with, or one OpenAPI 3.2 forbids there.
+const CODE_ADDITIONAL_METHOD: &str = "OASTS2109";
 /// A status range written in lowercase. OpenAPI specifies the uppercase wildcard, but real
 /// documents ship `4xx`, so it is canonicalized and reported rather than rejected.
 const CODE_RESPONSE_STATUS_CASE: &str = "OASTS2105";
@@ -76,6 +78,51 @@ const CODE_SECURITY_FLOWS_SHAPE: &str = "OASTS5406";
 const METHODS: [&str; 8] = [
     "get", "put", "post", "delete", "options", "head", "patch", "trace",
 ];
+/// The fixed method field OpenAPI 3.2 adds beside `METHODS` (RFC 10008).
+const QUERY_METHOD: &str = "query";
+/// Methods Fetch refuses to send (Fetch §2.2.1 "forbidden method"), beyond `TRACE`, which a fixed
+/// field already names.
+const FETCH_FORBIDDEN_METHODS: [&str; 2] = ["connect", "track"];
+
+/// What a path item hands every operation it declares.
+#[derive(Clone, Copy)]
+struct PathItemContext<'context> {
+    path: Option<&'context str>,
+    parameters: &'context [Param],
+    servers: &'context [ServerEntry],
+}
+
+/// Why an `additionalOperations` key cannot name an operation, or `None` when it can. `siblings`
+/// are the map's keys equal to this one ignoring ASCII case, itself included.
+fn additional_method_rejection(key: &str, siblings: &[&str]) -> Option<String> {
+    if key.is_empty() || !key.bytes().all(crate::media::is_tchar) {
+        return Some("is not an HTTP method token (RFC 9110 §9.1)".to_owned());
+    }
+    let folded = key.to_ascii_lowercase();
+    if METHODS.contains(&folded.as_str()) || folded == QUERY_METHOD {
+        return Some(format!(
+            "names the method of the path item's fixed '{folded}' field, which OpenAPI 3.2 forbids here"
+        ));
+    }
+    if FETCH_FORBIDDEN_METHODS.contains(&folded.as_str()) {
+        return Some(
+            "is a method Fetch forbids, so no generated client could send the request".to_owned(),
+        );
+    }
+    if siblings.len() > 1 {
+        let mut spellings = siblings.to_vec();
+        spellings.sort_unstable();
+        return Some(format!(
+            "differs only by case from another key ({}); HTTP mocks match methods case-insensitively and the operations would derive the same name",
+            spellings
+                .iter()
+                .map(|spelling| format!("'{spelling}'"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    None
+}
 const PARALLEL_PARSE_MIN_ITEMS: usize = 64;
 /// The two reference keywords whose target is chosen by the dynamic scope of evaluation rather
 /// than by where they are written. OpenAPI 3.1 resolves them (see `parse_dynamic_ref`); OpenAPI
@@ -732,55 +779,169 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                     value,
                 })
             });
+        let context = PathItemContext {
+            path: path_context,
+            parameters: &path_parameters,
+            servers: &path_servers,
+        };
         let mut operations = Vec::new();
         for method in METHODS {
             let Some(value) = path_item.value.get(method) else {
                 continue;
             };
             let pointer = append_pointer(&path_item.pointer, method);
-            let operation_node = NodeView {
+            operations.extend(self.parse_path_item_operation(
+                method,
+                MethodKind::Fixed,
+                &context,
+                NodeView {
+                    doc_id: path_item.doc_id,
+                    pointer,
+                    value,
+                },
+            ));
+        }
+        if let Some(value) = path_item.value.get(QUERY_METHOD) {
+            let pointer = append_pointer(&path_item.pointer, QUERY_METHOD);
+            if self.version < OasVersion::V3_2 {
+                self.sink.push(self.unsupported_diagnostic(
+                    path_item.doc_id,
+                    &pointer,
+                    "path item 'query' requires OpenAPI 3.2 and is ignored",
+                ));
+            } else {
+                operations.extend(self.parse_path_item_operation(
+                    QUERY_METHOD,
+                    MethodKind::Fixed,
+                    &context,
+                    NodeView {
+                        doc_id: path_item.doc_id,
+                        pointer,
+                        value,
+                    },
+                ));
+            }
+        }
+        if let Some(value) = path_item.value.get("additionalOperations") {
+            let node = NodeView {
                 doc_id: path_item.doc_id,
-                pointer,
+                pointer: append_pointer(&path_item.pointer, "additionalOperations"),
                 value,
             };
-            let Some(operation_object) = value.as_object() else {
-                self.shape_error(
-                    operation_node.doc_id,
-                    &operation_node.pointer,
-                    "operation must be an object",
-                );
-                continue;
-            };
-            if operation_object.contains_key("$ref") {
+            if self.version < OasVersion::V3_2 {
+                self.sink.push(self.unsupported_diagnostic(
+                    node.doc_id,
+                    &node.pointer,
+                    "path item 'additionalOperations' requires OpenAPI 3.2 and is ignored",
+                ));
+            } else {
+                self.parse_additional_operations(&node, &context, &mut operations);
+            }
+        }
+        operations
+    }
+
+    /// Reads an OpenAPI 3.2 `additionalOperations` map. Each key is the method exactly as the
+    /// request sends it, so a key is refused when no request could carry it: one that is not an
+    /// RFC 9110 method token, one naming a method a fixed field already defines (which 3.2 forbids),
+    /// one Fetch refuses to send, or one that differs from a sibling only by case — MSW matches
+    /// methods case-insensitively and the two would derive the same operation name. Case-only
+    /// siblings are all refused, so which one survives never depends on key order.
+    fn parse_additional_operations(
+        &mut self,
+        node: &NodeView<'graph>,
+        context: &PathItemContext<'_>,
+        operations: &mut Vec<Operation>,
+    ) {
+        let Some(map) = node.value.as_object() else {
+            self.shape_error(
+                node.doc_id,
+                &node.pointer,
+                "additionalOperations must be an object",
+            );
+            return;
+        };
+        let mut by_folded_case = HashMap::<String, Vec<&str>>::new();
+        for key in map.keys() {
+            by_folded_case
+                .entry(key.to_ascii_lowercase())
+                .or_default()
+                .push(key);
+        }
+        for (key, value) in map {
+            let pointer = append_pointer(&node.pointer, key);
+            let siblings = by_folded_case
+                .get(&key.to_ascii_lowercase())
+                .map_or(&[][..], Vec::as_slice);
+            if let Some(reason) = additional_method_rejection(key, siblings) {
                 self.sink.push(self.input_diagnostic(
-                    CODE_OPERATION_REF,
-                    operation_node.doc_id,
-                    &operation_node.pointer,
-                    "OpenAPI defines '$ref' on a Path Item Object but not on an Operation Object; bundle the document before compiling, or place '$ref' on the whole path item when its target is a Path Item Object",
+                    CODE_ADDITIONAL_METHOD,
+                    node.doc_id,
+                    &pointer,
+                    format!("additionalOperations key '{key}' {reason}; the operation is ignored"),
                 ));
                 continue;
             }
-            operations.push(self.parse_operation(
-                method,
-                path_context,
-                operation_node,
-                operation_object,
-                &path_parameters,
-                &path_servers,
+            operations.extend(self.parse_path_item_operation(
+                key,
+                MethodKind::Additional,
+                context,
+                NodeView {
+                    doc_id: node.doc_id,
+                    pointer,
+                    value,
+                },
             ));
         }
-        operations
+    }
+
+    /// One operation under a path item, whichever field declared it.
+    fn parse_path_item_operation(
+        &mut self,
+        method: &str,
+        method_kind: MethodKind,
+        context: &PathItemContext<'_>,
+        operation_node: NodeView<'graph>,
+    ) -> Option<Operation> {
+        let Some(operation_object) = operation_node.value.as_object() else {
+            self.shape_error(
+                operation_node.doc_id,
+                &operation_node.pointer,
+                "operation must be an object",
+            );
+            return None;
+        };
+        if operation_object.contains_key("$ref") {
+            self.sink.push(self.input_diagnostic(
+                CODE_OPERATION_REF,
+                operation_node.doc_id,
+                &operation_node.pointer,
+                "OpenAPI defines '$ref' on a Path Item Object but not on an Operation Object; bundle the document before compiling, or place '$ref' on the whole path item when its target is a Path Item Object",
+            ));
+            return None;
+        }
+        Some(self.parse_operation(
+            method,
+            method_kind,
+            context,
+            operation_node,
+            operation_object,
+        ))
     }
 
     fn parse_operation(
         &mut self,
         method: &str,
-        path_context: Option<&str>,
+        method_kind: MethodKind,
+        context: &PathItemContext<'_>,
         node: NodeView<'graph>,
         object: &'graph Map<String, Value>,
-        path_parameters: &[Param],
-        path_servers: &[ServerEntry],
     ) -> Operation {
+        let PathItemContext {
+            path: path_context,
+            parameters: path_parameters,
+            servers: path_servers,
+        } = *context;
         let operation_parameters = object.get("parameters").map_or_else(Vec::new, |value| {
             let pointer = append_pointer(&node.pointer, "parameters");
             self.parse_parameters(NodeView {
@@ -847,6 +1008,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
         });
         Operation {
             method: method.to_owned(),
+            method_kind,
             path_template,
             tags: string_array_field(object, "tags"),
             path: path_context.map(str::to_owned),
@@ -11650,6 +11812,288 @@ mod tests {
         assert_eq!(
             parsed("3.1.1", json!("Cat")),
             (None, vec![(CODE_UNSUPPORTED.to_owned(), Severity::Warning)])
+        );
+    }
+
+    fn method_document(version: &str, path_item: Value) -> Value {
+        json!({ "openapi": version, "paths": { "/items": path_item } })
+    }
+
+    fn operation_methods(operations: &[Operation]) -> Vec<(&str, MethodKind, &str)> {
+        operations
+            .iter()
+            .map(|operation| {
+                (
+                    operation.method.as_str(),
+                    operation.method_kind,
+                    operation.source.json_pointer.as_str(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn query_and_additional_operations_are_read_from_3_2() {
+        let responses = json!({ "200": { "description": "ok" } });
+        let (_temp, ir, sink) = parse_value(&method_document(
+            "3.2.0",
+            json!({
+                "get": { "responses": responses },
+                "query": { "responses": responses },
+                "additionalOperations": {
+                    "COPY": { "responses": responses },
+                    "purge": { "responses": responses },
+                    "X-PURGE": { "responses": responses },
+                    "m~x": { "responses": responses }
+                }
+            }),
+        ));
+        assert!(sink.as_slice().is_empty(), "{:#?}", sink.as_slice());
+        assert_eq!(
+            operation_methods(&ir.operations),
+            [
+                ("get", MethodKind::Fixed, "/paths/~1items/get"),
+                ("query", MethodKind::Fixed, "/paths/~1items/query"),
+                (
+                    "COPY",
+                    MethodKind::Additional,
+                    "/paths/~1items/additionalOperations/COPY"
+                ),
+                (
+                    "purge",
+                    MethodKind::Additional,
+                    "/paths/~1items/additionalOperations/purge"
+                ),
+                (
+                    "X-PURGE",
+                    MethodKind::Additional,
+                    "/paths/~1items/additionalOperations/X-PURGE"
+                ),
+                (
+                    "m~x",
+                    MethodKind::Additional,
+                    "/paths/~1items/additionalOperations/m~0x"
+                ),
+            ]
+        );
+        assert_eq!(
+            ir.operations
+                .iter()
+                .map(Operation::wire_method)
+                .collect::<Vec<_>>(),
+            ["GET", "QUERY", "COPY", "purge", "X-PURGE", "m~x"]
+        );
+    }
+
+    #[test]
+    fn query_and_additional_operations_are_reported_and_ignored_before_3_2() {
+        let responses = json!({ "200": { "description": "ok" } });
+        for version in ["3.0.4", "3.1.2"] {
+            let (_temp, ir, sink) = parse_value(&method_document(
+                version,
+                json!({
+                    "get": { "responses": responses },
+                    "query": { "responses": responses },
+                    "additionalOperations": { "COPY": { "responses": responses } }
+                }),
+            ));
+            assert_eq!(
+                codes_at(&sink, "/paths/~1items/query"),
+                [(CODE_UNSUPPORTED, Severity::Warning)],
+                "{version}"
+            );
+            assert_eq!(
+                codes_at(&sink, "/paths/~1items/additionalOperations"),
+                [(CODE_UNSUPPORTED, Severity::Warning)],
+                "{version}"
+            );
+            assert_eq!(
+                sink.as_slice().len(),
+                2,
+                "{version}: {:#?}",
+                sink.as_slice()
+            );
+            assert_eq!(
+                operation_methods(&ir.operations),
+                [("get", MethodKind::Fixed, "/paths/~1items/get")],
+                "{version}"
+            );
+        }
+    }
+
+    #[test]
+    fn additional_operation_keys_no_request_can_carry_are_refused() {
+        let operation = json!({ "responses": { "200": { "description": "ok" } } });
+        let (_temp, ir, sink) = parse_value(&method_document(
+            "3.2.1",
+            json!({
+                "additionalOperations": {
+                    "": operation,
+                    "BAD KEY": operation,
+                    "Post": operation,
+                    "QUERY": operation,
+                    "connect": operation,
+                    "Track": operation,
+                    "move": operation,
+                    "MOVE": operation,
+                    "LOCK": operation,
+                    "BROKEN": [],
+                    "REFD": { "$ref": "#/paths/~1items/additionalOperations/LOCK" }
+                }
+            }),
+        ));
+        let base = "/paths/~1items/additionalOperations";
+        let messages = |key: &str| {
+            sink.as_slice()
+                .iter()
+                .filter(|diagnostic| {
+                    diagnostic.json_pointer.as_deref() == Some(&format!("{base}/{key}"))
+                })
+                .map(|diagnostic| (diagnostic.code, diagnostic.message.as_str()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            messages(""),
+            [(
+                CODE_ADDITIONAL_METHOD,
+                "additionalOperations key '' is not an HTTP method token (RFC 9110 §9.1); the operation is ignored"
+            )]
+        );
+        assert_eq!(
+            messages("BAD KEY"),
+            [(
+                CODE_ADDITIONAL_METHOD,
+                "additionalOperations key 'BAD KEY' is not an HTTP method token (RFC 9110 §9.1); the operation is ignored"
+            )]
+        );
+        assert_eq!(
+            messages("Post"),
+            [(
+                CODE_ADDITIONAL_METHOD,
+                "additionalOperations key 'Post' names the method of the path item's fixed 'post' field, which OpenAPI 3.2 forbids here; the operation is ignored"
+            )]
+        );
+        assert_eq!(
+            messages("QUERY"),
+            [(
+                CODE_ADDITIONAL_METHOD,
+                "additionalOperations key 'QUERY' names the method of the path item's fixed 'query' field, which OpenAPI 3.2 forbids here; the operation is ignored"
+            )]
+        );
+        for key in ["connect", "Track"] {
+            assert_eq!(
+                messages(key),
+                [(
+                    CODE_ADDITIONAL_METHOD,
+                    format!(
+                        "additionalOperations key '{key}' is a method Fetch forbids, so no generated client could send the request; the operation is ignored"
+                    )
+                    .as_str()
+                )]
+            );
+        }
+        for key in ["move", "MOVE"] {
+            assert_eq!(
+                messages(key),
+                [(
+                    CODE_ADDITIONAL_METHOD,
+                    format!(
+                        "additionalOperations key '{key}' differs only by case from another key ('MOVE', 'move'); HTTP mocks match methods case-insensitively and the operations would derive the same name; the operation is ignored"
+                    )
+                    .as_str()
+                )]
+            );
+        }
+        assert_eq!(
+            codes_at(&sink, &format!("{base}/BROKEN")),
+            [(CODE_SHAPE, Severity::Error)]
+        );
+        assert_eq!(
+            codes_at(&sink, &format!("{base}/REFD")),
+            [(CODE_OPERATION_REF, Severity::Error)]
+        );
+        assert!(
+            sink.as_slice()
+                .iter()
+                .filter(|diagnostic| diagnostic.code == CODE_ADDITIONAL_METHOD)
+                .all(|diagnostic| diagnostic.severity == Severity::Error)
+        );
+        assert_eq!(
+            operation_methods(&ir.operations),
+            [(
+                "LOCK",
+                MethodKind::Additional,
+                "/paths/~1items/additionalOperations/LOCK"
+            )]
+        );
+    }
+
+    #[test]
+    fn additional_operations_must_be_an_object() {
+        let (_temp, ir, sink) = parse_value(&method_document(
+            "3.2.0",
+            json!({ "additionalOperations": ["COPY"] }),
+        ));
+        assert_eq!(
+            codes_at(&sink, "/paths/~1items/additionalOperations"),
+            [(CODE_SHAPE, Severity::Error)]
+        );
+        assert!(ir.operations.is_empty());
+    }
+
+    #[test]
+    fn webhooks_and_callbacks_read_query_and_additional_operations() {
+        let responses = json!({ "200": { "description": "ok" } });
+        let (_temp, ir, sink) = parse_value(&json!({
+            "openapi": "3.2.0",
+            "paths": {
+                "/subscribe": {
+                    "post": {
+                        "responses": responses,
+                        "callbacks": {
+                            "onEvent": {
+                                "{$request.body#/url}": {
+                                    "query": { "responses": responses },
+                                    "additionalOperations": { "NOTIFY": { "responses": responses } }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "webhooks": {
+                "audit": {
+                    "query": { "responses": responses },
+                    "additionalOperations": { "PURGE": { "responses": responses } }
+                }
+            }
+        }));
+        assert!(sink.as_slice().is_empty(), "{:#?}", sink.as_slice());
+        assert_eq!(
+            operation_methods(&ir.webhooks[0].operations),
+            [
+                ("query", MethodKind::Fixed, "/webhooks/audit/query"),
+                (
+                    "PURGE",
+                    MethodKind::Additional,
+                    "/webhooks/audit/additionalOperations/PURGE"
+                ),
+            ]
+        );
+        assert_eq!(
+            operation_methods(&ir.operations[0].callbacks[0].expressions[0].operations),
+            [
+                (
+                    "query",
+                    MethodKind::Fixed,
+                    "/paths/~1subscribe/post/callbacks/onEvent/{$request.body#~1url}/query"
+                ),
+                (
+                    "NOTIFY",
+                    MethodKind::Additional,
+                    "/paths/~1subscribe/post/callbacks/onEvent/{$request.body#~1url}/additionalOperations/NOTIFY"
+                ),
+            ]
         );
     }
 }

@@ -2904,6 +2904,7 @@ mod tests {
     fn operation(path: Vec<Segment>) -> Operation {
         Operation {
             method: "get".to_owned(),
+            method_kind: crate::ir::MethodKind::Fixed,
             path_template: path,
             tags: Vec::new(),
             path: None,

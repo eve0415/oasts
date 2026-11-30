@@ -161,9 +161,22 @@ pub struct NamedSchema {
     pub source: SourceRef,
 }
 
+/// Where an operation's HTTP method came from, which decides how its `method` string is spelled.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum MethodKind {
+    /// One of the Path Item Object's fixed method fields; `method` is that field name, lowercase.
+    #[default]
+    Fixed,
+    /// An OpenAPI 3.2 `additionalOperations` entry; `method` is its key exactly as written, which
+    /// is the spelling the request is sent with.
+    Additional,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Operation {
+    /// The lowercase field name for a fixed method, or the `additionalOperations` key verbatim.
     pub method: String,
+    pub method_kind: MethodKind,
     pub path_template: Vec<Segment>,
     /// Operation tags in source order; empty when the operation declares none.
     ///
@@ -191,6 +204,18 @@ pub struct Operation {
     /// Operation-level security override; `None` preserves the document default.
     pub security: Option<Vec<SecurityRequirement>>,
     pub source: SourceRef,
+}
+
+impl Operation {
+    /// The method as a request sends it: a fixed method uppercased, an additional one verbatim,
+    /// since its key already carries the capitalization the document wants on the wire.
+    #[must_use]
+    pub fn wire_method(&self) -> String {
+        match self.method_kind {
+            MethodKind::Fixed => self.method.to_ascii_uppercase(),
+            MethodKind::Additional => self.method.clone(),
+        }
+    }
 }
 
 /// A named top-level webhook and its path-item operations.
