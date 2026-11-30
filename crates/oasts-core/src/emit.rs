@@ -541,6 +541,28 @@ pub(super) enum TypeAxis {
 /// *intersects* the values its constituents fix and *unions* the ones that require the property. The
 /// base-plus-subtype spelling is exactly that split: the base requires the tag as a plain string and
 /// the subtype fixes its literal without repeating `required`.
+/// The discriminators, by source, whose property an `allOf` sibling of their union requires.
+struct ConjoinedRequirements(HashSet<(String, String)>);
+
+impl ConjoinedRequirements {
+    fn new() -> Self {
+        Self(HashSet::new())
+    }
+
+    fn insert(&mut self, source: &SourceRef) {
+        self.0
+            .insert((source.source_id.clone(), source.json_pointer.clone()));
+    }
+
+    fn contains(&self, source: &SourceRef) -> bool {
+        // A lookup that allocates only in the rare document that has a conjoined discriminator.
+        !self.0.is_empty()
+            && self
+                .0
+                .contains(&(source.source_id.clone(), source.json_pointer.clone()))
+    }
+}
+
 #[derive(Default)]
 struct TagFacts {
     values: Option<Vec<Value>>,
@@ -1155,36 +1177,45 @@ impl<'model, 'input> Emitter<'model, 'input> {
 
     fn validate_model(&self) -> Vec<Diagnostic> {
         let mut diagnostics = Vec::new();
+        let mut conjoined = ConjoinedRequirements::new();
         for schema in &self.model.analyzed.ir.schemas {
-            self.validate_schema(&schema.schema, &mut diagnostics);
+            self.validate_schema(&schema.schema, &mut conjoined, &mut diagnostics);
         }
         for operation in &self.model.analyzed.ir.operations {
             for parameter in &operation.parameters {
-                self.validate_schema(&parameter.schema, &mut diagnostics);
+                self.validate_schema(&parameter.schema, &mut conjoined, &mut diagnostics);
             }
             if let Some(body) = &operation.request_body {
                 for media_type in &body.media_types {
-                    self.validate_schema(&media_type.schema, &mut diagnostics);
+                    self.validate_schema(&media_type.schema, &mut conjoined, &mut diagnostics);
                     for (_, encoding) in &media_type.encodings {
                         for (_, header) in &encoding.headers {
-                            self.validate_schema(&header.schema, &mut diagnostics);
+                            self.validate_schema(&header.schema, &mut conjoined, &mut diagnostics);
                         }
                     }
                 }
             }
             for response in &operation.responses {
                 for media_type in &response.media_types {
-                    self.validate_schema(&media_type.schema, &mut diagnostics);
+                    self.validate_schema(&media_type.schema, &mut conjoined, &mut diagnostics);
                 }
                 for (_, header) in &response.headers {
-                    self.validate_schema(&header.schema, &mut diagnostics);
+                    self.validate_schema(&header.schema, &mut conjoined, &mut diagnostics);
                 }
             }
         }
         diagnostics
     }
 
-    fn validate_schema(&self, schema: &SchemaNode, diagnostics: &mut Vec<Diagnostic>) {
+    /// `conjoined` collects the discriminators an `allOf` sibling makes required, keyed by the
+    /// discriminator's source; the walk visits a conjunction before its branches, so an entry is
+    /// in place by the time its union is validated.
+    fn validate_schema(
+        &self,
+        schema: &SchemaNode,
+        conjoined: &mut ConjoinedRequirements,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
         match schema {
             SchemaNode::Ref { target, meta } => {
                 if self
@@ -1211,6 +1242,7 @@ impl<'model, 'input> Emitter<'model, 'input> {
                     branches,
                     discriminator,
                     self.model.config.types.discriminated_unions == DiscriminatedUnions::Tagged,
+                    conjoined.contains(&discriminator.source),
                     diagnostics,
                 );
             }
@@ -1219,13 +1251,93 @@ impl<'model, 'input> Emitter<'model, 'input> {
                 discriminator: Some(discriminator),
                 ..
             } => {
-                self.validate_discriminated(branches, discriminator, false, diagnostics);
+                self.validate_discriminated(
+                    branches,
+                    discriminator,
+                    false,
+                    conjoined.contains(&discriminator.source),
+                    diagnostics,
+                );
+            }
+            SchemaNode::AllOf { branches, .. } => {
+                // `{allOf: [Base], oneOf: [...], discriminator}` lowers to a conjunction whose union
+                // branch cannot see that `Base` requires the property.
+                for (index, branch) in branches.iter().enumerate() {
+                    if let SchemaNode::OneOf {
+                        discriminator: Some(discriminator),
+                        ..
+                    }
+                    | SchemaNode::AnyOf {
+                        discriminator: Some(discriminator),
+                        ..
+                    } = branch
+                        && branches.iter().enumerate().any(|(other, sibling)| {
+                            other != index
+                                && self.property_required(
+                                    sibling,
+                                    &discriminator.property_name,
+                                    &mut HashSet::new(),
+                                )
+                        })
+                    {
+                        conjoined.insert(&discriminator.source);
+                    }
+                }
             }
             _ => {}
         }
         self.for_each_schema_child(schema, SchemaChildMode::Validation, &mut |child| {
-            self.validate_schema(child, diagnostics);
+            self.validate_schema(child, conjoined, diagnostics);
         });
+    }
+
+    /// Whether every payload `schema` admits carries `property`: an object declaring it required,
+    /// a conjunction any of whose constituents does, or a union all of whose branches do.
+    fn property_required<'a>(
+        &'a self,
+        schema: &'a SchemaNode,
+        property: &str,
+        visited: &mut HashSet<(&'a str, &'a str)>,
+    ) -> bool {
+        match schema {
+            SchemaNode::Ref { target, .. } => {
+                // A reference cycle proves nothing either way; it is not read as an optional tag.
+                !visited.insert((target.source_id.as_str(), target.json_pointer.as_str()))
+                    || self
+                        .model
+                        .schema_target(&target.source_id, &target.json_pointer)
+                        .and_then(|target| self.model.analyzed.ir.schemas.get(target.index))
+                        .is_some_and(|resolved| {
+                            self.property_required(&resolved.schema, property, visited)
+                        })
+            }
+            SchemaNode::Object {
+                properties,
+                extra_required,
+                ..
+            } => {
+                properties
+                    .iter()
+                    .any(|(name, _, meta)| name == property && meta.required)
+                    || extra_required.iter().any(|name| name == property)
+            }
+            SchemaNode::AllOf { branches, .. } => branches
+                .iter()
+                .any(|branch| self.property_required(branch, property, &mut visited.clone())),
+            SchemaNode::OneOf { branches, .. } | SchemaNode::AnyOf { branches, .. } => {
+                !branches.is_empty()
+                    && branches.iter().all(|branch| {
+                        self.property_required(branch, property, &mut visited.clone())
+                    })
+            }
+            SchemaNode::Never { .. } => true,
+            SchemaNode::Primitive { .. }
+            | SchemaNode::Finite { .. }
+            | SchemaNode::Array { .. }
+            | SchemaNode::Tuple { .. }
+            | SchemaNode::Any { .. }
+            | SchemaNode::Unknown { .. } => false,
+        }
     }
 
     fn resolve_ref<'a>(
@@ -1314,6 +1426,7 @@ impl<'model, 'input> Emitter<'model, 'input> {
         branches: &[SchemaNode],
         discriminator: &Discriminator,
         tagged_projection: bool,
+        conjunction_requires: bool,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
         let (mapping_targets, dangling) = self.mapping_targets(discriminator);
@@ -1342,14 +1455,10 @@ impl<'model, 'input> Emitter<'model, 'input> {
         if self.model.analyzed.ir.version >= crate::ir::OasVersion::V3_2
             && default.is_none()
             && !discriminator.parent_requires
-            && branches.iter().any(|branch| {
-                !matches!(
-                    self.resolve_ref(branch, &mut HashSet::new()),
-                    Some(SchemaNode::Never { .. })
-                ) && !self
-                    .merged_object_property_finite(branch, property, &mut HashSet::new())
-                    .required
-            })
+            && !conjunction_requires
+            && branches
+                .iter()
+                .any(|branch| !self.property_required(branch, property, &mut HashSet::new()))
         {
             // The narrowing analysis below would only restate this as a warning.
             diagnostics.push(source_diagnostic(
@@ -1569,9 +1678,10 @@ impl<'model, 'input> Emitter<'model, 'input> {
         mapping_targets: &[(&str, usize)],
     ) -> Result<Vec<Vec<String>>, (&'static str, String)> {
         let prop = discriminator.property_name.as_str();
+        let default = self.default_branch(branches, discriminator);
         let mut seen: BTreeSet<String> = BTreeSet::new();
         let mut proven: Vec<Vec<String>> = Vec::with_capacity(branches.len());
-        for branch in branches {
+        for (index, branch) in branches.iter().enumerate() {
             if matches!(
                 self.resolve_ref(branch, &mut HashSet::new()),
                 Some(SchemaNode::Never { .. })
@@ -1624,7 +1734,9 @@ impl<'model, 'input> Emitter<'model, 'input> {
                 self.implicit_tag(branch).into_iter().collect()
             };
 
-            if effective.is_empty() {
+            // The default branch is selected by the absence of a matching tag, so an inline one,
+            // which has no component name to stand in for a tag, proves none and needs none.
+            if effective.is_empty() && Some(index) != default {
                 return Err((
                     CODE_DISCRIMINATOR,
                     format!(
@@ -1648,17 +1760,25 @@ impl<'model, 'input> Emitter<'model, 'input> {
     }
 
     /// The index of the branch OpenAPI 3.2 `defaultMapping` selects, resolved the way a `mapping`
-    /// value is. `None` without a `defaultMapping`, or when it names no branch of this union.
+    /// value is: a component the branch `$ref`s, or, as a URI reference may also name, the inline
+    /// branch itself. `None` without a `defaultMapping`, or when it names no branch of this union.
     pub(super) fn default_branch(
         &self,
         branches: &[SchemaNode],
         discriminator: &Discriminator,
     ) -> Option<usize> {
         let target = discriminator.default_mapping.as_deref()?;
-        let index = self.resolve_mapping_target(discriminator, target)?;
-        branches
-            .iter()
-            .position(|branch| self.branch_target_index(branch) == Some(index))
+        let reference = mapping_schema_ref(&discriminator.source, target);
+        let component = self
+            .model
+            .schema_target(&reference.source_id, &reference.json_pointer)
+            .map(|target| target.index);
+        branches.iter().position(|branch| {
+            let source = &branch.meta().source;
+            (component.is_some() && self.branch_target_index(branch) == component)
+                || (source.source_id == reference.source_id
+                    && source.json_pointer == reference.json_pointer)
+        })
     }
 
     /// The allocated component index a branch's `$ref` resolves to, or `None` for a non-`$ref`
@@ -6430,7 +6550,7 @@ mod tests {
             meta: meta("/nested"),
         };
         let mut diagnostics = Vec::new();
-        emitter.validate_schema(&nested, &mut diagnostics);
+        emitter.validate_schema(&nested, &mut ConjoinedRequirements::new(), &mut diagnostics);
         assert_eq!(
             diagnostics
                 .iter()
@@ -6456,7 +6576,7 @@ mod tests {
             meta: meta("/unique"),
         };
         let before = diagnostics.len();
-        emitter.validate_schema(&unique, &mut diagnostics);
+        emitter.validate_schema(&unique, &mut ConjoinedRequirements::new(), &mut diagnostics);
         let added = &diagnostics[before..];
         assert_eq!(added.len(), 1, "{added:?}");
         assert_eq!(added[0].code, CODE_DISCRIMINATOR_NARROWING);
@@ -6469,6 +6589,7 @@ mod tests {
                 discriminator: None,
                 meta: meta("/no-discriminator"),
             },
+            &mut ConjoinedRequirements::new(),
             &mut diagnostics,
         );
     }
@@ -11005,6 +11126,90 @@ mod tests {
             ]
         );
         // OpenAPI 3.1 keeps its narrowing warning.
+        let (_files, diagnostics) = compile(
+            pet_union_document("3.1.1", json!(null), discriminator.clone(), json!({})),
+            json!({}),
+        );
+        assert_eq!(
+            diagnostic_codes(&diagnostics),
+            [(CODE_DISCRIMINATOR_NARROWING, Severity::Warning)]
+        );
+    }
+
+    #[test]
+    fn a_discriminator_property_required_by_any_route_needs_no_default_mapping() {
+        let discriminator = json!({ "propertyName": "petType", "mapping": pet_mapping() });
+        let defaults_required = |document: Value| {
+            let (_files, diagnostics) = compile(document, json!({}));
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == CODE_DISCRIMINATOR_DEFAULT_REQUIRED)
+        };
+        let base = pet_union_document("3.2.0", json!(null), discriminator.clone(), json!({}));
+        assert!(defaults_required(base.clone()));
+        // A `required` entry the branch declares no property for.
+        let mut document = base.clone();
+        document["components"]["schemas"]["OtherPet"] = json!({
+            "type": "object",
+            "required": ["petType", "name"],
+            "properties": { "name": { "type": "string" } }
+        });
+        assert!(!defaults_required(document));
+        // An `allOf` constituent of the branch.
+        let mut document = base.clone();
+        document["components"]["schemas"]["OtherPet"] = json!({
+            "allOf": [
+                { "$ref": "#/components/schemas/Cat" },
+                { "type": "object", "properties": { "lives": { "type": "integer" } } }
+            ]
+        });
+        assert!(!defaults_required(document));
+        // A union branch every arm of which requires it.
+        let mut document = base.clone();
+        document["components"]["schemas"]["OtherPet"] = json!({
+            "oneOf": [
+                { "$ref": "#/components/schemas/Cat" },
+                { "$ref": "#/components/schemas/Dog" }
+            ]
+        });
+        assert!(!defaults_required(document));
+        // An `allOf` sibling of the union itself.
+        let mut document = base.clone();
+        document["components"]["schemas"]["Pet"]["allOf"] =
+            json!([{ "$ref": "#/components/schemas/Base" }]);
+        document["components"]["schemas"]["Base"] = json!({
+            "type": "object",
+            "required": ["petType"],
+            "properties": { "petType": { "type": "string" } }
+        });
+        assert!(!defaults_required(document));
+    }
+
+    #[test]
+    fn a_default_mapping_may_name_an_inline_branch_by_uri() {
+        let mut document = pet_union_document(
+            "3.2.0",
+            json!(null),
+            json!({
+                "propertyName": "petType",
+                "mapping": pet_mapping(),
+                "defaultMapping": "#/components/schemas/Pet/oneOf/2"
+            }),
+            json!({}),
+        );
+        document["components"]["schemas"]["Pet"]["oneOf"][2] = json!({
+            "type": "object",
+            "required": ["name"],
+            "properties": { "name": { "type": "string" } }
+        });
+        let (files, diagnostics) = compile(document, json!({}));
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        assert_eq!(pet_declaration(&files), "export type Pet = Cat | Dog | {");
+    }
+
+    #[test]
+    fn a_3_1_discriminator_narrowing_is_unchanged_by_the_3_2_requirement() {
+        let discriminator = json!({ "propertyName": "petType", "mapping": pet_mapping() });
         let (_files, diagnostics) = compile(
             pet_union_document("3.1.1", json!(null), discriminator, json!({})),
             json!({}),
