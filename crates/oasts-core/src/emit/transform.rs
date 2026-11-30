@@ -801,6 +801,30 @@ fn body_transform_refusals(
                 body_transform_refusals(model, Some(&arm.plan), diagnostics);
             }
         }
+        // An OpenAPI 3.2 sequential body's items are framed with `JSON.stringify` after dispatch, unconverted, so a `bigint` the wire type admits would only fail mid-stream.
+        Some(
+            BodyPlan::TopLevelStream {
+                media,
+                items: Some(items),
+                source,
+            }
+            | BodyPlan::Sequence {
+                media,
+                items,
+                source,
+            },
+        ) if model
+            .transform_facts()
+            .reaches_kind(&items.schema, TransformKind::IntegerBigInt) =>
+        {
+            diagnostics.push(source_diagnostic(
+                CODE_UNCONVERTIBLE_TRANSFORM,
+                format!(
+                    "request body '{media}': the item schema applies an int64 transform, but each item is framed with JSON.stringify, which cannot write a bigint; set the integer representation back to number"
+                ),
+                source,
+            ));
+        }
         _ => {}
     }
 }
@@ -8235,11 +8259,44 @@ mod sequence_tests {
             ),
             bigint_mode,
         );
-        assert!(
-            !diagnostics.iter().any(|diagnostic| diagnostic
-                .message
-                .contains("cannot preserve unsafe integer tokens")),
-            "{diagnostics:#?}"
-        );
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    }
+
+    #[test]
+    fn a_sequential_request_body_refuses_an_int64_item_it_cannot_frame() {
+        let int64 = json!({ "type": "object", "properties": { "n": { "type": "integer", "format": "int64" } } });
+        for (media, item) in [
+            ("application/jsonl", int64.clone()),
+            (
+                "text/event-stream",
+                json!({ "type": "object", "properties": { "data": {
+                    "type": "string",
+                    "contentMediaType": "application/json",
+                    "contentSchema": int64
+                } } }),
+            ),
+        ] {
+            let document = json!({
+                "openapi": "3.2.0",
+                "info": { "title": "t", "version": "1" },
+                "paths": { "/upload": { "post": {
+                    "operationId": "upload",
+                    "requestBody": { "required": true, "content": { media: { "itemSchema": item } } },
+                    "responses": { "204": { "description": "accepted" } }
+                } } }
+            });
+            let (_files, diagnostics, has_errors) = compile_document(document, bigint_mode);
+            assert!(has_errors, "{media}");
+            let refused = diagnostics
+                .iter()
+                .find(|diagnostic| diagnostic.code == "OASTS4302")
+                .expect("the int64 item is refused");
+            assert_eq!(
+                refused.message,
+                format!(
+                    "request body '{media}': the item schema applies an int64 transform, but each item is framed with JSON.stringify, which cannot write a bigint; set the integer representation back to number"
+                )
+            );
+        }
     }
 }
