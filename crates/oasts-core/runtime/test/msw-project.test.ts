@@ -1520,8 +1520,11 @@ describe("MSW style: cookie projection", () => {
     context: ProjectionContext,
     name: string,
     shape: S,
-    // `null` leaves the names out of the descriptor.
-    cookieParameterNames: readonly string[] | null = COOKIE_PARAMETER_NAMES,
+    // `null` leaves the names out of the descriptor; by default they are the other parameters, as the emitter lists them.
+    cookieParameterNames: readonly string[] | null = COOKIE_PARAMETER_NAMES.filter(
+      (other) => other !== name,
+    ),
+    credentialNames: readonly string[] | null = null,
   ): ProjectedValue<S> | undefined {
     return projectParameter(context, {
       location: "cookie",
@@ -1533,6 +1536,7 @@ describe("MSW style: cookie projection", () => {
       applicationPath: [name],
       queryParameterNames: [],
       ...(cookieParameterNames === null ? {} : { cookieParameterNames }),
+      ...(credentialNames === null ? {} : { credentialNames }),
     });
   }
 
@@ -1570,25 +1574,60 @@ describe("MSW style: cookie projection", () => {
     );
   });
 
-  test("an object with additional properties leaves the other cookie parameters to their owners", () => {
-    const context = cookieHeaderContext("theme=dark; R=100; G=200; color=red; B=150; session=x");
-    assert.deepEqual(projectCookie(context, "rgb", OPEN_RGB_SHAPE), {
-      R: 100,
-      G: 200,
-      B: 150,
-      session: "x",
-    });
-    assert.deepEqual(projectCookie(context, "rgb", OPEN_RGB_SHAPE, null), {
-      theme: "dark",
-      R: 100,
-      G: 200,
-      color: "red",
-      B: 150,
-      session: "x",
-    });
+  test("an object with additional properties still claims only its declared properties", () => {
+    assert.equal(
+      projectCookie(cookieHeaderContext("theme=dark; session=abc"), "rgb", OPEN_RGB_SHAPE),
+      undefined,
+    );
     assert.deepEqual(
-      projectCookie(cookieHeaderContext("orphan; R=1; G=2; B=3"), "rgb", OPEN_RGB_SHAPE, []),
-      { "": "orphan", R: 1, G: 2, B: 3 },
+      projectCookie(cookieHeaderContext("R=1; G=2; B=3; session=abc"), "rgb", OPEN_RGB_SHAPE),
+      { R: 1, G: 2, B: 3 },
+    );
+    assert.deepEqual(
+      projectCookie(cookieHeaderContext("orphan; R=1; G=2; B=3"), "rgb", OPEN_RGB_SHAPE, null),
+      { R: 1, G: 2, B: 3 },
+    );
+  });
+
+  test("an object leaves a cookie another parameter or a cookie API key owns to its owner", () => {
+    const shape = {
+      kind: "object",
+      properties: {
+        R: { required: true, shape: INTEGER_SHAPE },
+        theme: { required: false, shape: STRING_SHAPE },
+        sid: { required: false, shape: STRING_SHAPE },
+      },
+      additional: true,
+    } as const;
+    const context = cookieHeaderContext("R=1; theme=dark; sid=k");
+    assert.deepEqual(projectCookie(context, "rgb", shape, ["theme"], ["sid"]), { R: 1 });
+    assert.deepEqual(projectCookie(context, "rgb", shape, null, null), {
+      R: 1,
+      theme: "dark",
+      sid: "k",
+    });
+    assert.equal(projectCookie(context, "theme", STRING_SHAPE, ["rgb"], ["sid"]), "dark");
+  });
+
+  test("a required object none of whose properties arrived is a missing parameter", () => {
+    assert.throws(
+      () =>
+        projectParameter(cookieHeaderContext("theme=dark; session=abc"), {
+          location: "cookie",
+          name: "rgb",
+          helper: "cookie-style",
+          required: true,
+          shape: OPEN_RGB_SHAPE,
+          sourcePointer: SOURCE_POINTER,
+          applicationPath: ["rgb"],
+          queryParameterNames: [],
+          cookieParameterNames: ["theme", "color"],
+          credentialNames: [],
+        }),
+      (error: unknown) =>
+        error instanceof OastsHandlerError &&
+        error.cause instanceof TypeError &&
+        error.cause.message === "required cookie parameter is absent",
     );
   });
 

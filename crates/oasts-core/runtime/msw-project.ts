@@ -1046,8 +1046,10 @@ type ParameterDescriptor<S extends ParameterShape = ParameterShape> = {
   readonly sourcePointer: SourcePointer;
   readonly applicationPath: ApplicationPath;
   readonly queryParameterNames: readonly string[];
-  /** Every cookie parameter the operation declares, which a `cookie-style` object with additional properties leaves to its owner. */
+  /** The operation's other cookie parameters, whose cookies a `cookie-style` parameter never reads. */
   readonly cookieParameterNames?: readonly string[];
+  /** The cookie API keys the operation's security reaches, whose cookies a `cookie-style` parameter never reads. */
+  readonly credentialNames?: readonly string[];
 };
 
 type RequiredParameterDescriptor<S extends ParameterShape> = ParameterDescriptor<S> & {
@@ -1207,11 +1209,16 @@ function projectWireValue(context: ProjectionContext, descriptor: ParameterDescr
   }
   if (descriptor.location === "cookie") {
     if (descriptor.helper === "cookie-style") {
+      // Cookies are ambient: under `setupWorker` every cookie of the page arrives, so an object claims only the cookies its declared properties name, never an additional key, and nothing another parameter or a cookie API key owns.
+      const owned = [
+        ...(descriptor.cookieParameterNames ?? []),
+        ...(descriptor.credentialNames ?? []),
+      ];
       return decodeFormExplode(
-        cookiePairs(context),
+        cookiePairs(context).filter((pair) => !owned.includes(pair.name)),
         descriptor.name,
         descriptor.shape,
-        descriptor.cookieParameterNames ?? [],
+        null,
         decodeScalar,
       );
     }
@@ -1582,13 +1589,13 @@ function decodeQueryValue(pairs: readonly QueryPair[], descriptor: ParameterDesc
 
 /**
  * An exploded form serialization over name-value pairs: a query string's, or a `Cookie` header's under `style: cookie`, which has the same structure without percent-encoding.
- * `parameterNames` are the other parameters in the same location, whose pairs an object with additional properties leaves alone.
+ * `parameterNames` are the other parameters in the same location, whose pairs an object with additional properties leaves alone, or `null` when an object claims only its declared properties.
  */
 function decodeFormExplode(
   pairs: readonly QueryPair[],
   name: string,
   shape: ParameterShape,
-  parameterNames: readonly string[],
+  parameterNames: readonly string[] | null,
   decodeValue: (raw: string, shape: ParameterShape) => unknown,
 ): unknown {
   const direct = pairs.filter((pair) => pair.name === name);
@@ -1606,7 +1613,9 @@ function decodeFormExplode(
         const claimed = pairs.filter(
           (pair) =>
             Object.hasOwn(structural.properties, pair.name) ||
-            (structural.additional !== false && !parameterNames.includes(pair.name)),
+            (parameterNames !== null &&
+              structural.additional !== false &&
+              !parameterNames.includes(pair.name)),
         );
         return claimed.length === 0 ? MISSING : decodeObjectPairs(claimed, structural, decodeValue);
       }

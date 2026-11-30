@@ -528,6 +528,19 @@ try {
     ["query", "?foo=a%20%2B%20b&bar=true", { foo: "a + b", bar: true }],
     ["cookie", "color=blue; color=black; color=brown", ["blue", "black", "brown"]],
   ]);
+  // Cookies are ambient, so the exploded `rgb` object claims only its declared properties: an unrelated cookie leaves it absent, and neither it nor the `sid` API key cookie is folded in.
+  const rgbSeen = [];
+  server.use(
+    bundle.getPreferencesHandler(({ cookies, respond }) => {
+      rgbSeen.push(cookies.rgb ?? null);
+      return matched(respond);
+    }, { baseUrl }),
+  );
+  for (const cookie of ["theme=dark; session=abc", "R=1; G=2; B=3; session=abc", "sid=k; R=1; G=2; B=3"]) {
+    const response = await fetch(`${baseUrl}/preferences`, { headers: { cookie } });
+    assert.equal(response.status, 200, cookie);
+  }
+  assert.deepEqual(rgbSeen, [null, { R: 1, G: 2, B: 3 }, { R: 1, G: 2, B: 3 }]);
 } finally {
   server.close();
 }

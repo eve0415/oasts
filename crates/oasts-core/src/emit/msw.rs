@@ -870,7 +870,7 @@ fn emit_operation(
         output.push_str(">(request, requestBody);\n");
     }
     output.push_str("    return resolver({\n      request,\n");
-    write_projected_groups(&mut output, operation, &projected_parameters);
+    write_projected_groups(&mut output, model, operation, &projected_parameters);
     if let Some(projected) = &projected_querystring {
         output.push_str("      ");
         output.push_str(parameter_group_name(ParameterGroup::Querystring));
@@ -1829,6 +1829,14 @@ fn plan_projected_parameters(
                 "allowReserved=true permits reserved delimiters inside the wire value",
             ));
             continue;
+        } else if plan.resolved.helper == HelperId::CookieStyle
+            && collect_form_properties(&parameter.schema, projector)
+                .is_ok_and(|properties| properties.into_iter().next().is_none())
+        {
+            Some(
+                "an exploded object reads only the cookies its declared properties name, and this schema declares none"
+                    .to_owned(),
+            )
         } else {
             None
         };
@@ -2300,20 +2308,22 @@ fn render_path_template(template: &[Segment]) -> String {
 
 fn write_projected_groups(
     output: &mut String,
+    model: &EmissionModel<'_>,
     operation: &Operation,
     projected: &[ProjectedParameter],
 ) {
-    let parameter_names = |location: ParamLocation| {
-        operation
-            .parameters
-            .iter()
-            .filter(|parameter| parameter.location == location)
-            .map(|parameter| render_ts_string(&parameter.name))
-            .collect::<Vec<_>>()
-            .join(", ")
+    let parameter_names = |location: ParamLocation, except: Option<&str>| {
+        render_name_list(
+            operation
+                .parameters
+                .iter()
+                .filter(|parameter| {
+                    parameter.location == location && Some(parameter.name.as_str()) != except
+                })
+                .map(|parameter| parameter.name.as_str()),
+        )
     };
-    let query_parameter_names = parameter_names(ParamLocation::Query);
-    let cookie_parameter_names = parameter_names(ParamLocation::Cookie);
+    let query_parameter_names = parameter_names(ParamLocation::Query, None);
     for (location, group_name) in [
         (ParamLocation::Path, "params"),
         (ParamLocation::Query, "query"),
@@ -2365,10 +2375,19 @@ fn write_projected_groups(
             output.push_str("],\n          queryParameterNames: [");
             output.push_str(&query_parameter_names);
             output.push_str("],\n");
-            // An exploded `style: cookie` object with additional properties claims every cookie that no other cookie parameter of the operation names.
+            // Cookies are ambient, so an exploded `style: cookie` object claims only its declared properties, and never one another cookie parameter or a cookie API key owns.
             if projected.plan.resolved.helper == HelperId::CookieStyle {
                 output.push_str("          cookieParameterNames: [");
-                output.push_str(&cookie_parameter_names);
+                output.push_str(&parameter_names(
+                    ParamLocation::Cookie,
+                    Some(&parameter.name),
+                ));
+                output.push_str("],\n          credentialNames: [");
+                output.push_str(&render_name_list(operation_api_key_names(
+                    model,
+                    operation,
+                    ParamLocation::Cookie,
+                )));
                 output.push_str("],\n");
             }
             output.push_str("        }),\n");
@@ -3363,16 +3382,68 @@ paths:
     }
 
     #[test]
+    fn a_cookie_style_object_declaring_no_properties_gets_no_handler() {
+        let document = r#"
+openapi: 3.2.0
+info: { title: Cookie maps, version: 1.0.0 }
+paths:
+  /preferences:
+    get:
+      operationId: getPreferences
+      parameters:
+        - name: prefs
+          in: cookie
+          style: cookie
+          schema: { type: object, additionalProperties: { type: string } }
+        - name: rgb
+          in: cookie
+          style: cookie
+          schema: { type: object, properties: { R: { type: integer } } }
+      responses: { "204": { description: ok } }
+"#;
+        let (files, diagnostics) = generate_with_diagnostics(document, MSW_CONFIG);
+        let refusals = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == CODE_PARAMETER_PROJECTION)
+            .map(|diagnostic| {
+                (
+                    diagnostic.json_pointer.as_deref(),
+                    diagnostic.message.as_str(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            refusals,
+            [(
+                Some("/paths/~1preferences/get/parameters/0"),
+                "parameter 'prefs' with cookie serialization cannot be projected into its declared type, so no handler is emitted: an exploded object reads only the cookies its declared properties name, and this schema declares none"
+            )]
+        );
+        assert!(
+            files
+                .iter()
+                .all(|file| !file.relative_path.starts_with("msw/handlers/"))
+        );
+    }
+
+    #[test]
     fn only_a_cookie_style_descriptor_names_the_operation_cookie_parameters() {
         const COOKIES: &str = r#"
 openapi: 3.2.0
 info:
   title: cookies
   version: 1.0.0
+components:
+  securitySchemes:
+    cookieKey: { type: apiKey, in: cookie, name: sid }
+    queryKey: { type: apiKey, in: query, name: api_key }
 paths:
   /preferences:
     get:
       operationId: getPreferences
+      security:
+        - cookieKey: []
+        - queryKey: []
       parameters:
         - name: theme
           in: cookie
@@ -3390,7 +3461,7 @@ paths:
         let files = generate(COOKIES, MSW_CONFIG);
         let handler = generated(&files, "msw/handlers/getpreferences.ts");
         assert!(
-            handler.contains("helper: \"cookie-style\",\n          required: false,\n          allowReserved: false,\n          shape: { kind: \"string\" },\n          sourcePointer: { logicalSourceId: \"workspace/openapi.yaml\", jsonPointer: \"/paths/~1preferences/get/parameters/0\" },\n          applicationPath: [\"theme\"],\n          queryParameterNames: [],\n          cookieParameterNames: [\"theme\", \"session\"],\n        }),\n"),
+            handler.contains("helper: \"cookie-style\",\n          required: false,\n          allowReserved: false,\n          shape: { kind: \"string\" },\n          sourcePointer: { logicalSourceId: \"workspace/openapi.yaml\", jsonPointer: \"/paths/~1preferences/get/parameters/0\" },\n          applicationPath: [\"theme\"],\n          queryParameterNames: [],\n          cookieParameterNames: [\"session\"],\n          credentialNames: [\"sid\"],\n        }),\n"),
             "{handler}"
         );
         assert!(
