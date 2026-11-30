@@ -494,13 +494,10 @@ jobs:
         with:
           persist-credentials: false
 
+      # What this job builds gets published, so it must not restore cache state a pull request could have written: no pnpm store cache, and the Rust cache is lookup-only, which checks the key without downloading it.
       - name: Setup pnpm and Node
         uses: pnpm/setup@731dfb6463bbd11c11fd0ee11fe00ed0e36d48a1 # v3.2.0
-        with:
-          cache: true
 
-      # What this job builds gets published, so it must not restore cache state a pull
-      # request could have written. Lookup-only checks the key without downloading it.
       - name: Cache Rust build
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
