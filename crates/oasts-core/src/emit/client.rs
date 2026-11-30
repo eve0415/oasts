@@ -1,5 +1,6 @@
 //! Fetch client artifact emission from the client planning IR.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
@@ -31,10 +32,10 @@ use super::validators::{
 };
 use super::{
     ClientDocKind, Emitter as TypesEmitter, GeneratedFile, ParameterGroup, RequestBodyAccess,
-    TypeAxis, TypePosition, assign_import_aliases, encode_comment_text, import_clause,
+    TsDoc, TypeAxis, TypePosition, assign_import_aliases, encode_comment_text, import_clause,
     import_extension, push_indent, render_property_key, render_ts_string,
     request_body_validator_positions, response_media_names, uppercase_first,
-    write_client_operation_tsdoc, write_source_metadata,
+    write_client_operation_tsdoc, write_source_metadata, write_tsdoc,
 };
 
 pub(crate) fn emit_client_from_model(
@@ -271,35 +272,21 @@ fn push_auth_provider_doc(body: &mut String, scheme: &NamedSecurityScheme) {
         SecKind::Http {
             bearer_format: Some(format),
             ..
-        } => Some(format!(
-            "Bearer token format: {}",
-            encode_comment_text(format)
-        )),
+        } => Some(format!("Bearer token format: {format}")),
         SecKind::OAuth2 {
             metadata_url: Some(url),
             ..
-        } => Some(format!(
-            "Authorization server metadata: {}",
-            encode_comment_text(url)
-        )),
+        } => Some(format!("Authorization server metadata: {url}")),
         _ => None,
     };
-    if remark.is_none() && !scheme.deprecated {
-        return;
-    }
-    body.push_str("  /**\n");
-    if let Some(remark) = &remark {
-        body.push_str("   * @remarks\n   * ");
-        body.push_str(remark);
-        body.push('\n');
-    }
-    if scheme.deprecated {
-        if remark.is_some() {
-            body.push_str("   * \n");
-        }
-        body.push_str("   * @deprecated This security scheme is deprecated.\n");
-    }
-    body.push_str("   */\n");
+    let docs = TsDoc {
+        remarks: remark.into_iter().map(Cow::Owned).collect(),
+        deprecated: scheme
+            .deprecated
+            .then_some("This security scheme is deprecated."),
+        ..TsDoc::default()
+    };
+    write_tsdoc(body, &docs, 2);
 }
 
 /// The `AuthProvider` type for one scheme property. Oauth2 carries its declared and required scopes
@@ -7817,6 +7804,32 @@ mod tests {
             actual.expect("auth module"),
             format!(
                 "{HEADER}import type {{ AuthProvider }} from \"../runtime/transport.js\";\n\nexport interface DocumentAuthProviders {{\n  /**\n   * @remarks\n   * Bearer token format: JWT\n   */\n  bearerAuth: AuthProvider;\n}}\n"
+            )
+        );
+    }
+
+    #[test]
+    fn a_multi_line_bearer_format_prefixes_every_tsdoc_line() {
+        let document = json!({
+            "openapi": "3.1.0",
+            "info": { "title": "test", "version": "1" },
+            "components": {
+                "securitySchemes": {
+                    "bearerAuth": { "type": "http", "scheme": "bearer", "bearerFormat": "JWT\n@deprecated" }
+                }
+            },
+            "paths": { "/ping": { "get": {
+                "operationId": "ping",
+                "security": [{ "bearerAuth": [] }],
+                "responses": { "200": { "description": "ok", "content": { "application/json": { "schema": { "type": "object" } } } } }
+            } } }
+        });
+        let (actual, diagnostics) = emit_auth_module(document);
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        assert_eq!(
+            actual.expect("auth module"),
+            format!(
+                "{HEADER}import type {{ AuthProvider }} from \"../runtime/transport.js\";\n\nexport interface DocumentAuthProviders {{\n  /**\n   * @remarks\n   * Bearer token format: JWT\n   * \\@deprecated\n   */\n  bearerAuth: AuthProvider;\n}}\n"
             )
         );
     }
