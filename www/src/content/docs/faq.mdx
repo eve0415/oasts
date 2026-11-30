@@ -19,8 +19,24 @@ The point is that the output has to compile in your project, not in ours.
 **3.0, 3.1 and 3.2.**
 Any `3.0.x`, `3.1.x` or `3.2.x` patch release is accepted, and any other `openapi` value, `3.3.0` included, is rejected with `OASTS2101`.
 
-A 3.2 document is compiled under the same rules as a 3.1 one.
-What 3.2 adds or relaxes is not read yet: the `query` method, `in: querystring`, `itemSchema`, `$self` or a response without a `description` is reported or ignored exactly as it would be in a 3.1 document.
+A 3.2 document is compiled under the same rules as a 3.1 one, so what 3.2 adds or relaxes is not read yet.
+These currently fail to compile:
+
+- a response without a `description`
+- a parameter with `in: querystring`
+- a parameter with `style: cookie`
+- an OAuth flow named `deviceAuthorization`
+- a security requirement keyed by a URI reference rather than a scheme name, when the client artifact is enabled
+
+These are currently ignored, with no diagnostic:
+
+- the `query` method and `additionalOperations`, whose operations are not generated
+- `$self`
+- a Media Type Object written as a `$ref`, whose schema is not followed, so the body is typed `unknown`
+- `itemSchema`, and the positional `prefixEncoding` and `itemEncoding`
+- a discriminator's `defaultMapping`
+- an example's `dataValue` and `serializedValue`
+
 Every document one compile reads is interpreted under the entry document's version, so a referenced document declaring a different one gets an `OASTS2108` warning saying so.
 
 A 3.0 document using a 3.1-only keyword is never silently reinterpreted.
