@@ -329,9 +329,9 @@ keys:
         deallocs: 24
         allocBytes: 18194
       - stage: "emit"
-        allocs: 1368
+        allocs: 1373
         reallocs: 353
-        deallocs: 1304
+        deallocs: 1307
         allocBytes: 335446
     informational:
       peakBytes: 308618
@@ -364,9 +364,9 @@ keys:
         deallocs: 30
         allocBytes: 18020
       - stage: "emit"
-        allocs: 1870
+        allocs: 1871
         reallocs: 471
-        deallocs: 1831
+        deallocs: 1832
         allocBytes: 470528
     informational:
       peakBytes: 304455
@@ -429,9 +429,9 @@ keys:
         deallocs: 175
         allocBytes: 89003
       - stage: "emit"
-        allocs: 4041
+        allocs: 4042
         reallocs: 1016
-        deallocs: 3970
+        deallocs: 3971
         allocBytes: 705709
     informational:
       peakBytes: 534305

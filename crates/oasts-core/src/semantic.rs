@@ -2933,7 +2933,8 @@ mod tests {
         operation.source = source(pointer);
         operation.responses.push(ResponseEntry {
             status: ResponseStatus::Exact("200".to_owned()),
-            description: "ok".to_owned(),
+            description: Some("ok".to_owned()),
+            summary: None,
             media_types: Vec::new(),
             headers: Vec::new(),
             links,

@@ -37,10 +37,7 @@
 //     / "_" / "~") is percent-encoded — this includes every RFC 3986 reserved character
 //     (gen-delims ":/?#[]@" and sub-delims "!$&'()*+,;=") appearing IN THE VALUE, plus space,
 //     "%", and every non-ASCII UTF-8 byte.
-//   - true: RFC 3986 reserved characters (gen-delims ∪ sub-delims) pass through raw when they
-//     appear in the value, but space, "%", and non-ASCII bytes are still percent-encoded,
-//     because none of those three is a member of gen-delims ∪ sub-delims — allowReserved only
-//     ever widens the untouched set to "unreserved ∪ reserved", never further.
+//   - true: RFC 3986 reserved characters (gen-delims ∪ sub-delims) and percent-encoded triples pass through raw when they appear in the value, but space, a "%" that begins no triple, and non-ASCII bytes are still percent-encoded, because none of those three is a member of gen-delims ∪ sub-delims.
 //
 // Two resolved ambiguities (the frozen contract states the RFC 6570 style table applies but does not
 // itself spell out these two byte-level questions; both are resolved below rather than copied
@@ -572,9 +569,7 @@ export const STYLE_VECTORS: readonly StyleVector[] = [
     value: "café",
     expected: "value=caf%C3%A9",
   },
-  // "%" itself (0x25) is outside unreserved ∪ reserved (it is not a gen-delim or sub-delim),
-  // so it is always percent-encoded to %25 regardless of allowReserved — this is the "%" case
-  // named alongside space and non-ASCII in the allowReserved=true carve-out.
+  // "%" itself (0x25) is outside unreserved ∪ reserved (it is not a gen-delim or sub-delim), so a "%" that does not begin a percent-encoded triple is percent-encoded to %25 regardless of allowReserved — this is the "%" case named alongside space and non-ASCII in the allowReserved=true carve-out.
   {
     cite: "frozen contract",
     location: "query",
@@ -594,6 +589,37 @@ export const STYLE_VECTORS: readonly StyleVector[] = [
     paramName: "value",
     value: "100%",
     expected: "value=100%25",
+  },
+  // A percent-encoded triple ("%" then two hex digits, either case) is the one other thing reserved expansion leaves unchanged (RFC 6570 §3.2.3, and the Parameter Object `allowReserved` text of both OAS 3.1 and 3.2: "percent-encoded triples, to pass through unchanged, while still percent-encoding ... % outside of percent-encoded triples"). Regular expansion still encodes its "%" to %25. In "Hello%2C world!" the triple %2C stays and the space becomes %20; in "%2c%zz%4" the lowercase triple stays as written, "%zz" has no hex digits and "%4" ends the value one digit short, so both of those "%" become %25.
+  {
+    cite: "RFC 6570 §3.2.3",
+    location: "query",
+    style: "form",
+    explode: false,
+    allowReserved: true,
+    paramName: "value",
+    value: "Hello%2C world!",
+    expected: "value=Hello%2C%20world!",
+  },
+  {
+    cite: "RFC 6570 §3.2.2",
+    location: "query",
+    style: "form",
+    explode: false,
+    allowReserved: false,
+    paramName: "value",
+    value: "Hello%2C world!",
+    expected: "value=Hello%252C%20world%21",
+  },
+  {
+    cite: "RFC 6570 §3.2.3",
+    location: "query",
+    style: "form",
+    explode: false,
+    allowReserved: true,
+    paramName: "value",
+    value: "%2c%zz%4",
+    expected: "value=%2c%25zz%254",
   },
 
   // --- header / simple (RFC 6570 §3.2.2, identical algorithm to path/simple; no percent-encoding — resolved ambiguity #2 above) ---

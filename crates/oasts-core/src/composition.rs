@@ -1045,7 +1045,8 @@ mod tests {
         });
         operation.responses.push(ResponseEntry {
             status: ResponseStatus::Exact("200".to_owned()),
-            description: "ok".to_owned(),
+            description: Some("ok".to_owned()),
+            summary: None,
             media_types: vec![media_type("/operation/response", false)],
             headers: vec![(
                 "x-value".to_owned(),

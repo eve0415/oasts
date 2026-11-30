@@ -59,7 +59,7 @@ pub(crate) fn emit_client_from_model(
         helper_ids.extend(
             plan.param_plans
                 .iter()
-                .map(|parameter| helper_region_id(parameter.resolved.helper).to_owned()),
+                .map(|parameter| parameter.resolved.helper.region_id().to_owned()),
         );
         // The response decoder is a helper region like any serializer, so a document that declares
         // no multipart response never carries it — and the operation modules that do declare one are
@@ -3955,30 +3955,6 @@ fn decoder_name(decoder: DecoderClass) -> &'static str {
     }
 }
 
-fn helper_region_id(helper: HelperId) -> &'static str {
-    match helper {
-        HelperId::PathSimple => "path-simple",
-        HelperId::PathSimpleExplode => "path-simple-explode",
-        HelperId::PathLabel => "path-label",
-        HelperId::PathLabelExplode => "path-label-explode",
-        HelperId::PathMatrix => "path-matrix",
-        HelperId::PathMatrixExplode => "path-matrix-explode",
-        HelperId::QueryForm => "query-form",
-        HelperId::QueryFormExplode => "query-form-explode",
-        HelperId::QuerySpaceDelimited => "query-space-delimited",
-        HelperId::QuerySpaceDelimitedObject => "query-space-delimited-object",
-        HelperId::QueryPipeDelimited => "query-pipe-delimited",
-        HelperId::QueryPipeDelimitedObject => "query-pipe-delimited-object",
-        HelperId::QueryDeepObject => "query-deep-object",
-        HelperId::QueryDeepObjectExtended => "query-deep-object-extended",
-        HelperId::HeaderSimple => "header-simple",
-        HelperId::HeaderSimpleExplode => "header-simple-explode",
-        HelperId::ContentJsonPath => "content-json-path",
-        HelperId::ContentJsonQuery => "content-json-query",
-        HelperId::ContentJsonHeader => "content-json-header",
-    }
-}
-
 /// The `serialize.ts` region holding the multipart response decoder, and the name it exports.
 const MULTIPART_RESPONSE_REGION: &str = "multipart-response";
 const MULTIPART_RESPONSE_DECODER: &str = "decodeMultipartResponse";
@@ -4066,6 +4042,7 @@ fn helper_export_name(helper: HelperId) -> &'static str {
         HelperId::ContentJsonPath => "serializeContentJsonPath",
         HelperId::ContentJsonQuery => "serializeContentJsonQuery",
         HelperId::ContentJsonHeader => "serializeContentJsonHeader",
+        HelperId::CookieForm => "serializeCookieForm",
     }
 }
 
@@ -5969,29 +5946,8 @@ mod tests {
 
     #[test]
     fn scalar_descriptor_renderers_cover_every_mapping() {
-        let helpers = [
-            HelperId::PathSimple,
-            HelperId::PathSimpleExplode,
-            HelperId::PathLabel,
-            HelperId::PathLabelExplode,
-            HelperId::PathMatrix,
-            HelperId::PathMatrixExplode,
-            HelperId::QueryForm,
-            HelperId::QueryFormExplode,
-            HelperId::QuerySpaceDelimited,
-            HelperId::QuerySpaceDelimitedObject,
-            HelperId::QueryPipeDelimited,
-            HelperId::QueryPipeDelimitedObject,
-            HelperId::QueryDeepObject,
-            HelperId::QueryDeepObjectExtended,
-            HelperId::HeaderSimple,
-            HelperId::HeaderSimpleExplode,
-            HelperId::ContentJsonPath,
-            HelperId::ContentJsonQuery,
-            HelperId::ContentJsonHeader,
-        ];
-        for helper in helpers {
-            assert!(!helper_region_id(helper).is_empty());
+        for helper in HelperId::ALL {
+            assert!(!helper.region_id().is_empty());
             assert!(helper_export_name(helper).starts_with("serialize"));
             assert_eq!(
                 helper.is_content_json(),

@@ -112,11 +112,12 @@ In the order they happen. The first two are refused before a request is made; th
 | `OASTS2106` | error | Two keys in one responses object naming the same status once canonicalized |
 | `OASTS2107` | warning | Pruning removed every component schema and no operation survived either |
 | `OASTS2108` | warning | A referenced OpenAPI document declaring a different minor version from the entry document. It is interpreted under the entry document's version |
-| `OASTS2201` | warning | A schema construct this OpenAPI version does not define — a 3.1-only keyword in a 3.0 document, a boolean schema in 3.0, a parameter with neither `schema` nor `content`. The construct is dropped; the type widens to `unknown` only where no representable sibling remains |
+| `OASTS2124` | error | A server URL template that names one variable more than once, which OpenAPI 3.2 forbids |
+| `OASTS2201` | warning | A schema construct this OpenAPI version does not define — a 3.1-only keyword in a 3.0 document, a boolean schema in 3.0, a parameter with neither `schema` nor `content`, a 3.2-only field such as a response `summary` or a discriminator `defaultMapping` in an earlier document. The construct is dropped; the type widens to `unknown` only where no representable sibling remains |
 | `OASTS2205` | warning | A narrowing keyword the emitted TypeScript cannot apply, where the leaf does *not* widen to `unknown`. The validators artifact enforces it instead |
 | `OASTS2215` | error | A `$recursiveRef` written with a value other than `"#"` |
 | `OASTS2216` | warning | A `$dynamicRef` or `$recursiveRef` whose target genuinely depends on the path evaluation took to reach it |
-| `OASTS2221` | warning | A discriminator `mapping` value that is not a JSON string, so it cannot name a schema |
+| `OASTS2221` | warning | A discriminator `mapping` or `defaultMapping` value that is not a JSON string, so it cannot name a schema |
 
 ### Names the compiler will not invent
 
@@ -135,11 +136,20 @@ Each has a remedy in `naming.overrides`, and the run prints a ready-made block o
 | Code | Severity | Meaning |
 | --- | --- | --- |
 | `OASTS4201` | warning | An `allOf` proven to have no inhabitants, lowered to `never` |
-| `OASTS4204` | warning | A discriminator `mapping` value resolving to no allocated component schema; the entry contributes no tag |
+| `OASTS4204` | warning | A discriminator `mapping` value resolving to no allocated component schema, so the entry contributes no tag, or a `defaultMapping` naming no branch of its union, so it selects nothing |
 | `OASTS4205` | warning | A discriminator whose `mapping`/`const` proof is internally incoherent — a structural union is emitted instead |
 | `OASTS4206` | warning | A property two `allOf` branches declare with schemas that intersect to nothing |
 | `OASTS4207` | warning | A discriminator that can select branches, but whose union lacks unit-literal tags on every branch |
+| `OASTS4208` | error | An OpenAPI 3.2 discriminator whose property some branch leaves optional, with no `defaultMapping` or with one that names no branch of its union (that case also carries `OASTS4204`), so nothing names the schema a payload without the property selects |
 | `OASTS4301` | error | A union whose date/time conversions cannot be told apart — branches converting the same values differently, or disagreeing on which of those properties they require |
+
+### Client model
+
+| Code | Severity | Meaning |
+| --- | --- | --- |
+| `OASTS5007` | error | An OpenAPI 3.2 cookie parameter declaring `explode: false`, which joins values with a comma the Cookie header cannot carry |
+| `OASTS5008` | warning | An OpenAPI 3.2 cookie parameter declaring `allowReserved: true` whose schema admits or may admit an array or an object. The flag is ignored and the value is serialized as without it, because the Cookie header cannot carry the comma that separates the members |
+| `OASTS5114` | warning | An OpenAPI 3.2 multipart response part whose Encoding Object declares a `text/*` `contentType` although its schema admits no string. The part keeps the decoding its schema implies, so the decoded value still has its declared type |
 
 ### Artifact projections
 

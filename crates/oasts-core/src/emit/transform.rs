@@ -65,6 +65,8 @@ pub(crate) enum ResolvedDispatch {
     Discriminator {
         property: String,
         tags: Vec<Vec<Value>>,
+        /// The OpenAPI 3.2 `defaultMapping` branch, which converts a value no tag selects.
+        default: Option<usize>,
     },
 }
 
@@ -88,13 +90,39 @@ pub(crate) fn resolve_dispatch(
         UnionDispatch::Kind(kinds) => return Some(Ok(ResolvedDispatch::Kind(kinds))),
         UnionDispatch::Indistinguishable { left, right } => (left, right),
     };
+    let mut open_default = None;
     if let Some(discriminator) = discriminator {
         let (mapping_targets, _dangling) = emitter.mapping_targets(discriminator);
+        // The OpenAPI 3.2 `defaultMapping` branch converts whatever no tag selects, and it need not require the tag. It must still fix the tag to literals: the dispatch narrows each tagged arm by equality, and a default branch whose tag admits any string stays in every arm's narrowed type, so the tagged conversions would not typecheck.
+        let candidate = emitter.default_branch(branches, discriminator);
+        let default = candidate.filter(|&index| {
+            emitter
+                .merged_object_property_finite(
+                    &branches[index],
+                    &discriminator.property_name,
+                    &mut HashSet::new(),
+                )
+                .values
+                .is_some_and(|values| !values.is_empty())
+        });
+        // The default branch is named as the cause only when it is the one branch that keeps the dispatch from narrowing.
+        open_default = candidate.filter(|&index| {
+            default.is_none()
+                && emitter.discriminator_branches_fix_a_literal(
+                    branches,
+                    &discriminator.property_name,
+                    Some(index),
+                )
+        });
         // The dangling-mapping warning belongs to the validation pass, which reports it once; here a
         // value that resolves to nothing simply contributes no tag.
         if let Ok(tags) =
             emitter.prove_discriminator_tags(branches, discriminator, &mapping_targets)
-            && emitter.discriminator_branches_fix_a_literal(branches, &discriminator.property_name)
+            && emitter.discriminator_branches_fix_a_literal(
+                branches,
+                &discriminator.property_name,
+                default,
+            )
         {
             let tags = branches
                 .iter()
@@ -122,10 +150,15 @@ pub(crate) fn resolve_dispatch(
             return Some(Ok(ResolvedDispatch::Discriminator {
                 property: discriminator.property_name.clone(),
                 tags,
+                default,
             }));
         }
     }
-    let message = if facts.branches_differ_only_in_optionality(branches) {
+    let message = if let Some(index) = open_default {
+        format!(
+            "the discriminator's defaultMapping branch {index} does not fix its tag property to a literal, so a tag test cannot narrow the other branches of this union away from it and their conversions cannot be dispatched; give the default branch's tag a const or enum of its own, or set the representation back to string"
+        )
+    } else if facts.branches_differ_only_in_optionality(branches) {
         format!(
             "branches {left} and {right} of this union convert the same date/time values but disagree on which of those properties they require, so which conversion is emitted would depend on the order the branches are declared in; make the branches agree on their required properties, or set the representation back to string"
         )
@@ -1816,6 +1849,8 @@ fn request_body_schema(
                 Box::new(Discriminator {
                     property_name: "contentType".to_owned(),
                     mapping: Vec::new(),
+                    default_mapping: None,
+                    parent_requires: false,
                     source: source.clone(),
                 })
             }),
@@ -2843,13 +2878,29 @@ impl<'a, 'model, 'input> PairBuilder<'a, 'model, 'input> {
                         (test, branch.index)
                     })
                     .collect::<Vec<_>>();
-                self.dispatch_arms(arms, branches, direction, value, path, frame)
+                self.dispatch_arms(
+                    Arms {
+                        arms,
+                        fallback: None,
+                    },
+                    branches,
+                    direction,
+                    value,
+                    path,
+                    frame,
+                )
             }
-            Ok(ResolvedDispatch::Discriminator { property, tags }) => {
+            Ok(ResolvedDispatch::Discriminator {
+                property,
+                tags,
+                default,
+            }) => {
                 let access = format!("{value}{}", property_access(&property));
                 let arms = tags
                     .iter()
                     .enumerate()
+                    // The default branch is the fallback already, so an arm of its own is redundant.
+                    .filter(|(index, _)| Some(*index) != default)
                     .filter_map(|(index, literals)| {
                         let test = literals
                             .iter()
@@ -2859,7 +2910,17 @@ impl<'a, 'model, 'input> PairBuilder<'a, 'model, 'input> {
                         (!test.is_empty()).then_some((test, index))
                     })
                     .collect::<Vec<_>>();
-                self.dispatch_arms(arms, branches, direction, value, path, frame)
+                self.dispatch_arms(
+                    Arms {
+                        arms,
+                        fallback: default,
+                    },
+                    branches,
+                    direction,
+                    value,
+                    path,
+                    frame,
+                )
             }
         }
     }
@@ -2897,32 +2958,46 @@ impl<'a, 'model, 'input> PairBuilder<'a, 'model, 'input> {
         kind_test(kinds, value)
     }
 
-    /// Chains one ternary per converting branch, falling through to the value itself. Emitted in
-    /// declared branch order, so the bytes follow the document.
+    /// Chains one ternary per converting branch, falling through to the value itself — or, with a `fallback` branch that converts, to that branch's conversion. A fallback makes every other arm significant, so a non-converting arm then stays as `test ? value` rather than letting its values reach the fallback. Emitted in declared branch order, so the bytes follow the document.
     fn dispatch_arms(
         &mut self,
-        arms: Vec<(String, usize)>,
+        Arms { arms, fallback }: Arms,
         branches: &[SchemaNode],
         direction: Direction,
         value: &str,
         path: &str,
         frame: Frame,
     ) -> Option<String> {
+        let tail = fallback
+            .and_then(|index| branches.get(index))
+            .and_then(|branch| self.convert(branch, direction, value, path, frame));
         let mut rendered = Vec::new();
         for (test, index) in arms {
             // Dispatch arms are built by enumerating this exact branch slice.
             let branch = branches
                 .get(index)
                 .expect("a dispatch arm index originates from this union's branches");
-            if let Some(expression) = self.convert(branch, direction, value, path, frame) {
-                rendered.push(format!("{test} ? {expression}"));
+            match self.convert(branch, direction, value, path, frame) {
+                Some(expression) => rendered.push(format!("{test} ? {expression}")),
+                None if tail.is_some() => rendered.push(format!("{test} ? {value}")),
+                None => {}
             }
         }
-        if rendered.is_empty() {
-            return None;
+        match tail {
+            Some(tail) => {
+                rendered.push(tail);
+                Some(rendered.join(" : "))
+            }
+            None if rendered.is_empty() => None,
+            None => Some(format!("{} : {value}", rendered.join(" : "))),
         }
-        Some(format!("{} : {value}", rendered.join(" : ")))
     }
+}
+
+/// The ternary arms of one union dispatch, as `(test, branch index)` in emission order, and the branch converting whatever no arm selects.
+struct Arms {
+    arms: Vec<(String, usize)>,
+    fallback: Option<usize>,
 }
 
 fn parenthesize_arrow_object(expression: String) -> String {
@@ -3683,6 +3758,123 @@ mod tests {
         assert!(
             content.contains("value.kind === \"scheduled\""),
             "{content}"
+        );
+    }
+
+    /// A 3.2 `Notice` over `Scheduled` and `Cancelled` (each requiring a literal `kind`) and an `Other` default branch; `other_kind` is `Other`'s optional `kind` schema and `cancelled_on` the schema of `Cancelled.on`.
+    fn default_notice_document(other_kind: Value, cancelled_on: Value) -> Value {
+        let mut document = notice_document(json!({
+            "Scheduled": {
+                "type": "object",
+                "required": ["kind", "at"],
+                "properties": {
+                    "kind": { "const": "scheduled" },
+                    "at": { "type": "string", "format": "date-time" }
+                }
+            },
+            "Cancelled": {
+                "type": "object",
+                "required": ["kind", "on"],
+                "properties": { "kind": { "const": "cancelled" }, "on": cancelled_on }
+            },
+            "Other": {
+                "type": "object",
+                "required": ["seen"],
+                "properties": {
+                    "kind": other_kind,
+                    "seen": { "type": "string", "format": "date-time" }
+                }
+            },
+            "Notice": {
+                "oneOf": [
+                    { "$ref": "#/components/schemas/Scheduled" },
+                    { "$ref": "#/components/schemas/Cancelled" },
+                    { "$ref": "#/components/schemas/Other" }
+                ],
+                "discriminator": { "propertyName": "kind", "defaultMapping": "Other" }
+            }
+        }));
+        document["openapi"] = json!("3.2.0");
+        document
+    }
+
+    fn notice_decoder(files: Vec<GeneratedFile>) -> String {
+        let content = files
+            .into_iter()
+            .find(|file| file.relative_path == "client/transform/components/notice.ts")
+            .expect("notice codec module")
+            .content;
+        content
+            .lines()
+            .find(|line| line.trim_start().starts_with("return value.kind"))
+            .expect("decoder dispatch")
+            .trim()
+            .to_owned()
+    }
+
+    #[test]
+    fn a_default_mapping_branch_converts_what_no_tag_selects() {
+        let (files, diagnostics, has_errors) = compile_document(
+            default_notice_document(
+                json!({ "enum": ["other"] }),
+                json!({ "type": "string", "format": "date-time" }),
+            ),
+            |config| config.types.date_time = DateTimeRepresentation::Date,
+        );
+        assert!(!has_errors, "{diagnostics:#?}");
+        assert_eq!(
+            notice_decoder(files),
+            "return value.kind === \"scheduled\" ? decodeScheduled(value, path) : value.kind === \"cancelled\" ? decodeCancelled(value, path) : decodeOther(value, path);"
+        );
+    }
+
+    #[test]
+    fn a_tagged_branch_that_converts_nothing_keeps_its_arm_before_the_default() {
+        let (files, diagnostics, has_errors) = compile_document(
+            default_notice_document(json!({ "enum": ["other"] }), json!({ "type": "string" })),
+            |config| config.types.date_time = DateTimeRepresentation::Date,
+        );
+        assert!(!has_errors, "{diagnostics:#?}");
+        assert_eq!(
+            notice_decoder(files),
+            "return value.kind === \"scheduled\" ? decodeScheduled(value, path) : value.kind === \"cancelled\" ? value : decodeOther(value, path);"
+        );
+    }
+
+    #[test]
+    fn a_default_mapping_branch_with_an_open_tag_cannot_dispatch() {
+        let (_files, diagnostics, _has_errors) = compile_document(
+            default_notice_document(
+                json!({ "type": "string" }),
+                json!({ "type": "string", "format": "date-time" }),
+            ),
+            |config| config.types.date_time = DateTimeRepresentation::Date,
+        );
+        let flagged = refusals(&diagnostics);
+        assert_eq!(flagged.len(), 1, "{diagnostics:#?}");
+        assert!(
+            flagged[0]
+                .message
+                .starts_with("the discriminator's defaultMapping branch 2 does not fix its tag property to a literal"),
+            "{}",
+            flagged[0].message
+        );
+        // With a tagged branch as open as the default, the default is not singled out.
+        let mut document = default_notice_document(
+            json!({ "type": "string" }),
+            json!({ "type": "string", "format": "date-time" }),
+        );
+        document["components"]["schemas"]["Scheduled"]["properties"]["kind"] =
+            json!({ "type": "string" });
+        let (_files, diagnostics, _has_errors) = compile_document(document, |config| {
+            config.types.date_time = DateTimeRepresentation::Date;
+        });
+        let flagged = refusals(&diagnostics);
+        assert_eq!(flagged.len(), 1, "{diagnostics:#?}");
+        assert!(
+            !flagged[0].message.contains("defaultMapping"),
+            "{}",
+            flagged[0].message
         );
     }
 

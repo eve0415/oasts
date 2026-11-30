@@ -8,6 +8,7 @@ import {
   serializeContentJsonHeader,
   serializeContentJsonPath,
   serializeContentJsonQuery,
+  serializeCookieForm,
   serializeHeaderSimple,
   serializeHeaderSimpleExplode,
   serializeMediaType,
@@ -104,6 +105,64 @@ describe("parameter styles", () => {
   }
 });
 
+// OpenAPI 3.2 §4.12.2.2 widens `allowReserved` to path and `form` cookie values, each keeping the reserved characters its destination cannot carry encoded. Every RFC 3986 reserved character goes in, so each expected string names exactly which ones pass raw.
+describe("allowReserved outside the query", () => {
+  const RESERVED = ":/?#[]@!$&'()*+,;=";
+
+  test("a path value keeps / ? # [ ] encoded and passes the other reserved characters raw", () => {
+    const expected = ":%2F%3F%23%5B%5D@!$&'()*+,;=";
+    assert.equal(serializePathSimple("p", RESERVED, true), expected);
+    assert.equal(serializePathSimpleExplode("p", RESERVED, true), expected);
+    assert.equal(serializePathLabel("p", RESERVED, true), `.${expected}`);
+    assert.equal(serializePathLabelExplode("p", [RESERVED], true), `.${expected}`);
+    assert.equal(serializePathMatrix("p", RESERVED, true), `;p=${expected}`);
+    assert.equal(serializePathMatrixExplode("p", { k: RESERVED }, true), `;k=${expected}`);
+  });
+
+  test("a path value without allowReserved still encodes every reserved character", () => {
+    assert.equal(
+      serializePathSimple("p", RESERVED, false),
+      "%3A%2F%3F%23%5B%5D%40%21%24%26%27%28%29%2A%2B%2C%3B%3D",
+    );
+  });
+
+  test("a cookie value keeps , and ; encoded and passes the other reserved characters raw", () => {
+    assert.equal(serializeCookieForm("c", RESERVED, true), "c=:/?#[]@!$&'()*+%2C%3B=");
+  });
+
+  // A generated client never sends a cookie collection through this serializer, so a list here is joined by the form style's own separator, as without allowReserved, and each member's comma stays encoded apart from it.
+  test("a cookie list keeps its members' commas apart from its separators", () => {
+    assert.equal(serializeCookieForm("c", ["a,b", "c"], true), "c=a%2Cb,c");
+    assert.equal(serializeCookieForm("c", ["a", "b", "c"], true), "c=a,b,c");
+  });
+
+  test("a cookie value still encodes what a cookie-octet excludes", () => {
+    // Space, DQUOTE, backslash, a control character, "%", and a non-ASCII character.
+    assert.equal(serializeCookieForm("c", 'a b"\\\x01%é', true), "c=a%20b%22%5C%01%25%C3%A9");
+  });
+
+  // Reserved expansion leaves a percent-encoded triple unchanged and still encodes a lone "%". A path value's "/" already goes out as %2F, so passing a pre-encoded %2F, %3F or %23 through puts no separator on the wire that a raw one would not.
+  test("a path value passes percent-encoded triples through and encodes a lone %", () => {
+    assert.equal(serializePathSimple("p", "a%2Fb%3fc%23", true), "a%2Fb%3fc%23");
+    assert.equal(serializePathSimple("p", "a/b", true), "a%2Fb");
+    assert.equal(serializePathLabel("p", "%2e%2E", true), ".%2e%2E");
+    assert.equal(serializePathMatrix("p", "100%", true), ";p=100%25");
+    assert.equal(serializePathSimple("p", "a%2Fb", false), "a%252Fb");
+  });
+
+  test("a cookie value passes percent-encoded triples through and encodes a lone %", () => {
+    assert.equal(serializeCookieForm("c", "a%2Cb%3b%", true), "c=a%2Cb%3b%25");
+    assert.equal(serializeCookieForm("c", "a%2Cb", false), "c=a%252Cb");
+  });
+
+  test("a cookie value without allowReserved encodes every reserved character", () => {
+    assert.equal(
+      serializeCookieForm("c", RESERVED, false),
+      "c=%3A%2F%3F%23%5B%5D%40%21%24%26%27%28%29%2A%2B%2C%3B%3D",
+    );
+  });
+});
+
 describe("content JSON serialization", () => {
   // A content-sourced JSON parameter (OpenAPI Parameter Object `content`) stringifies the raw typed
   // value — including nested shapes a flat ParamValue could never hold — then applies the location's
@@ -174,6 +233,17 @@ describe("form-urlencoded body", () => {
         { name: "b", value: "x y" },
       ]),
       "a=1&b=x%20y",
+    );
+  });
+
+  // The Encoding Object's allowReserved is the same reserved expansion as the Parameter Object's.
+  test("an allowReserved field passes percent-encoded triples through", () => {
+    assert.equal(
+      encodeFormUrlencodedBody([
+        { name: "a", value: "x%26y%", allowReserved: true },
+        { name: "b", value: "x%26y" },
+      ]),
+      "a=x%26y%25&b=x%2526y",
     );
   });
 
@@ -447,6 +517,7 @@ describe("serialize.ts region grammar", () => {
       ["oxs:helper:header-simple", "serializeHeaderSimple"],
       ["oxs:helper:header-simple-explode", "serializeHeaderSimpleExplode"],
       ["oxs:helper:form-urlencoded-body", "encodeFormUrlencodedBody"],
+      ["oxs:helper:cookie-form", "serializeCookieForm"],
       ["oxs:helper:media-canonical", "parseMediaType"],
       ["oxs:helper:media-canonical", "serializeMediaType"],
       ["oxs:helper:multipart", "encodeMultipart"],

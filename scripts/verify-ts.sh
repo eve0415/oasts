@@ -9,7 +9,7 @@ bin=target/debug/oasts
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 pnpm exec tsc -p crates/oasts-core/runtime
-for f in petstore-3.0 tictactoe-3.1 petstore-3.2; do
+for f in petstore-3.0 tictactoe-3.1 petstore-3.2 rules-3.2; do
   cp -r "fixtures/$f" "$work/$f"
   (cd "$work/$f" && "$OLDPWD/$bin" generate)
   pnpm exec tsc --strict --noEmit --skipLibCheck false --target es2022 --module esnext --moduleResolution bundler "$work/$f"/generated/types/**/*.ts
@@ -394,7 +394,7 @@ for identity in composition-identity-3.1 composition-identity-3.0; do
   echo "compile-assert matrix ok: $identity"
 done
 
-for f in client-showcase-3.1 petstore-3.0 petstore-3.2 tictactoe-3.1 auth-showcase-3.1 server-variables-enum-3.1 relative-server-3.1 wire-fidelity-3.1 media-classification-3.1 form-composition-3.1 multipart-response-3.0 streaming-3.1; do
+for f in client-showcase-3.1 petstore-3.0 petstore-3.2 rules-3.2 tictactoe-3.1 auth-showcase-3.1 server-variables-enum-3.1 relative-server-3.1 wire-fidelity-3.1 media-classification-3.1 form-composition-3.1 multipart-response-3.0 streaming-3.1; do
   # A fixture whose client config lives in a separate file says so on disk.
   fixture_config=oasts.yaml
   if [[ -f "fixtures/$f/oasts-client.yaml" ]]; then
@@ -405,6 +405,8 @@ done
 
 pnpm exec tsc --strict --noEmit --skipLibCheck false --target es2022 --module esnext --moduleResolution bundler "$work/client-client-showcase-3.1/compile-assert/cases.ts"
 echo "compile-assert matrix ok: client-showcase-3.1"
+pnpm exec tsc --strict --noEmit --skipLibCheck false --target es2022 --module esnext --moduleResolution bundler "$work/client-rules-3.2/compile-assert/cases.ts"
+echo "compile-assert matrix ok: rules-3.2"
 
 # The date/time transform showcase, one row per representation plus the validation-bound build.
 # Each row is a distinct emitted pipeline, not a re-run of the same one: the two Temporal modes
@@ -414,6 +416,7 @@ for transform_config in oasts-date oasts-date-validated oasts-temporal oasts-pla
   generate_and_verify transform-showcase-3.1 "$transform_config.yaml" \
     "$work/transform-$transform_config" transform "transform-showcase-3.1 ($transform_config)"
 done
+generate_and_verify rules-3.2 oasts-transform.yaml "$work/rules-transform" transform "rules-3.2 (transform)"
 generate_and_verify int64-transform-3.1 oasts.yaml "$work/int64-transform" transform "int64-transform-3.1"
 generate_and_verify int64-transform-3.1 oasts-validated.yaml "$work/int64-transform-validated" transform "int64-transform-3.1 (validated)"
 generate_and_verify int64-transform-3.1 oasts-zod.yaml "$work/int64-transform-zod" transform "int64-transform-3.1 (zod)" link
@@ -558,6 +561,7 @@ generate_and_verify streaming-3.1 oasts-transform-validated.yaml "$work/streamin
 # bodies are skipped, and this row is what proves the skip leaves the rest of the tree compiling.
 generate_and_verify streaming-3.1 oasts-msw.yaml "$work/streaming-msw" msw "streaming-3.1" link
 generate_and_verify petstore-3.2 oasts-msw.yaml "$work/petstore-3.2-msw" msw "petstore-3.2 (msw)" link
+generate_and_verify rules-3.2 oasts-msw.yaml "$work/rules-3.2-msw" msw "rules-3.2 (msw)" link
 
 # The tanstack artifact. Descriptors import no TanStack package, so unlike the msw and zod rows this
 # one needs no node_modules link — if it ever does, something started depending on a peer.

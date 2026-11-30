@@ -114,6 +114,10 @@ export type Pet = Cat | Dog;
 export type Pet = (Cat & { petType: "feline" }) | (Dog & { petType: "canine" });
 ```
 
+An OpenAPI 3.2 `defaultMapping` names the branch a payload selects when its tag is absent or matches no mapping.
+That branch needs no tag of its own: it stays a plain member of the union in both modes, and the date/time transform falls back to it when no tag matches, provided its tag property is a `const` or `enum`.
+In a 3.2 document, a discriminator whose property some branch leaves optional must declare one that names a branch of the union (`OASTS4208`); an earlier document's `defaultMapping` is reported and ignored.
+
 `tagged` stays opt-in on purpose.
 The runtime validators never consult a discriminator — it is an annotation, and letting it change a verdict would mean rejecting payloads the underlying schemas accept.
 Under a renamed mapping, `tagged` is a compile-time claim with no runtime backing, which is a trade worth offering and a poor default.

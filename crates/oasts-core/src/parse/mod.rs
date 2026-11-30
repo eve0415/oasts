@@ -42,6 +42,8 @@ const CODE_HEADER_DUPLICATE: &str = "OASTS2115";
 const CODE_SERVER_VAR_ENUM_EMPTY: &str = "OASTS2121";
 const CODE_SERVER_VAR_DEFAULT: &str = "OASTS2122";
 const CODE_WEBHOOKS_VERSION: &str = "OASTS2123";
+/// A variable named more than once in one server URL template, which OpenAPI 3.2 §4.6 forbids.
+const CODE_SERVER_VAR_REPEATED: &str = "OASTS2124";
 const CODE_UNSUPPORTED: &str = "OASTS2201";
 const CODE_PATH_PARAMETER: &str = "OASTS2202";
 const CODE_PHANTOM_REQUIRED: &str = "OASTS2203";
@@ -1233,32 +1235,34 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                     "response",
                 )?;
                 let response = response_node.value.as_object()?;
-                let description = response
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .map_or_else(
-                        || {
-                            self.shape_error(
-                                response_node.doc_id,
-                                &response_node.pointer,
-                                "response.description must be a string",
-                            );
-                            String::new()
-                        },
-                        str::to_owned,
-                    );
+                let description = match response.get("description") {
+                    Some(Value::String(description)) => Some(description.clone()),
+                    // OpenAPI 3.2 made the field optional; before it, absence is a shape error.
+                    None if self.version >= OasVersion::V3_2 => None,
+                    Some(_) | None => {
+                        self.shape_error(
+                            response_node.doc_id,
+                            &response_node.pointer,
+                            "response.description must be a string",
+                        );
+                        None
+                    }
+                };
+                let summary = self.parse_response_summary(&response_node, response);
                 Some(ResponseEntry {
                     status,
                     description,
+                    summary,
                     media_types: response.get("content").map_or_else(Vec::new, |content| {
                         let content_pointer = append_pointer(&response_node.pointer, "content");
+                        // OpenAPI 3.2 extends the Encoding Object to multipart and urlencoded responses; through 3.1 it applies to request bodies only.
                         self.parse_media_types(
                             NodeView {
                                 doc_id: response_node.doc_id,
                                 pointer: content_pointer,
                                 value: content,
                             },
-                            false,
+                            self.version >= OasVersion::V3_2,
                         )
                     }),
                     headers: response.get("headers").map_or_else(Vec::new, |headers| {
@@ -1279,6 +1283,33 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 })
             })
             .collect()
+    }
+
+    /// The Response Object `summary` OpenAPI 3.2 added. An earlier document does not define the field, so it is reported and ignored rather than read under a later version's meaning.
+    fn parse_response_summary(
+        &mut self,
+        response_node: &NodeView<'graph>,
+        response: &Map<String, Value>,
+    ) -> Option<String> {
+        let value = response.get("summary")?;
+        let pointer = append_pointer(&response_node.pointer, "summary");
+        if self.version < OasVersion::V3_2 {
+            self.sink.push(self.unsupported_diagnostic(
+                response_node.doc_id,
+                &pointer,
+                "response 'summary' requires OpenAPI 3.2 and is ignored",
+            ));
+            return None;
+        }
+        let Some(summary) = value.as_str() else {
+            self.shape_error(
+                response_node.doc_id,
+                &pointer,
+                "response.summary must be a string",
+            );
+            return None;
+        };
+        Some(summary.to_owned())
     }
 
     fn parse_response_headers(&mut self, node: NodeView<'graph>) -> Vec<(String, ResponseHeader)> {
@@ -1716,6 +1747,9 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                     );
                     return None;
                 };
+                if self.version >= OasVersion::V3_2 {
+                    self.diagnose_repeated_server_variables(node.doc_id, &pointer, url);
+                }
                 let variables = server.get("variables").map_or_else(Vec::new, |variables| {
                     self.parse_server_variables(NodeView {
                         doc_id: node.doc_id,
@@ -1730,6 +1764,38 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 })
             })
             .collect()
+    }
+
+    /// Reports each variable a server URL template names more than once. The template grammar (`server-variable = "{" server-variable-name "}"`, where a name is anything but a brace) makes every brace pair one variable expression.
+    fn diagnose_repeated_server_variables(
+        &mut self,
+        doc_id: DocId,
+        server_pointer: &str,
+        url: &str,
+    ) {
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut reported: HashSet<&str> = HashSet::new();
+        let mut rest = url;
+        while let Some(open) = rest.find('{') {
+            let after_open = &rest[open + 1..];
+            let Some(close) = after_open.find('}') else {
+                break;
+            };
+            let name = &after_open[..close];
+            if name.is_empty() {
+                // `{}` names no variable; the template grammar rejects it on its own.
+            } else if !seen.insert(name) && reported.insert(name) {
+                self.sink.push(self.input_diagnostic(
+                    CODE_SERVER_VAR_REPEATED,
+                    doc_id,
+                    &append_pointer(server_pointer, "url"),
+                    format!(
+                        "server URL '{url}' names variable '{name}' more than once; OpenAPI 3.2 allows each variable once per URL template"
+                    ),
+                ));
+            }
+            rest = &after_open[close + 1..];
+        }
     }
 
     fn parse_server_variables(&mut self, node: NodeView<'graph>) -> Vec<(String, ServerVariable)> {
@@ -2769,9 +2835,41 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 }
             }
         }
+        let default_mapping = match object.get("defaultMapping") {
+            None => None,
+            Some(_) if self.version < OasVersion::V3_2 => {
+                self.sink.push(self.unsupported_diagnostic(
+                    parent.doc_id,
+                    &append_pointer(&pointer, "defaultMapping"),
+                    "discriminator 'defaultMapping' requires OpenAPI 3.2 and is ignored",
+                ));
+                None
+            }
+            Some(Value::String(target)) => Some(target.clone()),
+            Some(_) => {
+                self.sink.push(self.warning_diagnostic(
+                    CODE_MAPPING_VALUE_SHAPE,
+                    parent.doc_id,
+                    &append_pointer(&pointer, "defaultMapping"),
+                    "discriminator defaultMapping is not a string; it is dropped and selects no schema",
+                ));
+                None
+            }
+        };
+        let parent_requires = parent
+            .value
+            .get("required")
+            .and_then(Value::as_array)
+            .is_some_and(|required| {
+                required
+                    .iter()
+                    .any(|name| name.as_str() == Some(property_name.as_str()))
+            });
         Some(Discriminator {
             property_name,
             mapping,
+            default_mapping,
+            parent_requires,
             source: self.source(parent.doc_id, &pointer),
         })
     }
@@ -3862,7 +3960,12 @@ pub(crate) fn collect_schema_refs(schema: &SchemaNode, out: &mut Vec<(SchemaRef,
             // A discriminator mapping names a component the branches need not `$ref` — it is a
             // reference in every sense that matters here, even though it is not spelled `$ref`.
             if let Some(discriminator) = discriminator {
-                for (_, target) in &discriminator.mapping {
+                for target in discriminator
+                    .mapping
+                    .iter()
+                    .map(|(_, target)| target)
+                    .chain(&discriminator.default_mapping)
+                {
                     out.push((
                         mapping_schema_ref(&discriminator.source, target),
                         RefOrigin::DiscriminatorMapping,
@@ -3909,11 +4012,8 @@ pub(crate) fn collect_schema_refs(schema: &SchemaNode, out: &mut Vec<(SchemaRef,
     }
 }
 
-/// Collects `$ref` targets from the operation schemas that emission renders and
-/// validates: parameters, request-body media types (including every request
-/// encoding header schema), and response media types. Encoding headers are
-/// emitted by the client but were previously not collected, so an external
-/// `$ref` there silently degraded to `unknown` with no import or diagnostic.
+/// Collects the `$ref` targets of an operation's schemas, and of its callbacks' operations, so every schema they name is materialized and survives pruning: parameters, response headers, and request-body and response media types including their Encoding Object header schemas.
+/// Emission renders and validates only the request-body encoding headers (`validate_model`, `prewarm_all_of`, `resolve_positions_used`); response encoding headers describe part headers the response decoder never surfaces, so their targets are collected only to keep them resolvable.
 pub(crate) fn collect_operation_refs(operation: &Operation, out: &mut Vec<(SchemaRef, RefOrigin)>) {
     for parameter in &operation.parameters {
         collect_schema_refs(&parameter.schema, out);
@@ -3931,6 +4031,11 @@ pub(crate) fn collect_operation_refs(operation: &Operation, out: &mut Vec<(Schem
     for response in &operation.responses {
         for media_type in &response.media_types {
             collect_schema_refs(&media_type.schema, out);
+            for (_, encoding) in &media_type.encodings {
+                for (_, header) in &encoding.headers {
+                    collect_schema_refs(&header.schema, out);
+                }
+            }
         }
         for (_, header) in &response.headers {
             collect_schema_refs(&header.schema, out);
@@ -7193,7 +7298,7 @@ mod tests {
 
     #[test]
     fn official_fixtures_parse_without_input_errors() {
-        for name in ["petstore-3.0", "tictactoe-3.1", "petstore-3.2"] {
+        for name in ["petstore-3.0", "tictactoe-3.1", "petstore-3.2", "rules-3.2"] {
             let (_config, graph) = load_fixture(name);
             let mut sink = DiagnosticSink::new();
             let ir = parse(&graph, &mut sink).expect("supported fixture");
@@ -11309,6 +11414,242 @@ mod tests {
             add.tags,
             vec!["pets".to_owned()],
             "a non-string entry is skipped"
+        );
+    }
+
+    fn versioned_response_document(version: &str, response: Value) -> Value {
+        json!({
+            "openapi": version,
+            "paths": {
+                "/r": { "get": { "responses": { "200": response } } }
+            }
+        })
+    }
+
+    fn codes_at<'a>(sink: &'a DiagnosticSink, pointer: &str) -> Vec<(&'a str, Severity)> {
+        sink.as_slice()
+            .iter()
+            .filter(|diagnostic| diagnostic.json_pointer.as_deref() == Some(pointer))
+            .map(|diagnostic| (diagnostic.code, diagnostic.severity))
+            .collect()
+    }
+
+    #[test]
+    fn response_description_is_optional_from_3_2_only() {
+        for (version, expected) in [
+            ("3.0.4", vec![(CODE_SHAPE, Severity::Error)]),
+            ("3.1.2", vec![(CODE_SHAPE, Severity::Error)]),
+            ("3.2.0", vec![]),
+        ] {
+            let (_temp, ir, sink) = parse_value(&versioned_response_document(version, json!({})));
+            assert_eq!(
+                codes_at(&sink, "/paths/~1r/get/responses/200"),
+                expected,
+                "{version}"
+            );
+            assert_eq!(ir.operations[0].responses[0].description, None, "{version}");
+        }
+    }
+
+    #[test]
+    fn a_non_string_response_description_is_a_shape_error_in_every_version() {
+        for version in ["3.0.4", "3.1.2", "3.2.0"] {
+            let (_temp, ir, sink) = parse_value(&versioned_response_document(
+                version,
+                json!({ "description": 7 }),
+            ));
+            assert_eq!(
+                codes_at(&sink, "/paths/~1r/get/responses/200"),
+                [(CODE_SHAPE, Severity::Error)],
+                "{version}"
+            );
+            assert_eq!(ir.operations[0].responses[0].description, None, "{version}");
+        }
+    }
+
+    #[test]
+    fn response_summary_is_read_in_3_2_and_reported_before_it() {
+        let (_temp, ir, sink) = parse_value(&versioned_response_document(
+            "3.2.0",
+            json!({ "summary": "Short", "description": "Long" }),
+        ));
+        assert!(sink.as_slice().is_empty(), "{:#?}", sink.as_slice());
+        let response = &ir.operations[0].responses[0];
+        assert_eq!(response.summary.as_deref(), Some("Short"));
+        assert_eq!(response.description.as_deref(), Some("Long"));
+
+        let (_temp, ir, sink) = parse_value(&versioned_response_document(
+            "3.2.0",
+            json!({ "summary": ["Short"] }),
+        ));
+        assert_eq!(
+            codes_at(&sink, "/paths/~1r/get/responses/200/summary"),
+            [(CODE_SHAPE, Severity::Error)]
+        );
+        assert_eq!(ir.operations[0].responses[0].summary, None);
+
+        for version in ["3.0.4", "3.1.2"] {
+            let (_temp, ir, sink) = parse_value(&versioned_response_document(
+                version,
+                json!({ "summary": "Short", "description": "Long" }),
+            ));
+            assert_eq!(
+                codes_at(&sink, "/paths/~1r/get/responses/200/summary"),
+                [(CODE_UNSUPPORTED, Severity::Warning)],
+                "{version}"
+            );
+            assert_eq!(ir.operations[0].responses[0].summary, None, "{version}");
+        }
+    }
+
+    #[test]
+    fn response_encoding_is_read_for_form_media_from_3_2_only() {
+        let response = json!({
+            "description": "ok",
+            "content": {
+                "multipart/form-data": {
+                    "schema": { "type": "object" },
+                    "encoding": { "photo": { "contentType": "image/png" } }
+                },
+                "application/x-www-form-urlencoded": {
+                    "schema": { "type": "object" },
+                    "encoding": { "tags": { "style": "form", "explode": false } }
+                },
+                "application/json": {
+                    "schema": { "type": "object" },
+                    "encoding": { "ignored": { "style": "form" } }
+                }
+            }
+        });
+        let encoded = |ir: &Ir, essence: &str| {
+            ir.operations[0].responses[0]
+                .media_types
+                .iter()
+                .find(|media| media.essence == essence)
+                .expect("media type")
+                .encodings
+                .iter()
+                .map(|(name, encoding)| (name.clone(), encoding.content_type.clone()))
+                .collect::<Vec<_>>()
+        };
+        let (_temp, ir, sink) =
+            parse_value(&versioned_response_document("3.2.0", response.clone()));
+        assert!(!sink.has_errors(), "{:#?}", sink.as_slice());
+        assert_eq!(
+            encoded(&ir, "multipart/form-data"),
+            [("photo".to_owned(), Some(vec!["image/png".to_owned()]))]
+        );
+        assert_eq!(
+            encoded(&ir, "application/x-www-form-urlencoded"),
+            [("tags".to_owned(), None)]
+        );
+        assert!(encoded(&ir, "application/json").is_empty());
+        for version in ["3.0.4", "3.1.2"] {
+            let (_temp, ir, _sink) =
+                parse_value(&versioned_response_document(version, response.clone()));
+            assert!(encoded(&ir, "multipart/form-data").is_empty(), "{version}");
+            assert!(
+                encoded(&ir, "application/x-www-form-urlencoded").is_empty(),
+                "{version}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_3_2_server_url_may_name_each_variable_once() {
+        let document = |version: &str, url: &str| {
+            json!({
+                "openapi": version,
+                "servers": [{
+                    "url": url,
+                    "variables": {
+                        "region": { "default": "eu" },
+                        "zone": { "default": "a" }
+                    }
+                }],
+                "paths": {}
+            })
+        };
+        let codes = |version: &str, url: &str| {
+            let (_temp, _ir, sink) = parse_value(&document(version, url));
+            sink.as_slice()
+                .iter()
+                .map(|diagnostic| {
+                    (
+                        diagnostic.code,
+                        diagnostic.severity,
+                        diagnostic.json_pointer.as_deref().map(str::to_owned),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let repeated = "https://{region}.example.test/{zone}/{region}/{region}";
+        assert_eq!(
+            codes("3.2.0", repeated),
+            [(
+                CODE_SERVER_VAR_REPEATED,
+                Severity::Error,
+                Some("/servers/0/url".to_owned())
+            )]
+        );
+        assert!(codes("3.2.0", "https://{region}.example.test/{zone}").is_empty());
+        assert!(codes("3.2.0", "https://{region}.example.test/{").is_empty());
+        assert!(codes("3.2.0", "https://{}.example.test/{}").is_empty());
+        assert!(codes("3.1.1", repeated).is_empty());
+    }
+
+    #[test]
+    fn a_discriminator_default_mapping_is_read_from_3_2_only() {
+        let document = |version: &str, default_mapping: Value| {
+            json!({
+                "openapi": version,
+                "paths": {},
+                "components": { "schemas": {
+                    "Pet": {
+                        "oneOf": [{ "$ref": "#/components/schemas/Cat" }],
+                        "discriminator": { "propertyName": "kind", "defaultMapping": default_mapping }
+                    },
+                    "Cat": { "type": "object" }
+                } }
+            })
+        };
+        let parsed = |version: &str, default_mapping: Value| {
+            let (_temp, ir, sink) = parse_value(&document(version, default_mapping));
+            // `Cat` comes last in the document, so the reverse walk meets a non-union first.
+            let discriminator = ir
+                .schemas
+                .iter()
+                .rev()
+                .find_map(|schema| match &schema.schema {
+                    SchemaNode::OneOf { discriminator, .. } => discriminator.as_deref(),
+                    _ => None,
+                })
+                .expect("the oneOf carries a discriminator");
+            (
+                discriminator.default_mapping.clone(),
+                codes_at(
+                    &sink,
+                    "/components/schemas/Pet/discriminator/defaultMapping",
+                )
+                .into_iter()
+                .map(|(code, severity)| (code.to_owned(), severity))
+                .collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(
+            parsed("3.2.0", json!("Cat")),
+            (Some("Cat".to_owned()), Vec::new())
+        );
+        assert_eq!(
+            parsed("3.2.0", json!(["Cat"])),
+            (
+                None,
+                vec![(CODE_MAPPING_VALUE_SHAPE.to_owned(), Severity::Warning)]
+            )
+        );
+        assert_eq!(
+            parsed("3.1.1", json!("Cat")),
+            (None, vec![(CODE_UNSUPPORTED.to_owned(), Severity::Warning)])
         );
     }
 }

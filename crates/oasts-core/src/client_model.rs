@@ -32,11 +32,17 @@ use crate::semantic::Analyzed;
 
 const CODE_DEEP_OBJECT_FALSE_EXPLODE: &str = "OASTS5005";
 const CODE_CONTENT_CALLER_SERIALIZED: &str = "OASTS5006";
+/// An `in: cookie` parameter declaring `explode: false`. A non-exploded form value joins with `,`, which a Cookie header cannot carry unencoded, so OAS 3.2 §4.12.2.2 makes the combination invalid.
+const CODE_COOKIE_FALSE_EXPLODE: &str = "OASTS5007";
+/// An OpenAPI 3.2 `form` cookie parameter whose schema admits or may admit an array or an object and that declares `allowReserved: true`. The flag is ignored, because the Cookie header cannot carry the list separator raw and an encoded one is indistinguishable from a value's own comma.
+const CODE_COOKIE_COLLECTION_ALLOW_RESERVED_IGNORED: &str = "OASTS5008";
 const CODE_FORM_SCHEMA_PROPERTIES: &str = "OASTS5106";
 const CODE_URLENCODED_CONTENT_TYPE_IGNORED: &str = "OASTS5109";
 const CODE_MULTIPART_30_STYLE_IGNORED: &str = "OASTS5111";
 const CODE_MULTIPART_STYLE_UNDEFINED: &str = "OASTS5112";
 const CODE_FORM_SCHEMA_UNCONSTRAINED: &str = "OASTS5113";
+/// A multipart response part whose Encoding Object declares a `text/*` contentType although its schema admits no string, so the part keeps the decoding its schema implies.
+const CODE_RESPONSE_PART_CONTENT_TYPE_IGNORED: &str = "OASTS5114";
 const CODE_OAUTH2_EMPTY_FLOWS: &str = "OASTS5403";
 const CODE_OAUTH2_FLOW_REQUIRED_URL: &str = "OASTS5404";
 const CODE_OAUTH2_FLOW_URL: &str = "OASTS5405";
@@ -497,7 +503,8 @@ pub fn build_client_model(
                     servers: effective_servers,
                 },
             };
-            let param_plans = plan_parameters(operation, &projector, deep_object, sink);
+            let param_plans =
+                plan_parameters(operation, &projector, deep_object, oas_version, sink);
             diagnose_security(operation, &effective_security, &analyzed.ir, sink);
             let auth_plan = plan_auth(
                 operation,
@@ -517,7 +524,7 @@ pub fn build_client_model(
                 .request_body
                 .as_ref()
                 .and_then(|body| build_body_plan(&body.media_types, &projector));
-            let response_table = response_table(operation, oas_version, &projector);
+            let response_table = response_table(operation, oas_version, &projector, sink);
             let accept = build_accept(operation.responses.iter().flat_map(|response| {
                 response
                     .media_types
@@ -715,6 +722,7 @@ pub(crate) fn parameter_plan(
     parameter: &crate::ir::Param,
     projector: &PrimitiveDomainProjector<'_>,
     deep_object: DeepObjectEncoding,
+    version: OasVersion,
 ) -> ParameterPlan {
     let projection = projector.project(&parameter.schema);
     let schema_is_object_only = matches!(
@@ -734,7 +742,9 @@ pub(crate) fn parameter_plan(
             parameter,
             schema_is_object_only,
             schema_is_string_only,
+            projector.may_admit_collection(&parameter.schema),
             deep_object,
+            version,
         ),
         caller_serialized: parameter_requires_caller_serialization(
             parameter,
@@ -1194,10 +1204,7 @@ fn field_plan(
     projector: &PrimitiveDomainProjector<'_>,
 ) -> FormFieldPlan {
     let style_applicable = encoding.is_some_and(|encoding| {
-        (!multipart || media.oas_version >= OasVersion::V3_1)
-            && (encoding.style.is_some()
-                || encoding.explode.is_some()
-                || encoding.allow_reserved_explicit)
+        (!multipart || media.oas_version >= OasVersion::V3_1) && encoding.has_rfc6570_fields()
     });
     let (serialization, wrapper) = if style_applicable {
         // `style_applicable` can be true only through `Option::is_some_and` above.
@@ -1366,15 +1373,16 @@ fn default_part_media(
     visited: &mut HashSet<(String, String)>,
 ) -> (&'static str, bool) {
     let encoding = resolved_content_encoding(schema, projector);
-    default_part_media_impl(schema, version, encoding, projector, visited)
+    default_part_media_impl(schema, version, encoding, false, projector, visited)
 }
 
-// `encoding` is the part's effective `contentEncoding`, resolved once through `$ref`/conjunction
-// branches so it reaches the shape branch even when `split_for_conjunction` moved it to a sibling.
+// `encoding` is the part's effective `contentEncoding`, resolved once through `$ref`/conjunction branches so it reaches the shape branch even when `split_for_conjunction` moved it to a sibling.
+// `nested` says the schema is already an array's item: the value one part carries.
 fn default_part_media_impl(
     schema: &SchemaNode,
     version: OasVersion,
     encoding: Option<&str>,
+    nested: bool,
     projector: &PrimitiveDomainProjector<'_>,
     visited: &mut HashSet<(String, String)>,
 ) -> (&'static str, bool) {
@@ -1400,10 +1408,14 @@ fn default_part_media_impl(
             ("application/octet-stream", false)
         }
         SchemaNode::Object { .. } | SchemaNode::Tuple { .. } => ("application/json", false),
+        // OAS 3.2 §4.15.1.1: a top-level array's parts each carry one item, so only an array inside that item meets the table's `array` row, which defaults to JSON. Earlier versions give no such row and keep classifying by the innermost items.
+        SchemaNode::Array { .. } if nested && version >= OasVersion::V3_2 => {
+            ("application/json", false)
+        }
         SchemaNode::Array { items, .. } if enter_array_items(items, visited) => {
             // An array's items carry their own encoding, not the array-level one.
             let items_encoding = resolved_content_encoding(items, projector);
-            default_part_media_impl(items, version, items_encoding, projector, visited)
+            default_part_media_impl(items, version, items_encoding, true, projector, visited)
         }
         SchemaNode::Array { .. } => ("text/plain", false),
         SchemaNode::Any { .. } | SchemaNode::Finite { .. } if version >= OasVersion::V3_1 => {
@@ -1421,7 +1433,7 @@ fn default_part_media_impl(
             branches
                 .iter()
                 .map(|branch| {
-                    default_part_media_impl(branch, version, encoding, projector, visited)
+                    default_part_media_impl(branch, version, encoding, nested, projector, visited)
                 })
                 .find(|(media, _)| *media != "text/plain")
                 .unwrap_or(("text/plain", false))
@@ -1435,14 +1447,18 @@ fn default_part_media_impl(
 
 /// Plans how each property of a `multipart/form-data` response object decodes.
 ///
-/// The declared object's `properties` become the named parts and its `additionalProperties` becomes
-/// the rule for a part naming none of them. A schema that is not object-shaped at all (an absent
-/// `schema` keyword, `type: string`, a broken `$ref`) declares no property to map onto, so every
-/// part falls to the open fallback and the emitted type is a bare index signature.
+/// The declared object's `properties` become the named parts and its `additionalProperties` becomes the rule for a part naming none of them. A schema that is not object-shaped at all (an absent `schema` keyword, `type: string`, a broken `$ref`) declares no property to map onto, so every part falls to the open fallback and the emitted type is a bare index signature.
+///
+/// `encodings` are the Media Type Object's Encoding Objects, which OpenAPI 3.2 extends to responses (parse leaves them empty for an earlier document).
+/// A part's declared `contentType` replaces the schema-derived decoding wherever decoding by it still yields a value the schema admits, and a `text/*` value refused for that reason is reported (`declared_response_payload`).
+/// Only named properties can carry one: an Encoding Object is keyed by property name, and an `additionalProperties` part has none.
+/// The Encoding Object's `headers` describe part headers the decoder never surfaces, and its RFC 6570 fields apply to urlencoded bodies, which the response decoder reads as text, so neither changes how a part decodes.
 fn multipart_response_plan(
     schema: &SchemaNode,
+    encodings: &[(String, EncodingObject)],
     version: OasVersion,
     projector: &PrimitiveDomainProjector<'_>,
+    sink: &mut DiagnosticSink,
 ) -> MultipartResponsePlan {
     // Nothing constrains the part, so the property renders as `unknown` and the wire classifies it.
     // The node is synthesized rather than borrowed from the object: the object's own schema would
@@ -1466,18 +1482,42 @@ fn multipart_response_plan(
             open: true,
         };
     };
+    let encodings_by_name: HashMap<&str, &EncodingObject> = encodings
+        .iter()
+        .map(|(name, encoding)| (name.as_str(), encoding))
+        .collect();
     let parts = properties
         .iter()
-        .map(|(name, property, meta)| MultipartResponsePartPlan {
-            name: name.clone(),
-            required: meta.required,
-            shape: multipart_response_shape(property, version, projector),
+        .map(|(name, property, meta)| {
+            // As on the request side, an RFC 6570 field on a multipart Encoding Object means its `contentType` is ignored (OAS 3.2 §4.15.1.2).
+            let encoding = encodings_by_name
+                .get(name.as_str())
+                .copied()
+                .filter(|encoding| !encoding.has_rfc6570_fields());
+            let declared = encoding.and_then(|encoding| encoding.content_type.as_deref());
+            let (shape, refused) = multipart_response_shape(property, declared, version, projector);
+            if let (Some(encoding), Some(refused)) = (encoding, refused) {
+                sink.push(source_diagnostic(
+                    CODE_RESPONSE_PART_CONTENT_TYPE_IGNORED,
+                    format!(
+                        "multipart response part '{name}' declares contentType {refused:?}, but its schema admits no string, so the part decodes as {} instead",
+                        shape.payload.as_str()
+                    ),
+                    &encoding.source,
+                    Severity::Warning,
+                ));
+            }
+            MultipartResponsePartPlan {
+                name: name.clone(),
+                required: meta.required,
+                shape,
+            }
         })
         .collect();
     let (additional, open) = match additional_properties {
         AdditionalProperties::Schema(additional)
         | AdditionalProperties::Allowed(Some(additional)) => (
-            multipart_response_shape(additional, version, projector),
+            multipart_response_shape(additional, None, version, projector).0,
             true,
         ),
         AdditionalProperties::Allowed(None) => (open_fallback(schema), true),
@@ -1495,19 +1535,77 @@ fn multipart_response_plan(
 
 fn multipart_response_shape(
     schema: &SchemaNode,
+    declared: Option<&[String]>,
     version: OasVersion,
     projector: &PrimitiveDomainProjector<'_>,
-) -> MultipartResponseShape {
+) -> (MultipartResponseShape, Option<String>) {
     let mut visited = HashSet::new();
-    let repeated = matches!(
-        projector.resolve_schema(schema).unwrap_or(schema),
-        SchemaNode::Array { .. }
-    );
-    MultipartResponseShape {
-        payload: multipart_response_payload(schema, version, projector, &mut visited),
+    let resolved = projector.resolve_schema(schema).unwrap_or(schema);
+    let repeated = matches!(resolved, SchemaNode::Array { .. });
+    let derived = multipart_response_payload(schema, version, false, projector, &mut visited);
+    let (payload, refused) = declared.map_or((derived, None), |declared| {
+        declared_response_payload(resolved, declared, derived, projector)
+    });
+    let shape = MultipartResponseShape {
+        payload,
         repeated,
         schema: schema.clone(),
+    };
+    (shape, refused)
+}
+
+/// The payload a part decodes to under its declared `contentType`, and the first declared value that had to be refused.
+///
+/// A declared media type is honoured only when decoding by it can produce a value the part's schema admits: a JSON media type decodes as JSON, and a `text/*` one decodes as text only when the part's item schema admits a string.
+/// Any other media type says nothing the decoder can act on, so the schema-derived `derived` stands for it.
+/// A `text/*` value the schema refuses is reported only when the schema-derived decoding differs from text, because otherwise the part decodes exactly as declared anyway.
+///
+/// The schema-derived decoding also stands in two more cases.
+/// An unconstrained schema stays `Wire`: its type is `unknown`, so the part's own `Content-Type` can pick the decoding without contradicting a declared shape.
+/// And a list whose alternatives decode differently cannot fix one decoding at generation time, while every one of them was declared acceptable.
+fn declared_response_payload(
+    resolved: &SchemaNode,
+    declared: &[String],
+    derived: MultipartResponsePayload,
+    projector: &PrimitiveDomainProjector<'_>,
+) -> (MultipartResponsePayload, Option<String>) {
+    if matches!(
+        resolved,
+        SchemaNode::Any { .. } | SchemaNode::Unknown { .. }
+    ) {
+        return (derived, None);
     }
+    // A part carries one element of a repeated property, so the element is what has to admit the text.
+    let item = match resolved {
+        SchemaNode::Array { items, .. } => items.as_ref(),
+        _ => resolved,
+    };
+    let admits_text = !projection_excludes_string(projector.project(item));
+    let mut refused = None;
+    let mut payload = None;
+    let mut mixed = false;
+    for value in declared {
+        let media = crate::media::canonical_encoding_content_type(value)
+            .map_or_else(|()| value.clone(), |parsed| parsed.full);
+        let kind = if is_json(&media) {
+            MultipartResponsePayload::Json
+        } else if !media_essence(&media).starts_with("text/") {
+            derived
+        } else if admits_text {
+            MultipartResponsePayload::Text
+        } else {
+            if derived != MultipartResponsePayload::Text {
+                refused.get_or_insert_with(|| value.clone());
+            }
+            derived
+        };
+        match payload {
+            None => payload = Some(kind),
+            Some(first) => mixed |= first != kind,
+        }
+    }
+    let payload = payload.filter(|_| !mixed).unwrap_or(derived);
+    (payload, refused)
 }
 
 /// Classifies one part's payload, descending through `$ref` and array `items` exactly as the
@@ -1522,14 +1620,19 @@ fn multipart_response_shape(
 fn multipart_response_payload(
     schema: &SchemaNode,
     version: OasVersion,
+    nested: bool,
     projector: &PrimitiveDomainProjector<'_>,
     visited: &mut HashSet<(String, String)>,
 ) -> MultipartResponsePayload {
     let resolved = projector.resolve_schema(schema).unwrap_or(schema);
     match resolved {
         SchemaNode::Any { .. } | SchemaNode::Unknown { .. } => MultipartResponsePayload::Wire,
+        // The request classifier's OAS 3.2 rule: an array inside a part defaults to JSON.
+        SchemaNode::Array { .. } if nested && version >= OasVersion::V3_2 => {
+            MultipartResponsePayload::Json
+        }
         SchemaNode::Array { items, .. } if enter_array_items(items, visited) => {
-            multipart_response_payload(items, version, projector, visited)
+            multipart_response_payload(items, version, true, projector, visited)
         }
         // OAS 3.0's only binary spelling. OAS 3.1 replaced it with `contentEncoding`, which says the
         // string arrives already encoded and therefore stays text — the same reading the request
@@ -1555,6 +1658,7 @@ fn response_table(
     operation: &crate::ir::Operation,
     oas_version: OasVersion,
     projector: &PrimitiveDomainProjector<'_>,
+    sink: &mut DiagnosticSink,
 ) -> Vec<ResponsePlan> {
     let mut responses = operation.responses.iter().collect::<Vec<_>>();
     responses.sort_by(|left, right| {
@@ -1581,7 +1685,13 @@ fn response_table(
                         media: media.full.clone(),
                         decoder,
                         multipart: (decoder == DecoderClass::Multipart).then(|| {
-                            multipart_response_plan(&media.schema, oas_version, projector)
+                            multipart_response_plan(
+                                &media.schema,
+                                &media.encodings,
+                                oas_version,
+                                projector,
+                                sink,
+                            )
                         }),
                         schema: media.schema.clone(),
                         streaming_marked: media.streaming_marked,
@@ -1623,6 +1733,7 @@ fn plan_parameters(
     operation: &Operation,
     projector: &PrimitiveDomainProjector<'_>,
     deep_object: DeepObjectEncoding,
+    version: OasVersion,
     sink: &mut DiagnosticSink,
 ) -> Vec<ParameterPlan> {
     operation
@@ -1643,7 +1754,7 @@ fn plan_parameters(
                 ));
                 return None;
             }
-            let plan = parameter_plan(parameter, projector, deep_object);
+            let plan = parameter_plan(parameter, projector, deep_object, version);
             // A content media the client cannot serialize is carried as the caller's pre-serialized
             // string; the media type is present on this class by construction.
             if let Some(media) = &parameter.content_media_type
@@ -1660,9 +1771,45 @@ fn plan_parameters(
                 ));
             }
             if plan.resolved.style == ParamStyle::DeepObject && parameter.explode == Some(false) {
+                // OAS 3.2 §4.12.2.2 settles what earlier versions left undefined: for deepObject, `explode` has no effect.
                 sink.push(source_diagnostic(
                     CODE_DEEP_OBJECT_FALSE_EXPLODE,
-                    "explode: false with deepObject is undefined in OAS; treating as deepObject",
+                    if version >= OasVersion::V3_2 {
+                        "explode: false has no effect with deepObject; treating as deepObject"
+                    } else {
+                        "explode: false with deepObject is undefined in OAS; treating as deepObject"
+                    },
+                    &parameter.source,
+                    Severity::Warning,
+                ));
+            }
+            if version >= OasVersion::V3_2
+                && plan.resolved.location == ParamLocation::Cookie
+                && plan.resolved.style == ParamStyle::Form
+                && parameter.explode == Some(false)
+            {
+                sink.push(source_diagnostic(
+                    CODE_COOKIE_FALSE_EXPLODE,
+                    format!(
+                        "cookie parameter '{}' declares explode: false, which OpenAPI 3.2 makes invalid for cookies because the non-exploded form joins values with ',', a character a Cookie header cannot carry unencoded",
+                        parameter.name
+                    ),
+                    &parameter.source,
+                    Severity::Error,
+                ));
+            }
+            if version >= OasVersion::V3_2
+                && parameter.allow_reserved
+                && plan.resolved.location == ParamLocation::Cookie
+                && plan.resolved.style == ParamStyle::Form
+                && projector.may_admit_collection(&parameter.schema)
+            {
+                sink.push(source_diagnostic(
+                    CODE_COOKIE_COLLECTION_ALLOW_RESERVED_IGNORED,
+                    format!(
+                        "cookie parameter '{}' ignores allowReserved: true because its schema admits or may admit an array or an object, and the Cookie header cannot carry the ',' that separates the members; it is serialized as without allowReserved",
+                        parameter.name
+                    ),
                     &parameter.source,
                     Severity::Warning,
                 ));
@@ -2152,9 +2299,17 @@ fn array_item_media(
     projector: &PrimitiveDomainProjector<'_>,
 ) -> Option<&'static str> {
     match projector.resolve_schema(schema) {
-        Some(SchemaNode::Array { items, .. }) => {
-            Some(default_part_media(items, version, projector, &mut HashSet::new()).0)
-        }
+        Some(SchemaNode::Array { items, .. }) => Some(
+            default_part_media_impl(
+                items,
+                version,
+                resolved_content_encoding(items, projector),
+                true,
+                projector,
+                &mut HashSet::new(),
+            )
+            .0,
+        ),
         _ => None,
     }
 }
@@ -2196,11 +2351,7 @@ fn diagnose_form_media(
             .map(|(_, encoding)| encoding);
         if multipart
             && media.oas_version == OasVersion::V3_0
-            && encoding.is_some_and(|encoding| {
-                encoding.style.is_some()
-                    || encoding.explode.is_some()
-                    || encoding.allow_reserved_explicit
-            })
+            && encoding.is_some_and(EncodingObject::has_rfc6570_fields)
         {
             // The enclosing condition reached this block through `encoding.is_some_and`.
             let encoding = encoding.expect("multipart style keywords require an Encoding Object");
@@ -2212,10 +2363,7 @@ fn diagnose_form_media(
             ));
         }
         let style_applicable = encoding.is_some_and(|encoding| {
-            (!multipart || media.oas_version >= OasVersion::V3_1)
-                && (encoding.style.is_some()
-                    || encoding.explode.is_some()
-                    || encoding.allow_reserved_explicit)
+            (!multipart || media.oas_version >= OasVersion::V3_1) && encoding.has_rfc6570_fields()
         });
         if style_applicable {
             // `style_applicable` can be true only through `Option::is_some_and` above.
@@ -2819,6 +2967,15 @@ impl<'ir> PrimitiveDomainProjector<'ir> {
         project_schema(schema, &self.indices, &self.domains)
     }
 
+    /// Whether the value may be an array or an object: true unless the schema is proven to admit only scalars, so a schema the projection cannot read counts as one that may.
+    pub(crate) fn may_admit_collection(&self, schema: &SchemaNode) -> bool {
+        !matches!(
+            self.project(schema),
+            Projection::Known(domain)
+                if !domain.contains(Domain::ARRAY) && !domain.contains(Domain::OBJECT)
+        )
+    }
+
     pub(crate) fn admits_collection(&self, schema: &SchemaNode) -> bool {
         matches!(
             self.project(schema),
@@ -3123,6 +3280,249 @@ mod tests {
         .multipart
         .expect("multipart plan");
         plan.parts[0].shape.payload
+    }
+
+    /// Every property's payload kind (`extra` standing for an undeclared part), planned from one multipart response whose Encoding Object declares a `contentType` for each, and the JSON pointers of the warnings the plan reported.
+    fn declared_part_payloads(
+        version: &str,
+    ) -> (Vec<(String, MultipartResponsePayload)>, Vec<String>) {
+        let document = json!({
+            "openapi": version,
+            "info": { "title": "t", "version": "1" },
+            "paths": { "/bundle": { "get": {
+                "operationId": "getbundle",
+                "responses": { "200": { "description": "ok", "content": { "multipart/form-data": {
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            "object": { "type": "object" },
+                            "integer": { "type": "integer" },
+                            "unconstrained": {},
+                            "mixed": { "type": "integer" },
+                            "unparsable": { "type": "object" },
+                            "styled": { "type": "integer" },
+                            "tags": { "type": "array", "items": { "type": "string" } },
+                            "octet": { "type": "object" },
+                            "either": { "type": "object" }
+                        },
+                        "additionalProperties": { "type": "integer" }
+                    },
+                    "encoding": {
+                        "object": { "contentType": "text/plain" },
+                        "integer": { "contentType": "Application/JSON; charset=utf-8" },
+                        "unconstrained": { "contentType": "application/json" },
+                        "mixed": { "contentType": "application/json, text/plain" },
+                        "unparsable": { "contentType": "text/" },
+                        "styled": { "contentType": "application/json", "style": "form" },
+                        "tags": { "contentType": "text/plain" },
+                        "octet": { "contentType": "application/octet-stream" },
+                        "either": { "contentType": "text/plain, application/json" },
+                        "extra": { "contentType": "application/json" }
+                    }
+                } } } }
+            } } }
+        });
+        let (_temp, analyzed, config) = analyzed(
+            &document,
+            json!({ "authEnforcement": "types", "baseUrl": { "source": "runtime" } }),
+        );
+        let mut sink = DiagnosticSink::new();
+        let model = build_client_model(&analyzed, &config, &mut sink);
+        assert!(!sink.has_errors(), "{:#?}", sink.as_slice());
+        let plan = model.operations[0].response_table[0].media[0]
+            .multipart
+            .clone()
+            .expect("multipart plan");
+        let payloads = plan
+            .parts
+            .iter()
+            .map(|part| (part.name.clone(), part.shape.payload))
+            .chain([("extra".to_owned(), plan.additional.payload)])
+            .collect();
+        let warnings = sink
+            .as_slice()
+            .iter()
+            .filter(|diagnostic| diagnostic.code == CODE_RESPONSE_PART_CONTENT_TYPE_IGNORED)
+            .map(|diagnostic| {
+                assert_eq!(diagnostic.severity, Severity::Warning);
+                diagnostic
+                    .json_pointer
+                    .as_deref()
+                    .unwrap_or_default()
+                    .to_owned()
+            })
+            .collect();
+        (payloads, warnings)
+    }
+
+    #[test]
+    fn a_3_2_response_part_decodes_by_its_declared_content_type() {
+        // A text contentType is honoured only where the part's item schema admits a string, so `object`, `unparsable` and `either` keep the JSON decoding their object schema implies, and each part with a refused text value is reported once.
+        let pointer = |name: &str| {
+            format!(
+                "/paths/~1bundle/get/responses/200/content/multipart~1form-data/encoding/{name}"
+            )
+        };
+        assert_eq!(
+            declared_part_payloads("3.2.0"),
+            (
+                vec![
+                    ("object".to_owned(), MultipartResponsePayload::Json),
+                    ("integer".to_owned(), MultipartResponsePayload::Json),
+                    ("unconstrained".to_owned(), MultipartResponsePayload::Wire),
+                    ("mixed".to_owned(), MultipartResponsePayload::Text),
+                    ("unparsable".to_owned(), MultipartResponsePayload::Json),
+                    ("styled".to_owned(), MultipartResponsePayload::Text),
+                    ("tags".to_owned(), MultipartResponsePayload::Text),
+                    ("octet".to_owned(), MultipartResponsePayload::Json),
+                    ("either".to_owned(), MultipartResponsePayload::Json),
+                    ("extra".to_owned(), MultipartResponsePayload::Text),
+                ],
+                vec![pointer("object"), pointer("unparsable"), pointer("either")],
+            )
+        );
+        assert_eq!(
+            declared_part_payloads("3.1.1"),
+            (
+                vec![
+                    ("object".to_owned(), MultipartResponsePayload::Json),
+                    ("integer".to_owned(), MultipartResponsePayload::Text),
+                    ("unconstrained".to_owned(), MultipartResponsePayload::Wire),
+                    ("mixed".to_owned(), MultipartResponsePayload::Text),
+                    ("unparsable".to_owned(), MultipartResponsePayload::Json),
+                    ("styled".to_owned(), MultipartResponsePayload::Text),
+                    ("tags".to_owned(), MultipartResponsePayload::Text),
+                    ("octet".to_owned(), MultipartResponsePayload::Json),
+                    ("either".to_owned(), MultipartResponsePayload::Json),
+                    ("extra".to_owned(), MultipartResponsePayload::Text),
+                ],
+                Vec::new(),
+            )
+        );
+    }
+
+    /// Per field, the request's default part media and the response's decoded payload.
+    type PartMediaByField = (
+        Vec<(String, Vec<String>)>,
+        Vec<(String, MultipartResponsePayload)>,
+    );
+
+    /// For a multipart request and response that both carry `matrix` (an array of integer arrays) and `flat` (an integer array), the request's default part media per field and the response's decoded payload per part.
+    fn nested_array_part_media(version: &str) -> PartMediaByField {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "matrix": { "type": "array", "items": { "type": "array", "items": { "type": "integer" } } },
+                "flat": { "type": "array", "items": { "type": "integer" } }
+            }
+        });
+        let document = json!({
+            "openapi": version,
+            "info": { "title": "t", "version": "1" },
+            "paths": { "/grid": { "post": {
+                "operationId": "postgrid",
+                "requestBody": { "content": { "multipart/form-data": { "schema": schema } } },
+                "responses": { "200": { "description": "ok", "content": { "multipart/form-data": { "schema": schema } } } }
+            } } }
+        });
+        let (_temp, analyzed, config) = analyzed(
+            &document,
+            json!({ "authEnforcement": "types", "baseUrl": { "source": "runtime" } }),
+        );
+        let mut sink = DiagnosticSink::new();
+        let model = build_client_model(&analyzed, &config, &mut sink);
+        assert!(!sink.has_errors(), "{:#?}", sink.as_slice());
+        let operation = &model.operations[0];
+        let request = operation
+            .body_plan
+            .as_ref()
+            .and_then(BodyPlan::multipart_fields)
+            .expect("multipart body plan")
+            .iter()
+            .map(|field| {
+                let media = field
+                    .serialization
+                    .content_media()
+                    .expect("content-serialized field");
+                (field.name.clone(), media.values.clone())
+            })
+            .collect();
+        let response = operation.response_table[0].media[0]
+            .multipart
+            .as_ref()
+            .expect("multipart response plan")
+            .parts
+            .iter()
+            .map(|part| (part.name.clone(), part.shape.payload))
+            .collect();
+        (request, response)
+    }
+
+    #[test]
+    fn a_3_2_array_inside_a_multipart_part_defaults_to_json() {
+        let (request, response) = nested_array_part_media("3.2.0");
+        assert_eq!(
+            request,
+            [
+                ("matrix".to_owned(), vec!["application/json".to_owned()]),
+                ("flat".to_owned(), vec!["text/plain".to_owned()]),
+            ]
+        );
+        assert_eq!(
+            response,
+            [
+                ("matrix".to_owned(), MultipartResponsePayload::Json),
+                ("flat".to_owned(), MultipartResponsePayload::Text),
+            ]
+        );
+        let (request, response) = nested_array_part_media("3.1.1");
+        assert_eq!(
+            request,
+            [
+                ("matrix".to_owned(), vec!["text/plain".to_owned()]),
+                ("flat".to_owned(), vec!["text/plain".to_owned()]),
+            ]
+        );
+        assert_eq!(
+            response,
+            [
+                ("matrix".to_owned(), MultipartResponsePayload::Text),
+                ("flat".to_owned(), MultipartResponsePayload::Text),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_3_2_array_of_arrays_has_no_form_style_part_mapping() {
+        let codes = |version: &str| {
+            let document = json!({
+                "openapi": version,
+                "info": { "title": "t", "version": "1" },
+                "paths": { "/grid": { "post": {
+                    "operationId": "postgrid",
+                    "requestBody": { "content": { "multipart/form-data": {
+                        "schema": { "type": "object", "properties": {
+                            "matrix": { "type": "array", "items": { "type": "array", "items": { "type": "integer" } } }
+                        } },
+                        "encoding": { "matrix": { "style": "form", "explode": true } }
+                    } } },
+                    "responses": { "204": { "description": "ok" } }
+                } } }
+            });
+            let (_temp, analyzed, config) = analyzed(
+                &document,
+                json!({ "authEnforcement": "types", "baseUrl": { "source": "runtime" } }),
+            );
+            let mut sink = DiagnosticSink::new();
+            let model = build_client_model(&analyzed, &config, &mut sink);
+            assert_eq!(model.operations.len(), 1);
+            sink.as_slice()
+                .iter()
+                .map(|diagnostic| diagnostic.code)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(codes("3.2.0"), [CODE_MULTIPART_STYLE_UNDEFINED]);
+        assert!(codes("3.1.1").is_empty());
     }
 
     #[test]
@@ -3887,6 +4287,8 @@ mod tests {
                     discriminator: Some(Box::new(Discriminator {
                         property_name: "kind".to_owned(),
                         mapping: Vec::new(),
+                        default_mapping: None,
+                        parent_requires: false,
                         source: SourceRef::new("schema.yaml", "/oneOf/discriminator"),
                     })),
                     meta: SchemaMeta {
@@ -3899,6 +4301,8 @@ mod tests {
                     discriminator: Some(Box::new(Discriminator {
                         property_name: "kind".to_owned(),
                         mapping: Vec::new(),
+                        default_mapping: None,
+                        parent_requires: false,
                         source: SourceRef::new("schema.yaml", "/anyOf/discriminator"),
                     })),
                     meta: SchemaMeta {
@@ -6850,6 +7254,199 @@ mod tests {
         assert!(
             query.resolved.allow_reserved,
             "allowReserved stays honored for a query parameter"
+        );
+    }
+
+    /// The client model and diagnostics for one operation whose parameters are `parameters`.
+    fn parameter_model(version: &str, parameters: Value) -> (ClientModel, DiagnosticSink) {
+        let document = json!({
+            "openapi": version,
+            "paths": {
+                "/items/{id}": {
+                    "get": {
+                        "operationId": "getItem",
+                        "parameters": parameters,
+                        "responses": { "200": { "description": "ok" } }
+                    }
+                }
+            }
+        });
+        let (_temp, analyzed, config) = analyzed(
+            &document,
+            json!({ "authEnforcement": "types", "baseUrl": { "source": "runtime" } }),
+        );
+        let mut sink = DiagnosticSink::new();
+        let model = build_client_model(&analyzed, &config, &mut sink);
+        (model, sink)
+    }
+
+    #[test]
+    fn allow_reserved_reaches_path_and_form_cookie_parameters_from_3_2() {
+        let parameters = json!([
+            { "name": "id", "in": "path", "required": true, "allowReserved": true, "schema": { "type": "string" } },
+            { "name": "session", "in": "cookie", "allowReserved": true, "schema": { "type": "string" } },
+            { "name": "x-trace", "in": "header", "allowReserved": true, "schema": { "type": "string" } }
+        ]);
+        let resolved = |version: &str| {
+            let (model, sink) = parameter_model(version, parameters.clone());
+            assert!(!sink.has_errors(), "{:#?}", sink.as_slice());
+            model.operations[0]
+                .param_plans
+                .iter()
+                .map(|plan| (plan.resolved.allow_reserved, plan.resolved.helper))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            resolved("3.2.0"),
+            [
+                (true, HelperId::PathSimple),
+                (true, HelperId::CookieForm),
+                (false, HelperId::HeaderSimple),
+            ]
+        );
+        assert_eq!(
+            resolved("3.1.1"),
+            [
+                (false, HelperId::PathSimple),
+                (false, HelperId::QueryForm),
+                (false, HelperId::HeaderSimple),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_3_2_cookie_collection_ignores_allow_reserved_with_a_warning() {
+        let parameters = json!([
+            { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } },
+            { "name": "tags", "in": "cookie", "allowReserved": true, "schema": { "type": "array", "items": { "type": "string" } } },
+            { "name": "prefs", "in": "cookie", "allowReserved": true, "schema": { "type": "object", "additionalProperties": { "type": "string" } } },
+            { "name": "session", "in": "cookie", "allowReserved": true, "schema": { "type": "string" } },
+            { "name": "plain", "in": "cookie", "schema": { "type": "array", "items": { "type": "string" } } },
+            { "name": "mixed", "in": "cookie", "allowReserved": true, "schema": { "type": ["string", "array"], "items": { "type": "string" } } }
+        ]);
+        let outcome = |version: &str| {
+            let (model, sink) = parameter_model(version, parameters.clone());
+            let plans = model.operations[0]
+                .param_plans
+                .iter()
+                .map(|plan| {
+                    (
+                        plan.name.as_str().to_owned(),
+                        plan.resolved.allow_reserved,
+                        plan.resolved.helper,
+                    )
+                })
+                .collect::<Vec<_>>();
+            let diagnostics = sink
+                .as_slice()
+                .iter()
+                .map(|diagnostic| {
+                    (
+                        diagnostic.code,
+                        diagnostic.severity,
+                        diagnostic.message.clone(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            (plans, diagnostics)
+        };
+        let (plans, diagnostics) = outcome("3.2.0");
+        assert_eq!(
+            plans,
+            [
+                ("id".to_owned(), false, HelperId::PathSimple),
+                ("tags".to_owned(), false, HelperId::QueryForm),
+                ("prefs".to_owned(), false, HelperId::QueryForm),
+                ("session".to_owned(), true, HelperId::CookieForm),
+                ("plain".to_owned(), false, HelperId::QueryForm),
+                ("mixed".to_owned(), false, HelperId::QueryForm),
+            ]
+        );
+        assert_eq!(
+            diagnostics,
+            [
+                (
+                    "OASTS5008",
+                    Severity::Warning,
+                    "cookie parameter 'tags' ignores allowReserved: true because its schema admits or may admit an array or an object, and the Cookie header cannot carry the ',' that separates the members; it is serialized as without allowReserved".to_owned()
+                ),
+                (
+                    "OASTS5008",
+                    Severity::Warning,
+                    "cookie parameter 'prefs' ignores allowReserved: true because its schema admits or may admit an array or an object, and the Cookie header cannot carry the ',' that separates the members; it is serialized as without allowReserved".to_owned()
+                ),
+                (
+                    "OASTS5008",
+                    Severity::Warning,
+                    "cookie parameter 'mixed' ignores allowReserved: true because its schema admits or may admit an array or an object, and the Cookie header cannot carry the ',' that separates the members; it is serialized as without allowReserved".to_owned()
+                ),
+            ]
+        );
+        // OpenAPI 3.1 never applied allowReserved to a cookie, so there is nothing to ignore.
+        let (plans, diagnostics) = outcome("3.1.1");
+        assert!(plans.iter().all(|(_, allow_reserved, _)| !allow_reserved));
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    }
+
+    #[test]
+    fn a_3_2_cookie_parameter_rejects_an_explicit_false_explode() {
+        let cookie = |explode: Value| {
+            let mut parameter =
+                json!({ "name": "prefs", "in": "cookie", "schema": { "type": "string" } });
+            if !explode.is_null() {
+                parameter["explode"] = explode;
+            }
+            json!([
+                { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } },
+                parameter
+            ])
+        };
+        let codes = |version: &str, explode: Value| {
+            let (_model, sink) = parameter_model(version, cookie(explode));
+            sink.as_slice()
+                .iter()
+                .map(|diagnostic| (diagnostic.code, diagnostic.severity))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            codes("3.2.0", json!(false)),
+            [("OASTS5007", Severity::Error)]
+        );
+        assert!(codes("3.2.0", json!(true)).is_empty());
+        assert!(codes("3.2.0", Value::Null).is_empty());
+        assert!(codes("3.1.1", json!(false)).is_empty());
+    }
+
+    #[test]
+    fn deep_object_false_explode_wording_follows_the_version() {
+        let parameters = json!([
+            { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } },
+            {
+                "name": "filter",
+                "in": "query",
+                "style": "deepObject",
+                "explode": false,
+                "schema": { "type": "object", "properties": { "a": { "type": "string" } } }
+            }
+        ]);
+        let message = |version: &str| {
+            let (_model, sink) = parameter_model(version, parameters.clone());
+            let messages = sink
+                .as_slice()
+                .iter()
+                .filter(|diagnostic| diagnostic.code == CODE_DEEP_OBJECT_FALSE_EXPLODE)
+                .map(|diagnostic| diagnostic.message.clone())
+                .collect::<Vec<_>>();
+            assert_eq!(messages.len(), 1, "{version}: {:#?}", sink.as_slice());
+            messages[0].clone()
+        };
+        assert_eq!(
+            message("3.2.0"),
+            "explode: false has no effect with deepObject; treating as deepObject"
+        );
+        assert_eq!(
+            message("3.1.1"),
+            "explode: false with deepObject is undefined in OAS; treating as deepObject"
         );
     }
 

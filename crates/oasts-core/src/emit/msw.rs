@@ -1501,6 +1501,7 @@ fn plan_projected_parameters(
             parameter,
             projector,
             model.config.compat.deep_object_encoding,
+            model.analyzed.ir.version,
         );
         let style = parameter_style_name(plan.resolved.style);
         let reason = if plan.caller_serialized {
@@ -1522,7 +1523,14 @@ fn plan_projected_parameters(
                 "explode=true uses '.' both inside values and between collection members",
             ));
             continue;
-        } else if plan.resolved.allow_reserved {
+        } else if plan.resolved.allow_reserved
+            && (parameter.location == ParamLocation::Query
+                || (plan.resolved.style == ParamStyle::Matrix && plan.resolved.explode)
+                || (parameter.location == ParamLocation::Path
+                    && shares_path_segment(operation, &parameter.name))
+                || projector.admits_collection(&parameter.schema))
+        {
+            // A raw reserved character can end a query pair, an exploded matrix entry or a collection member, or read as the literal between two parameters of one path segment, but every other path or cookie value is read whole, so a scalar there decodes exactly.
             diagnostics.push(noninvertible_parameter_diagnostic(
                 parameter,
                 style,
@@ -1556,6 +1564,17 @@ fn plan_projected_parameters(
     } else {
         Err(diagnostics)
     }
+}
+
+/// Whether the path parameter `name` shares its template segment with another parameter, so the matcher has to find the boundary between their values.
+fn shares_path_segment(operation: &Operation, name: &str) -> bool {
+    operation.path_template.iter().any(|segment| {
+        let mut parameters = segment.parts.iter().filter_map(|part| match part {
+            SegmentPart::Param(parameter) => Some(parameter.as_str()),
+            SegmentPart::Literal(_) => None,
+        });
+        parameters.clone().any(|parameter| parameter == name) && parameters.nth(1).is_some()
+    })
 }
 
 fn noninvertible_parameter_diagnostic(parameter: &Param, style: &str, reason: &str) -> Diagnostic {
@@ -2028,13 +2047,15 @@ fn write_projected_groups(
             output.push_str(",\n          name: ");
             output.push_str(&render_ts_string(&parameter.name));
             output.push_str(",\n          helper: ");
-            output.push_str(&render_ts_string(parameter_helper_name(
-                projected.plan.resolved.helper,
-            )));
+            // The reserved-expanding cookie serializer differs from the form one only in which characters it leaves raw, and percent-decoding a value does not depend on that, so the kernel reads both with its form-cookie decoder.
+            let helper = match projected.plan.resolved.helper {
+                HelperId::CookieForm => HelperId::QueryForm,
+                helper => helper,
+            };
+            output.push_str(&render_ts_string(helper.region_id()));
             output.push_str(",\n          required: ");
             output.push_str(if parameter.required { "true" } else { "false" });
-            // Query parameters that permit reserved delimiters are rejected before a handler is
-            // emitted, and the serialization resolver forces this off in every other location.
+            // Every `allowReserved` parameter that cannot be decoded losslessly is rejected before a handler is emitted, and the kernel decodes the path and cookie values that remain the same way whether their reserved characters arrived raw or encoded, so the kernel needs the flag for none of the parameters that get here.
             output.push_str(",\n          allowReserved: false");
             output.push_str(",\n          shape: ");
             output.push_str(&projected.shape);
@@ -2058,30 +2079,6 @@ fn parameter_location_name(location: ParamLocation) -> &'static str {
         ParamLocation::Query => "query",
         ParamLocation::Header => "header",
         ParamLocation::Cookie => "cookie",
-    }
-}
-
-fn parameter_helper_name(helper: HelperId) -> &'static str {
-    match helper {
-        HelperId::PathSimple => "path-simple",
-        HelperId::PathSimpleExplode => "path-simple-explode",
-        HelperId::PathLabel => "path-label",
-        HelperId::PathLabelExplode => "path-label-explode",
-        HelperId::PathMatrix => "path-matrix",
-        HelperId::PathMatrixExplode => "path-matrix-explode",
-        HelperId::QueryForm => "query-form",
-        HelperId::QueryFormExplode => "query-form-explode",
-        HelperId::QuerySpaceDelimited => "query-space-delimited",
-        HelperId::QuerySpaceDelimitedObject => "query-space-delimited-object",
-        HelperId::QueryPipeDelimited => "query-pipe-delimited",
-        HelperId::QueryPipeDelimitedObject => "query-pipe-delimited-object",
-        HelperId::QueryDeepObject => "query-deep-object",
-        HelperId::QueryDeepObjectExtended => "query-deep-object-extended",
-        HelperId::HeaderSimple => "header-simple",
-        HelperId::HeaderSimpleExplode => "header-simple-explode",
-        HelperId::ContentJsonPath => "content-json-path",
-        HelperId::ContentJsonQuery => "content-json-query",
-        HelperId::ContentJsonHeader => "content-json-header",
     }
 }
 
@@ -3523,9 +3520,9 @@ paths:
 
     #[test]
     fn every_serialization_helper_has_a_projection_name() {
-        let names = HelperId::ALL.map(parameter_helper_name);
-        assert_eq!(names.len(), 19);
-        assert_eq!(names.into_iter().collect::<BTreeSet<_>>().len(), 19);
+        let names = HelperId::ALL.map(HelperId::region_id);
+        assert_eq!(names.len(), 20);
+        assert_eq!(names.into_iter().collect::<BTreeSet<_>>().len(), 20);
         assert_eq!(parameter_location_name(ParamLocation::Cookie), "cookie");
         for (style, expected) in [
             (ParamStyle::Form, "form"),
@@ -4037,6 +4034,83 @@ paths:
             files
                 .iter()
                 .all(|file| file.relative_path != "msw/handlers/getvalues.ts")
+        );
+    }
+
+    #[test]
+    fn reserved_3_2_path_values_lose_a_handler_only_for_collections() {
+        let document = r#"
+openapi: 3.2.0
+info: { title: Reserved values, version: 1.0.0 }
+paths:
+  /scalars/{id}:
+    get:
+      operationId: getScalars
+      parameters:
+        - { name: id, in: path, required: true, allowReserved: true, schema: { type: string } }
+        - { name: session, in: cookie, allowReserved: true, schema: { type: string } }
+      responses: { "204": { description: ok } }
+  /matrix/{key}/{flag}:
+    get:
+      operationId: getMatrix
+      parameters:
+        - { name: key, in: path, required: true, style: matrix, allowReserved: true, schema: { type: string } }
+        - { name: flag, in: path, required: true, style: matrix, explode: true, allowReserved: true, schema: { type: string } }
+      responses: { "204": { description: ok } }
+  /pair/{left};{right}:
+    get:
+      operationId: getPair
+      parameters:
+        - { name: left, in: path, required: true, schema: { type: string } }
+        - { name: right, in: path, required: true, allowReserved: true, schema: { type: string } }
+      responses: { "204": { description: ok } }
+  /lists/{ids}:
+    get:
+      operationId: getLists
+      parameters:
+        - name: ids
+          in: path
+          required: true
+          allowReserved: true
+          schema: { type: array, items: { type: string } }
+      responses: { "204": { description: ok } }
+  /prefs:
+    get:
+      operationId: getPrefs
+      parameters:
+        - name: prefs
+          in: cookie
+          allowReserved: true
+          schema: { type: object, additionalProperties: { type: string } }
+      responses: { "204": { description: ok } }
+"#;
+        let (files, diagnostics) = generate_with_diagnostics(document, MSW_CONFIG);
+        let rejected = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == CODE_NONINVERTIBLE_PARAMETER)
+            .map(|diagnostic| diagnostic.message.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rejected,
+            [
+                "parameter 'flag' with matrix serialization is not invertible, so no handler is emitted: allowReserved=true permits reserved delimiters inside the wire value",
+                "parameter 'ids' with simple serialization is not invertible, so no handler is emitted: allowReserved=true permits reserved delimiters inside the wire value",
+                "parameter 'right' with simple serialization is not invertible, so no handler is emitted: allowReserved=true permits reserved delimiters inside the wire value",
+            ]
+        );
+        let paths = files
+            .iter()
+            .map(|file| file.relative_path.as_str())
+            .collect::<Vec<_>>();
+        assert!(!paths.contains(&"msw/handlers/getlists.ts"), "{paths:?}");
+        assert!(!paths.contains(&"msw/handlers/getpair.ts"), "{paths:?}");
+        // A cookie collection ignores allowReserved, so it reaches the wire, and the handler, exactly as without it.
+        assert!(paths.contains(&"msw/handlers/getprefs.ts"), "{paths:?}");
+        // The kernel's cookie decoder is named after the form serializer whichever one the client uses.
+        let handler = generated(&files, "msw/handlers/getscalars.ts");
+        assert!(
+            handler.contains("name: \"session\",\n          helper: \"query-form\","),
+            "{handler}"
         );
     }
 

@@ -3788,6 +3788,42 @@ mod tests {
     }
 
     #[test]
+    fn a_proto_named_webhook_callback_expression_or_parameter_is_an_own_index_key() {
+        // A bare `"__proto__": {...}` member sets the literal's prototype instead of adding an entry, so each of these document-supplied names has to be a computed key.
+        let operation = |name: &str| {
+            json!({
+                "operationId": name,
+                "parameters": [{ "name": "__proto__", "in": "query", "schema": { "type": "string" } }],
+                "responses": { "204": { "description": "ok" } }
+            })
+        };
+        let (files, diagnostics) = compile(json!({
+            "openapi": "3.1.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": { "/hooks": { "post": {
+                "operationId": "subscribe",
+                "responses": { "202": { "description": "accepted" } },
+                "callbacks": { "__proto__": { "__proto__": { "post": operation("notify") } } }
+            } } },
+            "webhooks": { "__proto__": { "post": operation("event") } }
+        }));
+        assert_clean(&diagnostics);
+        let webhooks = generated(&files, "zod/webhooks/index.ts");
+        assert!(webhooks.contains("  [\"__proto__\"]: {"), "{webhooks}");
+        assert!(
+            webhooks.contains("          [\"__proto__\"]: eventQueryProtoSchema,"),
+            "{webhooks}"
+        );
+        assert!(!webhooks.contains("\"__proto__\":"), "{webhooks}");
+        let callbacks = generated(&files, "zod/callbacks/index.ts");
+        assert!(
+            callbacks.contains("  [\"__proto__\"]: {\n    [\"__proto__\"]: {"),
+            "{callbacks}"
+        );
+        assert!(!callbacks.contains("\"__proto__\":"), "{callbacks}");
+    }
+
+    #[test]
     fn webhook_and_callback_indexes_keep_empty_entries_and_group_multiple_parents() {
         let (files, diagnostics) = compile(json!({
             "openapi": "3.1.0",
@@ -4272,7 +4308,8 @@ mod tests {
 
         let response = ResponseEntry {
             status: ResponseStatus::Exact("200".to_owned()),
-            description: "ok".to_owned(),
+            description: Some("ok".to_owned()),
+            summary: None,
             media_types: Vec::new(),
             headers: vec![
                 (

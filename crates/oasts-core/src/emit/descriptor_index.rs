@@ -24,9 +24,9 @@ use super::model::{EmissionModel, Registrar};
 use super::runtime_assets::rewrite_relative_ts_imports;
 use super::validators::operation_parameter_validator_names;
 use super::{
-    Emitter, GeneratedFile, SchemaChildMode, TypePosition, callback_operation,
-    callback_parent_operation, import_extension, lowercase_first, push_indent, render_ts_string,
-    uppercase_first,
+    Emitter, GeneratedFile, ObjectKeyMode, SchemaChildMode, TypePosition, callback_operation,
+    callback_parent_operation, import_extension, lowercase_first, push_indent, render_object_key,
+    render_ts_string, uppercase_first,
 };
 
 /// Which artifact a shared emission is writing for.
@@ -215,7 +215,7 @@ pub(super) fn emit_webhooks_index(
     let mut cursor = 0;
     for (webhook_index, webhook) in analyzed.ir.webhooks.iter().enumerate() {
         body.push_str("  ");
-        body.push_str(&render_ts_string(&webhook.name));
+        body.push_str(&render_object_key(&webhook.name, ObjectKeyMode::ProtoSafe));
         body.push_str(": {");
         let mut wrote_method = false;
         while let Some(allocated) = analyzed
@@ -309,15 +309,16 @@ pub(super) fn emit_callbacks_index(
             let callback_index = analyzed.callback_names[entries[cursor]].callback_index;
             let callback = &parent_operation.callbacks[callback_index];
             body.push_str("  ");
-            body.push_str(&render_ts_string(&callback.name));
+            body.push_str(&render_object_key(&callback.name, ObjectKeyMode::ProtoSafe));
             body.push_str(": {\n");
             while cursor < entries.len()
                 && analyzed.callback_names[entries[cursor]].callback_index == callback_index
             {
                 let expression_index = analyzed.callback_names[entries[cursor]].expression_index;
                 body.push_str("    ");
-                body.push_str(&render_ts_string(
+                body.push_str(&render_object_key(
                     &callback.expressions[expression_index].expression,
+                    ObjectKeyMode::ProtoSafe,
                 ));
                 body.push_str(": {\n");
                 while cursor < entries.len() && {
@@ -404,7 +405,10 @@ fn write_request_descriptor_method(
                 let export = format!("{}{export_suffix}", lowercase_first(export_type));
                 entry.insert(export.clone());
                 push_indent(body, indent + 6);
-                body.push_str(&render_ts_string(&parameter.name));
+                body.push_str(&render_object_key(
+                    &parameter.name,
+                    ObjectKeyMode::ProtoSafe,
+                ));
                 body.push_str(": ");
                 body.push_str(&export);
                 body.push_str(",\n");

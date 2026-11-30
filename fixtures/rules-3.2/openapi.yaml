@@ -1,0 +1,235 @@
+openapi: 3.2.1
+info:
+  title: OpenAPI 3.2 rule changes
+  version: 1.0.0
+servers:
+  - url: https://api.example.test/{version}
+    variables:
+      version:
+        default: v1
+paths:
+  /pets/{petId}:
+    get:
+      operationId: getPet
+      parameters:
+        - name: petId
+          in: path
+          required: true
+          allowReserved: true
+          schema:
+            type: string
+        - name: session
+          in: cookie
+          allowReserved: true
+          schema:
+            type: string
+        - name: filter
+          in: query
+          style: deepObject
+          schema:
+            type: object
+            properties:
+              color:
+                type: string
+      responses:
+        '200':
+          summary: Found
+          description: The pet with that identifier.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Pet'
+        '404':
+          summary: No pet has that identifier
+        default:
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /pets/{petId}/album:
+    get:
+      operationId: getAlbum
+      parameters:
+        - name: petId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The pet's photo album as named parts.
+          content:
+            multipart/form-data:
+              schema:
+                type: object
+                required:
+                  - caption
+                properties:
+                  caption:
+                    type: string
+                  rating:
+                    type: integer
+                  grid:
+                    type: array
+                    items:
+                      type: array
+                      items:
+                        type: integer
+              encoding:
+                rating:
+                  contentType: application/json
+                caption:
+                  contentType: text/plain
+                  headers:
+                    X-Caption-Language:
+                      schema:
+                        type: string
+    put:
+      operationId: putAlbum
+      parameters:
+        - name: petId
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required:
+                - grid
+              properties:
+                grid:
+                  type: array
+                  items:
+                    type: array
+                    items:
+                      type: integer
+                pages:
+                  type: array
+                  items:
+                    type: array
+                    items:
+                      type: string
+                      format: binary
+      responses:
+        '204':
+          description: Stored.
+  /visits:
+    post:
+      operationId: recordVisit
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Visit'
+      responses:
+        '200':
+          description: The visit as recorded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Visit'
+components:
+  schemas:
+    Pet:
+      oneOf:
+        - $ref: '#/components/schemas/Cat'
+        - $ref: '#/components/schemas/Dog'
+        - $ref: '#/components/schemas/OtherPet'
+      discriminator:
+        propertyName: petType
+        mapping:
+          cat: '#/components/schemas/Cat'
+          dog: '#/components/schemas/Dog'
+        defaultMapping: OtherPet
+    Cat:
+      type: object
+      required:
+        - petType
+        - name
+      properties:
+        petType:
+          const: cat
+        name:
+          type: string
+        indoor:
+          type: boolean
+    Dog:
+      type: object
+      required:
+        - petType
+        - name
+      properties:
+        petType:
+          const: dog
+        name:
+          type: string
+        breed:
+          type: string
+    OtherPet:
+      type: object
+      required:
+        - name
+      properties:
+        petType:
+          type: string
+          not:
+            enum:
+              - cat
+              - dog
+        name:
+          type: string
+    Visit:
+      oneOf:
+        - $ref: '#/components/schemas/Checkup'
+        - $ref: '#/components/schemas/Grooming'
+        - $ref: '#/components/schemas/OtherVisit'
+      discriminator:
+        propertyName: kind
+        defaultMapping: '#/components/schemas/OtherVisit'
+    Checkup:
+      type: object
+      required:
+        - kind
+        - at
+      properties:
+        kind:
+          const: Checkup
+        at:
+          type: string
+          format: date-time
+    Grooming:
+      type: object
+      required:
+        - kind
+        - at
+      properties:
+        kind:
+          const: Grooming
+        at:
+          type: string
+          format: date-time
+    OtherVisit:
+      type: object
+      required:
+        - at
+      properties:
+        kind:
+          enum:
+            - Other
+        at:
+          type: string
+          format: date-time
+        note:
+          type: string
+    Error:
+      type: object
+      required:
+        - message
+      properties:
+        message:
+          type: string

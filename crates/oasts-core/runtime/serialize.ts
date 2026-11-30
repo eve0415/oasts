@@ -8,10 +8,14 @@ export type ParamValue =
   | readonly ParamPrimitive[]
   | Readonly<Record<string, ParamPrimitive>>;
 
-type ComponentPolicy = boolean | null;
+// The reserved characters a component leaves raw: none (`false`), every RFC 3986 reserved character (`true`), or the subset a location admits.
+type ReservedPolicy = boolean | string;
+// `null` passes the text through unencoded.
+type ComponentPolicy = ReservedPolicy | null;
 
 const UNRESERVED = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~";
 const RESERVED = ":/?#[]@!$&'()*+,;=";
+const HEX_DIGITS = "0123456789ABCDEFabcdef";
 const TCHAR = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!#$%&'*+-.^_`|~";
 const TOKEN_PATTERN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/u;
 const QDTEXT_PATTERN = /^[\t\x20\x21\x23-\x5b\x5d-\x7e\u0080-\u00ff]$/u;
@@ -28,15 +32,19 @@ export class EncodeError extends Error {
 
 export function encodeComponent(
   text: string,
-  allowReserved: boolean,
+  allowReserved: ReservedPolicy,
 ): string {
+  const reserved =
+    allowReserved === true ? RESERVED : allowReserved === false ? "" : allowReserved;
+  const bytes = UTF8_ENCODER.encode(text);
   let encoded = "";
 
-  for (const byte of UTF8_ENCODER.encode(text)) {
+  for (const [index, byte] of bytes.entries()) {
     const character = String.fromCharCode(byte);
     if (
       UNRESERVED.includes(character) ||
-      (allowReserved && RESERVED.includes(character))
+      reserved.includes(character) ||
+      (allowReserved !== false && isPercentTriple(bytes, index))
     ) {
       encoded += character;
     } else {
@@ -45,6 +53,17 @@ export function encodeComponent(
   }
 
   return encoded;
+}
+
+// Reserved expansion (RFC 6570 §3.2.3, OAS 3.2 §4.12.2.2) passes a percent-encoded triple through unchanged, so a `%` followed by two hex digits stays raw and only a lone `%` is encoded. The two digits are unreserved and pass on their own, which also keeps their case.
+function isPercentTriple(bytes: Uint8Array, index: number): boolean {
+  return (
+    bytes[index] === 0x25 && isHexDigit(bytes[index + 1]) && isHexDigit(bytes[index + 2])
+  );
+}
+
+function isHexDigit(byte: number | undefined): boolean {
+  return byte !== undefined && HEX_DIGITS.includes(String.fromCharCode(byte));
 }
 
 function isParamArray(value: ParamValue): value is readonly ParamPrimitive[] {
@@ -96,7 +115,7 @@ function serializeQueryFormValue(
   name: string,
   value: ParamValue,
   explode: boolean,
-  allowReserved: boolean,
+  allowReserved: ReservedPolicy,
 ): string {
   const encodedName = renderName(name);
   if (!explode) {
@@ -311,6 +330,25 @@ function contentJsonString(value: unknown): string {
     throw new TypeError("content parameter value is not JSON-serializable");
   }
   return serialized;
+}
+//#endregion
+
+//#region oxs:helper:cookie-form
+// RFC 6265 §4.2.1 `cookie-octet`'s reserved members: `,` and `;` would end the cookie-pair.
+const COOKIE_RESERVED = ":/?#[]@!$&'()*+=";
+
+export function serializeCookieForm(
+  name: string,
+  value: ParamValue,
+  allowReserved: boolean,
+): string {
+  // Generated clients route only scalar cookies here: a collection's list separator could not be encoded apart from a value's own comma, so a cookie collection ignores allowReserved at generation time.
+  return serializeQueryFormValue(
+    name,
+    value,
+    false,
+    allowReserved ? COOKIE_RESERVED : false,
+  );
 }
 //#endregion
 
@@ -1031,9 +1069,9 @@ export function decodeMultipartResponse(
 export function serializePathLabel(
   _name: string,
   value: ParamValue,
-  _allowReserved: boolean,
+  allowReserved: boolean,
 ): string {
-  return serializeLabelValue(value, false, false);
+  return serializeLabelValue(value, false, pathPolicy(allowReserved));
 }
 //#endregion
 
@@ -1041,9 +1079,9 @@ export function serializePathLabel(
 export function serializePathLabelExplode(
   _name: string,
   value: ParamValue,
-  _allowReserved: boolean,
+  allowReserved: boolean,
 ): string {
-  return serializeLabelValue(value, true, false);
+  return serializeLabelValue(value, true, pathPolicy(allowReserved));
 }
 //#endregion
 
@@ -1075,9 +1113,9 @@ function serializeLabelValue(
 export function serializePathMatrix(
   name: string,
   value: ParamValue,
-  _allowReserved: boolean,
+  allowReserved: boolean,
 ): string {
-  return serializeMatrixValue(name, value, false, false);
+  return serializeMatrixValue(name, value, false, pathPolicy(allowReserved));
 }
 //#endregion
 
@@ -1085,9 +1123,9 @@ export function serializePathMatrix(
 export function serializePathMatrixExplode(
   name: string,
   value: ParamValue,
-  _allowReserved: boolean,
+  allowReserved: boolean,
 ): string {
-  return serializeMatrixValue(name, value, true, false);
+  return serializeMatrixValue(name, value, true, pathPolicy(allowReserved));
 }
 //#endregion
 
@@ -1130,13 +1168,23 @@ function serializeMatrixValue(
 }
 //#endregion
 
+//#region oxs:helper:path-reserved
+// RFC 3986 `pchar`'s reserved members: OAS 3.2 §4.12.2.2 keeps `/`, `?` and `#` out of a path value, and `[` and `]` are not legal in a path segment at all.
+const PATH_RESERVED = ":@!$&'()*+,;=";
+
+// A path value under OAS 3.2 `allowReserved` keeps every reserved character a path segment admits.
+function pathPolicy(allowReserved: boolean): ReservedPolicy {
+  return allowReserved ? PATH_RESERVED : false;
+}
+//#endregion
+
 //#region oxs:helper:path-simple
 export function serializePathSimple(
   _name: string,
   value: ParamValue,
-  _allowReserved: boolean,
+  allowReserved: boolean,
 ): string {
-  return serializeSimpleValue(value, false, false);
+  return serializeSimpleValue(value, false, pathPolicy(allowReserved));
 }
 //#endregion
 
@@ -1144,9 +1192,9 @@ export function serializePathSimple(
 export function serializePathSimpleExplode(
   _name: string,
   value: ParamValue,
-  _allowReserved: boolean,
+  allowReserved: boolean,
 ): string {
-  return serializeSimpleValue(value, true, false);
+  return serializeSimpleValue(value, true, pathPolicy(allowReserved));
 }
 //#endregion
 

@@ -321,6 +321,14 @@ pub struct EncodingObject {
     pub source: SourceRef,
 }
 
+impl EncodingObject {
+    /// Whether the Encoding Object declares any RFC 6570 serialization field (`style`, `explode` or `allowReserved`), which on a multipart part means its `contentType` is ignored.
+    #[must_use]
+    pub fn has_rfc6570_fields(&self) -> bool {
+        self.style.is_some() || self.explode.is_some() || self.allow_reserved_explicit
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EncodingHeader {
     /// Whether callers must supply this header.
@@ -446,7 +454,10 @@ pub struct OAuthFlow {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResponseEntry {
     pub status: ResponseStatus,
-    pub description: String,
+    /// Required through OpenAPI 3.1; optional from 3.2, where `summary` may stand in for it.
+    pub description: Option<String>,
+    /// The OpenAPI 3.2 short summary; always `None` for an earlier document.
+    pub summary: Option<String>,
     pub media_types: Vec<MediaType>,
     /// Named response headers, in source insertion order.
     pub headers: Vec<(String, ResponseHeader)>,
@@ -863,6 +874,10 @@ pub enum TupleRest {
 pub struct Discriminator {
     pub property_name: String,
     pub mapping: Vec<(String, String)>,
+    /// OpenAPI 3.2 `defaultMapping`: the schema a payload selects when its discriminating value is absent or matches no mapping. Always `None` for an earlier document.
+    pub default_mapping: Option<String>,
+    /// Whether the schema declaring the discriminator lists its property in its own `required`.
+    pub parent_requires: bool,
     pub source: SourceRef,
 }
 
@@ -1112,7 +1127,7 @@ mod tests {
         assert_eq!(size_of::<SchemaDocs>(), 200);
         assert_eq!(size_of::<EnumExtensionData>(), 288);
         assert_eq!(size_of::<NumericConstraints>(), 120);
-        assert_eq!(size_of::<Discriminator>(), 112);
+        assert_eq!(size_of::<Discriminator>(), 144);
         assert_eq!(size_of::<SourceRef>(), 64);
     }
 

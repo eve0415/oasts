@@ -28,6 +28,7 @@ const binary = path.join(repoRoot, "target/debug/oasts");
 const fixtureSource = path.join(repoRoot, "fixtures/msw-showcase-3.1");
 const emptyPathFixtureSource = path.join(repoRoot, "fixtures/msw-empty-path-3.1");
 const transformFixtureSource = path.join(repoRoot, "fixtures/transform-msw-3.1");
+const rulesFixtureSource = path.join(repoRoot, "fixtures/rules-3.2");
 
 const BASE = "https://api.test/v1";
 
@@ -44,6 +45,9 @@ let getRepoIssuesHandler: ExportedFunction;
 let getLatestEventHandler: ExportedFunction;
 let getLatestEvent: ExportedFunction;
 let createTransformTransport: ExportedFunction;
+let getReservedPetHandler: ExportedFunction;
+let getReservedPet: ExportedFunction;
+let createReservedTransport: ExportedFunction;
 
 // Registered last, so it only answers when no generated handler matched. That makes "did our
 // matcher match?" an observable fact rather than an inference from an unhandled-request warning.
@@ -64,9 +68,11 @@ before(async () => {
   const fixtureRoot = path.join(temporaryRoot, "msw-showcase-3.1");
   const emptyPathFixtureRoot = path.join(temporaryRoot, "msw-empty-path-3.1");
   const transformFixtureRoot = path.join(temporaryRoot, "transform-msw-3.1");
+  const rulesFixtureRoot = path.join(temporaryRoot, "rules-3.2");
   await cp(fixtureSource, fixtureRoot, { recursive: true });
   await cp(emptyPathFixtureSource, emptyPathFixtureRoot, { recursive: true });
   await cp(transformFixtureSource, transformFixtureRoot, { recursive: true });
+  await cp(rulesFixtureSource, rulesFixtureRoot, { recursive: true });
   execFileSync(binary, ["generate", "--config", "oasts-msw.yaml"], {
     cwd: fixtureRoot,
     stdio: "pipe",
@@ -77,6 +83,10 @@ before(async () => {
   });
   execFileSync(binary, ["generate", "--config", "oasts-msw.yaml"], {
     cwd: transformFixtureRoot,
+    stdio: "pipe",
+  });
+  execFileSync(binary, ["generate", "--config", "oasts-msw.yaml"], {
+    cwd: rulesFixtureRoot,
     stdio: "pipe",
   });
   // Emitted handlers import `msw` bare, the way a consumer's would. Nothing resolves that from a
@@ -92,6 +102,9 @@ before(async () => {
   const transformGeneratedRoot = path.join(transformFixtureRoot, "generated-msw");
   await cp(emptyPathGeneratedRoot, path.join(generatedRoot, "empty-path"), { recursive: true });
   await cp(transformGeneratedRoot, path.join(generatedRoot, "transform"), { recursive: true });
+  await cp(path.join(rulesFixtureRoot, "generated-msw"), path.join(generatedRoot, "rules"), {
+    recursive: true,
+  });
 
   register(new URL("./resolve-generated.mjs", import.meta.url), {
     data: { generatedRootUrl: pathToFileURL(generatedRoot).href },
@@ -143,6 +156,18 @@ before(async () => {
   );
   createTransformTransport = requiredFunction(
     await import(pathToFileURL(path.join(generatedRoot, "transform/runtime/transport.ts")).href),
+    "createTransport",
+  );
+
+  const loadRules = async (relative: string): Promise<unknown> =>
+    import(pathToFileURL(path.join(generatedRoot, "rules", relative)).href);
+  getReservedPetHandler = requiredFunction(
+    await loadRules("msw/handlers/getpet.ts"),
+    "getPetHandler",
+  );
+  getReservedPet = requiredFunction(await loadRules("client/operations/getpet.ts"), "getPet");
+  createReservedTransport = requiredFunction(
+    await loadRules("runtime/transport.ts"),
     "createTransport",
   );
 
@@ -672,4 +697,78 @@ test("a later registered handler overrides an earlier one, as server.use promise
   const response = await fetch(`${BASE}/pets/2`);
   assert.equal(response.status, 200);
   assert.deepEqual(await response.json(), { id: 2, name: "override" });
+});
+
+test("an OpenAPI 3.2 reserved path and cookie value reaches the resolver exactly as the client sent it", async () => {
+  // Every reserved character a path segment admits, and every one a cookie value admits.
+  const petId = ":@!$&'()*+,;=";
+  const session = ":/?#[]@!$&'()*+=";
+  let seen: Readonly<Record<string, unknown>> | undefined;
+  use(
+    getReservedPetHandler(
+      (input: unknown) => {
+        const resolverInput = requiredRecord(input, "resolver input");
+        const request = resolverInput["request"];
+        assert.ok(request instanceof Request);
+        seen = {
+          pathname: new URL(request.url).pathname,
+          cookie: request.headers.get("cookie"),
+          params: resolverInput["params"],
+          cookies: resolverInput["cookies"],
+        };
+        const respond = requiredFunction(input, "respond");
+        return respond({ match: 404, status: 404 });
+      },
+      { baseUrl: BASE },
+    ),
+  );
+
+  const transport = createReservedTransport({ baseUrl: BASE });
+  const result = requiredRecord(
+    await getReservedPet(transport, { path: { petId }, cookie: { session } }),
+    "getPet result",
+  );
+  // The reserved characters crossed the wire raw, and the handler decoded what the client meant.
+  assert.deepEqual(seen, {
+    pathname: "/v1/pets/:@!$&'()*+,;=",
+    cookie: "session=:/?#[]@!$&'()*+=",
+    params: { petId },
+    cookies: { session },
+  });
+  assert.equal(result["outcome"], 404);
+});
+
+test("an OpenAPI 3.2 reserved path and cookie value sends a pre-encoded triple unchanged and the resolver reads its character", async () => {
+  let seen: Readonly<Record<string, unknown>> | undefined;
+  use(
+    getReservedPetHandler(
+      (input: unknown) => {
+        const resolverInput = requiredRecord(input, "resolver input");
+        const request = resolverInput["request"];
+        assert.ok(request instanceof Request);
+        seen = {
+          pathname: new URL(request.url).pathname,
+          cookie: request.headers.get("cookie"),
+          params: resolverInput["params"],
+          cookies: resolverInput["cookies"],
+        };
+        const respond = requiredFunction(input, "respond");
+        return respond({ match: 404, status: 404 });
+      },
+      { baseUrl: BASE },
+    ),
+  );
+
+  const transport = createReservedTransport({ baseUrl: BASE });
+  const result = requiredRecord(
+    await getReservedPet(transport, { path: { petId: "a%2Fb%" }, cookie: { session: "a%2Cb" } }),
+    "getPet result",
+  );
+  assert.deepEqual(seen, {
+    pathname: "/v1/pets/a%2Fb%25",
+    cookie: "session=a%2Cb",
+    params: { petId: "a/b%" },
+    cookies: { session: "a,b" },
+  });
+  assert.equal(result["outcome"], 404);
 });

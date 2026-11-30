@@ -1,13 +1,15 @@
 //! An OpenAPI 3.2 document compiles exactly as the same document declared 3.1 does, except where a 3.2 rule is meant to change the output.
 //!
 //! Line coverage cannot see a comparison that sends 3.2 down a 3.0 branch: the branch still runs, just for the wrong document. Recompiling every committed 3.1 fixture with its root `openapi` rewritten to `3.2.0` and diffing the result against the untouched run is what does.
+//!
+//! Where a 3.2 rule is meant to change the output, `fixtures/rules-3.2` shows the change through the same public pipeline: the parameter descriptors `allowReserved` now reaches on path and cookie parameters, and the multipart response plan its Encoding Objects now shape.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use oasts_core::config::load_config;
-use oasts_core::diag::{Diagnostic, DiagnosticSink};
+use oasts_core::diag::{Diagnostic, DiagnosticSink, Severity};
 use oasts_core::emit::source_digest;
 use oasts_core::inputs::InputRecorder;
 use oasts_core::loader::load_graph;
@@ -242,4 +244,57 @@ fn copy_tree(from: &Path, to: &Path) {
             fs::copy(&path, to.join(name)).expect("fixture file copy");
         }
     }
+}
+
+fn compiled_client_module(operation: &str) -> String {
+    let directory = workspace_root().join("fixtures/rules-3.2");
+    let workspace =
+        load_config(Some(&directory.join("oasts.yaml")), &directory).expect("config should load");
+    let spec = workspace.specs.into_iter().next().expect("one spec");
+    let mut sink = DiagnosticSink::new();
+    let files = compile(
+        &spec.config,
+        FetcherHandle::None,
+        true,
+        &mut InputRecorder::off(),
+        &mut sink,
+    )
+    .expect("the fixture compiles");
+    assert!(
+        sink.as_slice()
+            .iter()
+            .all(|diagnostic| diagnostic.severity != Severity::Error),
+        "{:#?}",
+        sink.as_slice()
+    );
+    let path = format!("client/operations/{operation}.ts");
+    files
+        .into_iter()
+        .find(|file| file.relative_path == path)
+        .map(|file| file.content)
+        .expect("the operation module is emitted")
+}
+
+#[test]
+fn allow_reserved_reaches_path_and_cookie_descriptors() {
+    let module = compiled_client_module("getpet");
+    for expected in [
+        "{ name: \"petId\", location: \"path\", required: true, serialize: serializePathSimple, allowReserved: true }",
+        "{ name: \"session\", location: \"cookie\", required: false, serialize: serializeCookieForm, allowReserved: true }",
+    ] {
+        assert!(
+            module.contains(expected),
+            "missing {expected:?} in:\n{module}"
+        );
+    }
+}
+
+#[test]
+fn response_encodings_shape_the_multipart_decoder() {
+    let module = compiled_client_module("getalbum");
+    let expected = "plan: { parts: [{ name: \"caption\", payload: \"text\", repeated: false }, { name: \"rating\", payload: \"json\", repeated: false }, { name: \"grid\", payload: \"json\", repeated: true }], additional: { payload: \"wire\", repeated: false } }";
+    assert!(
+        module.contains(expected),
+        "missing {expected:?} in:\n{module}"
+    );
 }
