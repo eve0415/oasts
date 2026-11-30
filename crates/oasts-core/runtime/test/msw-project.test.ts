@@ -1610,6 +1610,17 @@ describe("MSW style: cookie projection", () => {
     );
   });
 
+  test("a Cookie header splits on ';' with the whitespace around each pair trimmed and empty parts skipped", () => {
+    assert.deepEqual(
+      projectCookie(cookieHeaderContext("R=1;  G=2; B=3; "), "rgb", CLOSED_RGB_SHAPE),
+      { R: 1, G: 2, B: 3 },
+    );
+    assert.equal(
+      projectCookie(cookieHeaderContext("R=1;  theme=dark"), "theme", STRING_SHAPE),
+      "dark",
+    );
+  });
+
   test("without a Cookie header the parsed cookie record is read instead", () => {
     const noHeader = { request: new Request("https://api.test/v1/preferences") };
     assert.equal(

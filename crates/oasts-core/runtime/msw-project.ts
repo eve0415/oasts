@@ -1228,6 +1228,9 @@ function projectWireValue(context: ProjectionContext, descriptor: ParameterDescr
   return raw === null ? MISSING : decodeHeaderValue(raw, descriptor.helper, descriptor.shape);
 }
 
+// The optional whitespace a sender may leave around a cookie-pair: RFC 6265 §5.4 joins pairs with "; ", and lenient senders add more or leave a trailing separator.
+const COOKIE_PAIR_OWS = /^[\t ]+|[\t ]+$/gu;
+
 /**
  * Every cookie-pair the request carries, in order, read from the raw `Cookie` header because MSW's parsed record keeps one value per name and an exploded `style: cookie` array repeats its name.
  * A request without the header, as a browser's service worker sees it, falls back to that record.
@@ -1238,12 +1241,15 @@ function cookiePairs(context: ProjectionContext): readonly QueryPair[] {
   if (header === null) {
     return Object.entries(context.cookies ?? {}).map(([name, rawValue]) => ({ name, rawValue }));
   }
-  return header.split(";").map((part) => {
-    const pair = part.startsWith(" ") ? part.slice(1) : part;
+  return header.split(";").flatMap((part) => {
+    const pair = part.replace(COOKIE_PAIR_OWS, "");
+    if (pair === "") {
+      return [];
+    }
     const equals = pair.indexOf("=");
     return equals < 0
-      ? { name: "", rawValue: pair }
-      : { name: pair.slice(0, equals), rawValue: pair.slice(equals + 1) };
+      ? [{ name: "", rawValue: pair }]
+      : [{ name: pair.slice(0, equals), rawValue: pair.slice(equals + 1) }];
   });
 }
 
