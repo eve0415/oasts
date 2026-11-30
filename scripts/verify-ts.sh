@@ -570,6 +570,8 @@ generate_and_verify methods-3.2 oasts-msw.yaml "$work/methods-msw" msw "methods-
 generate_and_verify params-3.2 oasts-msw.yaml "$work/params-msw" msw "params-3.2" link
 # OpenAPI 3.2 sequential bodies: a resolver returns items the kernel frames, and receives a JSON Lines request body as decoded items, which no row above exercises.
 generate_and_verify streaming-3.2 oasts-msw.yaml "$work/streaming-3.2-msw" msw "streaming-3.2" link
+# The same document under a date/time representation: a text-data event's resolver supplies the component's wire twin, which only a converting representation declares.
+generate_and_verify streaming-3.2 oasts-msw-date.yaml "$work/streaming-3.2-msw-date" msw "streaming-3.2 (date)" link
 
 # The tanstack artifact. Descriptors import no TanStack package, so unlike the msw and zod rows this
 # one needs no node_modules link — if it ever does, something started depending on a peer.
@@ -607,8 +609,9 @@ pnpm exec tsc --strict --noEmit --skipLibCheck false --target es2022 --module es
 echo "compile-assert matrix ok: params-3.2"
 # Every OpenAPI 3.2 sequential operation is skipped, as every OpenAPI 3.0/3.1 streaming one is.
 generate_and_verify streaming-3.2 oasts-tanstack.yaml "$work/streaming-3.2-tanstack" tanstack "streaming-3.2"
-# The streaming compile-assert reads the client and msw trees together, so the client is generated beside it in the msw row's directory, which already carries the node_modules link.
-(cd "$work/streaming-3.2-msw" && "$OLDPWD/$bin" generate --config oasts.yaml)
+# The streaming compile-assert reads the client and both msw trees together, so they are generated beside it in the msw row's directory, which already carries the node_modules link.
+(cd "$work/streaming-3.2-msw" && "$OLDPWD/$bin" generate --config oasts.yaml \
+  && "$OLDPWD/$bin" generate --config oasts-msw-date.yaml)
 pnpm exec tsc --strict --noEmit --skipLibCheck false --target es2022 --module esnext \
   --moduleResolution bundler "$work/streaming-3.2-msw/compile-assert/cases.ts"
 echo "compile-assert matrix ok: streaming-3.2"

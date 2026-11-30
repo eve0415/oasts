@@ -1,5 +1,5 @@
 // Type-level assertions for the OpenAPI 3.2 sequential media types this fixture declares: JSON Lines, JSON text sequences and server-sent events, as responses and as request bodies, including a Media Type Object shared by reference.
-// The file has no runtime behavior and is typechecked only after the emitter writes the sibling `../generated` and `../generated-msw` trees.
+// The file has no runtime behavior and is typechecked only after the emitter writes the sibling `../generated`, `../generated-msw` and `../generated-msw-date` trees.
 //
 // Imports use `.js` suffixes because emit.importExtension resolves to `.js` over the on-disk `.ts`.
 
@@ -29,6 +29,8 @@ import type { ExportTicksResponse } from "../generated-msw/msw/handlers/exportti
 import type { UploadTicksResolverInput } from "../generated-msw/msw/handlers/uploadticks.js";
 import type { WatchMessagesResponse } from "../generated-msw/msw/handlers/watchmessages.js";
 import type { WatchTicksResponse } from "../generated-msw/msw/handlers/watchticks.js";
+import type { StampWire as MswDateStampWire } from "../generated-msw-date/types/components/stamp.js";
+import type { WatchStampsResponse as MswDateWatchStampsResponse } from "../generated-msw-date/msw/handlers/watchstamps.js";
 
 // Invariant type equality: true only when A and B are mutually assignable in both variance positions.
 // One-way assignability would let a too-wide declared type pass silently.
@@ -105,3 +107,10 @@ type AssertMessagesHandlerBody = Expect<
   >
 >;
 
+// 6. Under a date/time representation, a resolver supplies a text-data event in its wire form, because the kernel writes each field as raw text with no conversion.
+type AssertStampsHandlerBody = Expect<
+  Equal<
+    MswDateWatchStampsResponse["body"],
+    ReadableStream<Uint8Array> | AsyncIterable<MswDateStampWire> | Iterable<MswDateStampWire>
+  >
+>;

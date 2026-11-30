@@ -51,6 +51,17 @@ components:
         token:
           type: string
           writeOnly: true
+    # A text-data event whose `id` converts under a date/time representation. A handler writes the event's fields as raw text, so it supplies the `id` as the string it is on the wire.
+    Stamp:
+      type: object
+      required:
+        - data
+      properties:
+        data:
+          type: string
+        id:
+          type: string
+          format: date-time
   mediaTypes:
     # One Media Type Object shared by reference: a request body and a response both read it.
     TickLines:
@@ -148,6 +159,17 @@ paths:
                       type: string
                     event:
                       type: string
+  # Text-data events typed by a component.
+  /stamps:
+    get:
+      operationId: watchStamps
+      responses:
+        '200':
+          description: One stamp per event.
+          content:
+            text/event-stream:
+              itemSchema:
+                $ref: '#/components/schemas/Stamp'
   # The shared Media Type Object as a JSON Lines request body...
   /ticks/upload:
     post:

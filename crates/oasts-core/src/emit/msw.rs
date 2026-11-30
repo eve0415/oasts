@@ -340,7 +340,7 @@ fn emit_paths(
                         renderer.collect_operation_imports(
                             &media.schema,
                             TypePosition::Response,
-                            TypeAxis::Application,
+                            response_body_axis(media, projector),
                             &mut component_imports,
                         );
                     }
@@ -608,7 +608,7 @@ fn emit_operation(
                 renderer.collect_operation_imports(
                     &media.schema,
                     TypePosition::Response,
-                    TypeAxis::Application,
+                    response_body_axis(media, projector),
                     &mut component_imports,
                 );
             }
@@ -2520,7 +2520,7 @@ fn response_body_type(
             kind,
             &media.schema,
             TypePosition::Response,
-            TypeAxis::Application,
+            response_body_axis(media, projector),
             4,
         );
         return format!("ReadableStream<Uint8Array> | AsyncIterable<{item}> | Iterable<{item}>");
@@ -2534,6 +2534,33 @@ fn response_body_type(
         )
     } else {
         "Uint8Array".to_owned()
+    }
+}
+
+/// The surface a resolver supplies one response body on.
+///
+/// A JSON writer takes the application form, because `JSON.stringify` writes a converted value back as its wire text. A text-data server-sent event is written field by field as raw text, so each event is supplied in its wire form: a `Date` in its `id` would be refused as a field that is not a string.
+fn response_body_axis(
+    media: &crate::ir::MediaType,
+    projector: &PrimitiveDomainProjector<'_>,
+) -> TypeAxis {
+    match classify_response_media(media, projector) {
+        ResponseMediaKind::Streaming(StreamKind::Sequence(SequenceKind::SseText { .. })) => {
+            TypeAxis::Wire
+        }
+        ResponseMediaKind::Streaming(
+            StreamKind::Sse
+            | StreamKind::Raw
+            | StreamKind::Sequence(
+                SequenceKind::JsonLines | SequenceKind::JsonSeq | SequenceKind::SseJson,
+            ),
+        )
+        | ResponseMediaKind::Json
+        | ResponseMediaKind::Xml
+        | ResponseMediaKind::Multipart
+        | ResponseMediaKind::MultipartUnnamed
+        | ResponseMediaKind::Text
+        | ResponseMediaKind::Binary => TypeAxis::Application,
     }
 }
 
@@ -6450,6 +6477,64 @@ paths:
         let paths = generated(&files, "msw/paths.ts");
         assert!(
             paths.contains("import type { SseEvent } from \"../types/stream.js\";\n"),
+            "{paths}"
+        );
+    }
+
+    #[test]
+    fn a_text_data_event_is_supplied_in_the_wire_form_the_kernel_writes_unconverted() {
+        let document = r#"
+openapi: 3.2.0
+info:
+  title: t
+  version: '1'
+components:
+  schemas:
+    Stamp:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: string
+        id:
+          type: string
+          format: date-time
+paths:
+  /stamps:
+    get:
+      operationId: watchStamps
+      responses:
+        '200':
+          description: streamed
+          content:
+            text/event-stream:
+              itemSchema:
+                $ref: '#/components/schemas/Stamp'
+"#;
+        let (files, diagnostics) = generate_with_config(document, |config| {
+            config.types.date_time = DateTimeRepresentation::Date;
+        });
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        // The wire twin the handler names is declared by the types artifact it imports from.
+        let stamp = generated(&files, "types/components/stamp.ts");
+        assert!(stamp.contains("export interface StampWire {\n"), "{stamp}");
+        let stamps = generated(&files, "msw/handlers/watchstamps.ts");
+        assert!(
+            stamps.contains("body: ReadableStream<Uint8Array> | AsyncIterable<StampWire> | Iterable<StampWire> }"),
+            "{stamps}"
+        );
+        assert!(
+            stamps
+                .contains("import type { StampWire } from \"../../types/components/stamp.js\";\n"),
+            "{stamps}"
+        );
+        let paths = generated(&files, "msw/paths.ts");
+        assert!(
+            paths.contains("\"text/event-stream\": ReadableStream<Uint8Array> | AsyncIterable<StampWire> | Iterable<StampWire>;\n"),
+            "{paths}"
+        );
+        assert!(
+            paths.contains("import type { StampWire } from \"../types/components/stamp.js\";\n"),
             "{paths}"
         );
     }
