@@ -1162,7 +1162,8 @@ class PathTemplateHttpHandler<
   ResponseBody extends DefaultBodyType,
 > extends HttpHandler {
   readonly #baseUrl: string;
-  readonly #pathTemplate: PathTemplate;
+  readonly #template: TemplatePattern;
+  #compiled: CompiledTemplatePattern | undefined;
 
   constructor(
     method: string,
@@ -1173,7 +1174,7 @@ class PathTemplateHttpHandler<
   ) {
     super(method, `${baseUrl}${pathPattern}`, resolver);
     this.#baseUrl = baseUrl;
-    this.#pathTemplate = pathTemplate;
+    this.#template = templatePattern(pathTemplate);
   }
 
   override async parse(
@@ -1183,10 +1184,15 @@ class PathTemplateHttpHandler<
     if (!parsed.match.matches) {
       return parsed;
     }
+    const basePathname = resolvedBaseUrl(
+      this.#baseUrl,
+      args.resolutionContext?.baseUrl,
+      args.request.url,
+    ).pathname;
     const parameters = matchPathTemplate(
-      args.request,
-      resolvedBaseUrl(this.#baseUrl, args.resolutionContext?.baseUrl, args.request.url),
-      this.#pathTemplate,
+      args.request.url,
+      this.#pattern(basePathname),
+      this.#template.names,
     );
     return {
       match:
@@ -1195,6 +1201,23 @@ class PathTemplateHttpHandler<
           : { matches: true, params: parameters },
       cookies: parsed.cookies,
     };
+  }
+
+  /**
+   * The template compiled behind a base pathname.
+   * The base resolves the same way on every request in practice, so the last compiled pattern is kept and reused while its base pathname stays the same.
+   */
+  #pattern(basePathname: string): RegExp {
+    const compiled = this.#compiled;
+    if (compiled !== undefined && compiled.basePathname === basePathname) {
+      return compiled.pattern;
+    }
+    const pattern = new RegExp(
+      `^${escapeRegex(basePathname.replace(/\/$/u, ""))}${this.#template.source}/?$`,
+      "u",
+    );
+    this.#compiled = { basePathname, pattern };
+    return pattern;
   }
 }
 
@@ -1251,26 +1274,43 @@ function documentLocation(): string | undefined {
     : undefined;
 }
 
-/** The template's raw parameter values by name when the request path is exactly `baseUrl` followed by the template. */
-function matchPathTemplate(
-  request: Request,
-  baseUrl: URL,
-  pathTemplate: PathTemplate,
-): Record<string, string | undefined> | null {
-  let pattern = escapeRegex(baseUrl.pathname.replace(/\/$/u, ""));
+type TemplatePattern = {
+  /** The regular-expression source for the path after the base. */
+  readonly source: string;
+  /** The parameter names in capture-group order. */
+  readonly names: readonly string[];
+};
+
+type CompiledTemplatePattern = {
+  readonly basePathname: string;
+  readonly pattern: RegExp;
+};
+
+/** The part of the template's pattern that does not depend on the base URL, built once per handler. */
+function templatePattern(pathTemplate: PathTemplate): TemplatePattern {
+  let source = "";
   const names: string[] = [];
   for (const segment of pathTemplate) {
-    pattern += "/";
+    source += "/";
     for (const part of segment) {
       if ("literal" in part) {
-        pattern += literalPattern(part.literal);
+        source += literalPattern(part.literal);
       } else {
-        pattern += "([^/]*)";
+        source += "([^/]*)";
         names.push(part.parameter);
       }
     }
   }
-  const match = new RegExp(`^${pattern}/?$`, "u").exec(new URL(request.url).pathname);
+  return { source, names };
+}
+
+/** The template's raw parameter values by name when the request path is exactly the base path followed by the template. */
+function matchPathTemplate(
+  requestUrl: string,
+  pattern: RegExp,
+  names: readonly string[],
+): Record<string, string | undefined> | null {
+  const match = pattern.exec(new URL(requestUrl).pathname);
   return match === null
     ? null
     : Object.fromEntries(names.map((name, index) => [name, match[index + 1]]));

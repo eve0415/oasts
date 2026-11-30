@@ -1376,6 +1376,31 @@ describe("MSW path template matching", () => {
     }
   });
 
+  // A handler outlives one request, and MSW may hand each request a different resolution base.
+  test("one handler matches each request against the base that request resolves", async () => {
+    const handler = pathTemplateHandler<Record<string, string>, never, string>(
+      "GET",
+      "v1",
+      ITEM_PATTERN,
+      PATH_TEMPLATE,
+      ({ request, params }) => {
+        const value = projectParameter({ request, pathParameters: params }, PROJECTED_P);
+        return HttpResponse.text(typeof value === "string" ? value : "not a string");
+      },
+    );
+    const respond = async (url: string, baseUrl: string): Promise<string | null> => {
+      const response = await getResponse([handler], new Request(url), { baseUrl });
+      return response === undefined ? null : response.text();
+    };
+    const app = "http://localhost:9090/app/";
+    const other = "http://localhost:9090/other/";
+    assert.equal(await respond(`${app}v1/items/7`, app), "7");
+    assert.equal(await respond(`${app}v1/items/8`, app), "8");
+    assert.equal(await respond(`${app}v1/items/8/more`, app), null);
+    assert.equal(await respond(`${other}v1/items/9`, other), "9");
+    assert.equal(await respond(`${app}v1/items/7`, app), "7");
+  });
+
   test("a literal matches the percent-encoded form the URL parser sends", async () => {
     const template = [[{ literal: "a b\\é" }, { parameter: "p" }]] as const;
     // The URL constructor encodes the space and the é; a raw `\` would become a separator.
