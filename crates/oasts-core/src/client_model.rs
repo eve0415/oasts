@@ -11,8 +11,8 @@ use crate::diag::{Diagnostic, DiagnosticSink, Severity};
 use crate::headers::forbidden_request_header_name;
 use crate::ir::{
     AdditionalProperties, EncodingObject, Ir, MediaType, NamedSecurityScheme, OAuthFlow,
-    OasVersion, Operation, ParamLocation, ParamStyle, PrimitiveType, ResponseStatus, SchemaMeta,
-    SchemaNode, SecKind, SecurityRequirement, ServerEntry, SourceRef,
+    OasVersion, Operation, ParamLocation, ParamStyle, PrimitiveType, QuerystringParam,
+    ResponseStatus, SchemaMeta, SchemaNode, SecKind, SecurityRequirement, ServerEntry, SourceRef,
 };
 use crate::loader::append_pointer;
 use crate::media::{MediaRangeKind, is_json, media_essence};
@@ -62,6 +62,7 @@ pub struct ClientModel {
 pub struct OperationPlan {
     pub operation_index: usize,
     pub param_plans: Vec<ParameterPlan>,
+    pub querystring_plan: Option<QuerystringPlan>,
     pub body_plan: Option<BodyPlan>,
     pub response_table: Vec<ResponsePlan>,
     pub accept: Option<String>,
@@ -116,6 +117,40 @@ pub struct ParameterPlan {
     /// text/plain-over-string passthrough (the OASTS5006 case); every typed case keeps this false.
     pub caller_serialized: bool,
     pub source: SourceRef,
+}
+
+/// How an OpenAPI 3.2 `in: querystring` parameter's value becomes the whole URL query string.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QuerystringPlan {
+    pub name: String,
+    pub required: bool,
+    /// The value's schema, which the input type ignores when the value is caller-serialized.
+    pub schema: SchemaNode,
+    pub encoding: QuerystringEncoding,
+    pub source: SourceRef,
+}
+
+impl QuerystringPlan {
+    /// The caller supplies the query string pre-serialized, so the input is a `string`.
+    #[must_use]
+    pub fn caller_serialized(&self) -> bool {
+        self.encoding == QuerystringEncoding::CallerSerialized
+    }
+}
+
+/// The serialization a querystring's content media type selects.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum QuerystringEncoding {
+    /// `application/x-www-form-urlencoded`: the fields serialize the way a request body of that
+    /// media type does, its `encoding` map included.
+    FormUrlencoded { fields: Vec<FormFieldPlan> },
+    /// A JSON-family media type: the JSON text, percent-encoded, is the whole query string.
+    Json,
+    /// `text/plain` over a string schema: the caller's string, with every character a URL query
+    /// cannot hold percent-encoded.
+    Text,
+    /// Any other media type: the caller's pre-serialized string, percent-encoded as one component.
+    CallerSerialized,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -505,7 +540,18 @@ pub fn build_client_model(
             };
             let param_plans =
                 plan_parameters(operation, &projector, deep_object, oas_version, sink);
+            let querystring_plan = operation
+                .querystring
+                .as_ref()
+                .map(|querystring| plan_querystring(querystring, &projector, deep_object, sink));
             diagnose_security(operation, &effective_security, &analyzed.ir, sink);
+            if let Some(QuerystringPlan {
+                encoding: QuerystringEncoding::FormUrlencoded { fields },
+                ..
+            }) = &querystring_plan
+            {
+                diagnose_querystring_security(fields, &effective_security, &analyzed.ir, sink);
+            }
             let auth_plan = plan_auth(
                 operation,
                 &effective_security,
@@ -534,6 +580,7 @@ pub fn build_client_model(
             OperationPlan {
                 operation_index,
                 param_plans,
+                querystring_plan,
                 body_plan,
                 response_table,
                 accept,
@@ -751,6 +798,49 @@ pub(crate) fn parameter_plan(
             schema_is_string_only,
         ),
         source: parameter.source.clone(),
+    }
+}
+
+fn plan_querystring(
+    querystring: &QuerystringParam,
+    projector: &PrimitiveDomainProjector<'_>,
+    deep_object: DeepObjectEncoding,
+    sink: &mut DiagnosticSink,
+) -> QuerystringPlan {
+    let media = &querystring.media;
+    let encoding = if media.essence == "application/x-www-form-urlencoded" {
+        diagnose_form_media(media, projector, deep_object, sink);
+        QuerystringEncoding::FormUrlencoded {
+            fields: form_fields(media, false, projector),
+        }
+    } else if is_json(&media.essence) {
+        QuerystringEncoding::Json
+    } else if media.essence == "text/plain"
+        && matches!(
+            projector.project(&media.schema),
+            Projection::Known(domain)
+                if domain_is_required_with_optional_null(domain, Domain::STRING)
+        )
+    {
+        QuerystringEncoding::Text
+    } else {
+        sink.push(source_diagnostic(
+            CODE_CONTENT_CALLER_SERIALIZED,
+            format!(
+                "querystring parameter '{}' media type '{}' is caller-serialized; input is the pre-serialized string",
+                querystring.name, media.full
+            ),
+            &querystring.source,
+            Severity::Warning,
+        ));
+        QuerystringEncoding::CallerSerialized
+    };
+    QuerystringPlan {
+        name: querystring.name.clone(),
+        required: querystring.required,
+        schema: media.schema.clone(),
+        encoding,
+        source: querystring.source.clone(),
     }
 }
 
@@ -2193,6 +2283,37 @@ fn reachable_schemes<'ir>(
                 .find(|scheme| &scheme.name == name)
         })
         .collect()
+}
+
+/// A query API key is appended to the query string a form-urlencoded querystring produced, so a
+/// field the querystring declares under the same name would reach the wire twice (`OASTS5003`, as
+/// for a query parameter). Fields only an open schema admits are caught by the runtime instead.
+fn diagnose_querystring_security(
+    fields: &[FormFieldPlan],
+    security: &[SecurityRequirement],
+    ir: &Ir,
+    sink: &mut DiagnosticSink,
+) {
+    for scheme in reachable_schemes(security, ir) {
+        let SecKind::ApiKey {
+            location: ParamLocation::Query,
+            name,
+        } = &scheme.kind
+        else {
+            continue;
+        };
+        for field in fields.iter().filter(|field| &field.name == name) {
+            sink.push(source_diagnostic(
+                "OASTS5003",
+                format!(
+                    "security scheme '{}' collides with querystring field '{}' at the same wire key",
+                    scheme.name, field.name
+                ),
+                &scheme.source,
+                Severity::Error,
+            ));
+        }
+    }
 }
 
 fn security_wire_key(scheme: &NamedSecurityScheme) -> Option<(ParamLocation, String)> {
@@ -10227,5 +10348,165 @@ mod tests {
                 .collect::<Vec<_>>(),
             [("OASTS5007", Severity::Error)]
         );
+    }
+
+    /// The client model for one 3.2 operation whose only parameter is a querystring with `content`,
+    /// under `security` and a query API key scheme named `queryKey` whose wire name is `api_key`.
+    fn querystring_model(content: Value, security: Value) -> (ClientModel, DiagnosticSink) {
+        let document = json!({
+            "openapi": "3.2.0",
+            "components": {
+                "securitySchemes": { "queryKey": { "type": "apiKey", "in": "query", "name": "api_key" } }
+            },
+            "paths": {
+                "/items": {
+                    "get": {
+                        "operationId": "searchItems",
+                        "security": security,
+                        "parameters": [
+                            { "name": "filter", "in": "querystring", "required": true, "content": content }
+                        ],
+                        "responses": { "200": { "description": "ok" } }
+                    }
+                }
+            }
+        });
+        let (_temp, analyzed, config) = analyzed(
+            &document,
+            json!({ "authEnforcement": "types", "baseUrl": { "source": "runtime" } }),
+        );
+        let mut sink = DiagnosticSink::new();
+        let model = build_client_model(&analyzed, &config, &mut sink);
+        (model, sink)
+    }
+
+    fn querystring_plan(model: &ClientModel) -> &QuerystringPlan {
+        model.operations[0]
+            .querystring_plan
+            .as_ref()
+            .expect("querystring plan")
+    }
+
+    fn diagnostic_codes(sink: &DiagnosticSink) -> Vec<(&str, Severity)> {
+        sink.as_slice()
+            .iter()
+            .map(|diagnostic| (diagnostic.code, diagnostic.severity))
+            .collect()
+    }
+
+    #[test]
+    fn a_form_querystring_plans_its_fields_with_their_encodings() {
+        let (model, sink) = querystring_model(
+            json!({
+                "application/x-www-form-urlencoded": {
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            "term": { "type": "string" },
+                            "tags": { "type": "array", "items": { "type": "string" } }
+                        }
+                    },
+                    "encoding": { "tags": { "explode": false } }
+                }
+            }),
+            json!([]),
+        );
+        assert!(sink.as_slice().is_empty(), "{:#?}", sink.as_slice());
+        let plan = querystring_plan(&model);
+        assert_eq!((plan.name.as_str(), plan.required), ("filter", true));
+        assert!(!plan.caller_serialized());
+        let QuerystringEncoding::FormUrlencoded { fields } = &plan.encoding else {
+            panic!(
+                "expected a form-urlencoded querystring, got {:?}",
+                plan.encoding
+            );
+        };
+        assert_eq!(
+            fields
+                .iter()
+                .map(|field| match &field.serialization {
+                    FieldSerializationPlan::Style { style, explode, .. } => {
+                        (field.name.as_str(), Some((*style, *explode)))
+                    }
+                    FieldSerializationPlan::Content { .. } => (field.name.as_str(), None),
+                })
+                .collect::<Vec<_>>(),
+            [("term", None), ("tags", Some((ParamStyle::Form, false)))]
+        );
+    }
+
+    #[test]
+    fn a_form_querystring_is_diagnosed_as_a_form_body_is() {
+        let (_model, sink) = querystring_model(
+            json!({ "application/x-www-form-urlencoded": { "schema": { "type": "string" } } }),
+            json!([]),
+        );
+        assert_eq!(
+            diagnostic_codes(&sink),
+            [(CODE_FORM_SCHEMA_PROPERTIES, Severity::Error)]
+        );
+    }
+
+    #[test]
+    fn querystring_media_selects_its_encoding() {
+        for (content, expected) in [
+            (
+                json!({ "application/json": { "schema": { "type": "object" } } }),
+                QuerystringEncoding::Json,
+            ),
+            (
+                json!({ "application/problem+json": { "schema": { "type": "array" } } }),
+                QuerystringEncoding::Json,
+            ),
+            (
+                json!({ "text/plain": { "schema": { "type": "string" } } }),
+                QuerystringEncoding::Text,
+            ),
+        ] {
+            let (model, sink) = querystring_model(content.clone(), json!([]));
+            assert!(
+                sink.as_slice().is_empty(),
+                "{content}: {:#?}",
+                sink.as_slice()
+            );
+            assert_eq!(querystring_plan(&model).encoding, expected, "{content}");
+        }
+    }
+
+    #[test]
+    fn a_querystring_the_client_cannot_serialize_is_caller_serialized_with_a_warning() {
+        for content in [
+            json!({ "application/jsonpath": { "schema": { "type": "string" } } }),
+            json!({ "text/plain": { "schema": { "type": "integer" } } }),
+        ] {
+            let (model, sink) = querystring_model(content.clone(), json!([]));
+            assert_eq!(
+                diagnostic_codes(&sink),
+                [(CODE_CONTENT_CALLER_SERIALIZED, Severity::Warning)],
+                "{content}"
+            );
+            assert!(querystring_plan(&model).caller_serialized(), "{content}");
+        }
+    }
+
+    #[test]
+    fn a_query_api_key_named_like_a_form_querystring_field_collides() {
+        let form = |field: &str| {
+            json!({
+                "application/x-www-form-urlencoded": {
+                    "schema": { "type": "object", "properties": { field: { "type": "string" } } }
+                }
+            })
+        };
+        let (_model, sink) = querystring_model(form("api_key"), json!([{ "queryKey": [] }]));
+        assert_eq!(diagnostic_codes(&sink), [("OASTS5003", Severity::Error)]);
+        let (_model, sink) = querystring_model(form("term"), json!([{ "queryKey": [] }]));
+        assert!(sink.as_slice().is_empty(), "{:#?}", sink.as_slice());
+        // A JSON querystring names no fields statically.
+        let (_model, sink) = querystring_model(
+            json!({ "application/json": { "schema": { "type": "object", "properties": { "api_key": {} } } } }),
+            json!([{ "queryKey": [] }]),
+        );
+        assert!(sink.as_slice().is_empty(), "{:#?}", sink.as_slice());
     }
 }

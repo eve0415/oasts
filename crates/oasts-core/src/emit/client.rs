@@ -6394,6 +6394,7 @@ mod tests {
         let plan = OperationPlan {
             operation_index: 0,
             param_plans: Vec::new(),
+            querystring_plan: None,
             body_plan: None,
             response_table: responses,
             accept: None,
@@ -6713,6 +6714,7 @@ mod tests {
         let plan = OperationPlan {
             operation_index: 0,
             param_plans: Vec::new(),
+            querystring_plan: None,
             body_plan: None,
             response_table: vec![response_plan(
                 "200",
