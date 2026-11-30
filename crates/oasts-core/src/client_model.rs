@@ -2256,11 +2256,7 @@ fn diagnose_form_media(
                     Severity::Error,
                 ));
             }
-            // Multipart-only: 3.0 multipart style keywords never reach this branch (`style_applicable`
-            // requires `multipart => >= V3_1`), so `multipart` alone is the correct 3.1-or-later
-            // gate. Independent of the query-legality check above — both can fire on the same field,
-            // since they test different things: whether the style/explode combination is legal at
-            // all, and whether multipart defines any per-part wire mapping for it.
+            // Multipart-only: 3.0 multipart style keywords never reach this branch (`style_applicable` requires `multipart => >= V3_1`), so `multipart` alone is the correct 3.1-or-later gate. Independent of the query-legality check above — both can fire on the same field, since they test different things: whether the style/explode combination is legal at all, and whether multipart defines any per-part wire mapping for it.
             if multipart
                 && multipart_style_admission_rejected(
                     style,

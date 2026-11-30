@@ -1,9 +1,6 @@
-//! An OpenAPI 3.2 document compiles exactly as the same document declared 3.1 does, except where a
-//! 3.2 rule is meant to change the output.
+//! An OpenAPI 3.2 document compiles exactly as the same document declared 3.1 does, except where a 3.2 rule is meant to change the output.
 //!
-//! Line coverage cannot see a comparison that sends 3.2 down a 3.0 branch: the branch still runs,
-//! just for the wrong document. Recompiling every committed 3.1 fixture with its root `openapi`
-//! rewritten to `3.2.0` and diffing the result against the untouched run is what does.
+//! Line coverage cannot see a comparison that sends 3.2 down a 3.0 branch: the branch still runs, just for the wrong document. Recompiling every committed 3.1 fixture with its root `openapi` rewritten to `3.2.0` and diffing the result against the untouched run is what does.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -22,9 +19,7 @@ mod common;
 
 use common::workspace_root;
 
-/// Outputs a 3.2 rule changes on purpose, as `(fixture, key)`. A key is
-/// `<config file>/<spec>/<output path>`, or `<config file>/<spec>/<diagnostics>` for the
-/// diagnostic list, where `<spec>` is empty for a single-spec config.
+/// Outputs a 3.2 rule changes on purpose, as `(fixture, key)`. A key is `<config file>/<spec>/<output path>`, or `<config file>/<spec>/<diagnostics>` for the diagnostic list, where `<spec>` is empty for a single-spec config.
 const EXPECTED_DIFFERENCES: &[(&str, &str)] = &[];
 
 /// `-3.1` fixtures whose document declares another line, so there is no 3.1 run to compare with.
@@ -112,9 +107,7 @@ fn every_3_1_fixture_compiles_identically_when_declared_3_2() {
     assert!(emitting >= 30, "only {emitting} fixtures emitted files");
 }
 
-/// Compiles every config file at the root of `directory`, keyed as [`EXPECTED_DIFFERENCES`]
-/// describes. Each spec's source digest is replaced by a placeholder, since it hashes the rewritten
-/// bytes, and the temporary root by another, since the two runs live under different ones.
+/// Compiles every config file at the root of `directory`, keyed as [`EXPECTED_DIFFERENCES`] describes. Each spec's source digest is replaced by a placeholder, since it hashes the rewritten bytes, and the temporary root by another, since the two runs live under different ones.
 fn compile_fixture(directory: &Path, root: &Path) -> BTreeMap<String, String> {
     let root_text = root.to_str().expect("temp paths are UTF-8");
     let mut configs = fs::read_dir(directory)
@@ -188,9 +181,7 @@ fn render(diagnostics: &[Diagnostic], root: &str) -> String {
         .join("\n")
 }
 
-/// Rewrites every YAML document under `directory` whose root declares `openapi: 3.1.x` to declare
-/// `3.2.0`, returning how many it rewrote. Every document, not just the entry, so a referenced one
-/// does not differ from the entry and draw a warning of its own.
+/// Rewrites every YAML document under `directory` whose root declares `openapi: 3.1.x` to declare `3.2.0`, returning how many it rewrote. Every document, not just the entry, so a referenced one does not differ from the entry and draw a warning of its own.
 fn redeclare_as_3_2(directory: &Path) -> usize {
     let mut paths = Vec::new();
     yaml_paths(directory, &mut paths);

@@ -32,8 +32,7 @@ const CODE_OPERATION_REF: &str = "OASTS2104";
 const CODE_RESPONSE_STATUS_CASE: &str = "OASTS2105";
 /// Two keys in one responses object that name the same status once canonicalized.
 const CODE_RESPONSE_STATUS_DUPLICATE: &str = "OASTS2106";
-/// A referenced OpenAPI document declaring a different minor line from the entry document. One
-/// compile reads every document under one line, so it is interpreted under the entry's.
+/// A referenced OpenAPI document declaring a different minor line from the entry document. One compile reads every document under one line, so it is interpreted under the entry's.
 const CODE_VERSION_MISMATCH: &str = "OASTS2108";
 const CODE_MEDIA_TYPE: &str = "OASTS2111";
 const CODE_DUPLICATE_MEDIA_TYPE: &str = "OASTS2112";
@@ -81,11 +80,9 @@ const PARALLEL_PARSE_MIN_ITEMS: usize = 64;
 /// 3.0's dialect is not JSON Schema at all, so there they stay unrepresentable.
 const DYNAMIC_REF_KEYWORDS: [&str; 2] = ["$dynamicRef", "$recursiveRef"];
 
-/// Reads an `openapi` field value as a supported OpenAPI line: `3.0.N`, `3.1.N` or `3.2.N` with a
-/// numeric patch. Every other spelling, a pre-release suffix included, is unsupported.
+/// Reads an `openapi` field value as a supported OpenAPI line: `3.0.N`, `3.1.N` or `3.2.N` with a numeric patch. Every other spelling, a pre-release suffix included, is unsupported.
 ///
-/// The one parser of the field: the loader calls it for every document whose root is an OpenAPI
-/// Object, and the parser reads the entry document's answer back from the graph.
+/// The one parser of the field: the loader calls it for every document whose root is an OpenAPI Object, and the parser reads the entry document's answer back from the graph.
 #[must_use]
 pub fn detect_version(version: &str) -> Option<OasVersion> {
     let mut parts = version.split('.');

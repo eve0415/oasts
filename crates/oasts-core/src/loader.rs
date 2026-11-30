@@ -191,9 +191,7 @@ pub struct Document {
     /// Digest of the source bytes, taken at load; the bytes themselves are not
     /// retained — everything downstream needs only the parsed value and this hash.
     pub sha256: [u8; 32],
-    /// The OpenAPI line the root declares. `None` when the root is not an OpenAPI Object, and for
-    /// an entry document whose `openapi` field is missing, not a string or unsupported, which the
-    /// parser reports.
+    /// The OpenAPI line the root declares. `None` when the root is not an OpenAPI Object, and for an entry document whose `openapi` field is missing, not a string or unsupported, which the parser reports.
     pub oas_version: Option<OasVersion>,
 }
 
@@ -1192,11 +1190,7 @@ impl<'a> GraphBuilder<'a> {
 
     /// Reads the OpenAPI line of a document about to be admitted.
     ///
-    /// The entry document is admitted first, so an empty graph means `value` is the entry, whose
-    /// unsupported version the parser reports. Under a supported entry, any later OpenAPI document
-    /// must declare a supported line too, and one declaring a different line is read under the
-    /// entry's. Under an unsupported entry nothing is checked, so the entry's own error is the one
-    /// the compile stops on. A root whose `openapi` member is a schema declares no line.
+    /// The entry document is admitted first, so an empty graph means `value` is the entry, whose unsupported version the parser reports. Under a supported entry, any later OpenAPI document must declare a supported line too, and one declaring a different line is read under the entry's. Under an unsupported entry nothing is checked, so the entry's own error is the one the compile stops on. A root whose `openapi` member is a schema declares no line.
     fn declared_version(
         &mut self,
         value: &Value,
@@ -1776,10 +1770,7 @@ fn collect_dynamic_identifiers(
 
 /// Whether `value`, the root of document `doc_id`, is an OpenAPI Object rather than a schema.
 ///
-/// A referenced root whose `openapi` member is a schema — an object or a boolean, as in a schema
-/// map with an entry of that name — is a schema resource. Any other `openapi` value, a number
-/// included, can only be an OpenAPI version, read or refused as one. The entry is meant to be an
-/// OpenAPI document whatever it declares, so the parser reports a value it cannot read.
+/// A referenced root whose `openapi` member is a schema — an object or a boolean, as in a schema map with an entry of that name — is a schema resource. Any other `openapi` value, a number included, can only be an OpenAPI version, read or refused as one. The entry is meant to be an OpenAPI document whatever it declares, so the parser reports a value it cannot read.
 fn is_openapi_root(doc_id: DocId, value: &Value) -> bool {
     match value.get("openapi") {
         Some(field) if is_schema_shaped(field) => doc_id == DocId::ENTRY,
@@ -3460,8 +3451,7 @@ mod tests {
         assert_eq!(pet.value["$ref"], "nested.yaml#/Friend");
     }
 
-    /// Writes an entry declaring `entry` whose one schema is taken from `other.yaml`, written as
-    /// `other`.
+    /// Writes an entry declaring `entry` whose one schema is taken from `other.yaml`, written as `other`.
     fn referencing_graph(directory: &Path, entry: &str, other: &str) -> ResolvedConfig {
         write(
             directory,
@@ -3600,8 +3590,7 @@ mod tests {
         }
     }
 
-    /// An error raised inside a referenced document while it is admitted keeps the pointer into
-    /// that document, rather than taking the `$ref` site in the document that referenced it.
+    /// An error raised inside a referenced document while it is admitted keeps the pointer into that document, rather than taking the `$ref` site in the document that referenced it.
     #[test]
     fn an_error_inside_a_referenced_document_points_into_that_document() {
         let directory = TempDir::new().expect("tempdir should be created");
@@ -3664,9 +3653,7 @@ mod tests {
         }
     }
 
-    /// A referenced root whose `openapi` member is itself a schema — a schema map with an entry of
-    /// that name — is an ordinary schema resource: its `$anchor`s and `$id`s count, and its version
-    /// is not read.
+    /// A referenced root whose `openapi` member is itself a schema — a schema map with an entry of that name — is an ordinary schema resource: its `$anchor`s and `$id`s count, and its version is not read.
     #[test]
     fn a_referenced_root_whose_openapi_member_is_a_schema_is_a_schema_resource() {
         for openapi in ["{ type: string }", "true"] {
@@ -3739,9 +3726,7 @@ mod tests {
         }
     }
 
-    /// The entry is meant to be an OpenAPI document, so a non-string `openapi` there does not turn
-    /// it into a schema: its anchors still register, and the load reaches the parser, which
-    /// reports the field.
+    /// The entry is meant to be an OpenAPI document, so a non-string `openapi` there does not turn it into a schema: its anchors still register, and the load reaches the parser, which reports the field.
     #[test]
     fn an_entry_whose_openapi_member_is_not_a_string_still_loads_as_an_openapi_document() {
         for openapi in ["{ type: string }", "3.1"] {

@@ -1,8 +1,7 @@
 //! Production code never tests an OpenAPI line for being exactly 3.1.
 //!
 //! A rule 3.1 introduced holds for every later line too, so it is written `>= OasVersion::V3_1`.
-//! An equality test, or a pattern naming `V3_1` that leaves out `V3_2`, silently sends a 3.2
-//! document down the 3.0 branch, and line coverage cannot notice, because that branch still runs.
+//! An equality test, or a pattern naming `V3_1` that leaves out `V3_2`, silently sends a 3.2 document down the 3.0 branch, and line coverage cannot notice, because that branch still runs.
 //! A `match` counts as one pattern across its arms, so an exhaustive one naming both is allowed.
 
 use std::fs;
@@ -219,8 +218,7 @@ impl<'ast> Visit<'ast> for ExactV31Finder {
     }
 
     fn visit_expr_match(&mut self, node: &'ast ExprMatch) {
-        // A match that names `V3_1` and compiles without naming `V3_2` sends 3.2 to an arm written
-        // for something else, whatever that arm's pattern looks like.
+        // A match that names `V3_1` and compiles without naming `V3_2` sends 3.2 to an arm written for something else, whatever that arm's pattern looks like.
         let named = node
             .arms
             .iter()
@@ -249,8 +247,7 @@ impl<'ast> Visit<'ast> for ExactV31Finder {
             }
             return;
         }
-        // Arguments that parse as expressions are visited as code, which also reaches a
-        // `matches!` nested in another macro. Anything else is read as text.
+        // Arguments that parse as expressions are visited as code, which also reaches a `matches!` nested in another macro. Anything else is read as text.
         if let Ok(arguments) = node.parse_body_with(Punctuated::<Expr, Token![,]>::parse_terminated)
         {
             let asserts_equality = matches!(
@@ -358,8 +355,7 @@ fn path_after_ends_in_v3_1(tokens: &[&str]) -> bool {
     last == Some("V3_1")
 }
 
-/// Whether `expression` names the 3.1 variant, however the path is spelled (`Self::V3_1`, a
-/// glob-imported `V3_1`), parenthesized, borrowed or wrapped.
+/// Whether `expression` names the 3.1 variant, however the path is spelled (`Self::V3_1`, a glob-imported `V3_1`), parenthesized, borrowed or wrapped.
 fn names_v3_1(expression: &Expr) -> bool {
     match expression {
         Expr::Path(path) => path
@@ -390,8 +386,7 @@ fn item_attributes(item: &Item) -> &[Attribute] {
     }
 }
 
-/// Whether the item is compiled only for tests: exactly `#[cfg(test)]`. A compound predicate such
-/// as `cfg(any(test, target_family = "wasm"))` also ships, so it is scanned.
+/// Whether the item is compiled only for tests: exactly `#[cfg(test)]`. A compound predicate such as `cfg(any(test, target_family = "wasm"))` also ships, so it is scanned.
 fn is_test_only(attributes: &[Attribute]) -> bool {
     attributes.iter().any(|attribute| {
         attribute.path().is_ident("cfg")
