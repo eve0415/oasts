@@ -197,6 +197,23 @@ pub struct Document {
     pub oas_version: Option<OasVersion>,
 }
 
+/// Why a document could not join the graph, which decides where a referenced one's failure is reported.
+#[derive(Debug)]
+enum LoadFailure {
+    /// The document was refused, could not be obtained, or would push the graph past a limit, so the failure is reported at the `$ref` that asked for it.
+    Retrieval(Diagnostic),
+    /// The document's own bytes or contents are at fault, so the failure is reported against that document, at the position inside it that the diagnostic names.
+    Content(Diagnostic),
+}
+
+impl From<LoadFailure> for Diagnostic {
+    fn from(failure: LoadFailure) -> Self {
+        match failure {
+            LoadFailure::Retrieval(diagnostic) | LoadFailure::Content(diagnostic) => diagnostic,
+        }
+    }
+}
+
 /// Location of a resolved node in the document graph.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct NodeLocation {
@@ -856,7 +873,7 @@ impl<'a> GraphBuilder<'a> {
         }
     }
 
-    fn load_document(&mut self, requested_path: &Path) -> Result<DocId, Diagnostic> {
+    fn load_document(&mut self, requested_path: &Path) -> Result<DocId, LoadFailure> {
         // Resolved file URLs usually produce the same canonical absolute path already stored for
         // the document. Reuse that entry before asking the filesystem to canonicalize every `$ref`.
         if let Some(id) = self.path_to_id.get(requested_path) {
@@ -866,7 +883,7 @@ impl<'a> GraphBuilder<'a> {
         // written yet fails here, and the path it named is the one whose appearance fixes it.
         self.inputs.record(requested_path);
         let canonical_path = self.source.canonicalize(requested_path).map_err(|error| {
-            io_error(
+            LoadFailure::Retrieval(io_error(
                 CODE_DOCUMENT_IO,
                 format!(
                     "failed to canonicalize document '{}': {error}",
@@ -874,37 +891,41 @@ impl<'a> GraphBuilder<'a> {
                 ),
                 None,
                 None,
-            )
+            ))
         })?;
         self.inputs.record(&canonical_path);
-        let source_id =
-            logical_source_id(&canonical_path, &self.workspace_root, &self.allow_roots)?;
+        let source_id = logical_source_id(&canonical_path, &self.workspace_root, &self.allow_roots)
+            .map_err(LoadFailure::Retrieval)?;
 
         if let Some(id) = self.path_to_id.get(&canonical_path) {
             return Ok(*id);
         }
 
-        self.reserve_document(&source_id)?;
+        self.reserve_document(&source_id)
+            .map_err(LoadFailure::Retrieval)?;
 
         // Size limits gate on metadata BEFORE reading, so an oversized target
         // is never buffered into memory just to be rejected.
-        let byte_len = document_byte_len(&self.source, &canonical_path, &source_id)?;
+        let byte_len = document_byte_len(&self.source, &canonical_path, &source_id)
+            .map_err(LoadFailure::Retrieval)?;
         let next_total = self.admit_bytes(byte_len, &source_id)?;
 
         let raw = self.source.read(&canonical_path).map_err(|error| {
-            io_error(
+            LoadFailure::Retrieval(io_error(
                 CODE_DOCUMENT_IO,
-                format!("failed to read document: {error}"),
+                format!("failed to read document '{source_id}': {error}"),
                 Some(&source_id),
                 None,
-            )
+            ))
         })?;
-        let id = self.admit(
-            DocumentLocation::File(canonical_path.clone()),
-            source_id,
-            &raw,
-            next_total,
-        )?;
+        let id = self
+            .admit(
+                DocumentLocation::File(canonical_path.clone()),
+                source_id,
+                &raw,
+                next_total,
+            )
+            .map_err(LoadFailure::Content)?;
         self.path_to_id.insert(canonical_path, id);
         Ok(id)
     }
@@ -915,24 +936,28 @@ impl<'a> GraphBuilder<'a> {
     /// authorized, then one it authorized but did not pin, and only then a host with no way to
     /// retrieve anything. That order means a configuration mistake is always reported as itself,
     /// and the capability refusal is reached only by a request that was otherwise well-formed.
-    fn load_remote_document(&mut self, url: &Url) -> Result<DocId, Diagnostic> {
+    fn load_remote_document(&mut self, url: &Url) -> Result<DocId, LoadFailure> {
         let source_id = url.as_str().to_owned();
         if let Some(id) = self.uri_to_id.get(&source_id) {
             return Ok(*id);
         }
 
-        self.authorize_remote(url, &source_id)?;
+        self.authorize_remote(url, &source_id)
+            .map_err(LoadFailure::Retrieval)?;
         let Some(fetcher) = self.fetcher.get() else {
-            return Err(input_error(
+            return Err(LoadFailure::Retrieval(input_error(
                 CODE_REMOTE_UNAVAILABLE,
                 format!("this host cannot retrieve documents, and '{source_id}' is not local"),
                 Some(&source_id),
                 None,
-            ));
+            )));
         };
 
-        self.reserve_document(&source_id)?;
-        let raw = self.retrieve(fetcher, url, &source_id)?;
+        self.reserve_document(&source_id)
+            .map_err(LoadFailure::Retrieval)?;
+        let raw = self
+            .retrieve(fetcher, url, &source_id)
+            .map_err(LoadFailure::Retrieval)?;
         // The policy caps the transfer, but the cap is the host's to enforce and the graph's
         // accounting is the core's; charging the bytes here keeps one document's size and the
         // graph total answerable by the same limits whichever way it arrived.
@@ -950,33 +975,35 @@ impl<'a> GraphBuilder<'a> {
         match self.config.remote.integrity.get(&source_id) {
             Some(pinned) if *pinned == observed => {}
             Some(pinned) => {
-                return Err(input_error(
+                return Err(LoadFailure::Retrieval(input_error(
                     CODE_REMOTE_INTEGRITY,
                     format!(
                         "'{source_id}' served bytes digesting to {observed}, but remote.integrity pins {pinned}; the document changed, or the response was not the one that was pinned"
                     ),
                     Some(&source_id),
                     None,
-                ));
+                )));
             }
             None => {
-                return Err(input_error(
+                return Err(LoadFailure::Retrieval(input_error(
                     CODE_REMOTE_UNPINNED,
                     format!(
                         "'{source_id}' is not pinned, and an unpinned document cannot be compiled reproducibly; record what it served by adding to remote.integrity: \"{source_id}\": \"{observed}\""
                     ),
                     Some(&source_id),
                     None,
-                ));
+                )));
             }
         }
 
-        let id = self.admit(
-            DocumentLocation::Remote(url.clone()),
-            source_id.clone(),
-            &raw,
-            next_total,
-        )?;
+        let id = self
+            .admit(
+                DocumentLocation::Remote(url.clone()),
+                source_id.clone(),
+                &raw,
+                next_total,
+            )
+            .map_err(LoadFailure::Content)?;
         self.uri_to_id.insert(source_id, id);
         Ok(id)
     }
@@ -1098,23 +1125,25 @@ impl<'a> GraphBuilder<'a> {
     }
 
     /// Charges `byte_len` against both size limits, returning the graph total it would produce.
-    fn admit_bytes(&self, byte_len: u64, source_id: &str) -> Result<u64, Diagnostic> {
+    ///
+    /// A document over `maxDocumentBytes` is too large on its own, while one that only takes the graph past `maxTotalBytes` is refused for what it would add, as a document past `maxDocuments` is.
+    fn admit_bytes(&self, byte_len: u64, source_id: &str) -> Result<u64, LoadFailure> {
         if byte_len > self.config.limits.max_document_bytes {
-            return Err(limit_error(
+            return Err(LoadFailure::Content(limit_error(
                 CODE_MAX_DOCUMENT_BYTES,
                 "maxDocumentBytes",
                 self.config.limits.max_document_bytes,
                 source_id,
-            ));
+            )));
         }
         let next_total = self.total_bytes.saturating_add(byte_len);
         if next_total > self.config.limits.max_total_bytes {
-            return Err(limit_error(
+            return Err(LoadFailure::Retrieval(limit_error(
                 CODE_MAX_TOTAL_BYTES,
                 "maxTotalBytes",
                 self.config.limits.max_total_bytes,
                 source_id,
-            ));
+            )));
         }
         Ok(next_total)
     }
@@ -1422,17 +1451,11 @@ impl<'a> GraphBuilder<'a> {
                     Retrieval::File(target_path) => self.load_document(&target_path),
                     Retrieval::Remote(url) => self.load_remote_document(&url),
                 }
-                .map_err(|diagnostic| {
-                    // A diagnostic that names a file describes that file — its size, its syntax,
-                    // a field such as its `openapi` — and any pointer it carries points into it.
-                    // One that names no file failed before the target was identified, such as a
-                    // path that does not exist, and belongs at the `$ref` that asked for it.
-                    match (&diagnostic.source_id, self.source_id(from.doc_id)) {
-                        (None, Some(source_id)) => diagnostic
-                            .with_source(source_id)
-                            .with_json_pointer(&reference_pointer),
-                        _ => diagnostic,
-                    }
+                .map_err(|failure| match failure {
+                    LoadFailure::Retrieval(diagnostic) => diagnostic
+                        .with_source(self.documents[from.doc_id.0].source_id.as_str())
+                        .with_json_pointer(&reference_pointer),
+                    LoadFailure::Content(diagnostic) => diagnostic,
                 })?;
             pointer_or_anchor(
                 &target_url,
@@ -1966,7 +1989,7 @@ fn document_byte_len(
     source.byte_len(path).map_err(|error| {
         io_error(
             CODE_DOCUMENT_IO,
-            format!("failed to read document metadata: {error}"),
+            format!("failed to read document metadata for '{source_id}': {error}"),
             Some(source_id),
             None,
         )
