@@ -153,6 +153,7 @@ pub(crate) fn resolve_parameter_serialization(
     parameter: &Param,
     schema_is_object_only: bool,
     schema_is_string_only: bool,
+    schema_admits_collection: bool,
     deep_object: DeepObjectEncoding,
     version: OasVersion,
 ) -> ResolvedParameterSerialization {
@@ -172,7 +173,12 @@ pub(crate) fn resolve_parameter_serialization(
         && match parameter.location {
             ParamLocation::Query => true,
             ParamLocation::Path => version >= OasVersion::V3_2,
-            ParamLocation::Cookie => version >= OasVersion::V3_2 && style == ParamStyle::Form,
+            // A cookie-octet excludes `,` (RFC 6265 §4.2.1), and a collection's list separator encoded like a value's own comma could no longer be told apart from it, so a cookie collection serializes as without allowReserved.
+            ParamLocation::Cookie => {
+                version >= OasVersion::V3_2
+                    && style == ParamStyle::Form
+                    && !schema_admits_collection
+            }
             ParamLocation::Header => false,
         };
     let helper = match classify_param_content(parameter, schema_is_string_only) {

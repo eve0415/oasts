@@ -4038,7 +4038,7 @@ paths:
     }
 
     #[test]
-    fn reserved_3_2_path_and_cookie_values_lose_a_handler_only_for_collections() {
+    fn reserved_3_2_path_values_lose_a_handler_only_for_collections() {
         let document = r#"
 openapi: 3.2.0
 info: { title: Reserved values, version: 1.0.0 }
@@ -4073,6 +4073,11 @@ paths:
           required: true
           allowReserved: true
           schema: { type: array, items: { type: string } }
+      responses: { "204": { description: ok } }
+  /prefs:
+    get:
+      operationId: getPrefs
+      parameters:
         - name: prefs
           in: cookie
           allowReserved: true
@@ -4090,7 +4095,6 @@ paths:
             [
                 "parameter 'flag' with matrix serialization is not invertible, so no handler is emitted: allowReserved=true permits reserved delimiters inside the wire value",
                 "parameter 'ids' with simple serialization is not invertible, so no handler is emitted: allowReserved=true permits reserved delimiters inside the wire value",
-                "parameter 'prefs' with form serialization is not invertible, so no handler is emitted: allowReserved=true permits reserved delimiters inside the wire value",
                 "parameter 'right' with simple serialization is not invertible, so no handler is emitted: allowReserved=true permits reserved delimiters inside the wire value",
             ]
         );
@@ -4100,6 +4104,8 @@ paths:
             .collect::<Vec<_>>();
         assert!(!paths.contains(&"msw/handlers/getlists.ts"), "{paths:?}");
         assert!(!paths.contains(&"msw/handlers/getpair.ts"), "{paths:?}");
+        // A cookie collection ignores allowReserved, so it reaches the wire, and the handler, exactly as without it.
+        assert!(paths.contains(&"msw/handlers/getprefs.ts"), "{paths:?}");
         // The kernel's cookie decoder is named after the form serializer whichever one the client uses.
         let handler = generated(&files, "msw/handlers/getscalars.ts");
         assert!(

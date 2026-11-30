@@ -34,6 +34,8 @@ const CODE_DEEP_OBJECT_FALSE_EXPLODE: &str = "OASTS5005";
 const CODE_CONTENT_CALLER_SERIALIZED: &str = "OASTS5006";
 /// An `in: cookie` parameter declaring `explode: false`. A non-exploded form value joins with `,`, which a Cookie header cannot carry unencoded, so OAS 3.2 §4.12.2.2 makes the combination invalid.
 const CODE_COOKIE_FALSE_EXPLODE: &str = "OASTS5007";
+/// An OpenAPI 3.2 `form` cookie parameter whose schema admits an array or an object and that declares `allowReserved: true`. The flag is ignored, because the Cookie header cannot carry the list separator raw and an encoded one is indistinguishable from a value's own comma.
+const CODE_COOKIE_COLLECTION_ALLOW_RESERVED_IGNORED: &str = "OASTS5008";
 const CODE_FORM_SCHEMA_PROPERTIES: &str = "OASTS5106";
 const CODE_URLENCODED_CONTENT_TYPE_IGNORED: &str = "OASTS5109";
 const CODE_MULTIPART_30_STYLE_IGNORED: &str = "OASTS5111";
@@ -740,6 +742,7 @@ pub(crate) fn parameter_plan(
             parameter,
             schema_is_object_only,
             schema_is_string_only,
+            projector.admits_collection(&parameter.schema),
             deep_object,
             version,
         ),
@@ -1790,6 +1793,22 @@ fn plan_parameters(
                     ),
                     &parameter.source,
                     Severity::Error,
+                ));
+            }
+            if version >= OasVersion::V3_2
+                && parameter.allow_reserved
+                && plan.resolved.location == ParamLocation::Cookie
+                && plan.resolved.style == ParamStyle::Form
+                && projector.admits_collection(&parameter.schema)
+            {
+                sink.push(source_diagnostic(
+                    CODE_COOKIE_COLLECTION_ALLOW_RESERVED_IGNORED,
+                    format!(
+                        "cookie parameter '{}' ignores allowReserved: true because its schema admits an array or an object, and the Cookie header cannot carry the ',' that separates the members; it is serialized as without allowReserved",
+                        parameter.name
+                    ),
+                    &parameter.source,
+                    Severity::Warning,
                 ));
             }
             let projection = projector.project(&parameter.schema);
@@ -7281,6 +7300,73 @@ mod tests {
                 (false, HelperId::HeaderSimple),
             ]
         );
+    }
+
+    #[test]
+    fn a_3_2_cookie_collection_ignores_allow_reserved_with_a_warning() {
+        let parameters = json!([
+            { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } },
+            { "name": "tags", "in": "cookie", "allowReserved": true, "schema": { "type": "array", "items": { "type": "string" } } },
+            { "name": "prefs", "in": "cookie", "allowReserved": true, "schema": { "type": "object", "additionalProperties": { "type": "string" } } },
+            { "name": "session", "in": "cookie", "allowReserved": true, "schema": { "type": "string" } },
+            { "name": "plain", "in": "cookie", "schema": { "type": "array", "items": { "type": "string" } } }
+        ]);
+        let outcome = |version: &str| {
+            let (model, sink) = parameter_model(version, parameters.clone());
+            let plans = model.operations[0]
+                .param_plans
+                .iter()
+                .map(|plan| {
+                    (
+                        plan.name.as_str().to_owned(),
+                        plan.resolved.allow_reserved,
+                        plan.resolved.helper,
+                    )
+                })
+                .collect::<Vec<_>>();
+            let diagnostics = sink
+                .as_slice()
+                .iter()
+                .map(|diagnostic| {
+                    (
+                        diagnostic.code,
+                        diagnostic.severity,
+                        diagnostic.message.clone(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            (plans, diagnostics)
+        };
+        let (plans, diagnostics) = outcome("3.2.0");
+        assert_eq!(
+            plans,
+            [
+                ("id".to_owned(), false, HelperId::PathSimple),
+                ("tags".to_owned(), false, HelperId::QueryForm),
+                ("prefs".to_owned(), false, HelperId::QueryForm),
+                ("session".to_owned(), true, HelperId::CookieForm),
+                ("plain".to_owned(), false, HelperId::QueryForm),
+            ]
+        );
+        assert_eq!(
+            diagnostics,
+            [
+                (
+                    "OASTS5008",
+                    Severity::Warning,
+                    "cookie parameter 'tags' ignores allowReserved: true because its schema admits an array or an object, and the Cookie header cannot carry the ',' that separates the members; it is serialized as without allowReserved".to_owned()
+                ),
+                (
+                    "OASTS5008",
+                    Severity::Warning,
+                    "cookie parameter 'prefs' ignores allowReserved: true because its schema admits an array or an object, and the Cookie header cannot carry the ',' that separates the members; it is serialized as without allowReserved".to_owned()
+                ),
+            ]
+        );
+        // OpenAPI 3.1 never applied allowReserved to a cookie, so there is nothing to ignore.
+        let (plans, diagnostics) = outcome("3.1.1");
+        assert!(plans.iter().all(|(_, allow_reserved, _)| !allow_reserved));
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
     }
 
     #[test]
