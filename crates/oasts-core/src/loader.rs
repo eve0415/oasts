@@ -666,10 +666,14 @@ pub fn load_graph_with_host(
 pub(crate) const SECURITY_SCHEME_TYPES: [&str; 5] =
     ["apiKey", "http", "mutualTLS", "oauth2", "openIdConnect"];
 
-/// Whether `value`, found at `json_pointer`, can be the Security Scheme Object a security requirement key names: an object declaring a scheme `type`, or a Reference Object where a component scheme sits.
+/// Whether `value`, found at `json_pointer` of a document, can be the Security Scheme Object a security requirement key names: an object declaring a scheme `type`, or a Reference Object where a component scheme sits, directly at `/components/securitySchemes/<name>` of a document whose root is an OpenAPI Object (`openapi_root`).
 ///
-/// A Reference Object anywhere else, such as a schema that is a `$ref`, is not read as a scheme, since following it as one would resolve it outside the position it is written in.
-pub(crate) fn may_name_security_scheme(json_pointer: &str, value: &Value) -> bool {
+/// A Reference Object anywhere else, such as a schema that is a `$ref` or a schema property named `securitySchemes`, is not read as a scheme, since following it as one would resolve it outside the position it is written in.
+pub(crate) fn may_name_security_scheme(
+    json_pointer: &str,
+    value: &Value,
+    openapi_root: bool,
+) -> bool {
     let Some(object) = value.as_object() else {
         return false;
     };
@@ -677,8 +681,11 @@ pub(crate) fn may_name_security_scheme(json_pointer: &str, value: &Value) -> boo
         .get("type")
         .and_then(Value::as_str)
         .is_some_and(|kind| SECURITY_SCHEME_TYPES.contains(&kind))
-        || (object.get("$ref").is_some_and(Value::is_string)
-            && json_pointer.rsplit('/').nth(1) == Some("securitySchemes"))
+        || (openapi_root
+            && object.get("$ref").is_some_and(Value::is_string)
+            && json_pointer
+                .strip_prefix("/components/securitySchemes/")
+                .is_some_and(|name| !name.contains('/')))
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -1687,8 +1694,15 @@ impl<'a> GraphBuilder<'a> {
         let Ok(json_pointer) = pointer_from_url(&target_url, None, None) else {
             return Ok(());
         };
-        let names_scheme = evaluate_pointer(&self.documents[target_id.0].value, &json_pointer)
-            .is_ok_and(|value| may_name_security_scheme(&json_pointer, value));
+        let target_document = &self.documents[target_id.0];
+        let names_scheme =
+            evaluate_pointer(&target_document.value, &json_pointer).is_ok_and(|value| {
+                may_name_security_scheme(
+                    &json_pointer,
+                    value,
+                    target_document.oas_version.is_some(),
+                )
+            });
         if !names_scheme {
             return Ok(());
         }

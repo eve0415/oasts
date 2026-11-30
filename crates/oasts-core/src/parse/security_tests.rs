@@ -307,7 +307,7 @@ fn a_reference_inside_a_reached_scheme_is_loaded_and_named_by_the_key_target() {
             json!([{ "./schemes.json#/components/securitySchemes/partner": [] }]),
         )]),
     );
-    let schemes = json!({ "components": { "securitySchemes": {
+    let schemes = json!({ "openapi": "3.2.0", "components": { "securitySchemes": {
         "partner": { "$ref": "./more.json#/key" }
     } } });
     let more = json!({ "key": header_key("X-More") });
@@ -1083,11 +1083,88 @@ fn a_uri_key_whose_reference_chain_ends_outside_a_scheme_is_an_undeclared_scheme
         )]),
     );
     let schemes = json!({
+        "openapi": "3.2.0",
         "components": { "securitySchemes": { "alias": { "$ref": "#/elsewhere" } } },
         "elsewhere": { "description": "not a scheme" }
     });
     let (_temp, files, sink) =
         compile_documents(&[("openapi.json", entry), ("schemes.json", schemes)]);
+    assert!(files.is_none());
+    assert_eq!(codes(&sink), [("OASTS5402", Severity::Error)]);
+}
+
+#[test]
+fn a_uri_key_reaching_a_schema_property_named_security_schemes_is_an_undeclared_scheme() {
+    let mut entry = document(
+        "3.2.0",
+        json!({}),
+        operations(&[(
+            "property",
+            json!([{ "#/components/schemas/Cfg/properties/securitySchemes/x": [] }]),
+        )]),
+    );
+    // `b.json` resolves against the `$id` of the schema it is written in; read from the entry document's own location, it names a file that does not exist.
+    entry["components"]["schemas"] = json!({ "Cfg": {
+        "$id": "https://schemas.example.test/cfg.json",
+        "type": "object",
+        "properties": { "securitySchemes": { "x": { "$ref": "b.json" } } },
+        "$defs": { "b": { "$id": "b.json", "type": "string" } }
+    } });
+    let (_temp, files, sink) = compile_documents(&[("openapi.json", entry)]);
+    assert!(files.is_none());
+    assert_eq!(codes(&sink), [("OASTS5402", Severity::Error)]);
+}
+
+#[test]
+fn a_reference_object_under_components_of_a_non_openapi_document_is_not_a_scheme() {
+    let entry = document(
+        "3.2.0",
+        json!({}),
+        operations(&[(
+            "fragment",
+            json!([{ "./schemes.json#/components/securitySchemes/partner": [] }]),
+        )]),
+    );
+    let schemes = json!({ "components": { "securitySchemes": {
+        "partner": { "$ref": "./more.json#/key" }
+    } } });
+    let more = json!({ "key": header_key("X-More") });
+    let (_temp, graph, ir, sink) = parse_documents(&[
+        ("openapi.json", entry),
+        ("schemes.json", schemes),
+        ("more.json", more),
+    ]);
+    assert!(sink.as_slice().is_empty(), "{:?}", sink.as_slice());
+    assert_eq!(graph.documents().len(), 2);
+    assert!(scheme_names(&ir).is_empty());
+    assert_eq!(
+        operation_security(&ir, "fragment"),
+        [requirement(&[(
+            "./schemes.json#/components/securitySchemes/partner",
+            &[]
+        )])]
+    );
+}
+
+#[test]
+fn a_uri_key_reaching_a_reference_inside_a_component_scheme_is_an_undeclared_scheme() {
+    let entry = document(
+        "3.2.0",
+        json!({
+            "partner": {
+                "type": "apiKey",
+                "in": "header",
+                "name": "X-Partner",
+                "x-ext": { "$ref": "#/components/securitySchemes/other" }
+            },
+            "other": header_key("X-Other")
+        }),
+        operations(&[(
+            "nested",
+            json!([{ "#/components/securitySchemes/partner/x-ext": [] }]),
+        )]),
+    );
+    let (_temp, files, sink) = compile_documents(&[("openapi.json", entry)]);
     assert!(files.is_none());
     assert_eq!(codes(&sink), [("OASTS5402", Severity::Error)]);
 }

@@ -2559,7 +2559,11 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             return None;
         }
         let node = self.graph.resolve_from(doc_id, pointer, key).ok()?;
-        if !may_name_security_scheme(&node.json_pointer, node.value) {
+        let openapi_root = self
+            .graph
+            .document(node.doc_id)
+            .is_some_and(|document| document.oas_version.is_some());
+        if !may_name_security_scheme(&node.json_pointer, node.value, openapi_root) {
             return None;
         }
         let target = NodeView {
