@@ -561,6 +561,7 @@ generate_and_verify streaming-3.1 oasts-transform-validated.yaml "$work/streamin
 # bodies are skipped, and this row is what proves the skip leaves the rest of the tree compiling.
 generate_and_verify streaming-3.1 oasts-msw.yaml "$work/streaming-msw" msw "streaming-3.1" link
 generate_and_verify petstore-3.2 oasts-msw.yaml "$work/petstore-3.2-msw" msw "petstore-3.2 (msw)" link
+generate_and_verify rules-3.2 oasts-msw.yaml "$work/rules-3.2-msw" msw "rules-3.2 (msw)" link
 
 # The tanstack artifact. Descriptors import no TanStack package, so unlike the msw and zod rows this
 # one needs no node_modules link — if it ever does, something started depending on a peer.

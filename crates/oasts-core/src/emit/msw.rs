@@ -34,7 +34,7 @@ use super::{
     write_source_metadata,
 };
 use crate::client_model::{
-    BodyPlan, FieldSerializationPlan, FormFieldPlan, FormPropertiesError, ParameterPlan,
+    BodyPlan, FieldSerializationPlan, FormFieldPlan, FormPropertiesError, HelperId, ParameterPlan,
     PartMediaPlan, PayloadKind, PrimitiveDomainProjector, body_plan_for_media, build_body_plan,
     collect_form_properties, parameter_plan,
 };
@@ -1523,7 +1523,12 @@ fn plan_projected_parameters(
                 "explode=true uses '.' both inside values and between collection members",
             ));
             continue;
-        } else if plan.resolved.allow_reserved {
+        } else if plan.resolved.allow_reserved
+            && (parameter.location == ParamLocation::Query
+                || (plan.resolved.style == ParamStyle::Matrix && plan.resolved.explode)
+                || projector.admits_collection(&parameter.schema))
+        {
+            // A raw reserved character can end a query pair, an exploded matrix entry or a collection member, but every other path or cookie value is read whole, so a scalar there decodes exactly.
             diagnostics.push(noninvertible_parameter_diagnostic(
                 parameter,
                 style,
@@ -2029,9 +2034,12 @@ fn write_projected_groups(
             output.push_str(",\n          name: ");
             output.push_str(&render_ts_string(&parameter.name));
             output.push_str(",\n          helper: ");
-            output.push_str(&render_ts_string(
-                projected.plan.resolved.helper.region_id(),
-            ));
+            // The reserved-expanding cookie serializer differs from the form one only in which characters it leaves raw, and percent-decoding a value does not depend on that, so the kernel reads both with its form-cookie decoder.
+            let helper = match projected.plan.resolved.helper {
+                HelperId::CookieForm => HelperId::QueryForm,
+                helper => helper,
+            };
+            output.push_str(&render_ts_string(helper.region_id()));
             output.push_str(",\n          required: ");
             output.push_str(if parameter.required { "true" } else { "false" });
             // Query parameters that permit reserved delimiters are rejected before a handler is
@@ -2339,7 +2347,6 @@ fn embedded_assets(model: &EmissionModel<'_>, registrar: &mut Registrar<'_>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::client_model::HelperId;
     use crate::config::{
         DateTimeRepresentation, IntegerRepresentation, ResolvedConfig, load_single,
     };
@@ -4015,6 +4022,68 @@ paths:
             files
                 .iter()
                 .all(|file| file.relative_path != "msw/handlers/getvalues.ts")
+        );
+    }
+
+    #[test]
+    fn reserved_3_2_path_and_cookie_values_lose_a_handler_only_for_collections() {
+        let document = r#"
+openapi: 3.2.0
+info: { title: Reserved values, version: 1.0.0 }
+paths:
+  /scalars/{id}:
+    get:
+      operationId: getScalars
+      parameters:
+        - { name: id, in: path, required: true, allowReserved: true, schema: { type: string } }
+        - { name: session, in: cookie, allowReserved: true, schema: { type: string } }
+      responses: { "204": { description: ok } }
+  /matrix/{key}{flag}:
+    get:
+      operationId: getMatrix
+      parameters:
+        - { name: key, in: path, required: true, style: matrix, allowReserved: true, schema: { type: string } }
+        - { name: flag, in: path, required: true, style: matrix, explode: true, allowReserved: true, schema: { type: string } }
+      responses: { "204": { description: ok } }
+  /lists/{ids}:
+    get:
+      operationId: getLists
+      parameters:
+        - name: ids
+          in: path
+          required: true
+          allowReserved: true
+          schema: { type: array, items: { type: string } }
+        - name: prefs
+          in: cookie
+          allowReserved: true
+          schema: { type: object, additionalProperties: { type: string } }
+      responses: { "204": { description: ok } }
+"#;
+        let (files, diagnostics) = generate_with_diagnostics(document, MSW_CONFIG);
+        let rejected = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == CODE_NONINVERTIBLE_PARAMETER)
+            .map(|diagnostic| diagnostic.message.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rejected,
+            [
+                "parameter 'flag' with matrix serialization is not invertible, so no handler is emitted: allowReserved=true permits reserved delimiters inside the wire value",
+                "parameter 'ids' with simple serialization is not invertible, so no handler is emitted: allowReserved=true permits reserved delimiters inside the wire value",
+                "parameter 'prefs' with form serialization is not invertible, so no handler is emitted: allowReserved=true permits reserved delimiters inside the wire value",
+            ]
+        );
+        let paths = files
+            .iter()
+            .map(|file| file.relative_path.as_str())
+            .collect::<Vec<_>>();
+        assert!(!paths.contains(&"msw/handlers/getlists.ts"), "{paths:?}");
+        // The kernel's cookie decoder is named after the form serializer whichever one the client uses.
+        let handler = generated(&files, "msw/handlers/getscalars.ts");
+        assert!(
+            handler.contains("name: \"session\",\n          helper: \"query-form\","),
+            "{handler}"
         );
     }
 
