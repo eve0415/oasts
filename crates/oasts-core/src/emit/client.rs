@@ -1,6 +1,5 @@
 //! Fetch client artifact emission from the client planning IR.
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
@@ -32,10 +31,10 @@ use super::validators::{
 };
 use super::{
     ClientDocKind, Emitter as TypesEmitter, GeneratedFile, ParameterGroup, RequestBodyAccess,
-    TsDoc, TypeAxis, TypePosition, assign_import_aliases, encode_comment_text, import_clause,
+    TypeAxis, TypePosition, assign_import_aliases, encode_comment_text, import_clause,
     import_extension, push_indent, render_property_key, render_ts_string,
     request_body_validator_positions, response_media_names, uppercase_first,
-    write_client_operation_tsdoc, write_source_metadata, write_tsdoc,
+    write_client_operation_tsdoc, write_source_metadata,
 };
 
 pub(crate) fn emit_client_from_model(
@@ -267,26 +266,45 @@ fn emit_document_auth(model: &EmissionModel<'_>, client: &ClientModel) -> Option
 }
 
 /// The TSDoc block on one auth provider property: the bearer token format or the OAuth 2.0 authorization server metadata URL as remarks, then `@deprecated` for a scheme the document deprecates. A scheme with none of them gets no block.
+///
+/// The value is encoded on its own, so a fence it opens on its first line is still read as one, and each of its lines is written as a comment line.
 fn push_auth_provider_doc(body: &mut String, scheme: &NamedSecurityScheme) {
     let remark = match &scheme.kind {
         SecKind::Http {
             bearer_format: Some(format),
             ..
-        } => Some(format!("Bearer token format: {format}")),
+        } => Some(format!(
+            "Bearer token format: {}",
+            encode_comment_text(format)
+        )),
         SecKind::OAuth2 {
             metadata_url: Some(url),
             ..
-        } => Some(format!("Authorization server metadata: {url}")),
+        } => Some(format!(
+            "Authorization server metadata: {}",
+            encode_comment_text(url)
+        )),
         _ => None,
     };
-    let docs = TsDoc {
-        remarks: remark.into_iter().map(Cow::Owned).collect(),
-        deprecated: scheme
-            .deprecated
-            .then_some("This security scheme is deprecated."),
-        ..TsDoc::default()
-    };
-    write_tsdoc(body, &docs, 2);
+    if remark.is_none() && !scheme.deprecated {
+        return;
+    }
+    body.push_str("  /**\n");
+    if let Some(remark) = &remark {
+        body.push_str("   * @remarks\n");
+        for line in remark.split('\n') {
+            body.push_str("   * ");
+            body.push_str(line);
+            body.push('\n');
+        }
+    }
+    if scheme.deprecated {
+        if remark.is_some() {
+            body.push_str("   * \n");
+        }
+        body.push_str("   * @deprecated This security scheme is deprecated.\n");
+    }
+    body.push_str("   */\n");
 }
 
 /// The `AuthProvider` type for one scheme property. Oauth2 carries its declared and required scopes
@@ -7830,6 +7848,32 @@ mod tests {
             actual.expect("auth module"),
             format!(
                 "{HEADER}import type {{ AuthProvider }} from \"../runtime/transport.js\";\n\nexport interface DocumentAuthProviders {{\n  /**\n   * @remarks\n   * Bearer token format: JWT\n   * \\@deprecated\n   */\n  bearerAuth: AuthProvider;\n}}\n"
+            )
+        );
+    }
+
+    #[test]
+    fn a_fenced_bearer_format_keeps_its_own_fences() {
+        let document = json!({
+            "openapi": "3.1.0",
+            "info": { "title": "test", "version": "1" },
+            "components": {
+                "securitySchemes": {
+                    "bearerAuth": { "type": "http", "scheme": "bearer", "bearerFormat": "```\nX\n```\n@deprecated" }
+                }
+            },
+            "paths": { "/ping": { "get": {
+                "operationId": "ping",
+                "security": [{ "bearerAuth": [] }],
+                "responses": { "200": { "description": "ok", "content": { "application/json": { "schema": { "type": "object" } } } } }
+            } } }
+        });
+        let (actual, diagnostics) = emit_auth_module(document);
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        assert_eq!(
+            actual.expect("auth module"),
+            format!(
+                "{HEADER}import type {{ AuthProvider }} from \"../runtime/transport.js\";\n\nexport interface DocumentAuthProviders {{\n  /**\n   * @remarks\n   * Bearer token format: ```\n   * X\n   * ```\n   * \\@deprecated\n   */\n  bearerAuth: AuthProvider;\n}}\n"
             )
         );
     }
