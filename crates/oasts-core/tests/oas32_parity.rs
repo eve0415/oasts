@@ -193,24 +193,22 @@ fn redeclare_as_3_2(directory: &Path) -> usize {
     let mut rewritten = 0;
     for path in paths {
         let text = fs::read_to_string(&path).expect("fixture YAML is UTF-8");
-        let mut changed = false;
-        let lines = text
-            .split_inclusive('\n')
-            .map(|line| {
-                let declared = line
-                    .strip_prefix("openapi:")
-                    .map(|value| value.trim().trim_matches(['\'', '"']));
-                if declared.is_some_and(|value| value.starts_with("3.1.")) {
-                    changed = true;
-                    let ending = if line.ends_with('\n') { "\n" } else { "" };
-                    format!("openapi: 3.2.0{ending}")
-                } else {
-                    line.to_owned()
+        let mut relabelled = String::with_capacity(text.len());
+        for line in text.split_inclusive('\n') {
+            let declared = line
+                .strip_prefix("openapi:")
+                .map(|value| value.trim().trim_matches(['\'', '"']));
+            if declared.is_some_and(|value| value.starts_with("3.1.")) {
+                relabelled.push_str("openapi: 3.2.0");
+                if line.ends_with('\n') {
+                    relabelled.push('\n');
                 }
-            })
-            .collect::<String>();
-        if changed {
-            fs::write(&path, lines).expect("fixture copy should be writable");
+            } else {
+                relabelled.push_str(line);
+            }
+        }
+        if relabelled != text {
+            fs::write(&path, relabelled).expect("fixture copy should be writable");
             rewritten += 1;
         }
     }
