@@ -1233,8 +1233,8 @@ const COOKIE_PAIR_OWS = /^[\t ]+|[\t ]+$/gu;
 
 /**
  * Every cookie-pair the request carries, in order, read from the raw `Cookie` header because MSW's parsed record keeps one value per name and an exploded `style: cookie` array repeats its name.
- * A request without the header, as a browser's service worker sees it, falls back to that record.
- * Values stay as sent, because `style: cookie` applies no percent-encoding, and a pair without `=` is a nameless cookie, as browsers store one.
+ * A request without the header, as a browser's service worker sees it, falls back to that record, whose values MSW has already percent-decoded.
+ * Values read from the header stay as sent, because `style: cookie` applies no percent-encoding, and a pair without `=` is a nameless cookie, as browsers store one.
  */
 function cookiePairs(context: ProjectionContext): readonly QueryPair[] {
   const header = context.request.headers.get("cookie");

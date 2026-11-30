@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 
-import { getResponse, HttpResponse, type HttpHandler } from "msw";
+import { getResponse, http, HttpResponse, type HttpHandler } from "msw";
 
 import {
   methodHandler,
@@ -1628,6 +1628,26 @@ describe("MSW style: cookie projection", () => {
       "dark",
     );
     assert.equal(projectCookie(noHeader, "theme", STRING_SHAPE), undefined);
+  });
+
+  test("a value is raw from the Cookie header but percent-decoded from MSW's parsed record", async () => {
+    const url = "https://api.test/v1/preferences";
+    const recorder = http.get(url, ({ cookies }) => HttpResponse.json(cookies));
+    const response = await getResponse(
+      [recorder],
+      new Request(url, { headers: { cookie: "theme=a%20b" } }),
+    );
+    const record: unknown = await response?.json();
+    assert.deepEqual(record, { theme: "a b" });
+    assert.equal(projectCookie(cookieHeaderContext("theme=a%20b"), "theme", STRING_SHAPE), "a%20b");
+    assert.equal(
+      projectCookie(
+        { request: new Request(url), cookies: { theme: "a b" } },
+        "theme",
+        STRING_SHAPE,
+      ),
+      "a b",
+    );
   });
 });
 
