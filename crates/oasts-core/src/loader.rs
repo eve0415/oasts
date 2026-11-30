@@ -7879,5 +7879,53 @@ mod tests {
                 json_pointer: "/components/schemas/Tree".to_owned(),
             })
         );
+        // A URI naming no document in the graph is left as written, and no anchor arms it.
+        assert_eq!(
+            graph
+                .resolve_dynamic_ref(
+                    graph.entry().id,
+                    "/components/schemas/ByLocation",
+                    "https://elsewhere.example.test/other#node"
+                )
+                .expect("the URI is well-formed"),
+            DynamicResolution::Plain
+        );
+    }
+
+    /// The same holds for a retrieved document reached by the URI it was retrieved from.
+    #[test]
+    fn a_dynamic_ref_by_a_retrieved_documents_uri_finds_the_anchor_under_self() {
+        const OTHER_URI: &str = "https://specs.example.test/other.yaml";
+        const OTHER: &str = "openapi: 3.2.0\n$self: v1/other\ncomponents:\n  schemas:\n    Tree:\n      $dynamicAnchor: node\n      type: object\n";
+        let directory = TempDir::new().expect("tempdir should be created");
+        write(
+            directory.path(),
+            "workspace/entry.yaml",
+            &format!(
+                "openapi: 3.2.0\ncomponents:\n  schemas:\n    Load:\n      $ref: {OTHER_URI}#/components/schemas/Tree\n"
+            ),
+        );
+        let config = resolved_config(
+            directory.path(),
+            &remote_block(&["specs.example.test"], "", &[(OTHER_URI, OTHER)]),
+        );
+        let fetcher = RecordingFetcher::new([(OTHER_URI, body(OTHER))]);
+        let (graph, diagnostics) = load_retrieving(&config, &fetcher);
+        assert_eq!(diagnostics, []);
+        let graph = graph.expect("graph should load");
+
+        assert_eq!(
+            graph
+                .resolve_dynamic_ref(
+                    graph.entry().id,
+                    "/components/schemas/Load",
+                    &format!("{OTHER_URI}#node")
+                )
+                .expect("the anchor is known"),
+            DynamicResolution::Pinned(NodeLocation {
+                doc_id: DocId(1),
+                json_pointer: "/components/schemas/Tree".to_owned(),
+            })
+        );
     }
 }
