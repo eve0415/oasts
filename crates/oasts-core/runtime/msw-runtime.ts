@@ -19,8 +19,22 @@ export type NoPayloadGuard<T, NoPayloadMatch> = T extends { match: NoPayloadMatc
     : unknown
   : unknown;
 
-/** How a declared response media is written to the wire, as decided at generation time. */
-export type ResponsePayloadKind = "json" | "text" | "binary" | "stream";
+/**
+ * How a declared response media is written to the wire, as decided at generation time.
+ *
+ * The four sequential kinds frame an iterable of items: JSON Lines, an RFC 7464 JSON text sequence, and an event stream whose event data is written as JSON or as raw text.
+ */
+export type ResponsePayloadKind =
+  | "json"
+  | "text"
+  | "binary"
+  | "stream"
+  | "json-lines"
+  | "json-seq"
+  | "sse-json"
+  | "sse-text";
+
+type SequentialPayloadKind = Exclude<ResponsePayloadKind, "json" | "text" | "binary" | "stream">;
 
 /**
  * Builds the response a resolver asked for.
@@ -66,7 +80,9 @@ export function respondWith(
         ? (JSON.stringify(body) ?? null)
         : payload === "binary"
           ? bytesOf(body)
-          : String(body);
+          : payload === "text"
+            ? String(body)
+            : sequenceOf(body, payload);
   return new HttpResponse(responseBody, {
     status,
     headers: { "Content-Type": contentType },
@@ -94,6 +110,161 @@ function streamOf(body: unknown): ReadableStream<Uint8Array> | null {
     return null;
   }
   throw new TypeError("a streaming response body must be a ReadableStream");
+}
+
+// The sequential framings below are this module's own copies of the client runtime's encoders, because this module imports nothing from it.
+// One set of frozen vectors drives both copies, which is what keeps them writing the same bytes.
+function sequenceOf(
+  body: unknown,
+  payload: SequentialPayloadKind,
+): ReadableStream<Uint8Array> | null {
+  // Checked before iterability, because a stream is itself async-iterable: a stream is bytes the resolver already framed.
+  if (body instanceof ReadableStream) {
+    return body;
+  }
+  if (body === null || body === undefined) {
+    return null;
+  }
+  if (!isItemIterable(body)) {
+    throw new TypeError(
+      "a sequential response body must be an iterable of items or a ReadableStream",
+    );
+  }
+  return framedStream(body, SEQUENCE_FRAMES[payload]);
+}
+
+function isItemIterable(value: unknown): value is AsyncIterable<unknown> | Iterable<unknown> {
+  // `typeof` excludes a string, which is iterable but is never a sequence of items.
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    // The framer takes the asynchronous iterator whenever the key is present, so the check follows the same choice.
+    (Symbol.asyncIterator in value
+      ? typeof value[Symbol.asyncIterator] === "function"
+      : Symbol.iterator in value && typeof value[Symbol.iterator] === "function")
+  );
+}
+
+function jsonText(value: unknown, message: string): string {
+  const text = JSON.stringify(value);
+  if (text === undefined) {
+    throw new TypeError(message);
+  }
+  return text;
+}
+
+const SSE_UNFRAMABLE = /[\r\n]/u;
+// A plain string rather than a character class: a NUL inside a regex literal is a lint error.
+const SSE_NUL = "\u0000";
+
+function sseField(name: "event" | "id", value: unknown): string {
+  if (typeof value !== "string") {
+    throw new TypeError(`SSE ${name} field must be a string`);
+  }
+  if (SSE_UNFRAMABLE.test(value) || (name === "id" && value.includes(SSE_NUL))) {
+    throw new TypeError(`SSE ${name} field carries a character that cannot be framed`);
+  }
+  return `${name}: ${value}\n`;
+}
+
+/**
+ * The `event`, `id` and `retry` lines that precede an event's data, checked as the client encoder checks them.
+ * The items here are untyped, so a member that is not a string or a number is refused too, where the typed client encoder never sees one.
+ */
+function sseFieldLines(event: object): string {
+  let frame = "";
+  if ("event" in event && event.event !== undefined) {
+    frame += sseField("event", event.event);
+  }
+  if ("id" in event && event.id !== undefined) {
+    frame += sseField("id", event.id);
+  }
+  if ("retry" in event && event.retry !== undefined) {
+    if (typeof event.retry !== "number" || !Number.isSafeInteger(event.retry) || event.retry < 0) {
+      throw new TypeError("SSE retry field must be a non-negative safe integer");
+    }
+    frame += `retry: ${String(event.retry)}\n`;
+  }
+  return frame;
+}
+
+function sseEventOf(value: unknown): object & { readonly data: unknown } {
+  if (typeof value !== "object" || value === null || !("data" in value)) {
+    throw new TypeError("an SSE response item must be an event object with data");
+  }
+  return value;
+}
+
+function sseJsonFrame(value: unknown): string {
+  const event = sseEventOf(value);
+  const data = jsonText(event.data, "SSE event data is not JSON-serializable");
+  return `${sseFieldLines(event)}data: ${data}\n\n`;
+}
+
+function sseTextFrame(value: unknown): string {
+  const event = sseEventOf(value);
+  if (typeof event.data !== "string") {
+    throw new TypeError("SSE text event data must be a string");
+  }
+  // A CR is a line terminator to the parser and would come back as an LF, so it cannot round-trip.
+  if (event.data.includes("\r")) {
+    throw new TypeError("SSE text data carries a CR, which cannot be framed");
+  }
+  const fields = sseFieldLines(event);
+  let lines = "";
+  for (const line of event.data.split("\n")) {
+    lines += `data: ${line}\n`;
+  }
+  return `${fields}${lines}\n`;
+}
+
+const SEQUENCE_FRAMES = {
+  "json-lines": (item: unknown): string =>
+    `${jsonText(item, "sequence item is not JSON-serializable")}\n`,
+  "json-seq": (item: unknown): string =>
+    `\u001e${jsonText(item, "sequence item is not JSON-serializable")}\n`,
+  "sse-json": sseJsonFrame,
+  "sse-text": sseTextFrame,
+} as const satisfies Record<SequentialPayloadKind, (item: unknown) => string>;
+
+// A source that throws on close is reporting its own cleanup, so that failure never replaces the one being reported.
+const IGNORE_SOURCE_CLOSE_FAILURE = (): void => {};
+
+// `yield*` over a synchronous iterable forwards `return` to it, so cancelling closes a synchronous source as it closes an asynchronous one.
+async function* fromSync(items: Iterable<unknown>): AsyncGenerator {
+  yield* items;
+}
+
+function framedStream(
+  items: AsyncIterable<unknown> | Iterable<unknown>,
+  frame: (item: unknown) => string,
+): ReadableStream<Uint8Array> {
+  const encoder = new TextEncoder();
+  const iterator = Symbol.asyncIterator in items ? items[Symbol.asyncIterator]() : fromSync(items);
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      const step = await iterator.next();
+      if (step.done === true) {
+        controller.close();
+        return;
+      }
+      let text: string;
+      try {
+        text = frame(step.value);
+      } catch (cause) {
+        // Erroring the stream does not run `cancel`, so this is what returns the source.
+        // Run inside a promise, so a `return` that throws synchronously or returns a non-promise cannot replace the failure either.
+        await Promise.resolve()
+          .then(() => iterator.return?.(cause))
+          .catch(IGNORE_SOURCE_CLOSE_FAILURE);
+        throw cause;
+      }
+      controller.enqueue(encoder.encode(text));
+    },
+    async cancel(reason: unknown) {
+      await iterator.return?.(reason);
+    },
+  });
 }
 
 /**

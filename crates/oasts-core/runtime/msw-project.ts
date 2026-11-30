@@ -171,7 +171,14 @@ export type Projected<T> = {
   [K in keyof T]: undefined extends T[K] ? T[K] | undefined : T[K];
 };
 
-export type RequestBodyMediaKind = "json" | "text" | "binary" | "urlencoded" | "multipart";
+export type RequestBodyMediaKind =
+  | "json"
+  | "text"
+  | "binary"
+  | "urlencoded"
+  | "multipart"
+  | "json-lines"
+  | "json-seq";
 
 type BodyFieldDescriptor = {
   readonly name: string;
@@ -297,12 +304,15 @@ export async function projectRequestBody(
 
 // Whether zero bytes decode to a value of the media: `""`, an empty byte array, an empty form.
 // JSON has no empty value and an empty multipart body has no closing delimiter to parse.
+// Zero bytes of a sequential media are a sequence of no items.
 const EMPTY_BODY_REPRESENTABLE = {
   json: false,
   text: true,
   binary: true,
   urlencoded: true,
   multipart: false,
+  "json-lines": true,
+  "json-seq": true,
 } as const satisfies Record<RequestBodyMediaKind, boolean>;
 
 function absentRequestBody(descriptor: RequestBodyDescriptor): undefined {
@@ -447,6 +457,13 @@ async function decodeRequestBody(
   if (selected.descriptor.kind === "binary") {
     return new Uint8Array(await request.arrayBuffer());
   }
+  if (selected.descriptor.kind === "json-lines" || selected.descriptor.kind === "json-seq") {
+    return decodeSequenceBody(
+      request.body,
+      selected.descriptor.kind,
+      selected.descriptor.sourcePointer,
+    );
+  }
   const bytes = new Uint8Array(await request.arrayBuffer());
   if (selected.descriptor.kind === "multipart") {
     return decodeMultipartBody(bytes, selected.actual, multipartFields(selected.descriptor));
@@ -459,6 +476,176 @@ async function decodeRequestBody(
     return decodeUrlencodedBody(text, urlencodedFields(selected.descriptor));
   }
   return text;
+}
+
+/**
+ * Decodes a JSON Lines or RFC 7464 JSON text sequence request body into its JSON-decoded items, read lazily as the resolver iterates.
+ *
+ * The items are read after the handler has handed the resolver its input, so a failure surfaces from the iteration itself: a read, UTF-8, framing or JSON failure rejects it with an `OastsHandlerError` of code `body-decode`.
+ * A body that is `null` is a sequence of no items.
+ */
+export function decodeSequenceBody(
+  body: ReadableStream<Uint8Array> | null,
+  framing: "json-lines" | "json-seq",
+  sourcePointer: SourcePointer,
+): AsyncIterable<unknown> {
+  return sequenceBodyItems(body, framing, sourcePointer);
+}
+
+async function* sequenceBodyItems(
+  body: ReadableStream<Uint8Array> | null,
+  framing: "json-lines" | "json-seq",
+  sourcePointer: SourcePointer,
+): AsyncGenerator {
+  if (body === null) {
+    return;
+  }
+  const framer = framing === "json-lines" ? jsonLinesBodyFramer() : jsonSeqBodyFramer();
+  let reader: ReadableStreamDefaultReader<Uint8Array>;
+  try {
+    reader = body.getReader();
+  } catch (cause) {
+    throw bodyError("body-decode", sourcePointer, ["body"], cause);
+  }
+  try {
+    for (;;) {
+      let records: readonly string[];
+      let done: boolean;
+      try {
+        const step = await reader.read();
+        done = step.done;
+        records = step.done ? framer.finish() : framer.push(step.value);
+      } catch (cause) {
+        throw bodyError("body-decode", sourcePointer, ["body"], cause);
+      }
+      // Decoded one record at a time, so every item before a malformed one still reaches the resolver.
+      for (const record of records) {
+        let item: unknown;
+        try {
+          item = JSON.parse(record);
+        } catch (cause) {
+          throw bodyError("body-decode", sourcePointer, ["body"], cause);
+        }
+        yield item;
+      }
+      if (done) {
+        return;
+      }
+    }
+  } finally {
+    // Reached from a normal end, a failure and a resolver's `break` alike; a failed body rejects the cancel too.
+    await reader.cancel().catch(IGNORE_BODY_CANCEL_FAILURE);
+  }
+}
+
+const IGNORE_BODY_CANCEL_FAILURE = (): void => {};
+
+// The framers below are this module's own copies of the client runtime's, because the MSW artifact imports nothing from it.
+// One set of frozen vectors drives both copies, which is what keeps them reading the same bytes as the same records.
+// They differ on bytes that are not UTF-8 alone: each follows its own module's buffered JSON path, so the client substitutes U+FFFD where this copy fails with `body-decode`.
+type SequenceBodyFramer = {
+  push(chunk: Uint8Array): readonly string[];
+  finish(): readonly string[];
+};
+
+const SEQUENCE_BODY_LINE_FEED = "\n";
+const SEQUENCE_BODY_RECORD_SEPARATOR = "\u001e";
+// RFC 8259 section 2: JSON whitespace is space, tab, LF and CR, and nothing else.
+const SEQUENCE_BODY_BLANK = /^[ \t\n\r]*$/u;
+// RFC 7464 section 2.4: a top-level number, `true`, `false` or `null` is not self-delimited, so one that no whitespace follows may have been cut short.
+// This matches such a record: a number's characters, or a non-empty prefix of one of the three literals, with nothing after it.
+const SEQUENCE_BODY_POSSIBLY_TRUNCATED =
+  /^[ \t\n\r]*(?:-|-?[0-9][0-9.eE+-]*|t(?:r(?:ue?)?)?|f(?:a(?:l(?:se?)?)?)?|n(?:u(?:ll?)?)?)$/u;
+
+// One decoder per body, so a multi-byte character may straddle a chunk boundary.
+// It is fatal like the buffered JSON body path's, so a malformed byte is a decode failure rather than a replacement character.
+function sequenceBodyDecoder(): TextDecoder {
+  return new TextDecoder("utf-8", { fatal: true });
+}
+
+// A line that is empty or only JSON whitespace carries no item; a CR before the LF is left to JSON.parse as whitespace.
+function keepBodyJsonLine(records: string[], line: string): void {
+  if (!SEQUENCE_BODY_BLANK.test(line)) {
+    records.push(line);
+  }
+}
+
+function jsonLinesBodyFramer(): SequenceBodyFramer {
+  const decoder = sequenceBodyDecoder();
+  let pending = "";
+  return {
+    push(chunk) {
+      const records: string[] = [];
+      // Only the newly decoded text is searched, so a long line arriving in many chunks costs time linear in its length.
+      const text = decoder.decode(chunk, { stream: true });
+      let start = 0;
+      let end = text.indexOf(SEQUENCE_BODY_LINE_FEED);
+      while (end >= 0) {
+        keepBodyJsonLine(records, pending + text.slice(start, end));
+        pending = "";
+        start = end + 1;
+        end = text.indexOf(SEQUENCE_BODY_LINE_FEED, start);
+      }
+      pending += text.slice(start);
+      return records;
+    },
+    finish() {
+      const records: string[] = [];
+      keepBodyJsonLine(records, pending + decoder.decode());
+      pending = "";
+      return records;
+    },
+  };
+}
+
+function jsonSeqBodyFramer(): SequenceBodyFramer {
+  const decoder = sequenceBodyDecoder();
+  let started = false;
+  let record = "";
+  const complete = (records: string[]): void => {
+    // Section 2.1 skips consecutive RS, and section 2.4 drops a top-level number, `true`, `false` or `null` that no whitespace follows, since it may have been truncated.
+    if (record !== "" && !SEQUENCE_BODY_POSSIBLY_TRUNCATED.test(record)) {
+      records.push(record.endsWith(SEQUENCE_BODY_LINE_FEED) ? record.slice(0, -1) : record);
+    }
+    record = "";
+  };
+  const consume = (records: string[], text: string): void => {
+    let start = 0;
+    if (!started) {
+      const first = text.indexOf(SEQUENCE_BODY_RECORD_SEPARATOR);
+      if (!SEQUENCE_BODY_BLANK.test(first < 0 ? text : text.slice(0, first))) {
+        throw new SyntaxError(
+          "JSON text sequence carries content before its first record separator",
+        );
+      }
+      if (first < 0) {
+        return;
+      }
+      started = true;
+      start = first + 1;
+    }
+    let end = text.indexOf(SEQUENCE_BODY_RECORD_SEPARATOR, start);
+    while (end >= 0) {
+      record += text.slice(start, end);
+      complete(records);
+      start = end + 1;
+      end = text.indexOf(SEQUENCE_BODY_RECORD_SEPARATOR, start);
+    }
+    record += text.slice(start);
+  };
+  return {
+    push(chunk) {
+      const records: string[] = [];
+      consume(records, decoder.decode(chunk, { stream: true }));
+      return records;
+    },
+    finish() {
+      const records: string[] = [];
+      consume(records, decoder.decode());
+      complete(records);
+      return records;
+    },
+  };
 }
 
 function urlencodedFields(
