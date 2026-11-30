@@ -89,7 +89,7 @@ MSW compares methods case-insensitively, and the client sends an `additionalOper
 
 <Aside type="caution" title="setupServer sees only methods Node can parse">
   Under `msw/node`, MSW reads each request back through Node's HTTP parser, which knows only the uppercase methods in `http.METHODS`: `QUERY`, `COPY` and `PURGE` are intercepted, while `purge` or `X-PURGE` are not, and the request goes to the network as unhandled.
-  The handlers themselves match any spelling, as they do under the browser's `setupWorker`.
+  The handlers themselves match any spelling once MSW hands them the request, as `getResponse` does.
 </Aside>
 
 `TRACE` gets no handler and an `OASTS6202` warning: Fetch forbids sending it, so no fetch request can reach one.
