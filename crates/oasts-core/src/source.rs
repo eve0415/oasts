@@ -352,6 +352,17 @@ mod tests {
         assert_eq!(shared.read(&canonical).expect("read"), b"openapi: 3.1.1\n");
     }
 
+    /// Only a supplied document is one; the root, which canonicalizes, and an unsupplied path are not.
+    #[test]
+    fn a_memory_source_recognises_only_a_supplied_document() {
+        let mut source = MemorySource::new("/workspace");
+        source.insert("/workspace/openapi.yaml", b"openapi: 3.1.1\n".to_vec());
+
+        assert!(source.is_document(Path::new("/workspace/openapi.yaml")));
+        assert!(!source.is_document(Path::new("/workspace")));
+        assert!(!source.is_document(Path::new("/workspace/missing.yaml")));
+    }
+
     #[test]
     fn a_supplied_document_reads_back() {
         let mut source = MemorySource::new("/workspace");
