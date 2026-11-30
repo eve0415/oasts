@@ -2112,9 +2112,12 @@ function operationCookieParams(
   input: Readonly<Record<string, unknown>>,
 ): readonly CookieParam[] {
   const cookies: CookieParam[] = [];
-  const declared = descriptor.params.flatMap((plan) => (plan.location === 'cookie' ? [plan.name] : []));
+  // A form or content cookie is sent under its percent-encoded name, a `style: cookie` one under its name as written, so both spellings name a parameter's cookie.
+  const declared = descriptor.params.flatMap((plan) =>
+    plan.location === 'cookie' ? [plan.name, encodeComponent(plan.name, false)] : [],
+  );
   const credentials = descriptor.credentialCookies ?? [];
-  const writers = new Map<string, string>();
+  const written = new Set<string>();
   for (const plan of descriptor.params) {
     if (plan.location !== 'cookie') {
       continue;
@@ -2124,18 +2127,17 @@ function operationCookieParams(
     if (serialized === null || serialized.length === 0) {
       continue;
     }
-    // An exploded `style: cookie` object names a pair after each of its keys, so a key must not take over a cookie another parameter or a cookie API key owns, or one another parameter already wrote.
+    // An exploded `style: cookie` object names a pair after each of its keys, so a key must not take over a cookie another parameter or a cookie API key owns, or one another parameter already wrote. A pair under the parameter's own name is its own, and generation already refuses a parameter named like a cookie API key.
+    const own = [plan.name, encodeComponent(plan.name, false)];
     for (const pair of serialized.split('; ')) {
       const name = pair.slice(0, pair.indexOf('='));
-      const writer = writers.get(name) ?? plan.name;
-      if (
-        credentials.includes(name) ||
-        writer !== plan.name ||
-        (name !== plan.name && declared.includes(name))
-      ) {
+      if (own.includes(name)) {
+        continue;
+      }
+      if (credentials.includes(name) || declared.includes(name) || written.has(name)) {
         throw new EncodeError(`cookie parameter ${plan.name} would send cookie ${name}, which it does not own`);
       }
-      writers.set(name, plan.name);
+      written.add(name);
     }
     cookies.push({ name: plan.name, serialized });
   }

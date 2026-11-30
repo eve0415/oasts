@@ -262,6 +262,26 @@ describe("cookie parameter dispatch", () => {
     assert.deepEqual(seen, ["color=blue; color=black; R=1; rgb=2"]);
   });
 
+  test("a form cookie sent under its encoded name owns that cookie and no other", async () => {
+    const seen: (string | null)[] = [];
+    const transport = createTransport({
+      fetch: async (request) => {
+        seen.push(request.headers.get("cookie"));
+        return new Response(null, { status: 204 });
+      },
+    });
+    const spaced = cookieParam("a b", false);
+    const encoded = cookieParam("a%20b", false);
+    const rgb: ParamPlan = { ...color, name: "rgb" };
+    const operation = cookieOperation([spaced, encoded, rgb]);
+
+    const sent = await execute(transport, operation, { cookie: { "a b": "x", "a%20b": "y" } });
+    assert.equal(isRequestPhaseFailure(sent), false);
+    assert.deepEqual(seen, ["a%20b=x; a%2520b=y"]);
+    const taken = await execute(transport, operation, { cookie: { rgb: { "a%20b": "z" } } });
+    assert.equal(isRequestPhaseFailure(taken) ? taken.outcome : "sent", "request-encode");
+  });
+
   test("layer 2 writes each pair of a style: cookie fragment on its own", async () => {
     installStrippingRequest();
     const jar = makeJar("");
