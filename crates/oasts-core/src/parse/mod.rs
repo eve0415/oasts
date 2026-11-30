@@ -11618,13 +11618,16 @@ mod tests {
         };
         let parsed = |version: &str, default_mapping: Value| {
             let (_temp, ir, sink) = parse_value(&document(version, default_mapping));
-            let SchemaNode::OneOf {
-                discriminator: Some(discriminator),
-                ..
-            } = &ir.schemas[0].schema
-            else {
-                panic!("discriminated oneOf");
-            };
+            // `Cat` comes last in the document, so the reverse walk meets a non-union first.
+            let discriminator = ir
+                .schemas
+                .iter()
+                .rev()
+                .find_map(|schema| match &schema.schema {
+                    SchemaNode::OneOf { discriminator, .. } => discriminator.as_deref(),
+                    _ => None,
+                })
+                .expect("the oneOf carries a discriminator");
             (
                 discriminator.default_mapping.clone(),
                 codes_at(

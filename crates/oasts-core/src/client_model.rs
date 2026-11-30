@@ -3331,15 +3331,17 @@ mod tests {
         let model = build_client_model(&analyzed, &config, &mut sink);
         assert!(!sink.has_errors(), "{:#?}", sink.as_slice());
         let operation = &model.operations[0];
-        let Some(BodyPlan::Multipart { fields, .. }) = &operation.body_plan else {
-            panic!("multipart body plan");
-        };
-        let request = fields
+        let request = operation
+            .body_plan
+            .as_ref()
+            .and_then(BodyPlan::multipart_fields)
+            .expect("multipart body plan")
             .iter()
             .map(|field| {
-                let FieldSerializationPlan::Content { media, .. } = &field.serialization else {
-                    panic!("content-serialized field");
-                };
+                let media = field
+                    .serialization
+                    .content_media()
+                    .expect("content-serialized field");
                 (field.name.clone(), media.values.clone())
             })
             .collect();
