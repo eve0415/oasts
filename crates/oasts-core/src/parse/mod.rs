@@ -2463,17 +2463,16 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             if !example.is_object() {
                 continue;
             }
-            let Some(resolved) = self.resolve_object(
+            // A reference that cannot be resolved has already been reported by the loader or by `resolve_object`, and shows nothing.
+            let resolved = self.resolve_object(
                 NodeView {
                     doc_id,
                     pointer: append_pointer(&named_pointer, name),
                     value: example,
                 },
                 "example",
-            ) else {
-                continue;
-            };
-            if let Some(chosen) = self.example_value(&resolved) {
+            );
+            if let Some(chosen) = resolved.and_then(|resolved| self.example_value(&resolved)) {
                 examples.push((name.clone(), chosen));
             }
         }
