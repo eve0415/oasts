@@ -22,7 +22,638 @@ mod common;
 use common::workspace_root;
 
 /// Outputs a 3.2 rule changes on purpose, as `(fixture, key)`. A key is `<config file>/<spec>/<output path>`, or `<config file>/<spec>/<diagnostics>` for the diagnostic list, where `<spec>` is empty for a single-spec config.
-const EXPECTED_DIFFERENCES: &[(&str, &str)] = &[];
+const EXPECTED_DIFFERENCES: &[(&str, &str)] = &[
+    // OASTS2118 warns on every object SSE `schema`, which in 3.2 describes the whole stream as an array.
+    ("streaming-3.1", "oasts-msw.yaml//<diagnostics>"),
+    // each SSE response body is untyped text-data events the kernel frames (`sse-text`) or pre-framed bytes.
+    (
+        "streaming-3.1",
+        "oasts-msw.yaml//msw/handlers/drainticks.ts",
+    ),
+    // each SSE response body is untyped text-data events the kernel frames (`sse-text`) or pre-framed bytes.
+    (
+        "streaming-3.1",
+        "oasts-msw.yaml//msw/handlers/probeticks.ts",
+    ),
+    // each SSE response body is untyped text-data events the kernel frames (`sse-text`) or pre-framed bytes.
+    (
+        "streaming-3.1",
+        "oasts-msw.yaml//msw/handlers/readreport.ts",
+    ),
+    // each SSE response body is untyped text-data events the kernel frames (`sse-text`) or pre-framed bytes.
+    (
+        "streaming-3.1",
+        "oasts-msw.yaml//msw/handlers/watchguardedticks.ts",
+    ),
+    // each SSE response body is untyped text-data events the kernel frames (`sse-text`) or pre-framed bytes.
+    (
+        "streaming-3.1",
+        "oasts-msw.yaml//msw/handlers/watchranged.ts",
+    ),
+    // each SSE response body is untyped text-data events the kernel frames (`sse-text`) or pre-framed bytes.
+    (
+        "streaming-3.1",
+        "oasts-msw.yaml//msw/handlers/watchticks.ts",
+    ),
+    // each SSE response body is untyped text-data events the kernel frames (`sse-text`) or pre-framed bytes.
+    ("streaming-3.1", "oasts-msw.yaml//msw/paths.ts"),
+    // each SSE branch renders `SseEvent<string>`, its object `schema` no longer typing the events.
+    (
+        "streaming-3.1",
+        "oasts-msw.yaml//types/operations/drainticks.ts",
+    ),
+    // each SSE branch renders `SseEvent<string>`, its object `schema` no longer typing the events.
+    (
+        "streaming-3.1",
+        "oasts-msw.yaml//types/operations/probeticks.ts",
+    ),
+    // the event-stream request body takes untyped text-data events as well as bytes.
+    (
+        "streaming-3.1",
+        "oasts-msw.yaml//types/operations/publishticks.ts",
+    ),
+    // each SSE branch renders `SseEvent<string>`, its object `schema` no longer typing the events.
+    (
+        "streaming-3.1",
+        "oasts-msw.yaml//types/operations/readreport.ts",
+    ),
+    // each SSE branch renders `SseEvent<string>`, its object `schema` no longer typing the events.
+    (
+        "streaming-3.1",
+        "oasts-msw.yaml//types/operations/watchguardedticks.ts",
+    ),
+    // each SSE branch renders `SseEvent<string>`, its object `schema` no longer typing the events.
+    (
+        "streaming-3.1",
+        "oasts-msw.yaml//types/operations/watchranged.ts",
+    ),
+    // each SSE branch renders `SseEvent<string>`, its object `schema` no longer typing the events.
+    (
+        "streaming-3.1",
+        "oasts-msw.yaml//types/operations/watchticks.ts",
+    ),
+    // the event-stream request body frames iterable text-data events with `iterableBody` and `encodeSseTextEvents`.
+    (
+        "streaming-3.1",
+        "oasts-tanstack.yaml//client/operations/publisheither.ts",
+    ),
+    // the event-stream request body frames iterable text-data events with `iterableBody` and `encodeSseTextEvents`.
+    (
+        "streaming-3.1",
+        "oasts-tanstack.yaml//client/operations/publishticks.ts",
+    ),
+    // each SSE branch decodes untyped text-data events (`data: "text"`) with no per-event codec.
+    (
+        "streaming-3.1",
+        "oasts-tanstack.yaml//client/operations/readreport.ts",
+    ),
+    // each SSE branch decodes untyped text-data events (`data: "text"`) with no per-event codec.
+    (
+        "streaming-3.1",
+        "oasts-tanstack.yaml//client/operations/watchguardedticks.ts",
+    ),
+    // each SSE branch decodes untyped text-data events (`data: "text"`) with no per-event codec.
+    (
+        "streaming-3.1",
+        "oasts-tanstack.yaml//client/operations/watchranged.ts",
+    ),
+    // each SSE branch decodes untyped text-data events (`data: "text"`) with no per-event codec.
+    (
+        "streaming-3.1",
+        "oasts-tanstack.yaml//client/operations/watchticks.ts",
+    ),
+    // OASTS2118 warns on every object SSE `schema`, which in 3.2 describes the whole stream as an array.
+    ("streaming-3.1", "oasts-tanstack.yaml//<diagnostics>"),
+    // each SSE branch renders `SseEvent<string>`, its object `schema` no longer typing the events.
+    (
+        "streaming-3.1",
+        "oasts-tanstack.yaml//types/operations/drainticks.ts",
+    ),
+    // each SSE branch renders `SseEvent<string>`, its object `schema` no longer typing the events.
+    (
+        "streaming-3.1",
+        "oasts-tanstack.yaml//types/operations/probeticks.ts",
+    ),
+    // the event-stream request body takes untyped text-data events as well as bytes.
+    (
+        "streaming-3.1",
+        "oasts-tanstack.yaml//types/operations/publishticks.ts",
+    ),
+    // each SSE branch renders `SseEvent<string>`, its object `schema` no longer typing the events.
+    (
+        "streaming-3.1",
+        "oasts-tanstack.yaml//types/operations/readreport.ts",
+    ),
+    // each SSE branch renders `SseEvent<string>`, its object `schema` no longer typing the events.
+    (
+        "streaming-3.1",
+        "oasts-tanstack.yaml//types/operations/watchguardedticks.ts",
+    ),
+    // each SSE branch renders `SseEvent<string>`, its object `schema` no longer typing the events.
+    (
+        "streaming-3.1",
+        "oasts-tanstack.yaml//types/operations/watchranged.ts",
+    ),
+    // each SSE branch renders `SseEvent<string>`, its object `schema` no longer typing the events.
+    (
+        "streaming-3.1",
+        "oasts-tanstack.yaml//types/operations/watchticks.ts",
+    ),
+    // the event-stream request body frames iterable text-data events with `iterableBody` and `encodeSseTextEvents`.
+    (
+        "streaming-3.1",
+        "oasts-transform-validated.yaml//client/operations/publisheither.ts",
+    ),
+    // the event-stream request body frames iterable text-data events with `iterableBody` and `encodeSseTextEvents`.
+    (
+        "streaming-3.1",
+        "oasts-transform-validated.yaml//client/operations/publishticks.ts",
+    ),
+    // each SSE branch decodes untyped text-data events (`data: "text"`) with no per-event codec.
+    (
+        "streaming-3.1",
+        "oasts-transform-validated.yaml//client/operations/readreport.ts",
+    ),
+    // each SSE branch decodes untyped text-data events (`data: "text"`) with no per-event codec.
+    (
+        "streaming-3.1",
+        "oasts-transform-validated.yaml//client/operations/watchguardedticks.ts",
+    ),
+    // each SSE branch decodes untyped text-data events (`data: "text"`) with no per-event codec.
+    (
+        "streaming-3.1",
+        "oasts-transform-validated.yaml//client/operations/watchranged.ts",
+    ),
+    // each SSE branch decodes untyped text-data events (`data: "text"`) with no per-event codec.
+    (
+        "streaming-3.1",
+        "oasts-transform-validated.yaml//client/operations/watchticks.ts",
+    ),
+    // the untyped events have no per-event codec.
+    (
+        "streaming-3.1",
+        "oasts-transform-validated.yaml//client/transform/operations/readreport.ts",
+    ),
+    // the untyped events have no per-event codec.
+    (
+        "streaming-3.1",
+        "oasts-transform-validated.yaml//client/transform/operations/watchguardedticks.ts",
+    ),
+    // the untyped events have no per-event codec.
+    (
+        "streaming-3.1",
+        "oasts-transform-validated.yaml//client/transform/operations/watchranged.ts",
+    ),
+    // the untyped events have no per-event codec.
+    (
+        "streaming-3.1",
+        "oasts-transform-validated.yaml//client/transform/operations/watchticks.ts",
+    ),
+    // OASTS2118 warns on every object SSE `schema`, which in 3.2 describes the whole stream as an array.
+    (
+        "streaming-3.1",
+        "oasts-transform-validated.yaml//<diagnostics>",
+    ),
+    // each SSE branch renders `SseEvent<string>`, its object `schema` no longer typing the events.
+    (
+        "streaming-3.1",
+        "oasts-transform-validated.yaml//types/operations/drainticks.ts",
+    ),
+    // each SSE branch renders `SseEvent<string>`, its object `schema` no longer typing the events.
+    (
+        "streaming-3.1",
+        "oasts-transform-validated.yaml//types/operations/probeticks.ts",
+    ),
+    // the event-stream request body takes untyped text-data events as well as bytes.
+    (
+        "streaming-3.1",
+        "oasts-transform-validated.yaml//types/operations/publishticks.ts",
+    ),
+    // each SSE branch renders `SseEvent<string>`, its object `schema` no longer typing the events.
+    (
+        "streaming-3.1",
+        "oasts-transform-validated.yaml//types/operations/readreport.ts",
+    ),
+    // each SSE branch renders `SseEvent<string>`, its object `schema` no longer typing the events.
+    (
+        "streaming-3.1",
+        "oasts-transform-validated.yaml//types/operations/watchguardedticks.ts",
+    ),
+    // each SSE branch renders `SseEvent<string>`, its object `schema` no longer typing the events.
+    (
+        "streaming-3.1",
+        "oasts-transform-validated.yaml//types/operations/watchranged.ts",
+    ),
+    // each SSE branch renders `SseEvent<string>`, its object `schema` no longer typing the events.
+    (
+        "streaming-3.1",
+        "oasts-transform-validated.yaml//types/operations/watchticks.ts",
+    ),
+    // the per-event check is built from the untyped event and no longer names the object schema.
+    (
+        "streaming-3.1",
+        "oasts-transform-validated.yaml//validators/operations/drainticks.ts",
+    ),
+    // the per-event check is built from the untyped event and no longer names the object schema.
+    (
+        "streaming-3.1",
+        "oasts-transform-validated.yaml//validators/operations/probeticks.ts",
+    ),
+    // the per-event check is built from the untyped event and no longer names the object schema.
+    (
+        "streaming-3.1",
+        "oasts-transform-validated.yaml//validators/operations/readreport.ts",
+    ),
+    // the per-event check is built from the untyped event and no longer names the object schema.
+    (
+        "streaming-3.1",
+        "oasts-transform-validated.yaml//validators/operations/watchguardedticks.ts",
+    ),
+    // the per-event check is built from the untyped event and no longer names the object schema.
+    (
+        "streaming-3.1",
+        "oasts-transform-validated.yaml//validators/operations/watchranged.ts",
+    ),
+    // the per-event check is built from the untyped event and no longer names the object schema.
+    (
+        "streaming-3.1",
+        "oasts-transform-validated.yaml//validators/operations/watchticks.ts",
+    ),
+    // the event-stream request body frames iterable text-data events with `iterableBody` and `encodeSseTextEvents`.
+    (
+        "streaming-3.1",
+        "oasts-transform.yaml//client/operations/publisheither.ts",
+    ),
+    // the event-stream request body frames iterable text-data events with `iterableBody` and `encodeSseTextEvents`.
+    (
+        "streaming-3.1",
+        "oasts-transform.yaml//client/operations/publishticks.ts",
+    ),
+    // each SSE branch decodes untyped text-data events (`data: "text"`) with no per-event codec.
+    (
+        "streaming-3.1",
+        "oasts-transform.yaml//client/operations/readreport.ts",
+    ),
+    // each SSE branch decodes untyped text-data events (`data: "text"`) with no per-event codec.
+    (
+        "streaming-3.1",
+        "oasts-transform.yaml//client/operations/watchguardedticks.ts",
+    ),
+    // each SSE branch decodes untyped text-data events (`data: "text"`) with no per-event codec.
+    (
+        "streaming-3.1",
+        "oasts-transform.yaml//client/operations/watchranged.ts",
+    ),
+    // each SSE branch decodes untyped text-data events (`data: "text"`) with no per-event codec.
+    (
+        "streaming-3.1",
+        "oasts-transform.yaml//client/operations/watchticks.ts",
+    ),
+    // the untyped events have no per-event codec.
+    (
+        "streaming-3.1",
+        "oasts-transform.yaml//client/transform/operations/readreport.ts",
+    ),
+    // the untyped events have no per-event codec.
+    (
+        "streaming-3.1",
+        "oasts-transform.yaml//client/transform/operations/watchguardedticks.ts",
+    ),
+    // the untyped events have no per-event codec.
+    (
+        "streaming-3.1",
+        "oasts-transform.yaml//client/transform/operations/watchranged.ts",
+    ),
+    // the untyped events have no per-event codec.
+    (
+        "streaming-3.1",
+        "oasts-transform.yaml//client/transform/operations/watchticks.ts",
+    ),
+    // OASTS2118 warns on every object SSE `schema`, which in 3.2 describes the whole stream as an array.
+    ("streaming-3.1", "oasts-transform.yaml//<diagnostics>"),
+    // each SSE branch renders `SseEvent<string>`, its object `schema` no longer typing the events.
+    (
+        "streaming-3.1",
+        "oasts-transform.yaml//types/operations/drainticks.ts",
+    ),
+    // each SSE branch renders `SseEvent<string>`, its object `schema` no longer typing the events.
+    (
+        "streaming-3.1",
+        "oasts-transform.yaml//types/operations/probeticks.ts",
+    ),
+    // the event-stream request body takes untyped text-data events as well as bytes.
+    (
+        "streaming-3.1",
+        "oasts-transform.yaml//types/operations/publishticks.ts",
+    ),
+    // each SSE branch renders `SseEvent<string>`, its object `schema` no longer typing the events.
+    (
+        "streaming-3.1",
+        "oasts-transform.yaml//types/operations/readreport.ts",
+    ),
+    // each SSE branch renders `SseEvent<string>`, its object `schema` no longer typing the events.
+    (
+        "streaming-3.1",
+        "oasts-transform.yaml//types/operations/watchguardedticks.ts",
+    ),
+    // each SSE branch renders `SseEvent<string>`, its object `schema` no longer typing the events.
+    (
+        "streaming-3.1",
+        "oasts-transform.yaml//types/operations/watchranged.ts",
+    ),
+    // each SSE branch renders `SseEvent<string>`, its object `schema` no longer typing the events.
+    (
+        "streaming-3.1",
+        "oasts-transform.yaml//types/operations/watchticks.ts",
+    ),
+    // the event-stream request body frames iterable text-data events with `iterableBody` and `encodeSseTextEvents`.
+    (
+        "streaming-3.1",
+        "oasts.yaml//client/operations/publisheither.ts",
+    ),
+    // the event-stream request body frames iterable text-data events with `iterableBody` and `encodeSseTextEvents`.
+    (
+        "streaming-3.1",
+        "oasts.yaml//client/operations/publishticks.ts",
+    ),
+    // each SSE branch decodes untyped text-data events (`data: "text"`) with no per-event codec.
+    (
+        "streaming-3.1",
+        "oasts.yaml//client/operations/readreport.ts",
+    ),
+    // each SSE branch decodes untyped text-data events (`data: "text"`) with no per-event codec.
+    (
+        "streaming-3.1",
+        "oasts.yaml//client/operations/watchguardedticks.ts",
+    ),
+    // each SSE branch decodes untyped text-data events (`data: "text"`) with no per-event codec.
+    (
+        "streaming-3.1",
+        "oasts.yaml//client/operations/watchranged.ts",
+    ),
+    // each SSE branch decodes untyped text-data events (`data: "text"`) with no per-event codec.
+    (
+        "streaming-3.1",
+        "oasts.yaml//client/operations/watchticks.ts",
+    ),
+    // OASTS2118 warns on every object SSE `schema`, which in 3.2 describes the whole stream as an array.
+    ("streaming-3.1", "oasts.yaml//<diagnostics>"),
+    // each SSE branch renders `SseEvent<string>`, its object `schema` no longer typing the events.
+    (
+        "streaming-3.1",
+        "oasts.yaml//types/operations/drainticks.ts",
+    ),
+    // each SSE branch renders `SseEvent<string>`, its object `schema` no longer typing the events.
+    (
+        "streaming-3.1",
+        "oasts.yaml//types/operations/probeticks.ts",
+    ),
+    // the event-stream request body takes untyped text-data events as well as bytes.
+    (
+        "streaming-3.1",
+        "oasts.yaml//types/operations/publishticks.ts",
+    ),
+    // each SSE branch renders `SseEvent<string>`, its object `schema` no longer typing the events.
+    (
+        "streaming-3.1",
+        "oasts.yaml//types/operations/readreport.ts",
+    ),
+    // each SSE branch renders `SseEvent<string>`, its object `schema` no longer typing the events.
+    (
+        "streaming-3.1",
+        "oasts.yaml//types/operations/watchguardedticks.ts",
+    ),
+    // each SSE branch renders `SseEvent<string>`, its object `schema` no longer typing the events.
+    (
+        "streaming-3.1",
+        "oasts.yaml//types/operations/watchranged.ts",
+    ),
+    // each SSE branch renders `SseEvent<string>`, its object `schema` no longer typing the events.
+    (
+        "streaming-3.1",
+        "oasts.yaml//types/operations/watchticks.ts",
+    ),
+    // the per-event check is built from the untyped event and no longer names the object schema.
+    (
+        "streaming-3.1",
+        "oasts.yaml//validators/operations/drainticks.ts",
+    ),
+    // the per-event check is built from the untyped event and no longer names the object schema.
+    (
+        "streaming-3.1",
+        "oasts.yaml//validators/operations/probeticks.ts",
+    ),
+    // the per-event check is built from the untyped event and no longer names the object schema.
+    (
+        "streaming-3.1",
+        "oasts.yaml//validators/operations/readreport.ts",
+    ),
+    // the per-event check is built from the untyped event and no longer names the object schema.
+    (
+        "streaming-3.1",
+        "oasts.yaml//validators/operations/watchguardedticks.ts",
+    ),
+    // the per-event check is built from the untyped event and no longer names the object schema.
+    (
+        "streaming-3.1",
+        "oasts.yaml//validators/operations/watchranged.ts",
+    ),
+    // the per-event check is built from the untyped event and no longer names the object schema.
+    (
+        "streaming-3.1",
+        "oasts.yaml//validators/operations/watchticks.ts",
+    ),
+    // the event-stream request body frames iterable text-data events with `iterableBody` and `encodeSseTextEvents`.
+    (
+        "strict-flags-3.1",
+        "oasts-client.yaml//client/operations/publishticks.ts",
+    ),
+    // each SSE branch decodes untyped text-data events (`data: "text"`) with no per-event codec.
+    (
+        "strict-flags-3.1",
+        "oasts-client.yaml//client/operations/watchticks.ts",
+    ),
+    // OASTS2118 warns on every object SSE `schema`, which in 3.2 describes the whole stream as an array.
+    ("strict-flags-3.1", "oasts-client.yaml//<diagnostics>"),
+    // `Tick` is pruned because only the SSE `schema` referenced it and that schema no longer types the events.
+    (
+        "strict-flags-3.1",
+        "oasts-client.yaml//types/components/tick.ts",
+    ),
+    // the event-stream request body takes untyped text-data events as well as bytes.
+    (
+        "strict-flags-3.1",
+        "oasts-client.yaml//types/operations/publishticks.ts",
+    ),
+    // each SSE branch renders `SseEvent<string>`, its object `schema` no longer typing the events.
+    (
+        "strict-flags-3.1",
+        "oasts-client.yaml//types/operations/watchticks.ts",
+    ),
+    // `Tick` is pruned because only the SSE `schema` referenced it and that schema no longer types the events.
+    (
+        "strict-flags-3.1",
+        "oasts-client.yaml//validators/components/tick.ts",
+    ),
+    // the per-event check is built from the untyped event and no longer names the object schema.
+    (
+        "strict-flags-3.1",
+        "oasts-client.yaml//validators/operations/watchticks.ts",
+    ),
+    // OASTS2118 warns on every object SSE `schema`, which in 3.2 describes the whole stream as an array.
+    ("strict-flags-3.1", "oasts-msw.yaml//<diagnostics>"),
+    // each SSE response body is untyped text-data events the kernel frames (`sse-text`) or pre-framed bytes.
+    (
+        "strict-flags-3.1",
+        "oasts-msw.yaml//msw/handlers/watchticks.ts",
+    ),
+    // each SSE response body is untyped text-data events the kernel frames (`sse-text`) or pre-framed bytes.
+    ("strict-flags-3.1", "oasts-msw.yaml//msw/paths.ts"),
+    // `Tick` is pruned because only the SSE `schema` referenced it and that schema no longer types the events.
+    (
+        "strict-flags-3.1",
+        "oasts-msw.yaml//types/components/tick.ts",
+    ),
+    // the event-stream request body takes untyped text-data events as well as bytes.
+    (
+        "strict-flags-3.1",
+        "oasts-msw.yaml//types/operations/publishticks.ts",
+    ),
+    // each SSE branch renders `SseEvent<string>`, its object `schema` no longer typing the events.
+    (
+        "strict-flags-3.1",
+        "oasts-msw.yaml//types/operations/watchticks.ts",
+    ),
+    // the event-stream request body frames iterable text-data events with `iterableBody` and `encodeSseTextEvents`.
+    (
+        "strict-flags-3.1",
+        "oasts-tanstack.yaml//client/operations/publishticks.ts",
+    ),
+    // each SSE branch decodes untyped text-data events (`data: "text"`) with no per-event codec.
+    (
+        "strict-flags-3.1",
+        "oasts-tanstack.yaml//client/operations/watchticks.ts",
+    ),
+    // OASTS2118 warns on every object SSE `schema`, which in 3.2 describes the whole stream as an array.
+    ("strict-flags-3.1", "oasts-tanstack.yaml//<diagnostics>"),
+    // `Tick` is pruned because only the SSE `schema` referenced it and that schema no longer types the events.
+    (
+        "strict-flags-3.1",
+        "oasts-tanstack.yaml//types/components/tick.ts",
+    ),
+    // the event-stream request body takes untyped text-data events as well as bytes.
+    (
+        "strict-flags-3.1",
+        "oasts-tanstack.yaml//types/operations/publishticks.ts",
+    ),
+    // each SSE branch renders `SseEvent<string>`, its object `schema` no longer typing the events.
+    (
+        "strict-flags-3.1",
+        "oasts-tanstack.yaml//types/operations/watchticks.ts",
+    ),
+    // the event-stream request body frames iterable text-data events with `iterableBody` and `encodeSseTextEvents`.
+    (
+        "strict-flags-3.1",
+        "oasts-transform.yaml//client/operations/publishticks.ts",
+    ),
+    // each SSE branch decodes untyped text-data events (`data: "text"`) with no per-event codec.
+    (
+        "strict-flags-3.1",
+        "oasts-transform.yaml//client/operations/watchticks.ts",
+    ),
+    // `Tick` is pruned because only the SSE `schema` referenced it and that schema no longer types the events.
+    (
+        "strict-flags-3.1",
+        "oasts-transform.yaml//client/transform/components/tick.ts",
+    ),
+    // the untyped events have no per-event codec.
+    (
+        "strict-flags-3.1",
+        "oasts-transform.yaml//client/transform/operations/watchticks.ts",
+    ),
+    // OASTS2118 warns on every object SSE `schema`, which in 3.2 describes the whole stream as an array.
+    ("strict-flags-3.1", "oasts-transform.yaml//<diagnostics>"),
+    // `Tick` is pruned because only the SSE `schema` referenced it and that schema no longer types the events.
+    (
+        "strict-flags-3.1",
+        "oasts-transform.yaml//types/components/tick.ts",
+    ),
+    // the event-stream request body takes untyped text-data events as well as bytes.
+    (
+        "strict-flags-3.1",
+        "oasts-transform.yaml//types/operations/publishticks.ts",
+    ),
+    // each SSE branch renders `SseEvent<string>`, its object `schema` no longer typing the events.
+    (
+        "strict-flags-3.1",
+        "oasts-transform.yaml//types/operations/watchticks.ts",
+    ),
+    // OASTS2118 warns on every object SSE `schema`, which in 3.2 describes the whole stream as an array.
+    ("strict-flags-3.1", "oasts.yaml//<diagnostics>"),
+    // `Tick` is pruned because only the SSE `schema` referenced it and that schema no longer types the events.
+    ("strict-flags-3.1", "oasts.yaml//types/components/tick.ts"),
+    // the event-stream request body takes untyped text-data events as well as bytes.
+    (
+        "strict-flags-3.1",
+        "oasts.yaml//types/operations/publishticks.ts",
+    ),
+    // each SSE branch renders `SseEvent<string>`, its object `schema` no longer typing the events.
+    (
+        "strict-flags-3.1",
+        "oasts.yaml//types/operations/watchticks.ts",
+    ),
+    // OASTS2118 warns on every object SSE `schema`, which in 3.2 describes the whole stream as an array.
+    ("strict-flags-3.1", "oasts-zod-mini.yaml//<diagnostics>"),
+    // `Tick` is pruned because only the SSE `schema` referenced it and that schema no longer types the events.
+    (
+        "strict-flags-3.1",
+        "oasts-zod-mini.yaml//types/components/tick.ts",
+    ),
+    // the event-stream request body takes untyped text-data events as well as bytes.
+    (
+        "strict-flags-3.1",
+        "oasts-zod-mini.yaml//types/operations/publishticks.ts",
+    ),
+    // each SSE branch renders `SseEvent<string>`, its object `schema` no longer typing the events.
+    (
+        "strict-flags-3.1",
+        "oasts-zod-mini.yaml//types/operations/watchticks.ts",
+    ),
+    // `Tick` is pruned because only the SSE `schema` referenced it and that schema no longer types the events.
+    (
+        "strict-flags-3.1",
+        "oasts-zod-mini.yaml//zod/components/tick.ts",
+    ),
+    // the per-event check is built from the untyped event and no longer names the object schema.
+    (
+        "strict-flags-3.1",
+        "oasts-zod-mini.yaml//zod/operations/watchticks.ts",
+    ),
+    // OASTS2118 warns on every object SSE `schema`, which in 3.2 describes the whole stream as an array.
+    ("strict-flags-3.1", "oasts-zod.yaml//<diagnostics>"),
+    // `Tick` is pruned because only the SSE `schema` referenced it and that schema no longer types the events.
+    (
+        "strict-flags-3.1",
+        "oasts-zod.yaml//types/components/tick.ts",
+    ),
+    // the event-stream request body takes untyped text-data events as well as bytes.
+    (
+        "strict-flags-3.1",
+        "oasts-zod.yaml//types/operations/publishticks.ts",
+    ),
+    // each SSE branch renders `SseEvent<string>`, its object `schema` no longer typing the events.
+    (
+        "strict-flags-3.1",
+        "oasts-zod.yaml//types/operations/watchticks.ts",
+    ),
+    // `Tick` is pruned because only the SSE `schema` referenced it and that schema no longer types the events.
+    ("strict-flags-3.1", "oasts-zod.yaml//zod/components/tick.ts"),
+    // the per-event check is built from the untyped event and no longer names the object schema.
+    (
+        "strict-flags-3.1",
+        "oasts-zod.yaml//zod/operations/watchticks.ts",
+    ),
+];
 
 /// `-3.1` fixtures whose document declares another line, so there is no 3.1 run to compare with.
 const NOT_DECLARED_3_1: &[&str] = &["validators-conjunction-ref-3.1"];
