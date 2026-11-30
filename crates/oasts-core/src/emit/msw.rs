@@ -58,7 +58,7 @@ const MSW_PROJECT_TS: &str = include_str!("../../runtime/msw-project.ts");
 /// An operation uses a method Fetch forbids sending (`TRACE`, `CONNECT` or `TRACK`), so the artifact emits no handler for it.
 const CODE_UNMATCHABLE_METHOD: &str = "OASTS6202";
 
-/// An `additionalOperations` key differs from a sibling only by case (`LOCK` and `lock`), and MSW matches methods case-insensitively, so the artifact emits a handler for none of them.
+/// An operation's method differs from another of its path item only by case as a request sends it (`LOCK` and `lock`, or the fixed `patch`, sent as `PATCH`, and a `patch` key), and MSW matches methods case-insensitively, so the artifact emits a handler for none of them.
 const CODE_CASE_VARIANT_METHOD: &str = "OASTS6208";
 
 /// A parameter's declared wire form cannot be inverted into its generated TypeScript type.
@@ -4982,6 +4982,75 @@ paths:
             .filter_map(|file| file.relative_path.strip_prefix("msw/handlers/"))
             .collect::<Vec<_>>();
         assert_eq!(handlers, ["getcall.ts", "unlockcall.ts"]);
+    }
+
+    #[test]
+    fn a_fixed_method_beside_a_key_spelled_like_it_gets_no_handler_either() {
+        let document = r#"
+openapi: 3.2.0
+info: { title: Unmockable, version: 1.0.0 }
+servers: [{ url: https://api.example.test }]
+paths:
+  /drafts:
+    get: { operationId: getDraft, responses: { "204": { description: ok } } }
+    patch: { operationId: patchDraft, responses: { "204": { description: ok } } }
+    trace: { operationId: traceDraft, responses: { "204": { description: ok } } }
+    additionalOperations:
+      patch: { operationId: patchDraftLower, responses: { "204": { description: ok } } }
+      trace: { operationId: traceDraftLower, responses: { "204": { description: ok } } }
+  /notes:
+    patch: { operationId: patchNote, responses: { "204": { description: ok } } }
+"#;
+        let (files, diagnostics) = generate_with_diagnostics(document, MSW_CONFIG);
+        let base = "/paths/~1drafts";
+        assert_eq!(
+            diagnostics
+                .iter()
+                .map(|diagnostic| (
+                    diagnostic.code,
+                    diagnostic.json_pointer.as_deref().unwrap_or_default(),
+                    diagnostic.message.as_str()
+                ))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    "OASTS6202",
+                    format!("{base}/trace").as_str(),
+                    "HTTP method 'TRACE' gets no MSW handler: Fetch forbids sending it, so no fetch request can reach one"
+                ),
+                (
+                    "OASTS6202",
+                    format!("{base}/additionalOperations/trace").as_str(),
+                    "HTTP method 'trace' gets no MSW handler: Fetch forbids sending it, so no fetch request can reach one"
+                ),
+                (
+                    "OASTS6208",
+                    format!("{base}/patch").as_str(),
+                    "HTTP method 'PATCH' gets no MSW handler: its methods 'PATCH', 'patch' differ only by case, and MSW matches methods case-insensitively, so no handler could tell them apart"
+                ),
+                (
+                    "OASTS6208",
+                    format!("{base}/additionalOperations/patch").as_str(),
+                    "HTTP method 'patch' gets no MSW handler: its methods 'PATCH', 'patch' differ only by case, and MSW matches methods case-insensitively, so no handler could tell them apart"
+                ),
+            ]
+        );
+        let handlers = files
+            .iter()
+            .filter_map(|file| file.relative_path.strip_prefix("msw/handlers/"))
+            .collect::<Vec<_>>();
+        // A fixed `patch` with no key spelled like it keeps its handler.
+        assert_eq!(handlers, ["getdraft.ts", "patchnote.ts"]);
+        // The paths type keeps both: the key spelled like the fixed field is keyed apart from it.
+        let paths = generated(&files, "msw/paths.ts");
+        for key in [
+            "\n    patch: {\n",
+            "\n    trace: {\n",
+            "\n    \"additionalOperations/patch\": {\n",
+            "\n    \"additionalOperations/trace\": {\n",
+        ] {
+            assert!(paths.contains(key), "{key}: {paths}");
+        }
     }
 
     #[test]

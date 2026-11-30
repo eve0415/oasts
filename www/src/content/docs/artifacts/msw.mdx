@@ -82,6 +82,10 @@ const http = createOpenApiHttp<paths>();
 const handler = http.get("/pets/{petId}", ({ response }) => response("200").json(pet));
 ```
 
+Each path's methods are keyed by the fixed field name (`get`) or the `additionalOperations` key as written (`COPY`).
+A key spelled exactly like a fixed field, such as a lowercase `patch` beside the fixed `patch`, is a method of its own and is keyed `"additionalOperations/patch"` so both keep a member; the webhook and callback maps of the types artifact and the request-descriptor indexes of the validators and zod artifacts key it the same way.
+The key alone decides it, so the spelling holds even when no fixed `patch` is declared or a filter removes it.
+
 ## Methods without an `http` factory
 
 MSW's `http` namespace has no `query` factory and none for a custom method, so a handler for an OpenAPI 3.2 `query` operation or an `additionalOperations` entry matches through MSW's `HttpHandler` with the method string instead.
@@ -94,13 +98,15 @@ MSW compares methods case-insensitively, and the client sends an `additionalOper
 
 `TRACE`, `CONNECT` and `TRACK`, in any capitalization, get no handler and an `OASTS6202` warning: Fetch forbids sending them, so no fetch request can reach one.
 The client still has a function for each, which returns a `request-encode` failure without sending anything.
-`additionalOperations` keys of one path item that differ only by case, such as `LOCK` and `lock`, get no handler either, each with an `OASTS6208` warning naming the group: MSW matches methods case-insensitively, so one handler would answer both.
-The group is the one the document declares, so a filter that excludes some of its keys does not give the others a handler: the server still tells the spellings apart, and a handler for one would answer requests meant for the rest.
+Methods of one path item that differ only by case get no handler either, each with an `OASTS6208` warning naming the group: MSW matches methods case-insensitively, so one handler would answer both.
+Such a group is two `additionalOperations` keys, such as `LOCK` and `lock`, or a key such as `patch` beside the fixed `patch` field, which the client sends as `PATCH`; then the fixed operation loses its handler too.
+The compiler refuses, with `OASTS2109`, a key that is a fixed method's uppercase name (`PATCH`), which OpenAPI 3.2 forbids, and any spelling of a method Fetch uppercases itself (`post`, `Get`), since that request would go out as the fixed method.
+The group is the one the document declares, so a filter that excludes some of its members does not give the others a handler: the server still tells the spellings apart, and a handler for one would answer requests meant for the rest.
 
 ## When an operation cannot be mocked
 
 An operation MSW cannot express gets no handler and a warning naming it, rather than a handler that silently never matches (which otherwise surfaces as some unrelated test's unhandled-request warning).
-The reasons: `TRACE`, `CONNECT` or `TRACK`, which Fetch forbids sending; an `additionalOperations` key that differs from a sibling only by case; a parameter or body whose wire form has no unique inverse (`allowReserved` on a query parameter, on an exploded `matrix` parameter, on a path parameter sharing its segment with another, or on a collection; or an exploded `label` over a collection) or that this artifact cannot project back into its declared type (recursive or tuple schemas, `patternProperties`, or a date/int64 codec, which lives in the client output a handler never imports); and a streaming body, which has no buffered value in either direction.
+The reasons: `TRACE`, `CONNECT` or `TRACK`, which Fetch forbids sending; a method that differs from another of its path item only by case; a parameter or body whose wire form has no unique inverse (`allowReserved` on a query parameter, on an exploded `matrix` parameter, on a path parameter sharing its segment with another, or on a collection; or an exploded `label` over a collection) or that this artifact cannot project back into its declared type (recursive or tuple schemas, `patternProperties`, or a date/int64 codec, which lives in the client output a handler never imports); and a streaming body, which has no buffered value in either direction.
 
 The rest of the document still generates: one operation the mock cannot express should not cost you the others.
 That holds for anything the *handler* cannot express.

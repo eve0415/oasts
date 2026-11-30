@@ -24,7 +24,7 @@ Exclude beats include.
 
 The `methods` axis matches an operation's method as the document spells it: a fixed field name such as `get`, `post` or, in OpenAPI 3.2, `query`, or an `additionalOperations` key such as `COPY` or `X-PURGE`.
 An exact methods pattern ignores case, so `GET` and `get` select the same operations; a regex needs its `i` flag for that.
-Two `additionalOperations` keys that differ only by case, such as `LOCK` and `lock`, are therefore both selected by an exact pattern, and a regex without the `i` flag (`/lock/`) selects one of them.
+Two `additionalOperations` keys that differ only by case, such as `LOCK` and `lock`, are therefore both selected by an exact pattern, and a regex without the `i` flag (`/lock/`) selects one of them; a `patch` key and the fixed `patch` field are both selected even by `/patch/`, since the field is spelled `patch` too.
 Excluding operations never renames the ones that remain: a custom method spelled out in a derived name because a sibling shares its name fragment stays spelled out when that sibling is filtered away.
 
 <Aside type="caution" title="A regex matches the whole subject">

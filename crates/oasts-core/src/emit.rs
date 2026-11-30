@@ -12593,6 +12593,71 @@ mod tests {
     }
 
     #[test]
+    fn descriptor_maps_key_a_method_spelled_like_a_fixed_field_apart() {
+        let responses = json!({ "204": { "description": "ok" } });
+        let (files, diagnostics) = compile(
+            json!({
+                "openapi": "3.2.0",
+                "info": { "title": "Methods", "version": "1.0.0" },
+                "paths": {
+                    "/drafts": {
+                        "post": {
+                            "operationId": "createDraft",
+                            "responses": responses,
+                            "callbacks": {
+                                "onEdit": {
+                                    "{$request.body#/url}": {
+                                        "patch": { "responses": responses },
+                                        "additionalOperations": {
+                                            "patch": { "responses": responses }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                "webhooks": {
+                    "audit": {
+                        "trace": { "responses": responses },
+                        "additionalOperations": { "trace": { "responses": responses } }
+                    }
+                }
+            }),
+            json!({}),
+        );
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let webhooks = find_file(&files, "types/webhooks/index.ts");
+        assert!(
+            webhooks
+                .content
+                .contains("\n    trace: { request: AuditTraceRequest; "),
+            "{}",
+            webhooks.content
+        );
+        assert!(
+            webhooks.content.contains(
+                "\n    \"additionalOperations/trace\": { request: AuditMethod7472616365Request; "
+            ),
+            "{}",
+            webhooks.content
+        );
+        let callbacks = find_file(&files, "types/callbacks/index.ts");
+        assert!(
+            callbacks.content.contains("\n      patch: { request: "),
+            "{}",
+            callbacks.content
+        );
+        assert!(
+            callbacks
+                .content
+                .contains("\n      \"additionalOperations/patch\": { request: "),
+            "{}",
+            callbacks.content
+        );
+    }
+
+    #[test]
     fn webhook_descriptor_quotes_an_additional_method_key() {
         let (files, diagnostics) = compile(
             json!({

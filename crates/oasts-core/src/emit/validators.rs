@@ -4399,6 +4399,37 @@ mod tests {
         );
     }
 
+    #[test]
+    fn request_descriptor_index_keys_a_method_spelled_like_a_fixed_field_apart() {
+        let operation = json!({
+            "parameters": [{ "name": "id", "in": "query", "schema": { "type": "string" } }],
+            "responses": { "204": { "description": "ok" } }
+        });
+        let (files, diagnostics) = compile(json!({
+            "openapi": "3.2.0",
+            "info": { "title": "Methods", "version": "1.0.0" },
+            "paths": {},
+            "webhooks": {
+                "audit": {
+                    "query": operation,
+                    "additionalOperations": { "query": operation }
+                }
+            }
+        }));
+        assert_clean(&diagnostics);
+        let webhooks = files
+            .iter()
+            .find(|file| file.relative_path == "validators/webhooks/index.ts")
+            .expect("webhooks descriptor")
+            .content
+            .as_str();
+        assert!(webhooks.contains("\n    query: {\n"), "{webhooks}");
+        assert!(
+            webhooks.contains("\n    \"additionalOperations/query\": {\n"),
+            "{webhooks}"
+        );
+    }
+
     /// Compiles an OpenAPI document with the validators artifact enabled, returning the emitted
     /// files and the sorted diagnostics. Mirrors the pipeline stages so the reject walk runs.
     fn compile(document: Value) -> (Vec<GeneratedFile>, Vec<Diagnostic>) {
