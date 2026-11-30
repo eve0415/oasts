@@ -84,6 +84,16 @@ client:
 
 Set `authEnforcement: runtime` to move the check to call time instead, where an unsatisfied requirement comes back as an `auth` result — the same shape as any other failure, branched in the same `switch`.
 
+The generated `DocumentAuthProviders` interface has one provider per scheme an operation can use, keyed by scheme name.
+An `oauth2` scheme's provider is typed with the scopes its flows declare and its requirements name, the OpenAPI 3.2 `deviceAuthorization` flow's included.
+In an OpenAPI 3.2 document a scheme's `oauth2MetadataUrl` appears in that provider's documentation, and a scheme declaring `deprecated: true` marks its provider `@deprecated`.
+
+In an OpenAPI 3.2 document a security requirement may name its scheme by URI reference instead of by component name, as in `'#/components/securitySchemes/partner'` or `'./schemes.yaml#/components/securitySchemes/partner'`.
+A key equal to a component name of the entry document is always that component.
+Any other key is resolved against the document it is written in, and a document it names is loaded exactly as a `$ref` to it would be, under the same `remote` rules.
+A scheme reached this way takes the component name it has in its own document, with `_1`, `_2` and so on appended when the entry document already uses that name for another scheme; two keys reaching the same scheme share it.
+A key that resolves to no Security Scheme Object is reported as an undeclared scheme (`OASTS5402`), as in earlier versions.
+
 ## Base URL
 
 ```yaml title="oasts.yaml"
