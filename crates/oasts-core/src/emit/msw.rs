@@ -610,6 +610,7 @@ fn emit_operation(
     let relative_path = format!("{}/handlers/{file_base}.ts", model.dirs.msw);
     let mut output = model.header();
     let uses_http_factory = !has_path_parameters && method.factory.is_some();
+    let uses_method_handler = !has_path_parameters && method.factory.is_none();
     if uses_http_factory {
         output.push_str("import { http } from \"msw\";\n");
     }
@@ -621,10 +622,7 @@ fn emit_operation(
     output.push_str(";\n");
     let has_projected_body = projected_body.is_some();
     let project_imports: Vec<&str> = [
-        (
-            !has_path_parameters && method.factory.is_none(),
-            "methodHandler",
-        ),
+        (uses_method_handler, "methodHandler"),
         (has_path_parameters, "pathTemplateHandler"),
         (has_projected_parameters, "projectParameter"),
         (has_projected_body, "projectRequestBody"),
