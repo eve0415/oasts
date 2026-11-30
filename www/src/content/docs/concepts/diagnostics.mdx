@@ -140,7 +140,7 @@ Each has a remedy in `naming.overrides`, and the run prints a ready-made block o
 | `OASTS4205` | warning | A discriminator whose `mapping`/`const` proof is internally incoherent — a structural union is emitted instead |
 | `OASTS4206` | warning | A property two `allOf` branches declare with schemas that intersect to nothing |
 | `OASTS4207` | warning | A discriminator that can select branches, but whose union lacks unit-literal tags on every branch |
-| `OASTS4208` | error | An OpenAPI 3.2 discriminator whose property some branch leaves optional, with no `defaultMapping` naming the schema a payload without it selects |
+| `OASTS4208` | error | An OpenAPI 3.2 discriminator whose property some branch leaves optional, with no `defaultMapping` or with one that names no branch of its union (that case also carries `OASTS4204`), so nothing names the schema a payload without the property selects |
 | `OASTS4301` | error | A union whose date/time conversions cannot be told apart — branches converting the same values differently, or disagreeing on which of those properties they require |
 
 ### Client model
