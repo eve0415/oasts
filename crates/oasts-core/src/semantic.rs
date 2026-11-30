@@ -6726,10 +6726,7 @@ mod tests {
         }
     }
 
-    fn webhook_stems_for(
-        webhooks: Vec<Webhook>,
-        naming: &NamingConfig,
-    ) -> (Vec<String>, Vec<&'static str>) {
+    fn webhook_stems_for(webhooks: Vec<Webhook>, naming: &NamingConfig) -> (Vec<String>, usize) {
         let mut sink = DiagnosticSink::new();
         let analyzed = analyze_with_options(
             Ir {
@@ -6740,18 +6737,14 @@ mod tests {
             &TypesConfig::default(),
             &mut sink,
         );
-        let codes = sink
-            .as_slice()
-            .iter()
-            .map(|diagnostic| diagnostic.code)
-            .collect();
+        let diagnostics = sink.as_slice().len();
         (
             analyzed
                 .webhook_names
                 .into_iter()
                 .map(|allocated| allocated.stem)
                 .collect(),
-            codes,
+            diagnostics,
         )
     }
 
@@ -6772,7 +6765,7 @@ mod tests {
                     "HookMethod585F5055524745".to_owned(),
                     "HookMCopy".to_owned(),
                 ],
-                Vec::new(),
+                0,
             )
         );
         assert_eq!(
@@ -6789,7 +6782,7 @@ mod tests {
                     "HookMethod585F5055524745".to_owned(),
                     "HookMethod582D5055524745".to_owned(),
                 ],
-                Vec::new(),
+                0,
             )
         );
     }
@@ -6807,7 +6800,7 @@ mod tests {
                     "AuditMethod612D6263".to_owned(),
                     "AuditMCopy".to_owned(),
                 ],
-                Vec::new(),
+                0,
             )
         );
     }
