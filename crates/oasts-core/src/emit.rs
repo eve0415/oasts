@@ -1458,14 +1458,16 @@ impl<'model, 'input> Emitter<'model, 'input> {
                 .iter()
                 .any(|branch| !self.property_required(branch, property, &mut HashSet::new()))
         {
-            // The narrowing analysis below would only restate this as a warning.
-            diagnostics.push(source_diagnostic(
-                CODE_DISCRIMINATOR_DEFAULT_REQUIRED,
-                format!(
-                    "discriminator property '{property}' is optional in at least one branch, so OpenAPI 3.2 requires a defaultMapping naming the schema a payload without it selects"
-                ),
-                &discriminator.source,
-            ));
+            // A declared defaultMapping that names no branch is already reported above, and the narrowing analysis below would only restate either case as a warning.
+            if discriminator.default_mapping.is_none() {
+                diagnostics.push(source_diagnostic(
+                    CODE_DISCRIMINATOR_DEFAULT_REQUIRED,
+                    format!(
+                        "discriminator property '{property}' is optional in at least one branch, so OpenAPI 3.2 requires a defaultMapping naming the schema a payload without it selects"
+                    ),
+                    &discriminator.source,
+                ));
+            }
             return;
         }
         match self.prove_discriminator_tags(branches, discriminator, &mapping_targets) {
@@ -11090,7 +11092,7 @@ mod tests {
                 .all(|diagnostic| diagnostic.code != CODE_DISCRIMINATOR_DEFAULT_REQUIRED),
             "{diagnostics:#?}"
         );
-        // A `defaultMapping` naming no branch selects nothing, so the requirement still stands.
+        // A `defaultMapping` naming no branch is reported as dangling, not as missing.
         let (_files, diagnostics) = compile(
             pet_union_document(
                 "3.2.0",
@@ -11102,10 +11104,7 @@ mod tests {
         );
         assert_eq!(
             diagnostic_codes(&diagnostics),
-            [
-                (CODE_MAPPING_TARGET, Severity::Warning),
-                (CODE_DISCRIMINATOR_DEFAULT_REQUIRED, Severity::Error)
-            ]
+            [(CODE_MAPPING_TARGET, Severity::Warning)]
         );
         // OpenAPI 3.1 keeps its narrowing warning.
         let (_files, diagnostics) = compile(
