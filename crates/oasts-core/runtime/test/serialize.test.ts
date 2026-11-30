@@ -8,6 +8,7 @@ import {
   serializeContentJsonHeader,
   serializeContentJsonPath,
   serializeContentJsonQuery,
+  serializeCookieForm,
   serializeHeaderSimple,
   serializeHeaderSimpleExplode,
   serializeMediaType,
@@ -102,6 +103,43 @@ describe("parameter styles", () => {
       assert.equal(serializeStyleVector(vector), vector.expected);
     });
   }
+});
+
+// OpenAPI 3.2 §4.12.2.2 widens `allowReserved` to path and `form` cookie values, each keeping the
+// reserved characters its destination cannot carry encoded. Every RFC 3986 reserved character goes
+// in, so each expected string names exactly which ones pass raw.
+describe("allowReserved outside the query", () => {
+  const RESERVED = ":/?#[]@!$&'()*+,;=";
+
+  test("a path value keeps / ? # [ ] encoded and passes the other reserved characters raw", () => {
+    const expected = ":%2F%3F%23%5B%5D@!$&'()*+,;=";
+    assert.equal(serializePathSimple("p", RESERVED, true), expected);
+    assert.equal(serializePathSimpleExplode("p", RESERVED, true), expected);
+    assert.equal(serializePathLabel("p", RESERVED, true), `.${expected}`);
+    assert.equal(serializePathLabelExplode("p", [RESERVED], true), `.${expected}`);
+    assert.equal(serializePathMatrix("p", RESERVED, true), `;p=${expected}`);
+    assert.equal(serializePathMatrixExplode("p", { k: RESERVED }, true), `;k=${expected}`);
+  });
+
+  test("a path value without allowReserved still encodes every reserved character", () => {
+    assert.equal(
+      serializePathSimple("p", RESERVED, false),
+      "%3A%2F%3F%23%5B%5D%40%21%24%26%27%28%29%2A%2B%2C%3B%3D",
+    );
+  });
+
+  test("a cookie value keeps , and ; encoded and passes the other reserved characters raw", () => {
+    assert.equal(serializeCookieForm("c", RESERVED, true), "c=:/?#[]@!$&'()*+%2C%3B=");
+  });
+
+  test("a cookie value still encodes what a cookie-octet excludes", () => {
+    // Space, DQUOTE, backslash, a control character, "%", and a non-ASCII character.
+    assert.equal(serializeCookieForm("c", 'a b"\\\x01%é', true), "c=a%20b%22%5C%01%25%C3%A9");
+  });
+
+  test("a cookie value without allowReserved matches the query serializer", () => {
+    assert.equal(serializeCookieForm("c", RESERVED, false), serializeQueryForm("c", RESERVED, false));
+  });
 });
 
 describe("content JSON serialization", () => {
@@ -447,6 +485,7 @@ describe("serialize.ts region grammar", () => {
       ["oxs:helper:header-simple", "serializeHeaderSimple"],
       ["oxs:helper:header-simple-explode", "serializeHeaderSimpleExplode"],
       ["oxs:helper:form-urlencoded-body", "encodeFormUrlencodedBody"],
+      ["oxs:helper:cookie-form", "serializeCookieForm"],
       ["oxs:helper:media-canonical", "parseMediaType"],
       ["oxs:helper:media-canonical", "serializeMediaType"],
       ["oxs:helper:multipart", "encodeMultipart"],

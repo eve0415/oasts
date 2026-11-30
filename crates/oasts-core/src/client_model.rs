@@ -497,7 +497,8 @@ pub fn build_client_model(
                     servers: effective_servers,
                 },
             };
-            let param_plans = plan_parameters(operation, &projector, deep_object, sink);
+            let param_plans =
+                plan_parameters(operation, &projector, deep_object, oas_version, sink);
             diagnose_security(operation, &effective_security, &analyzed.ir, sink);
             let auth_plan = plan_auth(
                 operation,
@@ -715,6 +716,7 @@ pub(crate) fn parameter_plan(
     parameter: &crate::ir::Param,
     projector: &PrimitiveDomainProjector<'_>,
     deep_object: DeepObjectEncoding,
+    version: OasVersion,
 ) -> ParameterPlan {
     let projection = projector.project(&parameter.schema);
     let schema_is_object_only = matches!(
@@ -735,6 +737,7 @@ pub(crate) fn parameter_plan(
             schema_is_object_only,
             schema_is_string_only,
             deep_object,
+            version,
         ),
         caller_serialized: parameter_requires_caller_serialization(
             parameter,
@@ -1681,6 +1684,7 @@ fn plan_parameters(
     operation: &Operation,
     projector: &PrimitiveDomainProjector<'_>,
     deep_object: DeepObjectEncoding,
+    version: OasVersion,
     sink: &mut DiagnosticSink,
 ) -> Vec<ParameterPlan> {
     operation
@@ -1701,7 +1705,7 @@ fn plan_parameters(
                 ));
                 return None;
             }
-            let plan = parameter_plan(parameter, projector, deep_object);
+            let plan = parameter_plan(parameter, projector, deep_object, version);
             // A content media the client cannot serialize is carried as the caller's pre-serialized
             // string; the media type is present on this class by construction.
             if let Some(media) = &parameter.content_media_type
@@ -6971,6 +6975,63 @@ mod tests {
         assert!(
             query.resolved.allow_reserved,
             "allowReserved stays honored for a query parameter"
+        );
+    }
+
+    /// The client model and diagnostics for one operation whose parameters are `parameters`.
+    fn parameter_model(version: &str, parameters: Value) -> (ClientModel, DiagnosticSink) {
+        let document = json!({
+            "openapi": version,
+            "paths": {
+                "/items/{id}": {
+                    "get": {
+                        "operationId": "getItem",
+                        "parameters": parameters,
+                        "responses": { "200": { "description": "ok" } }
+                    }
+                }
+            }
+        });
+        let (_temp, analyzed, config) = analyzed(
+            &document,
+            json!({ "authEnforcement": "types", "baseUrl": { "source": "runtime" } }),
+        );
+        let mut sink = DiagnosticSink::new();
+        let model = build_client_model(&analyzed, &config, &mut sink);
+        (model, sink)
+    }
+
+    #[test]
+    fn allow_reserved_reaches_path_and_form_cookie_parameters_from_3_2() {
+        let parameters = json!([
+            { "name": "id", "in": "path", "required": true, "allowReserved": true, "schema": { "type": "string" } },
+            { "name": "session", "in": "cookie", "allowReserved": true, "schema": { "type": "string" } },
+            { "name": "x-trace", "in": "header", "allowReserved": true, "schema": { "type": "string" } }
+        ]);
+        let resolved = |version: &str| {
+            let (model, sink) = parameter_model(version, parameters.clone());
+            assert!(!sink.has_errors(), "{:#?}", sink.as_slice());
+            model.operations[0]
+                .param_plans
+                .iter()
+                .map(|plan| (plan.resolved.allow_reserved, plan.resolved.helper))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            resolved("3.2.0"),
+            [
+                (true, HelperId::PathSimple),
+                (true, HelperId::CookieForm),
+                (false, HelperId::HeaderSimple),
+            ]
+        );
+        assert_eq!(
+            resolved("3.1.1"),
+            [
+                (false, HelperId::PathSimple),
+                (false, HelperId::QueryForm),
+                (false, HelperId::HeaderSimple),
+            ]
         );
     }
 

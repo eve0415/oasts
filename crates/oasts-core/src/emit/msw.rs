@@ -1501,6 +1501,7 @@ fn plan_projected_parameters(
             parameter,
             projector,
             model.config.compat.deep_object_encoding,
+            model.analyzed.ir.version,
         );
         let style = parameter_style_name(plan.resolved.style);
         let reason = if plan.caller_serialized {
@@ -2082,6 +2083,7 @@ fn parameter_helper_name(helper: HelperId) -> &'static str {
         HelperId::ContentJsonPath => "content-json-path",
         HelperId::ContentJsonQuery => "content-json-query",
         HelperId::ContentJsonHeader => "content-json-header",
+        HelperId::CookieForm => "cookie-form",
     }
 }
 

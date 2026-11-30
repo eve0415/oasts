@@ -3976,6 +3976,7 @@ fn helper_region_id(helper: HelperId) -> &'static str {
         HelperId::ContentJsonPath => "content-json-path",
         HelperId::ContentJsonQuery => "content-json-query",
         HelperId::ContentJsonHeader => "content-json-header",
+        HelperId::CookieForm => "cookie-form",
     }
 }
 
@@ -4066,6 +4067,7 @@ fn helper_export_name(helper: HelperId) -> &'static str {
         HelperId::ContentJsonPath => "serializeContentJsonPath",
         HelperId::ContentJsonQuery => "serializeContentJsonQuery",
         HelperId::ContentJsonHeader => "serializeContentJsonHeader",
+        HelperId::CookieForm => "serializeCookieForm",
     }
 }
 

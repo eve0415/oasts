@@ -2,7 +2,7 @@
 //! the same defaults and helper selection without triggering client-specific diagnostics.
 
 use crate::config::DeepObjectEncoding;
-use crate::ir::{Param, ParamLocation, ParamStyle};
+use crate::ir::{OasVersion, Param, ParamLocation, ParamStyle};
 use crate::media::{is_json, media_essence};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -40,6 +40,9 @@ pub enum HelperId {
     ContentJsonPath,
     ContentJsonQuery,
     ContentJsonHeader,
+    /// A `form` cookie value under OpenAPI 3.2 `allowReserved`: the reserved characters a Cookie
+    /// header admits pass raw, while `,` and `;` stay encoded because they would end the pair.
+    CookieForm,
 }
 
 impl HelperId {
@@ -47,7 +50,7 @@ impl HelperId {
     /// name against component imports, and that reservation is only sound if this covers the enum;
     /// `helper_id_all_lists_every_variant` fails to compile when a variant is added without being
     /// listed here.
-    pub(crate) const ALL: [Self; 19] = [
+    pub(crate) const ALL: [Self; 20] = [
         Self::PathSimple,
         Self::PathSimpleExplode,
         Self::PathLabel,
@@ -67,6 +70,7 @@ impl HelperId {
         Self::ContentJsonPath,
         Self::ContentJsonQuery,
         Self::ContentJsonHeader,
+        Self::CookieForm,
     ];
 
     /// Whether this helper is a content-sourced JSON serializer, which the runtime feeds the raw
@@ -124,6 +128,7 @@ pub(crate) fn resolve_parameter_serialization(
     schema_is_object_only: bool,
     schema_is_string_only: bool,
     deep_object: DeepObjectEncoding,
+    version: OasVersion,
 ) -> ResolvedParameterSerialization {
     // OAS 3.1 §4.8.12.2.2: the default style for `in: cookie` is `form`, matching `in: query`.
     // Content parameters carry no style/explode (parse zeroes them), so these resolve to the
@@ -136,7 +141,25 @@ pub(crate) fn resolve_parameter_serialization(
     let explode = parameter
         .explode
         .unwrap_or(matches!(style, ParamStyle::Form | ParamStyle::DeepObject));
+    // OAS 3.1 §4.8.12 applies allowReserved to `in: query` only. OAS 3.2 §4.12.2.2 widens it to
+    // every location that percent-encodes: path, query, and a `form` cookie. A header never
+    // percent-encodes, so the flag never reaches its serializer.
+    let allow_reserved = parameter.allow_reserved
+        && match parameter.location {
+            ParamLocation::Query => true,
+            ParamLocation::Path => version >= OasVersion::V3_2,
+            ParamLocation::Cookie => version >= OasVersion::V3_2 && style == ParamStyle::Form,
+            ParamLocation::Header => false,
+        };
     let helper = match classify_param_content(parameter, schema_is_string_only) {
+        // The query serializer would pass `,` and `;` raw under allowReserved, and either one
+        // ends a cookie-pair in the joined Cookie header (RFC 6265 §4.2.1), so a reserved-expanding
+        // cookie takes its own serializer.
+        ParamContentClass::SchemaStyle
+            if parameter.location == ParamLocation::Cookie && allow_reserved =>
+        {
+            HelperId::CookieForm
+        }
         ParamContentClass::SchemaStyle => helper_id(
             parameter.location,
             style,
@@ -151,10 +174,7 @@ pub(crate) fn resolve_parameter_serialization(
         location: parameter.location,
         style,
         explode,
-        // OAS 3.1 §4.8.12: allowReserved applies to `in: query` only. A parser that forwards it
-        // for any location would let a non-query serializer emit raw reserved characters — on the
-        // cookie path a raw ';'/'=' smuggles extra pairs into the joined Cookie header.
-        allow_reserved: parameter.location == ParamLocation::Query && parameter.allow_reserved,
+        allow_reserved,
         helper,
     }
 }
@@ -372,6 +392,7 @@ mod tests {
                 HelperId::ContentJsonPath => 16,
                 HelperId::ContentJsonQuery => 17,
                 HelperId::ContentJsonHeader => 18,
+                HelperId::CookieForm => 19,
             };
             assert_eq!(HelperId::ALL[position], helper);
         }

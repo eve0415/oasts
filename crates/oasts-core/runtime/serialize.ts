@@ -8,10 +8,19 @@ export type ParamValue =
   | readonly ParamPrimitive[]
   | Readonly<Record<string, ParamPrimitive>>;
 
-type ComponentPolicy = boolean | null;
+// The reserved characters a component leaves raw: none (`false`), every RFC 3986 reserved
+// character (`true`), or the subset a location admits.
+type ReservedPolicy = boolean | string;
+// `null` passes the text through unencoded.
+type ComponentPolicy = ReservedPolicy | null;
 
 const UNRESERVED = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~";
 const RESERVED = ":/?#[]@!$&'()*+,;=";
+// RFC 3986 `pchar`'s reserved members: OAS 3.2 §4.12.2.2 keeps `/`, `?` and `#` out of a path
+// value, and `[` and `]` are not legal in a path segment at all.
+const PATH_RESERVED = ":@!$&'()*+,;=";
+// RFC 6265 §4.2.1 `cookie-octet`'s reserved members: `,` and `;` would end the cookie-pair.
+const COOKIE_RESERVED = ":/?#[]@!$&'()*+=";
 const TCHAR = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!#$%&'*+-.^_`|~";
 const TOKEN_PATTERN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/u;
 const QDTEXT_PATTERN = /^[\t\x20\x21\x23-\x5b\x5d-\x7e\u0080-\u00ff]$/u;
@@ -28,16 +37,15 @@ export class EncodeError extends Error {
 
 export function encodeComponent(
   text: string,
-  allowReserved: boolean,
+  allowReserved: ReservedPolicy,
 ): string {
+  const reserved =
+    allowReserved === true ? RESERVED : allowReserved === false ? "" : allowReserved;
   let encoded = "";
 
   for (const byte of UTF8_ENCODER.encode(text)) {
     const character = String.fromCharCode(byte);
-    if (
-      UNRESERVED.includes(character) ||
-      (allowReserved && RESERVED.includes(character))
-    ) {
+    if (UNRESERVED.includes(character) || reserved.includes(character)) {
       encoded += character;
     } else {
       encoded += `%${byte.toString(16).toUpperCase().padStart(2, "0")}`;
@@ -72,6 +80,11 @@ function renderName(name: string): string {
   return encodeComponent(name, false);
 }
 
+// A path value under OAS 3.2 `allowReserved` keeps every reserved character a path segment admits.
+function pathPolicy(allowReserved: boolean): ReservedPolicy {
+  return allowReserved ? PATH_RESERVED : false;
+}
+
 function serializeSimpleValue(
   value: ParamValue,
   explode: boolean,
@@ -96,7 +109,7 @@ function serializeQueryFormValue(
   name: string,
   value: ParamValue,
   explode: boolean,
-  allowReserved: boolean,
+  allowReserved: ReservedPolicy,
 ): string {
   const encodedName = renderName(name);
   if (!explode) {
@@ -311,6 +324,21 @@ function contentJsonString(value: unknown): string {
     throw new TypeError("content parameter value is not JSON-serializable");
   }
   return serialized;
+}
+//#endregion
+
+//#region oxs:helper:cookie-form
+export function serializeCookieForm(
+  name: string,
+  value: ParamValue,
+  allowReserved: boolean,
+): string {
+  return serializeQueryFormValue(
+    name,
+    value,
+    false,
+    allowReserved ? COOKIE_RESERVED : false,
+  );
 }
 //#endregion
 
@@ -1031,9 +1059,9 @@ export function decodeMultipartResponse(
 export function serializePathLabel(
   _name: string,
   value: ParamValue,
-  _allowReserved: boolean,
+  allowReserved: boolean,
 ): string {
-  return serializeLabelValue(value, false, false);
+  return serializeLabelValue(value, false, pathPolicy(allowReserved));
 }
 //#endregion
 
@@ -1041,9 +1069,9 @@ export function serializePathLabel(
 export function serializePathLabelExplode(
   _name: string,
   value: ParamValue,
-  _allowReserved: boolean,
+  allowReserved: boolean,
 ): string {
-  return serializeLabelValue(value, true, false);
+  return serializeLabelValue(value, true, pathPolicy(allowReserved));
 }
 //#endregion
 
@@ -1075,9 +1103,9 @@ function serializeLabelValue(
 export function serializePathMatrix(
   name: string,
   value: ParamValue,
-  _allowReserved: boolean,
+  allowReserved: boolean,
 ): string {
-  return serializeMatrixValue(name, value, false, false);
+  return serializeMatrixValue(name, value, false, pathPolicy(allowReserved));
 }
 //#endregion
 
@@ -1085,9 +1113,9 @@ export function serializePathMatrix(
 export function serializePathMatrixExplode(
   name: string,
   value: ParamValue,
-  _allowReserved: boolean,
+  allowReserved: boolean,
 ): string {
-  return serializeMatrixValue(name, value, true, false);
+  return serializeMatrixValue(name, value, true, pathPolicy(allowReserved));
 }
 //#endregion
 
@@ -1134,9 +1162,9 @@ function serializeMatrixValue(
 export function serializePathSimple(
   _name: string,
   value: ParamValue,
-  _allowReserved: boolean,
+  allowReserved: boolean,
 ): string {
-  return serializeSimpleValue(value, false, false);
+  return serializeSimpleValue(value, false, pathPolicy(allowReserved));
 }
 //#endregion
 
@@ -1144,9 +1172,9 @@ export function serializePathSimple(
 export function serializePathSimpleExplode(
   _name: string,
   value: ParamValue,
-  _allowReserved: boolean,
+  allowReserved: boolean,
 ): string {
-  return serializeSimpleValue(value, true, false);
+  return serializeSimpleValue(value, true, pathPolicy(allowReserved));
 }
 //#endregion
 
