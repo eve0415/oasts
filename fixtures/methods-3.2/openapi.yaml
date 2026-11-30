@@ -1,0 +1,209 @@
+openapi: 3.2.1
+info:
+  title: OpenAPI 3.2 HTTP methods
+  version: 1.0.0
+  description: A QUERY beside a GET on the same path, a templated QUERY, additionalOperations keys in three spellings, a webhook and a callback declared with QUERY or a custom method, a link whose operationRef points into additionalOperations, operations named after the helpers a generated handler imports, beside a TRACE a CONNECT key and two keys that differ only by case, which the client sends and MSW cannot mock, and a lowercase patch key beside the fixed patch field, a method of its own that the client sends as written.
+servers:
+  - url: https://methods.example.test/v1
+components:
+  schemas:
+    Item:
+      type: object
+      required:
+        - id
+        - name
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+    Filter:
+      type: object
+      required:
+        - term
+      properties:
+        term:
+          type: string
+        limit:
+          type: integer
+paths:
+  /items:
+    get:
+      operationId: listItems
+      responses:
+        '200':
+          description: every item
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Item'
+    query:
+      operationId: searchItems
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Filter'
+      responses:
+        '200':
+          description: the items the filter selects
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Item'
+    additionalOperations:
+      COPY:
+        operationId: copyItems
+        parameters:
+          - name: Destination
+            in: header
+            required: true
+            schema:
+              type: string
+        responses:
+          '201':
+            description: the copy
+            content:
+              application/json:
+                schema:
+                  $ref: '#/components/schemas/Item'
+            links:
+              PurgeCopy:
+                operationRef: '#/paths/~1items~1{itemId}/additionalOperations/purge'
+                parameters:
+                  itemId: $response.body#/id
+        callbacks:
+          onCopied:
+            '{$request.header.Destination}':
+              query:
+                requestBody:
+                  required: true
+                  content:
+                    application/json:
+                      schema:
+                        $ref: '#/components/schemas/Item'
+                responses:
+                  '204':
+                    description: acknowledged
+  /items/{itemId}:
+    parameters:
+      - name: itemId
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      operationId: getItem
+      responses:
+        '200':
+          description: the item
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Item'
+    query:
+      operationId: queryItem
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Filter'
+      responses:
+        '200':
+          description: the item, if the filter selects it
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Item'
+    additionalOperations:
+      purge:
+        responses:
+          '204':
+            description: purged
+      X-PURGE:
+        responses:
+          '204':
+            description: purged everywhere
+  /lookups:
+    query:
+      operationId: method
+      responses:
+        '200':
+          description: an operation named after the runtime's method helper
+          content:
+            application/json:
+              schema:
+                type: string
+  /lookups/{lookupId}:
+    parameters:
+      - name: lookupId
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      operationId: pathTemplate
+      responses:
+        '200':
+          description: an operation named after the runtime's path template helper
+          content:
+            application/json:
+              schema:
+                type: string
+  /status:
+    get:
+      operationId: http
+      responses:
+        '200':
+          description: an operation named after MSW's http namespace
+          content:
+            application/json:
+              schema:
+                type: string
+  /drafts:
+    patch:
+      responses:
+        '204':
+          description: patched, sent as PATCH
+    additionalOperations:
+      patch:
+        responses:
+          '204':
+            description: patched, sent as patch
+  /locks:
+    trace:
+      responses:
+        '204':
+          description: traced
+    additionalOperations:
+      CONNECT:
+        responses:
+          '204':
+            description: connected
+      LOCK:
+        responses:
+          '204':
+            description: locked
+      lock:
+        responses:
+          '204':
+            description: locked, in lowercase
+webhooks:
+  itemChanged:
+    additionalOperations:
+      NOTIFY:
+        requestBody:
+          required: true
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Item'
+        responses:
+          '204':
+            description: acknowledged

@@ -536,6 +536,7 @@ fn classify(code: &str) -> Outcome {
         // The document contradicts OpenAPI or JSON Schema. No generator change accepts these; the
         // fix belongs upstream, in the document.
         "OASTS2005"     // a $ref whose JSON pointer resolves to nothing
+        | "OASTS2109"   // an additionalOperations key OpenAPI 3.2 forbids
         | "OASTS3001"   // a duplicate operationId, which OpenAPI requires to be unique
         | "OASTS5106"   // a form media whose schema has no properties to name its fields with
         | "OASTS5402"   // a security requirement naming a scheme components never declares
@@ -562,8 +563,8 @@ fn classify(code: &str) -> Outcome {
         | "OASTS6102"   // zod: an unknown leaf
         => Outcome::Unsupported,
 
-        // No arm for the msw operation warnings (OASTS6202-6207): each is scoped to the operation that earned it and carries warning severity, so it never reaches an outcome.
-        // OASTS6202 (an HTTP method MSW has no factory for) and OASTS6203-6206 (projection and streaming refusals) each cost the operation its handler.
+        // No arm for the msw operation warnings (OASTS6202-6208): each is scoped to the operation that earned it and carries warning severity, so it never reaches an outcome.
+        // OASTS6202 (a TRACE, CONNECT or TRACK operation, which Fetch forbids sending), OASTS6203-6206 (projection and streaming refusals) and OASTS6208 (methods differing only by case) each cost the operation its handler.
         // OASTS6207, a form body with no declared properties, still emits the handler.
         // The refusals are still work owed, but the document generates, and a category here would never be read.
         _ => Outcome::GeneratorDefect,
@@ -1905,6 +1906,7 @@ mod tests {
     fn outcome_reads_the_classification_of_its_errors() {
         for (code, expected) in [
             ("OASTS5409", Outcome::InvalidDocument),
+            ("OASTS2109", Outcome::InvalidDocument),
             ("OASTS3002", Outcome::RefusedWithRemedy),
             ("OASTS5201", Outcome::Unsupported),
         ] {

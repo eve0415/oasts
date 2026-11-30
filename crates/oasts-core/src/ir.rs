@@ -1,5 +1,7 @@
 //! Version-neutral intermediate representation for OpenAPI input.
 
+use std::borrow::Cow;
+
 use serde_json::{Number, Value};
 
 /// Whether a JSON Pointer addresses a `components/schemas` entry itself, rather than something
@@ -161,9 +163,77 @@ pub struct NamedSchema {
     pub source: SourceRef,
 }
 
+/// The fixed method field OpenAPI 3.2 adds beside the earlier ones (RFC 10008), as `Operation::method` spells it.
+pub const QUERY_METHOD: &str = "query";
+
+/// The Path Item Object's fixed method fields every OpenAPI line defines, in the order they are read; [`QUERY_METHOD`] joins them in OpenAPI 3.2.
+pub const FIXED_METHODS: [&str; 8] = [
+    "get", "put", "post", "delete", "options", "head", "patch", "trace",
+];
+
+/// The prefix of the map key an `additionalOperations` entry takes where its key is spelled exactly like a fixed method field (see [`Operation::method_map_key`]).
+const ADDITIONAL_OPERATIONS_KEY_PREFIX: &str = "additionalOperations/";
+
+/// Where an operation's HTTP method came from, which decides how its `method` string is spelled.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum MethodKind {
+    /// One of the Path Item Object's fixed method fields; `method` is that field name, lowercase.
+    Fixed(FixedMethod),
+    /// An OpenAPI 3.2 `additionalOperations` entry; `method` is its key exactly as written, which is the spelling the request is sent with.
+    Additional(AdditionalMethod),
+}
+
+impl MethodKind {
+    /// Whether derived names spell the method out as `method` plus its bytes in hex instead of tokenizing it.
+    #[must_use]
+    pub fn spells_out_method(&self) -> bool {
+        matches!(
+            self,
+            Self::Additional(AdditionalMethod::SpelledOut | AdditionalMethod::CaseVariant(_))
+        )
+    }
+
+    /// Every spelling of the case-only group the method belongs to, sorted, or `None` when no other method of its path item differs from it only by case.
+    #[must_use]
+    pub fn case_variants(&self) -> Option<&[String]> {
+        match self {
+            Self::Fixed(FixedMethod::CaseVariant(group))
+            | Self::Additional(AdditionalMethod::CaseVariant(group)) => Some(group),
+            Self::Fixed(FixedMethod::Plain)
+            | Self::Additional(AdditionalMethod::Plain | AdditionalMethod::SpelledOut) => None,
+        }
+    }
+}
+
+/// How a fixed method stands among the `additionalOperations` keys of the path item, webhook or callback expression that declares it, decided while parsing like [`AdditionalMethod`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum FixedMethod {
+    /// No `additionalOperations` key differs from the method as a request sends it only by case.
+    Plain,
+    /// `additionalOperations` keys differ from the method as a request sends it only by case (`patch` beside the fixed `patch`, which is sent as `PATCH`): every spelling in the group, this method's uppercase one included, sorted.
+    /// Derived names keep the fixed method's own fragment, but a mock that matches methods case-insensitively cannot tell the group apart.
+    CaseVariant(Vec<String>),
+}
+
+/// How an `additionalOperations` key stands among the other methods of the path item, webhook or callback expression that declares it.
+///
+/// It is decided while parsing, over every operation the document declares there, so filtering operations out never changes it for one that survives.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AdditionalMethod {
+    /// The key tokenizes into a name fragment no sibling shares, and derived names use that fragment.
+    Plain,
+    /// A sibling shares the key's fragment (`X-PURGE` and `X_PURGE`), so derived names spell it out.
+    SpelledOut,
+    /// Other methods of the path item differ from this key only by case as a request sends them (`LOCK` and `lock`, or `patch` and the fixed `patch`, which is sent as `PATCH`): every spelling in the group, this one included, sorted.
+    /// Derived names spell each key in it out, and a mock that matches methods case-insensitively cannot tell them apart.
+    CaseVariant(Vec<String>),
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Operation {
+    /// The lowercase field name for a fixed method, or the `additionalOperations` key verbatim.
     pub method: String,
+    pub method_kind: MethodKind,
     pub path_template: Vec<Segment>,
     /// Operation tags in source order; empty when the operation declares none.
     ///
@@ -191,6 +261,31 @@ pub struct Operation {
     /// Operation-level security override; `None` preserves the document default.
     pub security: Option<Vec<SecurityRequirement>>,
     pub source: SourceRef,
+}
+
+impl Operation {
+    /// The method as a request sends it: a fixed method uppercased, an additional one verbatim, since its key already carries the capitalization the document wants on the wire.
+    #[must_use]
+    pub fn wire_method(&self) -> String {
+        match self.method_kind {
+            MethodKind::Fixed(_) => self.method.to_ascii_uppercase(),
+            MethodKind::Additional(_) => self.method.clone(),
+        }
+    }
+
+    /// The key the operation takes in an emitted map of the methods of its path item, webhook or callback expression.
+    /// A fixed method is its field name and an `additionalOperations` key is written as declared, except a key spelled exactly like a fixed field (`patch`), which would share that field's key, so it is keyed `additionalOperations/patch` instead.
+    /// The key alone decides it, so excluding the fixed sibling never moves it, and `/` is not a method token character, so no declared key can take the same spelling.
+    #[must_use]
+    pub fn method_map_key(&self) -> Cow<'_, str> {
+        let shadows_fixed_field = matches!(self.method_kind, MethodKind::Additional(_))
+            && (FIXED_METHODS.contains(&self.method.as_str()) || self.method == QUERY_METHOD);
+        if shadows_fixed_field {
+            Cow::Owned(format!("{ADDITIONAL_OPERATIONS_KEY_PREFIX}{}", self.method))
+        } else {
+            Cow::Borrowed(&self.method)
+        }
+    }
 }
 
 /// A named top-level webhook and its path-item operations.

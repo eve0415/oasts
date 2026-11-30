@@ -255,7 +255,12 @@ fn report_unmatched_patterns(
         .chain(ir.webhooks.iter().flat_map(|webhook| &webhook.operations))
     {
         selectable.record_operation(filters, operation);
-        loosely.record_operation_with(filters, operation, Pattern::matches_loosely);
+        loosely.record_operation_with(
+            filters,
+            operation,
+            Pattern::matches_loosely,
+            Pattern::matches_loosely,
+        );
     }
 
     // Callback operations are matched separately because they are never filtered independently
@@ -371,17 +376,23 @@ impl UnmatchedPatterns {
         Self { matched }
     }
 
-    /// Records everything one operation matches, across all four axes.
+    /// Records everything one operation matches, across all four axes, with the matchers selection itself uses — so a methods pattern that selects an operation regardless of case is never also reported as matching nothing.
     fn record_operation(&mut self, filters: &Filters, operation: &Operation) {
-        self.record_operation_with(filters, operation, Pattern::matches);
+        self.record_operation_with(
+            filters,
+            operation,
+            Pattern::matches,
+            Pattern::matches_ignoring_ascii_case,
+        );
     }
 
-    /// As `record_operation`, with the matcher supplied.
+    /// As `record_operation`, with the matchers supplied: one for the methods axis, one for the rest.
     fn record_operation_with(
         &mut self,
         filters: &Filters,
         operation: &Operation,
         matches: fn(&Pattern, &str) -> bool,
+        method_matches: fn(&Pattern, &str) -> bool,
     ) {
         self.record(
             filters.tags.as_ref(),
@@ -405,7 +416,7 @@ impl UnmatchedPatterns {
             filters.methods.as_ref(),
             Axis::Methods,
             Some(std::slice::from_ref(&operation.method)),
-            matches,
+            method_matches,
         );
     }
 
@@ -1235,6 +1246,111 @@ mod tests {
     }
 
     #[test]
+    fn the_methods_axis_matches_query_and_additional_methods_ignoring_case() {
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": {
+                "/items": {
+                    "get": { "operationId": "listItems", "responses": { "204": { "description": "ok" } } },
+                    "query": { "operationId": "searchItems", "responses": { "204": { "description": "ok" } } },
+                    "additionalOperations": {
+                        "X-PURGE": { "operationId": "purgeItems", "responses": { "204": { "description": "ok" } } }
+                    }
+                }
+            }
+        });
+        let survivors = |filters: Value| {
+            let (_temp, ir) = ir_from(document.clone());
+            let mut sink = DiagnosticSink::new();
+            let filtered = apply(
+                ir,
+                Some(&filters_from(filters)),
+                std::path::Path::new("oasts.yaml"),
+                &mut sink,
+            );
+            assert!(sink.as_slice().is_empty(), "{:#?}", sink.as_slice());
+            filtered
+                .operations
+                .iter()
+                .filter_map(|operation| operation.operation_id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            survivors(json!({ "methods": { "include": ["QUERY", "x-purge"] } })),
+            ["searchItems", "purgeItems"]
+        );
+        assert_eq!(
+            survivors(json!({ "methods": { "exclude": ["/x-.*/i"] } })),
+            ["listItems", "searchItems"]
+        );
+    }
+
+    #[test]
+    fn excluding_a_method_never_renames_the_operations_that_survive() {
+        let responses = json!({ "204": { "description": "ok" } });
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": {
+                "/items": {
+                    "get": { "responses": responses },
+                    "additionalOperations": {
+                        "X-PURGE": { "responses": responses },
+                        "X_PURGE": { "responses": responses },
+                        "LOCK": { "responses": responses },
+                        "lock": { "responses": responses }
+                    }
+                }
+            }
+        });
+        let names = |filters: Option<Value>| {
+            let (_temp, ir) = ir_from(document.clone());
+            let mut sink = DiagnosticSink::new();
+            let filters = filters.map(filters_from);
+            let filtered = apply(
+                ir,
+                filters.as_ref(),
+                std::path::Path::new("oasts.yaml"),
+                &mut sink,
+            );
+            let analyzed = crate::semantic::analyze_with_options(
+                filtered,
+                &crate::config::NamingConfig::default(),
+                &crate::config::TypesConfig::default(),
+                &mut sink,
+            );
+            assert!(sink.as_slice().is_empty(), "{:#?}", sink.as_slice());
+            analyzed
+                .operation_names
+                .into_iter()
+                .map(|allocated| allocated.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(None),
+            [
+                "getItems",
+                "method582D5055524745Items",
+                "method585F5055524745Items",
+                "method4C4F434BItems",
+                "method6C6F636BItems",
+            ]
+        );
+        // The survivors keep the names they get beside the excluded keys, although no surviving sibling still shares their fragment.
+        assert_eq!(
+            names(Some(
+                json!({ "methods": { "exclude": ["X_PURGE", "/^lock$/"] } })
+            )),
+            [
+                "getItems",
+                "method582D5055524745Items",
+                "method4C4F434BItems"
+            ]
+        );
+    }
+
+    #[test]
     fn an_exclude_pattern_matching_no_operation_is_an_error() {
         let diagnostics = diagnose(
             &filters_from(json!({ "methods": { "exclude": ["patch"] } })),
@@ -1865,6 +1981,7 @@ mod tests {
         let mut ir = Ir {
             operations: vec![Operation {
                 method: "get".to_owned(),
+                method_kind: crate::ir::MethodKind::Fixed(crate::ir::FixedMethod::Plain),
                 path_template: Vec::new(),
                 tags: Vec::new(),
                 path: Some("/pets".to_owned()),
@@ -1987,6 +2104,7 @@ mod tests {
 
         let operation = Operation {
             method: "get".to_owned(),
+            method_kind: crate::ir::MethodKind::Fixed(crate::ir::FixedMethod::Plain),
             path_template: Vec::new(),
             tags: Vec::new(),
             path: Some("/pets".to_owned()),

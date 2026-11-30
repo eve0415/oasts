@@ -3008,7 +3008,7 @@ fn write_descriptor(
         operation.operation_id.as_deref().unwrap_or(allocated_name),
     ));
     output.push_str(",\n  method: ");
-    output.push_str(&render_ts_string(&operation.method.to_ascii_uppercase()));
+    output.push_str(&render_ts_string(&operation.wire_method()));
     output.push_str(",\n  path: [\n");
     for segment in &operation.path_template {
         output.push_str("    [{ kind: \"literal\", text: \"/\" }");
@@ -4272,6 +4272,44 @@ mod tests {
                 }
             }
         })
+    }
+
+    #[test]
+    fn the_descriptor_sends_a_fixed_method_uppercased_and_an_additional_one_verbatim() {
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "Methods", "version": "1.0.0" },
+            "servers": [{ "url": "https://api.example.test" }],
+            "paths": {
+                "/items": {
+                    "query": {
+                        "operationId": "searchItems",
+                        "responses": { "204": { "description": "ok" } }
+                    },
+                    "additionalOperations": {
+                        "purge": {
+                            "operationId": "purgeItems",
+                            "responses": { "204": { "description": "ok" } }
+                        }
+                    }
+                }
+            }
+        });
+        let (files, diagnostics) = emit_files_with_types(document, false, json!({}));
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        for (file, method) in [("searchitems", "QUERY"), ("purgeitems", "purge")] {
+            let module = &files
+                .iter()
+                .find(|file_entry| {
+                    file_entry.relative_path == format!("client/operations/{file}.ts")
+                })
+                .expect("operation module")
+                .content;
+            assert!(
+                module.contains(&format!("  method: \"{method}\",\n")),
+                "{module}"
+            );
+        }
     }
 
     #[test]

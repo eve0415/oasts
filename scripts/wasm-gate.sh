@@ -36,7 +36,7 @@ cat > "$work/oasts.json" <<'JSON'
 }
 JSON
 
-for fixture in petstore-3.0 petstore-3.2 rules-3.2 client-showcase-3.1 tictactoe-3.1; do
+for fixture in petstore-3.0 petstore-3.2 rules-3.2 methods-3.2 client-showcase-3.1 tictactoe-3.1; do
   mkdir -p "$work/$fixture"
   cp "fixtures/$fixture/openapi.yaml" "$work/$fixture/openapi.yaml"
   cp "$work/oasts.json" "$work/$fixture/oasts.json"
@@ -142,4 +142,4 @@ console.log(`wasm artifact: ${bytes.length} B raw, ${gzipped} B gzipped`);
 process.exit(failed ? 1 : 0);
 JS
 
-node "$work/compare.mjs" "$wasm" "$work" petstore-3.0 petstore-3.2 rules-3.2 client-showcase-3.1 tictactoe-3.1
+node "$work/compare.mjs" "$wasm" "$work" petstore-3.0 petstore-3.2 rules-3.2 methods-3.2 client-showcase-3.1 tictactoe-3.1

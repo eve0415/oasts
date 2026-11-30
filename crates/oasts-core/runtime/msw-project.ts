@@ -1232,6 +1232,22 @@ export function pathTemplateHandler<
   return new PathTemplateHttpHandler(method, baseUrl, pathPattern, pathTemplate, resolver);
 }
 
+/**
+ * An MSW handler for a method `http` has no factory for, such as `QUERY` or a custom method, on a path with no parameters.
+ * Takes the same type arguments as `http.get`, and MSW compares the method case-insensitively, as it does for every handler.
+ */
+export function methodHandler<
+  Params extends PathParams<keyof Params>,
+  RequestBody extends DefaultBodyType,
+  ResponseBody extends DefaultBodyType,
+>(
+  method: string,
+  path: string,
+  resolver: HttpResponseResolver<Params, RequestBody, ResponseBody>,
+): HttpHandler {
+  return new HttpHandler(method, path, resolver);
+}
+
 function rawPathParameter(
   context: ProjectionContext,
   parameterName: string,

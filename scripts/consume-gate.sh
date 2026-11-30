@@ -429,3 +429,50 @@ try {
 }
 NODE
 echo "ok: runtime consumption (Vite-built ESM bundle, no node:module resolution hook)"
+
+# A QUERY request end to end through consumed output: the generated client sends it with its body, and the generated MSW handler — which matches through MSW's HttpHandler with a method string, since `http` has no QUERY factory — answers it under `setupServer`. `msw` stays external so the handler and `setupServer` resolve one copy, the runtime workspace's install linked beside the tree.
+generate_fixture methods-js .js fixtures/methods-3.2 oasts-msw.yaml
+methods_fixture="$work/methods-js"
+ln -s "$runtime_root/node_modules" "$methods_fixture/node_modules"
+printf '%s\n' \
+  'export { searchItems } from "./generated-msw/client/operations/searchitems.js";' \
+  'export { createTransport } from "./generated-msw/runtime/transport.js";' \
+  'export { searchItemsHandler } from "./generated-msw/msw/handlers/searchitems.js";' \
+  'export { setupServer } from "msw/node";' \
+  >"$methods_fixture/query-entry.ts"
+query_bundle="$methods_fixture/query-bundle.mjs"
+if ! "$esbuild_bin" "$methods_fixture/query-entry.ts" --bundle --format=esm --platform=node \
+  --target=es2022 --packages=external --outfile="$query_bundle" >"$work/esbuild-query.log" 2>&1; then
+  cat "$work/esbuild-query.log" >&2
+  exit 1
+fi
+node --input-type=module - "$query_bundle" <<'NODE'
+import assert from "node:assert/strict";
+import { pathToFileURL } from "node:url";
+
+const bundle = await import(pathToFileURL(process.argv[2]).href);
+const baseUrl = "https://methods.example.test/v1";
+const seen = [];
+const server = bundle.setupServer(
+  bundle.searchItemsHandler(({ request, body, respond }) => {
+    seen.push([request.method, body]);
+    return respond({
+      match: 200,
+      status: 200,
+      contentType: "application/json",
+      body: [{ id: "i1", name: body.term }],
+    });
+  }, { baseUrl }),
+);
+server.listen({ onUnhandledFrame: "error" });
+try {
+  const result = await bundle.searchItems(bundle.createTransport({ baseUrl }), { body: { term: "lamp" } });
+  assert.equal(result.ok, true);
+  assert.equal(result.status, 200);
+  assert.deepEqual(result.data, [{ id: "i1", name: "lamp" }]);
+  assert.deepEqual(seen, [["QUERY", { term: "lamp" }]]);
+} finally {
+  server.close();
+}
+NODE
+echo "ok: QUERY round trip (generated client to generated MSW handler under setupServer)"

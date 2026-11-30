@@ -17,7 +17,7 @@ import path from "node:path";
 import { after, before, test } from "node:test";
 import { pathToFileURL } from "node:url";
 
-import { http, HttpResponse, passthrough, RequestHandler } from "msw";
+import { getResponse, http, HttpResponse, passthrough, RequestHandler } from "msw";
 import { setupServer } from "msw/node";
 
 import { encodeMultipart } from "../serialize.ts";
@@ -29,6 +29,7 @@ const fixtureSource = path.join(repoRoot, "fixtures/msw-showcase-3.1");
 const emptyPathFixtureSource = path.join(repoRoot, "fixtures/msw-empty-path-3.1");
 const transformFixtureSource = path.join(repoRoot, "fixtures/transform-msw-3.1");
 const rulesFixtureSource = path.join(repoRoot, "fixtures/rules-3.2");
+const methodsFixtureSource = path.join(repoRoot, "fixtures/methods-3.2");
 
 const BASE = "https://api.test/v1";
 
@@ -48,6 +49,8 @@ let createTransformTransport: ExportedFunction;
 let getReservedPetHandler: ExportedFunction;
 let getReservedPet: ExportedFunction;
 let createReservedTransport: ExportedFunction;
+// The methods fixture's client and handler exports, by export name.
+const methodExports = new Map<string, ExportedFunction>();
 
 // Registered last, so it only answers when no generated handler matched. That makes "did our
 // matcher match?" an observable fact rather than an inference from an unhandled-request warning.
@@ -69,10 +72,12 @@ before(async () => {
   const emptyPathFixtureRoot = path.join(temporaryRoot, "msw-empty-path-3.1");
   const transformFixtureRoot = path.join(temporaryRoot, "transform-msw-3.1");
   const rulesFixtureRoot = path.join(temporaryRoot, "rules-3.2");
+  const methodsFixtureRoot = path.join(temporaryRoot, "methods-3.2");
   await cp(fixtureSource, fixtureRoot, { recursive: true });
   await cp(emptyPathFixtureSource, emptyPathFixtureRoot, { recursive: true });
   await cp(transformFixtureSource, transformFixtureRoot, { recursive: true });
   await cp(rulesFixtureSource, rulesFixtureRoot, { recursive: true });
+  await cp(methodsFixtureSource, methodsFixtureRoot, { recursive: true });
   execFileSync(binary, ["generate", "--config", "oasts-msw.yaml"], {
     cwd: fixtureRoot,
     stdio: "pipe",
@@ -89,6 +94,10 @@ before(async () => {
     cwd: rulesFixtureRoot,
     stdio: "pipe",
   });
+  execFileSync(binary, ["generate", "--config", "oasts-msw.yaml"], {
+    cwd: methodsFixtureRoot,
+    stdio: "pipe",
+  });
   // Emitted handlers import `msw` bare, the way a consumer's would. Nothing resolves that from a
   // temp directory, so the runtime workspace's install is linked in beside the generated tree.
   const fixtureModules = path.join(fixtureRoot, "node_modules");
@@ -103,6 +112,9 @@ before(async () => {
   await cp(emptyPathGeneratedRoot, path.join(generatedRoot, "empty-path"), { recursive: true });
   await cp(transformGeneratedRoot, path.join(generatedRoot, "transform"), { recursive: true });
   await cp(path.join(rulesFixtureRoot, "generated-msw"), path.join(generatedRoot, "rules"), {
+    recursive: true,
+  });
+  await cp(path.join(methodsFixtureRoot, "generated-msw"), path.join(generatedRoot, "methods"), {
     recursive: true,
   });
 
@@ -158,6 +170,30 @@ before(async () => {
     await import(pathToFileURL(path.join(generatedRoot, "transform/runtime/transport.ts")).href),
     "createTransport",
   );
+  const loadMethods = async (module: string, names: readonly string[]): Promise<void> => {
+    const loaded: unknown = await import(
+      pathToFileURL(path.join(generatedRoot, `methods/${module}.ts`)).href
+    );
+    for (const name of names) {
+      methodExports.set(name, requiredFunction(loaded, name));
+    }
+  };
+  await loadMethods("runtime/transport", ["createTransport"]);
+  for (const operation of [
+    "listItems",
+    "searchItems",
+    "queryItem",
+    "copyItems",
+    "purgeItemsByItemId",
+    "xPurgeItemsByItemId",
+  ]) {
+    await loadMethods(`client/operations/${operation.toLowerCase()}`, [operation]);
+    await loadMethods(`msw/handlers/${operation.toLowerCase()}`, [`${operation}Handler`]);
+  }
+  // Operations whose methods MSW cannot mock still get a client function.
+  for (const operation of ["traceLocks", "connectLocks", "patchDrafts", "method7061746368Drafts"]) {
+    await loadMethods(`client/operations/${operation.toLowerCase()}`, [operation]);
+  }
 
   const loadRules = async (relative: string): Promise<unknown> =>
     import(pathToFileURL(path.join(generatedRoot, "rules", relative)).href);
@@ -771,4 +807,202 @@ test("an OpenAPI 3.2 reserved path and cookie value sends a pre-encoded triple u
     cookies: { session: "a,b" },
   });
   assert.equal(result["outcome"], 404);
+});
+
+function methodExport(name: string): ExportedFunction {
+  const value = methodExports.get(name);
+  if (value === undefined) {
+    throw new Error(`methods fixture export ${name} was not loaded`);
+  }
+  return value;
+}
+
+test("a QUERY request reaches the generated QUERY handler with its body, not the GET on its path", async () => {
+  const seen: string[] = [];
+  use(
+    methodExport("listItemsHandler")(
+      (input: unknown) => {
+        seen.push("GET handler");
+        return requiredFunction(
+          input,
+          "respond",
+        )({
+          match: 200,
+          status: 200,
+          contentType: "application/json",
+          body: [],
+        });
+      },
+      { baseUrl: BASE },
+    ),
+    methodExport("searchItemsHandler")(
+      (input: unknown) => {
+        const request = requiredRecord(input, "resolver input").request;
+        if (!(request instanceof Request)) {
+          throw new TypeError("resolver input must carry the request");
+        }
+        const body = requiredRecord(requiredRecord(input, "resolver input").body, "query body");
+        seen.push(`${request.method} ${JSON.stringify(body)}`);
+        return requiredFunction(
+          input,
+          "respond",
+        )({
+          match: 200,
+          status: 200,
+          contentType: "application/json",
+          body: [{ id: "i1", name: String(body.term) }],
+        });
+      },
+      { baseUrl: BASE },
+    ),
+  );
+
+  const transport = methodExport("createTransport")({ baseUrl: BASE });
+  const result = requiredRecord(
+    await methodExport("searchItems")(transport, { body: { term: "lamp", limit: 2 } }),
+    "searchItems result",
+  );
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.data, [{ id: "i1", name: "lamp" }]);
+  assert.deepEqual(seen, ['QUERY {"term":"lamp","limit":2}']);
+});
+
+test("a templated QUERY matches its exact path template", async () => {
+  use(
+    methodExport("queryItemHandler")(
+      (input: unknown) => {
+        const record = requiredRecord(input, "resolver input");
+        const pathParameters = requiredRecord(record.params, "path parameters");
+        const body = requiredRecord(record.body, "query body");
+        return requiredFunction(
+          input,
+          "respond",
+        )({
+          match: 200,
+          status: 200,
+          contentType: "application/json",
+          body: { id: String(pathParameters.itemId), name: String(body.term) },
+        });
+      },
+      { baseUrl: BASE },
+    ),
+  );
+
+  const transport = methodExport("createTransport")({ baseUrl: BASE });
+  const result = requiredRecord(
+    await methodExport("queryItem")(transport, { path: { itemId: "i9" }, body: { term: "desk" } }),
+    "queryItem result",
+  );
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.data, { id: "i9", name: "desk" });
+  const miss = await fetch(`${BASE}/items/i9/extra`, { method: "QUERY", body: "{}" });
+  assert.equal(miss.status, 599);
+});
+
+function recordingResolver(seen: string[], status: 201 | 204) {
+  return (input: unknown) => {
+    const request = requiredRecord(input, "resolver input").request;
+    if (!(request instanceof Request)) {
+      throw new TypeError("resolver input must carry the request");
+    }
+    seen.push(request.method);
+    return requiredFunction(
+      input,
+      "respond",
+    )(
+      status === 201
+        ? {
+            match: 201,
+            status: 201,
+            contentType: "application/json",
+            body: { id: "copy", name: request.headers.get("Destination") ?? "" },
+          }
+        : { match: 204, status: 204 },
+    );
+  };
+}
+
+test("a custom method Node can parse is sent and intercepted with its declared spelling", async () => {
+  const seen: string[] = [];
+  use(methodExport("copyItemsHandler")(recordingResolver(seen, 201), { baseUrl: BASE }));
+
+  const transport = methodExport("createTransport")({ baseUrl: BASE });
+  const copied = requiredRecord(
+    await methodExport("copyItems")(transport, { header: { Destination: "shelf" } }),
+    "copyItems result",
+  );
+  assert.deepEqual(copied.data, { id: "copy", name: "shelf" });
+  assert.deepEqual(seen, ["COPY"]);
+});
+
+// Under `setupServer` MSW reads each request back through Node's HTTP parser, which knows only the uppercase methods in `http.METHODS`, so `purge` and `X-PURGE` never reach a handler there. The generated client and handlers are joined through MSW's own `getResponse` instead, which is how a browser's service worker hands a request to the same handlers.
+test("lowercase and hyphenated custom methods reach their handlers with the spelling they are sent in", async () => {
+  const seen: string[] = [];
+  const handlers = [
+    methodExport("purgeItemsByItemIdHandler")(recordingResolver(seen, 204), { baseUrl: BASE }),
+    methodExport("xPurgeItemsByItemIdHandler")(recordingResolver(seen, 204), { baseUrl: BASE }),
+  ].map(asHandler);
+  const sent: string[] = [];
+  const transport = methodExport("createTransport")({
+    baseUrl: BASE,
+    fetch: async (request: Request) => {
+      sent.push(request.method);
+      return (await getResponse(handlers, request)) ?? new Response("unhandled", { status: 599 });
+    },
+  });
+  for (const operation of ["purgeItemsByItemId", "xPurgeItemsByItemId"]) {
+    const result = requiredRecord(
+      await methodExport(operation)(transport, { path: { itemId: "i1" } }),
+      `${operation} result`,
+    );
+    assert.equal(result.outcome, 204, operation);
+  }
+  assert.deepEqual(sent, ["purge", "X-PURGE"]);
+  assert.deepEqual(seen, ["purge", "X-PURGE"]);
+});
+
+// Fetch uppercases only DELETE, GET, HEAD, OPTIONS, POST and PUT, so a lowercase `patch` key goes out as written and stays apart from the fixed `patch` field, which is sent as `PATCH`.
+test("a lowercase patch key is sent as written beside the fixed patch", async () => {
+  const sent: string[] = [];
+  const transport = methodExport("createTransport")({
+    baseUrl: BASE,
+    fetch: async (request: Request) => {
+      sent.push(request.method);
+      return new Response(null, { status: 204 });
+    },
+  });
+  for (const operation of ["patchDrafts", "method7061746368Drafts"]) {
+    const result = requiredRecord(
+      await methodExport(operation)(transport, {}),
+      `${operation} result`,
+    );
+    assert.equal(result["outcome"], 204, operation);
+  }
+  assert.deepEqual(sent, ["PATCH", "patch"]);
+});
+
+// Fetch forbids `TRACE`, `CONNECT` and `TRACK`, so `new Request` refuses them before anything is sent, and the client reports a request it could not encode rather than throwing; the generated MSW tree has no handler for either.
+test("a CONNECT operation fails to encode in the client exactly as a TRACE one does", async () => {
+  const sent: string[] = [];
+  const transport = methodExport("createTransport")({
+    baseUrl: BASE,
+    fetch: async (request: Request) => {
+      sent.push(request.method);
+      return new Response(null, { status: 204 });
+    },
+  });
+  for (const [operation, method] of [
+    ["traceLocks", "TRACE"],
+    ["connectLocks", "CONNECT"],
+  ] as const) {
+    const result = requiredRecord(
+      await methodExport(operation)(transport, {}),
+      `${operation} result`,
+    );
+    assert.equal(result["ok"], false, operation);
+    assert.equal(result["outcome"], "request-encode", operation);
+    assert.match(String(result["message"]), new RegExp(`'${method}'`, "u"), operation);
+    assert.ok(result["cause"] instanceof TypeError, operation);
+  }
+  assert.deepEqual(sent, []);
 });

@@ -980,7 +980,7 @@ impl<'model, 'input> Emitter<'model, 'input> {
                     &mut imports,
                     file_base,
                     &allocated.stem,
-                    &operation.method,
+                    &operation.method_map_key(),
                     4,
                 );
             }
@@ -1073,7 +1073,7 @@ impl<'model, 'input> Emitter<'model, 'input> {
                             &mut imports,
                             file_base,
                             &entry.stem,
-                            &operation.method,
+                            &operation.method_map_key(),
                             6,
                         );
                     }
@@ -1115,7 +1115,8 @@ impl<'model, 'input> Emitter<'model, 'input> {
         if readonly {
             body.push_str("readonly ");
         }
-        body.push_str(method);
+        // A fixed method is a bare lowercase key; an `additionalOperations` key is any method token, so `X-PURGE` has to be quoted.
+        body.push_str(&render_property_key(method));
         body.push_str(": { ");
         if readonly {
             body.push_str("readonly ");
@@ -7668,6 +7669,7 @@ mod tests {
         );
         let rich = Operation {
             method: "post".to_owned(),
+            method_kind: crate::ir::MethodKind::Fixed(crate::ir::FixedMethod::Plain),
             path_template: Vec::new(),
             tags: Vec::new(),
             path: None,
@@ -7746,6 +7748,7 @@ mod tests {
         };
         let empty = Operation {
             method: "get".to_owned(),
+            method_kind: crate::ir::MethodKind::Fixed(crate::ir::FixedMethod::Plain),
             path_template: Vec::new(),
             tags: Vec::new(),
             path: None,
@@ -12586,6 +12589,131 @@ mod tests {
             delete
                 .content
                 .contains("export type PetEventsDeleteResponse =")
+        );
+    }
+
+    #[test]
+    fn descriptor_maps_key_a_method_spelled_like_a_fixed_field_apart() {
+        let responses = json!({ "204": { "description": "ok" } });
+        let (files, diagnostics) = compile(
+            json!({
+                "openapi": "3.2.0",
+                "info": { "title": "Methods", "version": "1.0.0" },
+                "paths": {
+                    "/drafts": {
+                        "post": {
+                            "operationId": "createDraft",
+                            "responses": responses,
+                            "callbacks": {
+                                "onEdit": {
+                                    "{$request.body#/url}": {
+                                        "patch": { "responses": responses },
+                                        "additionalOperations": {
+                                            "patch": { "responses": responses }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                "webhooks": {
+                    "audit": {
+                        "trace": { "responses": responses },
+                        "additionalOperations": { "trace": { "responses": responses } }
+                    }
+                }
+            }),
+            json!({}),
+        );
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let webhooks = find_file(&files, "types/webhooks/index.ts");
+        assert!(
+            webhooks
+                .content
+                .contains("\n    trace: { request: AuditTraceRequest; "),
+            "{}",
+            webhooks.content
+        );
+        assert!(
+            webhooks.content.contains(
+                "\n    \"additionalOperations/trace\": { request: AuditMethod7472616365Request; "
+            ),
+            "{}",
+            webhooks.content
+        );
+        let callbacks = find_file(&files, "types/callbacks/index.ts");
+        assert!(
+            callbacks.content.contains("\n      patch: { request: "),
+            "{}",
+            callbacks.content
+        );
+        assert!(
+            callbacks
+                .content
+                .contains("\n      \"additionalOperations/patch\": { request: "),
+            "{}",
+            callbacks.content
+        );
+    }
+
+    #[test]
+    fn webhook_descriptor_quotes_an_additional_method_key() {
+        let (files, diagnostics) = compile(
+            json!({
+                "openapi": "3.2.0",
+                "info": { "title": "Methods", "version": "1.0.0" },
+                "paths": {},
+                "webhooks": {
+                    "audit": {
+                        "post": {
+                            "parameters": [
+                                { "name": "id", "in": "query", "schema": { "type": "string" } }
+                            ],
+                            "responses": { "204": { "description": "ok" } }
+                        },
+                        "additionalOperations": {
+                            "X-PURGE": {
+                                "parameters": [
+                                    { "name": "id", "in": "query", "schema": { "type": "string" } }
+                                ],
+                                "responses": { "204": { "description": "ok" } }
+                            },
+                            "__proto__": {
+                                "parameters": [
+                                    { "name": "id", "in": "query", "schema": { "type": "string" } }
+                                ],
+                                "responses": { "204": { "description": "ok" } }
+                            }
+                        }
+                    }
+                }
+            }),
+            json!({}),
+        );
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let index = find_file(&files, "types/webhooks/index.ts");
+        // A fixed method stays a bare lowercase key; a custom one is quoted only when it has to be.
+        assert!(
+            index
+                .content
+                .contains("    post: { request: AuditPostRequest; "),
+            "{}",
+            index.content
+        );
+        assert!(
+            index
+                .content
+                .contains("    \"X-PURGE\": { request: AuditXPurgeRequest; "),
+            "{}",
+            index.content
+        );
+        assert!(
+            index
+                .content
+                .contains("    __proto__: { request: AuditProtoRequest; "),
+            "{}",
+            index.content
         );
     }
 
