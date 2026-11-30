@@ -12,7 +12,6 @@ categories.workspace = true
 [dependencies]
 foldhash = "=0.2.0"
 fluent-uri = "=0.4.1"
-itoa = "=1.0.19"
 serde = { version = "=1.0.229", features = ["derive"] }
 ryu = "=1.0.23"
 serde_json = { version = "=1.0.154", features = ["arbitrary_precision", "preserve_order"] }

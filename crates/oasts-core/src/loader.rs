@@ -1,5 +1,7 @@
 //! OpenAPI document loading and reference resolution.
 
+use core::fmt::NumBuffer;
+
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -2825,13 +2827,11 @@ fn push_pointer_token(pointer: &mut String, token: &str) {
 }
 
 fn push_pointer_index(pointer: &mut String, index: usize) {
-    let mut buffer = itoa::Buffer::new();
-    push_pointer_token(pointer, buffer.format(index));
+    push_pointer_token(pointer, index.format_into(&mut NumBuffer::new()));
 }
 
 pub(crate) fn append_pointer_index(pointer: &str, index: usize) -> String {
-    let mut buffer = itoa::Buffer::new();
-    append_pointer(pointer, buffer.format(index))
+    append_pointer(pointer, index.format_into(&mut NumBuffer::new()))
 }
 
 fn array_child_context(context: WalkContext) -> WalkContext {
