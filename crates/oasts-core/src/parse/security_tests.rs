@@ -373,6 +373,7 @@ fn an_undeclared_key_in_3_2_stays_an_undeclared_scheme() {
             ),
             ("notAScheme", json!([{ "#/info": [] }])),
             ("notAnObject", json!([{ "#/openapi": [] }])),
+            ("missingFile", json!([{ "./missing.json#/x": [] }])),
         ]),
     );
     let schemes = json!({ "components": { "securitySchemes": {} } });
@@ -380,7 +381,7 @@ fn an_undeclared_key_in_3_2_stays_an_undeclared_scheme() {
         compile_documents(&[("openapi.json", entry), ("schemes.json", schemes)]);
     assert!(files.is_none());
     let undeclared = only(&sink, "OASTS5402");
-    assert_eq!(undeclared.len(), 4, "{:?}", sink.as_slice());
+    assert_eq!(undeclared.len(), 5, "{:?}", sink.as_slice());
     assert!(undeclared[0].message.contains(
         "'bearerAuht', which is neither declared in components.securitySchemes nor a URI reference that resolves to a Security Scheme Object"
     ));
@@ -391,7 +392,8 @@ fn an_undeclared_key_in_3_2_stays_an_undeclared_scheme() {
     );
     assert!(undeclared[2].message.contains("'#/info'"));
     assert!(undeclared[3].message.contains("'#/openapi'"));
-    assert_eq!(sink.as_slice().len(), 4, "{:?}", sink.as_slice());
+    assert!(undeclared[4].message.contains("'./missing.json#/x'"));
+    assert_eq!(sink.as_slice().len(), 5, "{:?}", sink.as_slice());
 }
 
 #[test]
@@ -460,9 +462,10 @@ fn a_path_item_kept_under_an_extension_resolves_uri_keys() {
 
 #[test]
 fn a_bare_key_is_never_retrieved_as_a_document() {
+    // `whole` loads `schemes.json` through a `$ref`, so only the bare-name rule keeps the key `schemes.json` from resolving to it.
     let entry = document(
         "3.2.0",
-        json!({}),
+        json!({ "whole": { "$ref": "./schemes.json" } }),
         operations(&[
             ("file", json!([{ "schemes.json": [] }])),
             ("directory", json!([{ "nested": [] }])),
@@ -476,7 +479,7 @@ fn a_bare_key_is_never_retrieved_as_a_document() {
     std::fs::create_dir(temp.path().join("nested")).expect("directory");
     let (graph, sink) = graph(&temp);
     assert!(sink.as_slice().is_empty(), "{:?}", sink.as_slice());
-    assert_eq!(graph.expect("graph").documents().len(), 1);
+    assert_eq!(graph.expect("graph").documents().len(), 2);
     let (_temp, files, sink) = compile_documents(&documents);
     assert!(files.is_none());
     assert_eq!(
@@ -973,4 +976,48 @@ fn a_uri_key_naming_a_malformed_document_fails_like_a_reference() {
     let (graph, sink) = graph(&temp);
     assert!(graph.is_none());
     assert_eq!(codes(&sink), [("OASTS2003", Severity::Error)]);
+}
+
+#[test]
+fn additional_operations_resolve_uri_keys() {
+    let entry = document(
+        "3.2.0",
+        json!({}),
+        json!({ "/a": { "additionalOperations": { "COPY": {
+            "operationId": "copy",
+            "security": [{ "./schemes.json#/components/securitySchemes/partner": [] }],
+            "responses": { "204": { "description": "ok" } }
+        } } } }),
+    );
+    let schemes =
+        json!({ "components": { "securitySchemes": { "partner": header_key("X-Partner") } } });
+    let (_temp, graph, ir, sink) =
+        parse_documents(&[("openapi.json", entry), ("schemes.json", schemes)]);
+    assert!(sink.as_slice().is_empty(), "{:?}", sink.as_slice());
+    assert_eq!(graph.documents().len(), 2);
+    assert_eq!(
+        operation_security(&ir, "copy"),
+        [requirement(&[("partner", &[])])]
+    );
+}
+
+#[test]
+fn a_component_that_fails_to_parse_still_reserves_its_name() {
+    let entry = document(
+        "3.2.0",
+        json!({ "partner": "not a scheme" }),
+        operations(&[(
+            "reached",
+            json!([{ "./schemes.json#/components/securitySchemes/partner": [] }]),
+        )]),
+    );
+    let schemes =
+        json!({ "components": { "securitySchemes": { "partner": header_key("X-Partner") } } });
+    let (_temp, _graph, ir, _sink) =
+        parse_documents(&[("openapi.json", entry), ("schemes.json", schemes)]);
+    assert_eq!(scheme_names(&ir), ["partner_1"]);
+    assert_eq!(
+        operation_security(&ir, "reached"),
+        [requirement(&[("partner_1", &[])])]
+    );
 }
