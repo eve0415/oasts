@@ -257,6 +257,18 @@ pub(crate) fn unsupported_version(version: &Value, source_id: &str) -> Diagnosti
     .with_json_pointer("/openapi")
 }
 
+/// The warning for a `$self` in a document whose own `openapi` names a line before 3.2, which keeps its retrieval URI.
+pub(crate) fn self_requires_v3_2(source_id: &str) -> Diagnostic {
+    let mut warning = Diagnostic::input(
+        CODE_UNSUPPORTED,
+        "'$self' requires OpenAPI 3.2 and is ignored",
+    )
+    .with_source(source_id)
+    .with_json_pointer("/$self");
+    warning.severity = Severity::Warning;
+    warning
+}
+
 /// The warning for a referenced OpenAPI document whose line differs from the entry document's.
 pub(crate) fn version_mismatch(
     source_id: &str,
