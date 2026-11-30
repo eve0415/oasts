@@ -9,6 +9,9 @@ import type { Filter } from "../generated/types/components/filter.js";
 import type { Item } from "../generated/types/components/item.js";
 import type { Webhooks } from "../generated/types/webhooks/index.js";
 import type { SearchItemsInput } from "../generated/client/operations/searchitems.js";
+import type { connectLocks } from "../generated/client/operations/connectlocks.js";
+import type { method4C4F434BLocks } from "../generated/client/operations/method4c4f434blocks.js";
+import type { method6C6F636BLocks } from "../generated/client/operations/method6c6f636blocks.js";
 import { copyItemsHandler } from "../generated-msw/msw/handlers/copyitems.js";
 import { httpHandler, type HttpResponse } from "../generated-msw/msw/handlers/http.js";
 import { methodHandler } from "../generated-msw/msw/handlers/method.js";
@@ -40,6 +43,9 @@ type AssertCollectionMethods = Expect<Equal<keyof paths["/items"], "get" | "quer
 type AssertItemMethods = Expect<
   Equal<keyof paths["/items/{itemId}"], "get" | "query" | "purge" | "X-PURGE">
 >;
+type AssertLockMethods = Expect<
+  Equal<keyof paths["/locks"], "trace" | "CONNECT" | "LOCK" | "lock">
+>;
 type AssertWebhookMethod = Expect<Equal<keyof Webhooks["itemChanged"], "NOTIFY">>;
 type AssertCallbackMethod = Expect<
   Equal<keyof CopyItemsCallbacks["onCopied"]["{$request.header.Destination}"], "query">
@@ -52,7 +58,7 @@ type AssertWebhookBody = Expect<
 type AssertQueryInputBody = Expect<Equal<SearchItemsInput["body"], Filter>>;
 type AssertQueryHandlerBody = Expect<Equal<SearchItemsResolverInput["body"], Filter>>;
 
-// 3. Every method gets an MSW handler, QUERY and the custom methods included.
+// 3. Every method MSW can match gets a handler, QUERY and the custom methods included.
 type AssertHandlers = Expect<
   Equal<
     [
@@ -66,7 +72,19 @@ type AssertHandlers = Expect<
   >
 >;
 
-// 4. An operation may take the name of a helper its handler module imports: these modules compile, and each export is the operation's own.
+// 4. A key Fetch forbids and keys that differ only by case still get a client function, and the case-only pair is told apart by spelling each method out in hex; MSW gets no handler for any of them.
+type AssertUnmockableClients = Expect<
+  Equal<
+    [
+      Awaited<ReturnType<typeof connectLocks>>["ok"],
+      Awaited<ReturnType<typeof method4C4F434BLocks>>["ok"],
+      Awaited<ReturnType<typeof method6C6F636BLocks>>["ok"],
+    ],
+    [boolean, boolean, boolean]
+  >
+>;
+
+// 5. An operation may take the name of a helper its handler module imports: these modules compile, and each export is the operation's own.
 type AssertShadowingHandlers = Expect<
   Equal<
     [
@@ -79,7 +97,7 @@ type AssertShadowingHandlers = Expect<
 >;
 type AssertShadowingResponse = Expect<Equal<HttpResponse["status"], 200>>;
 
-// 5. QUERY is a read: a query descriptor whose key puts the body after a `["QUERY"]` element, so it can never equal the GET key on the same path. GET keys are untouched.
+// 6. QUERY is a read: a query descriptor whose key puts the body after a `["QUERY"]` element, so it can never equal the GET key on the same path. GET keys are untouched.
 type AssertListKey = Expect<Equal<ListItemsQueryKey, readonly ["api", "items"]>>;
 type AssertSearchKey = Expect<
   Equal<
@@ -93,7 +111,7 @@ type AssertSearchResolves = Expect<
   Equal<Awaited<ReturnType<ReturnType<typeof searchItemsQuery>["queryFn"]>>, Item[]>
 >;
 
-// 6. Custom methods promise neither safety nor idempotence, so they stay mutations.
+// 7. Custom methods promise neither safety nor idempotence, so they stay mutations.
 type AssertCopyMutationKey = Expect<
   Equal<ReturnType<typeof copyItemsMutation>["mutationKey"], readonly ["api", "copyItems"]>
 >;
@@ -114,6 +132,7 @@ export type {
   AssertHandlers,
   AssertItemMethods,
   AssertListKey,
+  AssertLockMethods,
   AssertNoCopyQuery,
   AssertPurgeMutationKey,
   AssertQueryHandlerBody,
@@ -123,6 +142,7 @@ export type {
   AssertSearchResolves,
   AssertShadowingHandlers,
   AssertShadowingResponse,
+  AssertUnmockableClients,
   AssertWebhookBody,
   AssertWebhookMethod,
 };

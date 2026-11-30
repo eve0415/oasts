@@ -190,6 +190,10 @@ before(async () => {
     await loadMethods(`client/operations/${operation.toLowerCase()}`, [operation]);
     await loadMethods(`msw/handlers/${operation.toLowerCase()}`, [`${operation}Handler`]);
   }
+  // Operations whose methods MSW cannot mock still get a client function.
+  for (const operation of ["traceLocks", "connectLocks"]) {
+    await loadMethods(`client/operations/${operation.toLowerCase()}`, [operation]);
+  }
 
   const loadRules = async (relative: string): Promise<unknown> =>
     import(pathToFileURL(path.join(generatedRoot, "rules", relative)).href);
@@ -955,4 +959,30 @@ test("lowercase and hyphenated custom methods reach their handlers with the spel
   }
   assert.deepEqual(sent, ["purge", "X-PURGE"]);
   assert.deepEqual(seen, ["purge", "X-PURGE"]);
+});
+
+// Fetch forbids `TRACE`, `CONNECT` and `TRACK`, so `new Request` refuses them before anything is sent, and the client reports a request it could not encode rather than throwing; the generated MSW tree has no handler for either.
+test("a CONNECT operation fails to encode in the client exactly as a TRACE one does", async () => {
+  const sent: string[] = [];
+  const transport = methodExport("createTransport")({
+    baseUrl: BASE,
+    fetch: async (request: Request) => {
+      sent.push(request.method);
+      return new Response(null, { status: 204 });
+    },
+  });
+  for (const [operation, method] of [
+    ["traceLocks", "TRACE"],
+    ["connectLocks", "CONNECT"],
+  ] as const) {
+    const result = requiredRecord(
+      await methodExport(operation)(transport, {}),
+      `${operation} result`,
+    );
+    assert.equal(result["ok"], false, operation);
+    assert.equal(result["outcome"], "request-encode", operation);
+    assert.match(String(result["message"]), new RegExp(`'${method}'`, "u"), operation);
+    assert.ok(result["cause"] instanceof TypeError, operation);
+  }
+  assert.deepEqual(sent, []);
 });
