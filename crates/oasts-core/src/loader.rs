@@ -3788,35 +3788,101 @@ mod tests {
         }
     }
 
-    /// A referenced document that fails on its own bytes — too large, or not YAML at all — is
-    /// reported against that file with no position, rather than at a `$ref` pointer that exists
-    /// only in the document that referenced it.
+    /// Loads `config` through `fetcher`, which must fail, and returns the one error it reports.
+    fn reported_error(config: &ResolvedConfig, fetcher: FetcherHandle) -> Diagnostic {
+        let mut sink = DiagnosticSink::new();
+        let graph = load_graph_with_host(
+            config,
+            SourceHandle::Fs,
+            fetcher,
+            &mut InputRecorder::off(),
+            &mut sink,
+        );
+        assert!(graph.is_none());
+        let errors = sink
+            .as_slice()
+            .iter()
+            .filter(|diagnostic| diagnostic.severity == Severity::Error)
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(errors.len(), 1, "{errors:#?}");
+        errors.into_iter().next().expect("one error was reported")
+    }
+
+    /// A referenced file that is refused or cannot be obtained is reported at the `$ref` that asked for it, and one whose own bytes are at fault is reported against that file.
     #[test]
-    fn a_referenced_document_failing_on_its_own_bytes_is_reported_against_that_file() {
-        for (other, limits, code) in [
+    fn a_referenced_file_failure_is_reported_where_it_can_be_fixed() {
+        const AT_REF: (&str, Option<&str>) =
+            ("workspace/entry.yaml", Some("/components/schemas/Pet/$ref"));
+        let oversized = format!("Pet: {{ type: string }}\n# {}\n", "x".repeat(1_100));
+        for (reference, pet, limits, code, (source, pointer)) in [
             (
-                format!("Pet: {{ type: string }}\n# {}\n", "x".repeat(1_100)),
-                "limits:\n  maxDocumentBytes: 1024\n",
-                CODE_MAX_DOCUMENT_BYTES,
+                "https://cdn.example/pet.yaml",
+                None,
+                "",
+                "OASTS2021",
+                AT_REF,
             ),
-            ("Pet: [\n".to_owned(), "", CODE_DOCUMENT_PARSE),
+            ("./missing.yaml", None, "", "OASTS1003", AT_REF),
+            ("../outside.yaml", None, "", "OASTS2001", AT_REF),
+            (
+                "./pet.yaml#/Pet",
+                Some("Pet: { type: string }\n"),
+                "limits:\n  maxDocuments: 1\n",
+                "OASTS2013",
+                AT_REF,
+            ),
+            (
+                "./pet.yaml#/Pet",
+                Some(oversized.as_str()),
+                "limits:\n  maxTotalBytes: 1024\n",
+                "OASTS2012",
+                AT_REF,
+            ),
+            (
+                "./pet.yaml#/Pet",
+                Some(oversized.as_str()),
+                "limits:\n  maxDocumentBytes: 1024\n",
+                "OASTS2011",
+                ("workspace/pet.yaml", None),
+            ),
+            (
+                "./pet.yaml#/Pet",
+                Some("Pet: [\n"),
+                "",
+                "OASTS2003",
+                ("workspace/pet.yaml", None),
+            ),
+            (
+                "./pet.yaml#/Pet",
+                Some("openapi: 3.3.0\nPet: { type: string }\n"),
+                "",
+                "OASTS2101",
+                ("workspace/pet.yaml", Some("/openapi")),
+            ),
         ] {
             let directory = TempDir::new().expect("tempdir should be created");
             write(
                 directory.path(),
                 "workspace/entry.yaml",
-                "openapi: 3.1.0\ncomponents:\n  schemas:\n    Pet:\n      $ref: ./other.yaml#/Pet\n",
+                &format!(
+                    "openapi: 3.1.0\ncomponents:\n  schemas:\n    Pet:\n      $ref: {reference}\n"
+                ),
             );
-            write(directory.path(), "workspace/other.yaml", &other);
+            write(directory.path(), "outside.yaml", "Pet: { type: string }\n");
+            if let Some(pet) = pet {
+                write(directory.path(), "workspace/pet.yaml", pet);
+            }
             let config = resolved_config(directory.path(), limits);
-            let diagnostic = assert_load_code(&config, code);
+            let diagnostic = reported_error(&config, FetcherHandle::None);
             assert_eq!(
                 (
+                    diagnostic.code,
                     diagnostic.source_id.as_deref(),
                     diagnostic.json_pointer.as_deref()
                 ),
-                (Some("workspace/other.yaml"), None),
-                "{code}"
+                (code, Some(source), pointer),
+                "{reference} {limits}"
             );
         }
     }
@@ -5865,6 +5931,90 @@ mod tests {
     const OTHER_URI: &str = "https://mirror.example.test/openapi.yaml";
     const ENTRY_DOCUMENT: &str =
         "openapi: 3.1.0\ncomponents:\n  schemas:\n    Pet:\n      type: string\n";
+
+    /// A referenced URI that is refused or cannot be retrieved is reported at the `$ref` that asked for it, and one that served bytes which are at fault is reported against that URI.
+    #[test]
+    fn a_referenced_uri_failure_is_reported_where_it_can_be_fixed() {
+        const PET_URI: &str = "https://cdn.example.test/pet.yaml";
+        const PET: &str = "Pet: { type: string }\n";
+        const AT_REF: (&str, Option<&str>) =
+            ("workspace/entry.yaml", Some("/components/schemas/Pet/$ref"));
+        let oversized = format!("{PET}# {}\n", "x".repeat(1_100));
+        let redirect = Ok(FetchStep::Redirect(
+            "https://elsewhere.example.test/pet.yaml".to_owned(),
+        ));
+        for (answer, pinned, extra, seated, code, (source, pointer)) in [
+            (None, None, "", true, "OASTS2024", AT_REF),
+            (Some(redirect), None, "", true, "OASTS2021", AT_REF),
+            (None, None, "", false, "OASTS2025", AT_REF),
+            (Some(body(PET)), None, "", true, "OASTS2022", AT_REF),
+            (
+                Some(body(PET)),
+                Some("Pet: { type: integer }\n"),
+                "",
+                true,
+                "OASTS2023",
+                AT_REF,
+            ),
+            (
+                Some(body(PET)),
+                Some(PET),
+                "limits:\n  maxDocuments: 1\n",
+                true,
+                "OASTS2013",
+                AT_REF,
+            ),
+            (
+                Some(body(&oversized)),
+                Some(oversized.as_str()),
+                "limits:\n  maxDocumentBytes: 1024\n",
+                true,
+                "OASTS2011",
+                (PET_URI, None),
+            ),
+            (
+                Some(body("Pet: [\n")),
+                Some("Pet: [\n"),
+                "",
+                true,
+                "OASTS2003",
+                (PET_URI, None),
+            ),
+        ] {
+            let directory = TempDir::new().expect("tempdir should be created");
+            write(
+                directory.path(),
+                "workspace/entry.yaml",
+                &format!(
+                    "openapi: 3.1.0\ncomponents:\n  schemas:\n    Pet:\n      $ref: {PET_URI}#/Pet\n"
+                ),
+            );
+            let pins = pinned.map(|document| (PET_URI, document));
+            let config = resolved_config(
+                directory.path(),
+                &format!(
+                    "{extra}{}",
+                    remote_block(&["cdn.example.test"], "", pins.as_slice())
+                ),
+            );
+            let fetcher = RecordingFetcher::new(answer.map(|answer| (PET_URI, answer)));
+            let handle = if seated {
+                FetcherHandle::from(fetcher as Arc<dyn RemoteFetcher>)
+            } else {
+                FetcherHandle::None
+            };
+            let diagnostic = reported_error(&config, handle);
+            assert_eq!(
+                (
+                    diagnostic.code,
+                    diagnostic.source_id.as_deref(),
+                    diagnostic.json_pointer.as_deref()
+                ),
+                (code, Some(source), pointer),
+                "{code}"
+            );
+        }
+    }
 
     #[test]
     fn a_retrieved_entry_is_identified_by_the_uri_that_was_requested() {
