@@ -20,12 +20,10 @@ The point is that the output has to compile in your project, not in ours.
 Any `3.0.x`, `3.1.x` or `3.2.x` patch release is accepted, and any other `openapi` value, `3.3.0` included, is rejected with `OASTS2101`.
 
 A 3.2 document is compiled under the 3.1 rules plus the rules 3.2 changes for existing objects: an optional response `description` and its `summary`, response encodings, `allowReserved` on path and cookie parameters, a cookie's `explode: false` refused, a discriminator's `defaultMapping`, a server variable named once per URL, and the default content type of a nested multipart array.
-The `query` method and `additionalOperations` generate operations in every artifact.
+The `query` method and `additionalOperations` generate operations in every artifact, and the `querystring` parameter location and the `cookie` parameter style are read.
 What else 3.2 adds is not read yet.
 These currently fail to compile:
 
-- a parameter with `in: querystring`
-- a parameter with `style: cookie`
 - an OAuth flow named `deviceAuthorization`
 - a security requirement keyed by a URI reference rather than a scheme name, when the client artifact is enabled
 
