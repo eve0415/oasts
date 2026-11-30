@@ -2162,8 +2162,8 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             let restrictive = match array.value {
                 Value::Bool(admits) => !*admits,
                 Value::Object(object) => !object.is_empty(),
-                // A value that is not a schema at all was already reported as such when the whole-sequence schema was parsed.
-                _ => false,
+                // A value that is not a schema at all was already reported as such when it is written in place, but parsing a `$ref` does not parse its target, so one reached through a reference is reported here.
+                _ => !std::ptr::eq(array.value, whole.value),
             };
             if restrictive {
                 self.sink.push(self.warning_diagnostic(
@@ -14045,6 +14045,31 @@ mod tests {
                 "{essence} {schema}"
             );
         }
+    }
+
+    #[test]
+    fn a_sequential_schema_referring_to_a_value_that_is_not_a_schema_is_reported() {
+        let (actual, diagnostics) = streamed_response(
+            "3.2.0",
+            json!({ "application/jsonl": { "schema": { "$ref": "#/openapi" } } }),
+            json!({}),
+        );
+        assert_eq!(
+            diagnostics,
+            [owned(
+                "OASTS2118",
+                &format!("{EVENTS}/application~1jsonl/schema"),
+                "in OpenAPI 3.2, 'schema' on sequential media 'application/jsonl' describes the whole sequence as an array, and this schema is not an array schema, so each item is untyped; declare 'itemSchema' to type each item"
+            )]
+        );
+        assert_eq!(
+            actual,
+            (
+                "json-lines".to_owned(),
+                format!("any @{EVENTS}/application~1jsonl/schema"),
+                false
+            )
+        );
     }
 
     #[test]
