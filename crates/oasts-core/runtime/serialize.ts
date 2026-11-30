@@ -1545,7 +1545,7 @@ export function decodeJsonSequence(
 
 //#region oxs:helper:sequence-encode
 // The JSON Lines and JSON text sequence encoders, shared by sequential request bodies and the caller's own code.
-// Like the SSE frame encoder, every failure happens while the stream is read, after dispatch, so a bad item is an exception in the reader rather than a request-encode result.
+// Like the SSE frame encoder, an item is taken and framed only as the stream is read, so a bad item is an exception in the reader rather than a request-encode result.
 // A source that throws on close is reporting its own cleanup, so that failure never replaces the one being reported.
 const IGNORE_SEQUENCE_SOURCE_CLOSE_FAILURE = (): void => {};
 
@@ -1587,7 +1587,8 @@ function encodeSequence(
     async cancel(reason: unknown) {
       await iterator.return?.(reason);
     },
-  });
+    // No read-ahead, so the first item is taken from the source only when the body is first read.
+  }, { highWaterMark: 0 });
 }
 
 /** Writes each item as one JSON text followed by LF, as `application/jsonl` and `application/x-ndjson` frame it. */
@@ -2078,7 +2079,8 @@ function sseFrameStream<T>(
       // for as long as the caller's own scope lives.
       await iterator.return?.(reason);
     },
-  });
+    // No read-ahead, so the first event is taken from the source only when the body is first read.
+  }, { highWaterMark: 0 });
 }
 //#endregion
 

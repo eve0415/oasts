@@ -496,6 +496,105 @@ describe("iterableBody", () => {
     assert.equal(await readAll(serialized.body), "data: hi\n\n");
   });
 
+  test("release closes a synchronous source that was never read, and the body then ends empty", async () => {
+    let returns = 0;
+    const source: Iterable<number> = {
+      [Symbol.iterator]: () => ({
+        next: () => ({ done: false, value: 1 }),
+        return: () => {
+          returns += 1;
+          return { done: true, value: undefined };
+        },
+      }),
+    };
+    const serialized = await iterableBody("application/jsonl", encodeJsonLines)(source);
+    assert.ok(serialized.body instanceof ReadableStream);
+    assert.ok(serialized.release !== undefined);
+    serialized.release();
+    assert.equal(returns, 1);
+    assert.equal(await readAll(serialized.body), "");
+    serialized.release();
+    assert.equal(returns, 1);
+  });
+
+  test("release swallows a source whose return throws", async () => {
+    let returns = 0;
+    const source: Iterable<number> = {
+      [Symbol.iterator]: () => ({
+        next: () => ({ done: false, value: 1 }),
+        return: () => {
+          returns += 1;
+          throw new Error("cleanup failed");
+        },
+      }),
+    };
+    const serialized = await iterableBody("application/jsonl", encodeJsonLines)(source);
+    assert.ok(serialized.release !== undefined);
+    serialized.release();
+    assert.equal(returns, 1);
+    // An unhandled rejection would fail the run once it surfaces.
+    await new Promise((resolve) => setImmediate(resolve));
+  });
+
+  test("an item that arrives after release is dropped", async () => {
+    let deliver: (step: IteratorResult<unknown>) => void = () => {};
+    let returns = 0;
+    const source: AsyncIterable<unknown> = {
+      [Symbol.asyncIterator]: () => ({
+        next: () =>
+          new Promise<IteratorResult<unknown>>((resolve) => {
+            deliver = resolve;
+          }),
+        return: async () => {
+          returns += 1;
+          return { done: true, value: undefined };
+        },
+      }),
+    };
+    const serialized = await iterableBody("application/jsonl", encodeJsonLines)(source);
+    assert.ok(serialized.body instanceof ReadableStream);
+    assert.ok(serialized.release !== undefined);
+    const reader = serialized.body.getReader();
+    const read = reader.read();
+    serialized.release();
+    deliver({ done: false, value: "late" });
+    assert.deepEqual(await read, { done: true, value: undefined });
+    assert.equal(returns, 1);
+  });
+
+  test("cancelling the body closes the source once, and release after it is a no-op", async () => {
+    let returns = 0;
+    const source: Iterable<number> = {
+      [Symbol.iterator]: () => ({
+        next: () => ({ done: false, value: 1 }),
+        return: () => {
+          returns += 1;
+          return { done: true, value: undefined };
+        },
+      }),
+    };
+    const serialized = await iterableBody("application/jsonl", encodeJsonLines)(source);
+    assert.ok(serialized.body instanceof ReadableStream);
+    assert.ok(serialized.release !== undefined);
+    await serialized.body.cancel("stop");
+    assert.equal(returns, 1);
+    serialized.release();
+    assert.equal(returns, 1);
+  });
+
+  test("release tolerates a source with no return method", async () => {
+    const serialized = await iterableBody("application/jsonl", encodeJsonLines)([1, 2]);
+    assert.ok(serialized.release !== undefined);
+    serialized.release();
+    assert.ok(serialized.body instanceof ReadableStream);
+    assert.equal(await readAll(serialized.body), "");
+  });
+
+  test("a caller's stream carries no release", async () => {
+    const serialized = await iterableBody("application/jsonl", encodeJsonLines)(bodyOf(["x"]));
+    assert.equal(serialized.release, undefined);
+  });
+
   for (const [label, input] of [
     ["a string", "1\n2\n"],
     ["a number", 1],
@@ -682,6 +781,210 @@ describe("a sequential request body reaches fetch framed", () => {
 
     assert.equal(result.ok, false);
     assert.ok("outcome" in result && result.outcome === "request-encode");
+  });
+});
+
+// The caller's items, counting each `next` and `return` the client makes on them.
+type ObservedSource = {
+  readonly items: AsyncIterable<unknown>;
+  readonly nexts: () => number;
+  readonly returns: () => number;
+};
+
+function observedSource(values: readonly unknown[]): ObservedSource {
+  let nexts = 0;
+  let returns = 0;
+  let index = 0;
+  const iterator: AsyncIterator<unknown> = {
+    async next() {
+      nexts += 1;
+      const value = values[index];
+      index += 1;
+      return index > values.length ? { done: true, value: undefined } : { done: false, value };
+    },
+    async return() {
+      returns += 1;
+      return { done: true, value: undefined };
+    },
+  };
+  return {
+    items: { [Symbol.asyncIterator]: () => iterator },
+    nexts: () => nexts,
+    returns: () => returns,
+  };
+}
+
+const NO_CONTENT = { ...responsePlan([]), match: "204", status: 204, bodyless: true };
+
+function sequenceUpload(): OperationDescriptor {
+  return operation({
+    method: "POST",
+    body: iterableBody("application/jsonl", encodeJsonLines),
+    responses: [NO_CONTENT],
+  });
+}
+
+describe("a sequential request body's item source", () => {
+  test("is not read before dispatch, then is read by fetch", async () => {
+    const source = observedSource([1, 2]);
+    const seen: number[] = [];
+    let sent = "";
+    const result = await execute(
+      createTransport({
+        middleware: [
+          {
+            onRequest: () => {
+              seen.push(source.nexts());
+            },
+          },
+        ],
+        fetch: async (request: Request) => {
+          seen.push(source.nexts());
+          sent = await request.text();
+          return new Response(null, { status: 204 });
+        },
+      }),
+      sequenceUpload(),
+      { body: source.items },
+    );
+
+    assert.equal(result.ok, true);
+    assert.deepEqual(seen, [0, 0]);
+    assert.equal(sent, "1\n2\n");
+    // The items ran out, so nothing had to be closed.
+    assert.equal(source.returns(), 0);
+  });
+
+  test("is closed when the signal was aborted before dispatch", async () => {
+    const source = observedSource([1]);
+    const controller = new AbortController();
+    controller.abort("stop");
+    const result = await execute(
+      createTransport({ fetch: async () => new Response(null, { status: 204 }) }),
+      sequenceUpload(),
+      { body: source.items },
+      { signal: controller.signal },
+    );
+
+    assert.ok("outcome" in result && result.outcome === "aborted");
+    assert.equal(source.nexts(), 0);
+    assert.equal(source.returns(), 1);
+  });
+
+  test("is closed when request middleware throws", async () => {
+    const source = observedSource([1]);
+    const result = await execute(
+      createTransport({
+        middleware: [
+          {
+            onRequest: () => {
+              throw new Error("refused");
+            },
+          },
+        ],
+        fetch: async () => new Response(null, { status: 204 }),
+      }),
+      sequenceUpload(),
+      { body: source.items },
+    );
+
+    assert.ok("outcome" in result && result.outcome === "request-middleware");
+    assert.equal(source.nexts(), 0);
+    assert.equal(source.returns(), 1);
+  });
+
+  test("is closed when the request cannot be built after the body was encoded", async () => {
+    const source = observedSource([1]);
+    const result = await execute(
+      createTransport({ fetch: async () => new Response(null, { status: 204 }) }),
+      sequenceUpload(),
+      { body: source.items },
+      { headers: { "bad header": "x" } },
+    );
+
+    assert.ok("outcome" in result && result.outcome === "request-encode");
+    assert.equal(source.returns(), 1);
+  });
+
+  test(
+    "runs a generator's own cleanup when fetch rejects after reading part of the body",
+    { timeout: 5000 },
+    async () => {
+      let cleaned: () => void = () => {};
+      const cleanup = new Promise<void>((resolve) => {
+        cleaned = resolve;
+      });
+      async function* items(): AsyncGenerator<number> {
+        try {
+          yield 1;
+          yield 2;
+        } finally {
+          cleaned();
+        }
+      }
+      const result = await execute(
+        createTransport({
+          fetch: async (request: Request) => {
+            const reader = request.body?.getReader();
+            assert.ok(reader !== undefined);
+            await reader.read();
+            throw new TypeError("connection reset");
+          },
+        }),
+        sequenceUpload(),
+        { body: items() },
+      );
+
+      assert.ok("outcome" in result && result.outcome === "network");
+      await cleanup;
+    },
+  );
+
+  test("is left to fetch once fetch has completed", async () => {
+    const source = observedSource([1, 2]);
+    const result = await execute(
+      createTransport({
+        fetch: async (request: Request) => {
+          const reader = request.body?.getReader();
+          assert.ok(reader !== undefined);
+          await reader.read();
+          reader.releaseLock();
+          return new Response(null, { status: 204 });
+        },
+      }),
+      sequenceUpload(),
+      { body: source.items },
+    );
+
+    assert.equal(result.ok, true);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(source.returns(), 0);
+  });
+
+  test("a caller's own stream is never cancelled by the client", async () => {
+    let cancelled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const result = await execute(
+      createTransport({
+        middleware: [
+          {
+            onRequest: () => {
+              throw new Error("refused");
+            },
+          },
+        ],
+      }),
+      sequenceUpload(),
+      { body: stream },
+    );
+
+    assert.ok("outcome" in result && result.outcome === "request-middleware");
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(cancelled, false);
   });
 });
 

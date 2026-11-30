@@ -406,6 +406,8 @@ export type SerializedBody = {
   // Set only by a streaming body. Fetch requires `duplex` exactly when the body is a stream, so it
   // travels with the body that needs it rather than being something a caller has to know to pass.
   readonly duplex?: 'half';
+  // Set only by a body framed from the caller's items: closes their source, for a call that ends before fetch resolves.
+  readonly release?: () => void;
 };
 
 type MultipartWrapper = {
@@ -1558,9 +1560,52 @@ function isItemIterable(value: unknown): value is AsyncIterable<unknown> | Itera
   );
 }
 
-// Each item is framed as the stream is read, after dispatch, so like `streamBody` no per-item validation or transform runs here.
-// A framing failure therefore errors the body fetch is already sending, and surfaces as fetch's own rejection, which the result reports as a network failure.
-// A `ReadableStream` is taken as bytes the caller already framed, which is checked first because a stream is itself async-iterable.
+const IGNORE_SOURCE_CLOSE_FAILURE = (): void => {};
+
+type ClosableItems = {
+  readonly items: AsyncIterable<unknown>;
+  readonly close: (reason?: unknown) => Promise<void>;
+};
+
+// The caller's items behind an iterator this client can close on its own.
+// Once fetch holds the body stream nothing else can cancel it, and fetch can reject without cancelling it, so the source is closed here rather than through the stream.
+// Both kinds of iterator are taken now, the synchronous one included, so a source closed before its first item is still told.
+function closableItems(input: AsyncIterable<unknown> | Iterable<unknown>): ClosableItems {
+  const source: AsyncIterator<unknown> | Iterator<unknown> =
+    Symbol.asyncIterator in input ? input[Symbol.asyncIterator]() : input[Symbol.iterator]();
+  let open = true;
+  // `return` is called before the first `await`, so the source is told during the call that closes it.
+  const close = async (reason?: unknown): Promise<void> => {
+    if (open) {
+      open = false;
+      await source.return?.(reason);
+    }
+  };
+  const iterator: AsyncIterator<unknown> = {
+    async next() {
+      if (!open) {
+        return { done: true, value: undefined };
+      }
+      const step = await source.next();
+      // An item that arrives after the close is dropped, since nothing is left to send it to.
+      if (!open || step.done === true) {
+        open = false;
+        return { done: true, value: undefined };
+      }
+      return step;
+    },
+    async return(reason?: unknown) {
+      await close(reason);
+      return { done: true, value: undefined };
+    },
+  };
+  return { items: { [Symbol.asyncIterator]: () => iterator }, close };
+}
+
+// Each item is taken and framed only as the stream is read, which is normally fetch sending it, so like `streamBody` no per-item validation or transform runs here.
+// A framing failure therefore errors the body fetch is reading, and surfaces as fetch's own rejection, which the result reports as a network failure.
+// A call that ends before fetch resolves closes the caller's source through `release`, so a generator's own cleanup runs.
+// A `ReadableStream` is taken as bytes the caller already framed, which is checked first because a stream is itself async-iterable, and it stays the caller's to cancel.
 /** A sequential request body (JSON Lines, JSON text sequence or event stream) under the declared media type. */
 export function iterableBody(contentType: string, encode: SequenceBodyEncoder): BodyEncoder {
   return (input) => {
@@ -1570,7 +1615,15 @@ export function iterableBody(contentType: string, encode: SequenceBodyEncoder): 
     if (!isItemIterable(input)) {
       throw new TypeError('sequential body must be an iterable of items or a ReadableStream');
     }
-    return Promise.resolve({ body: encode(input), contentType, duplex: 'half' });
+    const source = closableItems(input);
+    return Promise.resolve({
+      body: encode(source.items),
+      contentType,
+      duplex: 'half',
+      release: (): void => {
+        void source.close().catch(IGNORE_SOURCE_CLOSE_FAILURE);
+      },
+    });
   };
 }
 
@@ -1597,10 +1650,8 @@ export function discriminatedBody(
     const selected = selectedMediaType(input.contentType, arms, ([contentType]) => contentType);
     const encoded = await selected.entry[1](input.body);
     // The selected concrete type replaces the arm's declared one, but everything else the arm
-    // decided about the body — `duplex` for a streaming arm — has to survive the swap.
-    return encoded.duplex === undefined
-      ? { body: encoded.body, contentType: selected.concrete }
-      : { body: encoded.body, contentType: selected.concrete, duplex: encoded.duplex };
+    // decided about the body — `duplex` and `release` for a streaming arm — has to survive the swap.
+    return { ...encoded, contentType: selected.concrete };
   };
 }
 
@@ -2333,6 +2384,27 @@ export async function execute<S extends string = never>(
   input: Readonly<Record<string, unknown>>,
   options?: CallOptions,
 ): Promise<ExecutionResult> {
+  const body: BodySourceHold = { release: NO_BODY_SOURCE };
+  try {
+    return await executeHolding(transport, descriptor, input, options, body);
+  } finally {
+    // Still set only when the call ended before fetch resolved, so the caller's source is closed on every such exit at once.
+    body.release();
+  }
+}
+
+// What closes the caller's item source while it is still this client's: from when the body is encoded until fetch resolves.
+type BodySourceHold = { release: () => void };
+
+const NO_BODY_SOURCE = (): void => {};
+
+async function executeHolding<S extends string = never>(
+  transport: Transport<S>,
+  descriptor: OperationDescriptor,
+  input: Readonly<Record<string, unknown>>,
+  options: CallOptions | undefined,
+  body: BodySourceHold,
+): Promise<ExecutionResult> {
   let url: URL;
   try {
     url = operationUrl(transport, descriptor, input);
@@ -2361,6 +2433,7 @@ export async function execute<S extends string = never>(
     const serialized: SerializedBody = descriptor.body === null
       ? { body: null, contentType: null }
       : await descriptor.body(input.body);
+    body.release = serialized.release ?? NO_BODY_SOURCE;
     const headers = mergedHeaders(
       transport,
       descriptor,
@@ -2448,6 +2521,8 @@ export async function execute<S extends string = never>(
     }
     return networkFailure(cause);
   }
+  // Fetch has the body now and reads the rest of it, or cancels it, on its own.
+  body.release = NO_BODY_SOURCE;
 
   const provenanceUrl = fetchedResponse.url || finalRequest.url;
   let finalResponse = fetchedResponse;
