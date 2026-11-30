@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 
-import { getResponse, HttpResponse } from "msw";
+import { getResponse, HttpResponse, type HttpHandler } from "msw";
 
 import {
+  methodHandler,
   pathTemplateHandler,
   projectParameter,
   type ParameterHelper,
@@ -1443,5 +1444,36 @@ describe("MSW path template matching", () => {
       () => projectParameter({ request: new Request(`${BASE}/items/7`) }, PROJECTED_P),
       OastsHandlerError,
     );
+  });
+});
+
+describe("MSW handlers for methods without an http factory", () => {
+  const BASE = "https://api.test/v1";
+  const echo = methodHandler<never, never, string>("QUERY", `${BASE}/search`, async ({ request }) =>
+    HttpResponse.text(`${request.method} ${await request.text()}`),
+  );
+  const respond = async (handler: HttpHandler, request: Request): Promise<string | null> => {
+    const response = await getResponse([handler], request);
+    return response === undefined ? null : response.text();
+  };
+
+  test("the handler matches its method and path and reads the request body", async () => {
+    assert.equal(
+      await respond(echo, new Request(`${BASE}/search`, { method: "QUERY", body: '{"q":1}' })),
+      'QUERY {"q":1}',
+    );
+    assert.equal(await respond(echo, new Request(`${BASE}/search`)), null);
+    assert.equal(
+      await respond(echo, new Request(`${BASE}/elsewhere`, { method: "QUERY", body: "{}" })),
+      null,
+    );
+  });
+
+  // Fetch sends a custom method with the spelling the caller gave it, so the match must not depend on case.
+  test("a custom method matches whatever case the request spells it in", async () => {
+    const purge = methodHandler("purge", `${BASE}/cache`, () => HttpResponse.text("purged"));
+    assert.equal(await respond(purge, new Request(`${BASE}/cache`, { method: "purge" })), "purged");
+    assert.equal(await respond(purge, new Request(`${BASE}/cache`, { method: "PURGE" })), "purged");
+    assert.equal(await respond(purge, new Request(`${BASE}/cache`, { method: "COPY" })), null);
   });
 });
