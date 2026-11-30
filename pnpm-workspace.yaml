@@ -3,7 +3,4 @@ packages:
   - crates/oasts-core/runtime
 allowBuilds:
   esbuild: true
-  # msw's install script only copies its browser service-worker file into a public directory.
-  # Nothing here serves a browser, so the copy has no consumer.
-  msw: false
 minimumReleaseAgeStrict: true

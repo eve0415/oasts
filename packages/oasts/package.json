@@ -61,7 +61,7 @@
     "typescript": "7.0.2"
   },
   "peerDependencies": {
-    "msw": "^2.8.0",
+    "msw": "^3.0.0",
     "zod": "^4.4.0"
   },
   "peerDependenciesMeta": {

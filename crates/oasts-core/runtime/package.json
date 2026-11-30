@@ -6,7 +6,7 @@
     "@tanstack/query-core": "5.108.4",
     "@types/node": "26.6.11",
     "esbuild": "0.28.2",
-    "msw": "2.15.0",
+    "msw": "3.0.8",
     "openapi-msw": "2.1.1",
     "oxfmt": "0.80.0",
     "oxlint": "1.95.0",

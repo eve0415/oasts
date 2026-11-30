@@ -130,6 +130,33 @@ async function encodedRequest(
   });
 }
 
+function streamRequest(contentType: string, body: ReadableStream<Uint8Array>): Request {
+  // Fetch requires `duplex` with a stream body; the DOM lib's RequestInit does not declare it, so
+  // it travels on a wider object rather than through a fresh literal's excess-property check.
+  const init = {
+    method: "POST",
+    headers: { "Content-Type": contentType },
+    body,
+    duplex: "half",
+  } as const;
+  return new Request("https://api.test/items", init);
+}
+
+function chunkStream(chunks: readonly Uint8Array[]): ReadableStream<Uint8Array> {
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const chunk of chunks) {
+        controller.enqueue(chunk);
+      }
+      controller.close();
+    },
+  });
+}
+
+function zeroByteRequest(): Request {
+  return new Request("https://api.test/items", { method: "POST", body: new Uint8Array() });
+}
+
 function bodyRequest(contentType: string | null, body: BodyInit): Request {
   const headers = new Headers();
   if (contentType !== null) {
@@ -427,6 +454,102 @@ describe("MSW request body projection round trips", () => {
     assert.equal(
       await projectRequestBody<unknown>(new Request("https://api.test/items"), descriptor),
       undefined,
+    );
+  });
+
+  // msw 3 hands a POST sent without a body to the resolver as a present, zero-byte stream with no
+  // Content-Type, where msw 2 handed it `null`.
+  test("a zero-byte body without a Content-Type is absent, and stays readable", async () => {
+    const required = zeroByteRequest();
+    await expectBlocked("body-missing", () => projectRequestBody(required, JSON_DESCRIPTOR), null);
+    assert.equal(required.bodyUsed, false);
+
+    const optional = zeroByteRequest();
+    assert.equal(
+      await projectRequestBody<unknown>(optional, { ...JSON_DESCRIPTOR, required: false }),
+      undefined,
+    );
+    assert.equal(optional.bodyUsed, false);
+  });
+
+  // msw 3 also keeps a Content-Type the bodiless request named, so a request with no body and one
+  // with an empty body arrive identical.
+  test("a zero-byte JSON or multipart body is absent even with its media type", async () => {
+    const optionalJson = bodyRequest("application/json", "");
+    assert.equal(
+      await projectRequestBody<unknown>(optionalJson, { ...JSON_DESCRIPTOR, required: false }),
+      undefined,
+    );
+    assert.equal(optionalJson.bodyUsed, false);
+    await expectBlocked(
+      "body-missing",
+      () => projectRequestBody(bodyRequest("application/json", ""), JSON_DESCRIPTOR),
+      null,
+    );
+    await expectBlocked(
+      "body-missing",
+      () =>
+        projectRequestBody(
+          bodyRequest("multipart/form-data;boundary=b", ""),
+          multipartDescriptor([]),
+        ),
+      null,
+    );
+  });
+
+  test("a zero-byte text or binary body is the empty value of its media", async () => {
+    assert.equal(await projectRequestBody(bodyRequest("text/plain", ""), TEXT_DESCRIPTOR), "");
+    assert.deepEqual(
+      await projectRequestBody(
+        bodyRequest("application/octet-stream", new Uint8Array()),
+        BINARY_DESCRIPTOR,
+      ),
+      new Uint8Array(),
+    );
+  });
+
+  test("emptiness is decided by the first non-empty chunk, and the whole body still decodes", async () => {
+    const encoder = new TextEncoder();
+    assert.deepEqual(
+      await projectRequestBody(
+        streamRequest(
+          "application/json",
+          chunkStream([new Uint8Array(), encoder.encode("[1,"), encoder.encode("2]")]),
+        ),
+        JSON_DESCRIPTOR,
+      ),
+      [1, 2],
+    );
+    await expectBlocked(
+      "body-missing",
+      () =>
+        projectRequestBody(
+          streamRequest("application/json", chunkStream([new Uint8Array(), new Uint8Array()])),
+          JSON_DESCRIPTOR,
+        ),
+      null,
+    );
+  });
+
+  test("a body stream that errors is a body-decode error", async () => {
+    const failing = streamRequest(
+      "application/json",
+      new ReadableStream<Uint8Array>({
+        pull(controller) {
+          controller.error(new TypeError("connection reset"));
+        },
+      }),
+    );
+    await expectBlocked("body-decode", () => projectRequestBody(failing, JSON_DESCRIPTOR), [
+      "body",
+    ]);
+  });
+
+  test("a consumed zero-byte body without a Content-Type is a content-type mismatch", async () => {
+    const consumed = zeroByteRequest();
+    await consumed.arrayBuffer();
+    await expectBlocked("content-type-mismatch", () =>
+      projectRequestBody(consumed, JSON_DESCRIPTOR),
     );
   });
 });

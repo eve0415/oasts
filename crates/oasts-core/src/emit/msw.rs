@@ -54,9 +54,6 @@ use rayon::prelude::*;
 const MSW_RUNTIME_TS: &str = include_str!("../../runtime/msw-runtime.ts");
 const MSW_PROJECT_TS: &str = include_str!("../../runtime/msw-project.ts");
 
-/// A path literal carries a character the MSW matcher cannot be made to match.
-const CODE_UNMATCHABLE_PATH: &str = "OASTS6201";
-
 /// An operation uses an HTTP method for which MSW exposes no handler factory.
 const CODE_UNMATCHABLE_METHOD: &str = "OASTS6202";
 
@@ -130,80 +127,63 @@ struct ProjectedBody {
     descriptor: String,
 }
 
-/// Characters that path-to-regexp treats as syntax and that a backslash escapes back into a
-/// literal. Measured against the matcher rather than inferred: an unescaped `+` or `(` makes
-/// handler registration *throw*, and an unescaped `?` or `:` matches the wrong requests.
-const ESCAPABLE_PATH_SYNTAX: [char; 6] = ['\\', '+', '(', ')', '?', ':'];
+/// Characters RFC 3986 leaves unreserved, which stay raw in a pattern.
+const UNRESERVED_PUNCTUATION: [char; 4] = ['-', '.', '_', '~'];
 
-/// `*` is the one character no escape reaches. MSW rewrites every `*` into a capture group before
-/// path-to-regexp ever sees the pattern, so `\*` is rewritten too and then throws. A path literal
-/// containing one has no representable matcher, which is a generation diagnostic rather than a
-/// handler that quietly matches the wrong requests — or none at all.
-const UNESCAPABLE_PATH_SYNTAX: char = '*';
+/// ASCII characters the WHATWG URL parser percent-encodes in a path, plus `\`, which it would
+/// otherwise turn into a separator. Everything outside printable ASCII is encoded as well.
+const PATH_PERCENT_ENCODED: [char; 10] = ['"', '#', '<', '>', '?', '\\', '^', '`', '{', '}'];
 
 /// Renders one operation's path template as an MSW path pattern.
 ///
-/// Parameter names are re-spelled when the wire name is not a path-to-regexp identifier
-/// (`[A-Za-z0-9_]+`): a hyphenated OpenAPI name such as `{pet-id}` simply never matches, and MSW
-/// reports that as an unhandled request far from the cause. Re-spelling is safe because the
-/// generated handler decodes parameter values from the request URL itself — MSW's own `params` is
-/// never handed to the resolver — so the token only has to be unique, not meaningful.
-fn path_pattern(path_template: &[Segment], source: &SourceRef) -> Result<String, Diagnostic> {
+/// Every parameter becomes an unnamed wildcard (`*`). The pattern only has to admit every request
+/// the template does, including the empty value an exploded collection serializes to: the
+/// generated resolver re-checks the request against the exact template and returns `undefined`
+/// otherwise, which makes MSW try the next handler. A wildcard also matches across a `/`, which
+/// that re-check takes back. Named parameters do not work here: msw strips everything from a `?`
+/// that does not end a segment as a query string, so `:id?.json/comments` registers as `:id`, and a
+/// required `:id` never matches an empty value. MSW's own `params` is never handed to the resolver,
+/// so nothing needs the names.
+///
+/// Literal characters, each rule measured against msw 3.0.8 with a wildcard on either side:
+/// - a character the URL parser percent-encodes is written in that uppercase `%XX` form, the only
+///   spelling that still matches after a non-empty wildcard;
+/// - other ASCII punctuation is backslash-escaped, because the matcher gives some of it meaning
+///   (`*` is the wildcard, `:` starts a parameter, a raw `[` before a wildcard never matches);
+/// - letters, digits and the unreserved marks stay raw.
+fn path_pattern(path_template: &[Segment]) -> String {
     let mut pattern = String::new();
-    let mut param_index = 0usize;
     for segment in path_template {
         pattern.push('/');
         for part in &segment.parts {
             match part {
                 SegmentPart::Literal(literal) => {
-                    if let Some(offending) = literal.chars().find(|c| *c == UNESCAPABLE_PATH_SYNTAX)
-                    {
-                        return Err(warning_diagnostic(
-                            CODE_UNMATCHABLE_PATH,
-                            format!(
-                                "path literal '{literal}' contains '{offending}', which the MSW request matcher always reads as a wildcard; no escape makes it match literally"
-                            ),
-                            source,
-                        ));
-                    }
                     for character in literal.chars() {
-                        if ESCAPABLE_PATH_SYNTAX.contains(&character) {
+                        if !character.is_ascii_graphic()
+                            || PATH_PERCENT_ENCODED.contains(&character)
+                        {
+                            let mut utf8 = [0u8; 4];
+                            for byte in character.encode_utf8(&mut utf8).bytes() {
+                                pattern.push_str(&format!("%{byte:02X}"));
+                            }
+                        } else if character.is_ascii_punctuation()
+                            && !UNRESERVED_PUNCTUATION.contains(&character)
+                        {
                             pattern.push('\\');
+                            pattern.push(character);
+                        } else {
+                            pattern.push(character);
                         }
-                        pattern.push(character);
                     }
                 }
-                SegmentPart::Param(name) => {
-                    pattern.push(':');
-                    if is_path_to_regexp_identifier(name) {
-                        pattern.push_str(name);
-                    } else {
-                        // The index keeps generated tokens unique even when two wire names
-                        // normalize alike.
-                        pattern.push_str(&format!("oastsParam{param_index}"));
-                    }
-                    // Exploded path collections serialize empty without a framing character. The
-                    // projector accepts that wire value, so the request matcher must admit the
-                    // same empty segment.
-                    pattern.push_str("([^/]{0,})");
-                    param_index += 1;
-                }
+                SegmentPart::Param(_) => pattern.push('*'),
             }
         }
     }
-    if pattern.is_empty() {
-        // The root path. A pattern that ends in a slash does not match a request without one,
-        // while a bare pattern matches both, so the slash is dropped rather than emitted.
-        pattern.push('/');
-    }
-    Ok(pattern)
-}
-
-fn is_path_to_regexp_identifier(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric() || character == '_')
+    // The root path stays empty: the pattern is then the base URL itself, which matches the
+    // request with and without a trailing slash, while a pattern ending in a slash does not match
+    // a request without one.
+    pattern
 }
 
 pub(crate) fn emit_msw_from_model(
@@ -505,13 +485,7 @@ fn emit_operation(
         ));
         return;
     };
-    let pattern = match path_pattern(&operation.path_template, &operation.source) {
-        Ok(pattern) => pattern,
-        Err(diagnostic) => {
-            emission.diagnostics.push(diagnostic);
-            return;
-        }
-    };
+    let pattern = path_pattern(&operation.path_template);
     let projected_parameters = match plan_projected_parameters(model, operation, projector) {
         Ok(parameters) => parameters,
         Err(diagnostics) => {
@@ -617,6 +591,14 @@ fn emit_operation(
     };
     emission.diagnostics.extend(alias_diagnostics);
     let has_projected_parameters = !projected_parameters.is_empty();
+    // MSW's pattern is looser than the template wherever a parameter appears (see
+    // `path_pattern`), so those handlers carry the template to re-check every request against.
+    let has_path_parameters = operation
+        .path_template
+        .iter()
+        .flat_map(|segment| &segment.parts)
+        .any(|part| matches!(part, SegmentPart::Param(_)));
+    let has_path_template = has_projected_parameters || has_path_parameters;
     let has_projected_cookies = projected_parameters
         .iter()
         .any(|projected| operation.parameters[projected.index].location == ParamLocation::Cookie);
@@ -638,6 +620,9 @@ fn emit_operation(
     output.push_str(&render_ts_string(&format!("../runtime{extension}")));
     output.push_str(";\n");
     let mut project_imports = Vec::new();
+    if has_path_parameters {
+        project_imports.push("matchesPathTemplate");
+    }
     if has_projected_parameters {
         project_imports.push("projectParameter");
     }
@@ -645,7 +630,10 @@ fn emit_operation(
         project_imports.push("projectRequestBody");
     }
     if has_projected_parameters {
-        project_imports.extend(["type Projected", "type ProjectionContext"]);
+        project_imports.push("type Projected");
+    }
+    if has_path_template {
+        project_imports.push("type ProjectionContext");
     }
     if projected_body.is_some() {
         project_imports.push("type RequestBodyDescriptor");
@@ -750,7 +738,7 @@ fn emit_operation(
     output.push_str(" as const;\n  const pathPattern = ");
     output.push_str(&render_ts_string(&pattern));
     output.push_str(";\n");
-    if has_projected_parameters {
+    if has_path_template {
         output.push_str("  const pathTemplate: ProjectionContext[\"pathTemplate\"] = ");
         output.push_str(&render_path_template(&operation.path_template));
         output.push_str(";\n");
@@ -771,6 +759,10 @@ fn emit_operation(
         output.push_str("async ");
     }
     output.push_str("({ request, cookies: rawCookies }) => {\n");
+    if has_path_parameters {
+        // First, before anything reads the body: the handler MSW tries next needs it unread.
+        output.push_str("    if (!matchesPathTemplate(request, resolvedBaseUrl, pathTemplate)) {\n      return undefined;\n    }\n");
+    }
     if has_projected_parameters {
         output.push_str("    const projectionContext: ProjectionContext = {\n      request,\n      baseUrl: resolvedBaseUrl,\n      pathTemplate,\n      cookies: rawCookies,\n    };\n");
     }
@@ -4281,7 +4273,7 @@ paths:
             "export type GetPetMockResponse =\n  | { match: 200; status: 200; contentType: \"application/json\"; body: Pet }\n  | { match: 200; status: 200; contentType: \"text/plain\"; body: string }\n  | { match: 204; status: 204 }\n  | { match: \"4XX\"; status: number; contentType: \"application/json\"; body: Problem }\n  | { match: \"default\"; status: number; contentType: \"application/json\"; body: Problem };"
         ));
         assert!(handler.contains("response: T & NoPayloadGuard<T, 204>"));
-        assert!(handler.contains("const pathPattern = \"/pets/:petId([^/]{0,})\";"));
+        assert!(handler.contains("const pathPattern = \"/pets/*\";"));
         assert!(handler.contains("const ownsBody = Object.hasOwn(response, \"body\");"));
         assert!(handler.contains("contentType === null && (ownsContentType || ownsBody)"));
 
@@ -4537,28 +4529,60 @@ paths:
     }
 
     #[test]
-    fn an_unmatchable_path_reports_oasts1506_and_does_not_stop_other_handlers() {
+    fn a_path_literal_with_matcher_syntax_still_gets_a_handler() {
+        // A literal `*` used to cost the operation its handler. It is escaped now.
         let document = r#"
 openapi: 3.1.0
 info: { title: Paths, version: 1.0.0 }
 paths:
   /bad*path:
     get: { operationId: badPath, responses: { "204": { description: ok } } }
-  /good:
-    get: { operationId: goodPath, responses: { "204": { description: ok } } }
 "#;
         let (files, diagnostics) = generate_with_diagnostics(document, MSW_CONFIG);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        let handler = generated(&files, "msw/handlers/badpath.ts");
         assert!(
-            diagnostics
-                .iter()
-                .any(|diagnostic| diagnostic.code == CODE_UNMATCHABLE_PATH)
+            handler.contains(r#"const pathPattern = "/bad\\*path";"#),
+            "{handler}"
         );
+    }
+
+    #[test]
+    fn only_a_parameterised_path_rechecks_the_template_before_anything_else() {
+        let document = r#"
+openapi: 3.1.0
+info: { title: Paths, version: 1.0.0 }
+paths:
+  /pets/{petId}:
+    post:
+      operationId: renamePet
+      parameters:
+        - { name: petId, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          text/plain: { schema: { type: string } }
+      responses: { "204": { description: ok } }
+  /pets:
+    get: { operationId: listPets, responses: { "204": { description: ok } } }
+"#;
+        let files = generate(document, MSW_CONFIG);
+        let parameterised = generated(&files, "msw/handlers/renamepet.ts");
+        let check = parameterised
+            .find("if (!matchesPathTemplate(request, resolvedBaseUrl, pathTemplate)) {\n      return undefined;\n    }")
+            .expect("a parameterised handler re-checks the template");
+        let body = parameterised
+            .find("await projectRequestBody")
+            .expect("the body is projected");
         assert!(
-            files
-                .iter()
-                .all(|file| file.relative_path != "msw/handlers/badpath.ts")
+            check < body,
+            "the template check must run before the body is read"
         );
-        generated(&files, "msw/handlers/goodpath.ts");
+        assert!(parameterised.contains("import { matchesPathTemplate, "));
+
+        let literal = generated(&files, "msw/handlers/listpets.ts");
+        assert!(!literal.contains("matchesPathTemplate"));
+        assert!(!literal.contains("pathTemplate"));
     }
 
     fn literal(text: &str) -> Segment {
@@ -4574,25 +4598,31 @@ paths:
     }
 
     fn pattern_of(segments: &[Segment]) -> String {
-        path_pattern(segments, &SourceRef::default()).expect("pattern is representable")
+        path_pattern(segments)
     }
 
     #[test]
-    fn a_plain_template_becomes_a_colon_pattern() {
+    fn a_parameter_becomes_an_unnamed_wildcard() {
+        // The wire name plays no part, so a hyphenated or digit-leading one needs no re-spelling.
+        assert_eq!(pattern_of(&[literal("pets"), param("petId")]), "/pets/*");
         assert_eq!(
-            pattern_of(&[literal("pets"), param("petId")]),
-            "/pets/:petId([^/]{0,})"
+            pattern_of(&[literal("pets"), param("pet-id"), literal("photo")]),
+            "/pets/*/photo"
         );
+        assert_eq!(pattern_of(&[param("1id"), param("a.b")]), "/*/*");
     }
 
     #[test]
-    fn the_root_path_keeps_a_single_slash() {
-        assert_eq!(pattern_of(&[]), "/");
+    fn the_root_path_is_the_base_url_itself() {
+        // Measured: `https://a.test/v1` matches `/v1` and `/v1/`; `https://a.test/v1/` does not
+        // match `/v1`.
+        assert_eq!(pattern_of(&[]), "");
     }
 
     #[test]
     fn a_mixed_segment_concatenates_its_parts() {
-        // A segment is not always one whole part: `/v{version}.json` is literal, param, literal.
+        // A segment is not always one whole part: `/v{version}.json` is literal, param, literal,
+        // and `/{owner}-{repo}` puts two parameters in one segment.
         let segment = Segment {
             parts: vec![
                 SegmentPart::Literal("v".to_owned()),
@@ -4600,54 +4630,49 @@ paths:
                 SegmentPart::Literal(".json".to_owned()),
             ],
         };
-        assert_eq!(pattern_of(&[segment]), "/v:version([^/]{0,}).json");
+        let pair = Segment {
+            parts: vec![
+                SegmentPart::Param("owner".to_owned()),
+                SegmentPart::Literal("-".to_owned()),
+                SegmentPart::Param("repo".to_owned()),
+            ],
+        };
+        assert_eq!(
+            pattern_of(&[segment, pair, literal("issues")]),
+            "/v*.json/*-*/issues"
+        );
     }
 
     #[test]
-    fn path_to_regexp_syntax_in_a_literal_is_escaped() {
-        // Unescaped, `+` and `(` make handler registration throw and `?`/`:` capture the wrong
-        // requests. Each one is legal in an OpenAPI path.
-        assert_eq!(pattern_of(&[literal("a+b")]), "/a\\+b");
-        assert_eq!(pattern_of(&[literal("a(b)c")]), "/a\\(b\\)c");
-        assert_eq!(pattern_of(&[literal("a?b")]), "/a\\?b");
+    fn matcher_syntax_in_a_literal_is_escaped() {
+        // Raw, `:` starts a parameter, `*` is the wildcard and `[` before a wildcard never matches.
         assert_eq!(pattern_of(&[literal("pet:search")]), "/pet\\:search");
-        assert_eq!(pattern_of(&[literal("a\\b")]), "/a\\\\b");
-    }
-
-    #[test]
-    fn an_unescapable_wildcard_in_a_literal_is_a_diagnostic() {
-        let diagnostic = path_pattern(&[literal("a*b")], &SourceRef::default())
-            .expect_err("a literal asterisk has no representable matcher");
-        assert_eq!(diagnostic.code, CODE_UNMATCHABLE_PATH);
-        assert!(diagnostic.message.contains("a*b"));
-    }
-
-    #[test]
-    fn a_parameter_name_that_is_not_an_identifier_is_respelled() {
-        // `:pet-id` is accepted by path-to-regexp's parser and then never matches anything, which
-        // surfaces as an unhandled request rather than an error. The generated token matches.
+        assert_eq!(pattern_of(&[literal("a*b")]), "/a\\*b");
         assert_eq!(
-            pattern_of(&[literal("pets"), param("pet-id")]),
-            "/pets/:oastsParam0([^/]{0,})"
+            pattern_of(&[Segment {
+                parts: vec![
+                    SegmentPart::Literal("a[".to_owned()),
+                    SegmentPart::Param("p".to_owned()),
+                ],
+            }]),
+            "/a\\[*"
         );
+        assert_eq!(pattern_of(&[literal("a+(b)%")]), "/a\\+\\(b\\)\\%");
+        // Unreserved marks, letters and digits stay as they are.
+        assert_eq!(pattern_of(&[literal("a-b.c_d~e9")]), "/a-b.c_d~e9");
+    }
+
+    #[test]
+    fn a_character_the_url_parser_encodes_is_written_percent_encoded() {
+        // After a non-empty wildcard only the uppercase percent form matches; a raw or escaped
+        // space, `é` or `{` does not. `?` and `#` would end the path inside a URL string.
+        assert_eq!(pattern_of(&[literal("a?b#c")]), "/a%3Fb%23c");
+        assert_eq!(pattern_of(&[literal("a\\b c")]), "/a%5Cb%20c");
         assert_eq!(
-            pattern_of(&[literal("pets"), param("pet.id"), param("ok_1")]),
-            "/pets/:oastsParam0([^/]{0,})/:ok_1([^/]{0,})"
+            pattern_of(&[literal("\u{e9}{}^`\"<>")]),
+            "/%C3%A9%7B%7D%5E%60%22%3C%3E"
         );
-    }
-
-    #[test]
-    fn respelt_parameter_tokens_stay_unique_within_one_path() {
-        // Two wire names that would normalize alike must not collide into one token.
-        let rendered = pattern_of(&[param("a-b"), param("a.b")]);
-        assert_eq!(rendered, "/:oastsParam0([^/]{0,})/:oastsParam1([^/]{0,})");
-    }
-
-    #[test]
-    fn a_digit_leading_parameter_name_is_left_alone() {
-        // Measured against the matcher: path-to-regexp accepts a leading digit, so re-spelling it
-        // would churn the pattern for no reason.
-        assert_eq!(pattern_of(&[param("1id")]), "/:1id([^/]{0,})");
+        assert_eq!(pattern_of(&[literal("\u{7f}\u{1}")]), "/%7F%01");
     }
 
     #[test]
@@ -4655,6 +4680,7 @@ paths:
         // A pattern ending in a slash does not match a request without one; a bare pattern matches
         // both spellings.
         for rendered in [
+            pattern_of(&[]),
             pattern_of(&[literal("pets")]),
             pattern_of(&[literal("pets"), param("petId")]),
         ] {

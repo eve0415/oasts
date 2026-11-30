@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 
 import {
+  matchesPathTemplate,
   projectParameter,
   type ParameterHelper,
   type ParameterShape,
@@ -1264,6 +1265,54 @@ describe("MSW malformed parameter projection", () => {
         kind: "union",
         variants: [NUMBER_SHAPE, BOOLEAN_SHAPE],
       }),
+    );
+  });
+});
+
+describe("MSW path template matching", () => {
+  const BASE = "https://api.test/v1";
+  const matches = (url: string, pathTemplate: ProjectionContext["pathTemplate"]): boolean =>
+    matchesPathTemplate(new Request(url), BASE, pathTemplate);
+
+  // MSW's optional-parameter pattern also matches these near misses; the template must not.
+  test("only the exact template matches, with or without a trailing slash", () => {
+    assert.equal(matches(`${BASE}/items/7`, PATH_TEMPLATE), true);
+    assert.equal(matches(`${BASE}/items/7/`, PATH_TEMPLATE), true);
+    assert.equal(matches(`${BASE}/items/`, PATH_TEMPLATE), true);
+    assert.equal(matches(`${BASE}/items`, PATH_TEMPLATE), false);
+    assert.equal(matches(`${BASE}/items/7/more`, PATH_TEMPLATE), false);
+    assert.equal(matches(`${BASE}/other/7`, PATH_TEMPLATE), false);
+    assert.equal(matches("https://api.test/v2/items/7", PATH_TEMPLATE), false);
+  });
+
+  test("the root template matches the base path in both spellings", () => {
+    assert.equal(matches(BASE, []), true);
+    assert.equal(matches(`${BASE}/`, []), true);
+    assert.equal(matches(`${BASE}/items`, []), false);
+  });
+
+  test("a literal matches the percent-encoded form the URL parser sends", () => {
+    const template = [[{ literal: "a b\\é" }, { parameter: "p" }]] as const;
+    // The URL constructor encodes the space and the é; a raw `\` would become a separator.
+    assert.equal(matches(`${BASE}/a b%5Cé7`, template), true);
+    assert.equal(matches(`${BASE}/a%20b%5c%c3%a97`, template), true);
+    assert.equal(matches(`${BASE}/a+b%5Cé7`, template), false);
+    assert.equal(matches(`${BASE}/a b%5CE7`, template), false);
+    assert.equal(
+      projectParameter(
+        { request: new Request(`${BASE}/a b%5Cé7`), baseUrl: BASE, pathTemplate: template },
+        {
+          location: "path",
+          name: "p",
+          helper: "path-simple",
+          required: true,
+          shape: STRING_SHAPE,
+          sourcePointer: SOURCE_POINTER,
+          applicationPath: ["p"],
+          queryParameterNames: [],
+        },
+      ),
+      "7",
     );
   });
 });

@@ -58,6 +58,15 @@ pub(crate) fn major_minor(version: &str) -> Option<(u64, u64)> {
     Some((major, minor))
 }
 
+/// Whether a `(major, minor)` falls inside the caret range `^{major}.{minimum_minor}.0`.
+pub(crate) fn in_caret_range(
+    (major, minor): (u64, u64),
+    supported_major: u64,
+    minimum_minor: u64,
+) -> bool {
+    major == supported_major && minor >= minimum_minor
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

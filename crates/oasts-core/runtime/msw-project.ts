@@ -256,24 +256,24 @@ export async function projectRequestBody(
   request: Request,
   descriptor: RequestBodyDescriptor,
 ): Promise<unknown> {
-  if (request.body === null) {
-    if (!descriptor.required) {
-      return undefined;
-    }
-    throw bodyError(
-      "body-missing",
-      descriptor.sourcePointer,
-      null,
-      new TypeError("body is absent"),
-    );
+  // msw 3 hands a request sent without a body to the resolver as a present, zero-byte stream where
+  // msw 2 handed it `null`, and keeps any Content-Type the request named — so a request with no
+  // body and one with an empty body look the same. A zero-byte body therefore counts as absent
+  // when nothing names its media type, or when the selected media cannot represent an empty value.
+  const content = await requestBodyContent(request);
+  const contentType = request.headers.get("content-type");
+  if (content === "none" || (content === "empty" && contentType === null)) {
+    return absentRequestBody(descriptor);
   }
 
-  const contentType = request.headers.get("content-type");
   let selected: SelectedRequestBodyMedia;
   try {
     selected = selectRequestBodyMedia(contentType, descriptor.media);
   } catch (cause) {
     throw bodyError("content-type-mismatch", descriptor.sourcePointer, null, cause);
+  }
+  if (content === "empty" && !EMPTY_BODY_REPRESENTABLE[selected.descriptor.kind]) {
+    return absentRequestBody(descriptor);
   }
 
   try {
@@ -288,6 +288,65 @@ export async function projectRequestBody(
       ["body"],
       cause,
     );
+  }
+}
+
+// Whether zero bytes decode to a value of the media: `""`, an empty byte array, an empty form. JSON
+// has no empty value and an empty multipart body has no closing delimiter to parse.
+const EMPTY_BODY_REPRESENTABLE = {
+  json: false,
+  text: true,
+  binary: true,
+  urlencoded: true,
+  multipart: false,
+} as const satisfies Record<RequestBodyMediaKind, boolean>;
+
+function absentRequestBody(descriptor: RequestBodyDescriptor): undefined {
+  if (!descriptor.required) {
+    return undefined;
+  }
+  throw bodyError("body-missing", descriptor.sourcePointer, null, new TypeError("body is absent"));
+}
+
+/**
+ * Whether the request carries no body, an empty one, or at least one byte. The answer comes from
+ * the first non-empty chunk of a clone, so the original stays unread and the rest of the body is
+ * never buffered. A consumed body cannot be cloned and an unreadable one cannot be measured; both
+ * count as bytes, and decoding the original then reports the failure.
+ */
+async function requestBodyContent(request: Request): Promise<"none" | "empty" | "bytes"> {
+  if (request.bodyUsed) {
+    return "bytes";
+  }
+  const stream = request.clone().body;
+  if (stream === null) {
+    return "none";
+  }
+  const reader = stream.getReader();
+  let content: "empty" | "bytes";
+  try {
+    content = await firstChunkContent(reader);
+  } catch {
+    // An errored stream rejects `cancel` too, and there is nothing left to release.
+    return "bytes";
+  }
+  // Drops the clone's queue so the rest of the body is not buffered twice. Not awaited: a cancelled
+  // clone settles only once the original is cancelled too, which reading it never does.
+  void reader.cancel();
+  return content;
+}
+
+async function firstChunkContent(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+): Promise<"empty" | "bytes"> {
+  for (;;) {
+    const chunk = await reader.read();
+    if (chunk.done) {
+      return "empty";
+    }
+    if (chunk.value.byteLength > 0) {
+      return "bytes";
+    }
   }
 }
 
@@ -1081,38 +1140,85 @@ function cookieValue(context: ProjectionContext, name: string): string | typeof 
   return MISSING;
 }
 
+/**
+ * Whether the request path is exactly the operation's path template under `baseUrl`.
+ *
+ * MSW's pattern for a parameterised path is looser than the template: each parameter is a
+ * wildcard, which also matches across a `/`. A generated resolver asks this first
+ * and returns `undefined` on a mismatch, which makes MSW try the next matching handler — so a
+ * by-id handler registered before the list handler on the same prefix does not answer the list.
+ */
+export function matchesPathTemplate(
+  request: Request,
+  baseUrl: string,
+  pathTemplate: ProjectionContext["pathTemplate"],
+): boolean {
+  return matchPathTemplate(request, baseUrl, pathTemplate) !== null;
+}
+
 function rawPathParameter(
   context: ProjectionContext,
   parameterName: string,
 ): string | typeof MISSING {
-  const requestUrl = new URL(context.request.url);
-  const baseUrl = new URL(context.baseUrl, requestUrl);
-  let pattern = escapeRegex(baseUrl.pathname.replace(/\/$/u, ""));
+  const matched = matchPathTemplate(context.request, context.baseUrl, context.pathTemplate);
+  if (matched === null) {
+    throw new TypeError("request URL does not match the operation path template");
+  }
+  for (const [index, value] of matched.values.entries()) {
+    if (matched.names[index] === parameterName) {
+      return value;
+    }
+  }
+  return MISSING;
+}
+
+function matchPathTemplate(
+  request: Request,
+  baseUrl: string,
+  pathTemplate: ProjectionContext["pathTemplate"],
+): { readonly names: readonly string[]; readonly values: readonly string[] } | null {
+  const requestUrl = new URL(request.url);
+  const resolvedBaseUrl = new URL(baseUrl, requestUrl);
+  let pattern = escapeRegex(resolvedBaseUrl.pathname.replace(/\/$/u, ""));
   const names: string[] = [];
-  for (const segment of context.pathTemplate) {
+  for (const segment of pathTemplate) {
     pattern += "/";
     for (const part of segment) {
       if ("literal" in part) {
-        pattern += escapeRegex(part.literal);
+        pattern += literalPattern(part.literal);
       } else {
         pattern += "([^/]*)";
         names.push(part.parameter);
       }
     }
   }
-  if (context.pathTemplate.length === 0 && pattern === "") {
+  if (pathTemplate.length === 0 && pattern === "") {
     pattern = "/";
   }
   const match = new RegExp(`^${pattern}/?$`, "u").exec(requestUrl.pathname);
-  if (match === null) {
-    throw new TypeError("request URL does not match the operation path template");
+  return match === null ? null : { names, values: match.slice(1) };
+}
+
+// The WHATWG path percent-encode set — everything outside printable ASCII, plus space and these
+// marks — and the backslash, which a special URL would otherwise turn into a separator.
+const PATH_PERCENT_ENCODED = /[^!-~]|["#<>?\\^`{}]/u;
+
+/**
+ * A path literal as the URL parser puts it on the wire: a client sends the literal raw and the
+ * parser percent-encodes `a b` to `a%20b`, so the raw literal never matches the request pathname.
+ * Hex digits match in either case, as percent-encoding leaves them.
+ */
+function literalPattern(literal: string): string {
+  let pattern = "";
+  for (const character of literal) {
+    pattern += PATH_PERCENT_ENCODED.test(character)
+      ? encodeURIComponent(character).replace(
+          /[A-F]/gu,
+          (digit) => `[${digit}${digit.toLowerCase()}]`,
+        )
+      : escapeRegex(character);
   }
-  for (const [index, value] of match.slice(1).entries()) {
-    if (names[index] === parameterName) {
-      return value;
-    }
-  }
-  return MISSING;
+  return pattern;
 }
 
 function escapeRegex(value: string): string {

@@ -33,7 +33,7 @@ Most OpenAPI-to-TypeScript tooling is either in maintenance mode, drags a runtim
 | Typed fetch client | ✅ |
 | Zod schemas | ✅ — needs `zod` ^4.4.0 in your project; `zod/mini` supported |
 | Standalone validators | ✅ |
-| MSW handlers | ✅ — needs `msw` ^2.8.0 in your project |
+| MSW handlers | ✅ — needs `msw` ^3.0.0 in your project |
 | TanStack Query descriptors | ✅ — imports no TanStack package |
 
 ## Quick start

@@ -37,6 +37,10 @@ let getReportMockHandler: ExportedFunction;
 let createPetMockHandler: ExportedFunction;
 let uploadMultipartMockHandler: ExportedFunction;
 let getEmptyMatrixHandler: ExportedFunction;
+let getOddLiteralHandler: ExportedFunction;
+let getLiteralOnlyHandler: ExportedFunction;
+let getUserCommentsHandler: ExportedFunction;
+let getRepoIssuesHandler: ExportedFunction;
 let getLatestEventHandler: ExportedFunction;
 let getLatestEvent: ExportedFunction;
 let createTransformTransport: ExportedFunction;
@@ -109,6 +113,26 @@ before(async () => {
     ),
     "getEmptyMatrixHandler",
   );
+  getOddLiteralHandler = requiredFunction(
+    await import(
+      pathToFileURL(path.join(generatedRoot, "empty-path/msw/handlers/getoddliteral.ts")).href
+    ),
+    "getOddLiteralHandler",
+  );
+  const loadEmptyPath = async (base: string): Promise<unknown> =>
+    import(pathToFileURL(path.join(generatedRoot, `empty-path/msw/handlers/${base}.ts`)).href);
+  getLiteralOnlyHandler = requiredFunction(
+    await loadEmptyPath("getliteralonly"),
+    "getLiteralOnlyHandler",
+  );
+  getUserCommentsHandler = requiredFunction(
+    await loadEmptyPath("getusercomments"),
+    "getUserCommentsHandler",
+  );
+  getRepoIssuesHandler = requiredFunction(
+    await loadEmptyPath("getrepoissues"),
+    "getRepoIssuesHandler",
+  );
   getLatestEventHandler = requiredFunction(
     await import(
       pathToFileURL(path.join(generatedRoot, "transform/msw/handlers/getlatestevent.ts")).href
@@ -126,7 +150,7 @@ before(async () => {
     "createTransport",
   );
 
-  server.listen({ onUnhandledRequest: "bypass" });
+  server.listen({ onUnhandledFrame: "bypass" });
 });
 
 after(() => {
@@ -423,6 +447,61 @@ test("an empty exploded matrix path matches and projects the empty collection", 
   assert.equal(response.status, 204);
 });
 
+test("a literal with matcher syntax, a space and non-ASCII matches as written", async () => {
+  use(
+    getOddLiteralHandler((input: unknown) => {
+      const params = requiredRecord(requiredRecord(input, "resolver input")["params"], "params");
+      assert.equal(params["id"], "x");
+      const respond = requiredFunction(input, "respond");
+      return respond({ match: 204, status: 204 });
+    }),
+  );
+
+  // The URL parser sends the space and the é percent-encoded; `:`, `*` and `[` go raw.
+  const matched = await fetch(`${BASE}/odd/a:b*c[ éx`);
+  assert.equal(matched.status, 204);
+});
+
+test("a literal-only path matches its literal and nothing the matcher syntax would admit", async () => {
+  // No parameter, so no template re-check: MSW's pattern alone decides.
+  use(
+    getLiteralOnlyHandler((input: unknown) => {
+      const respond = requiredFunction(input, "respond");
+      return respond({ match: 204, status: 204 });
+    }),
+  );
+
+  const matched = await fetch(`${BASE}/literal/a:b*c[ é`);
+  assert.equal(matched.status, 204);
+
+  // Read as a parameter and a wildcard, `:b` and `*` would admit this.
+  const decoy = await fetch(`${BASE}/literal/aQRc[ é`);
+  assert.equal(decoy.status, 599);
+});
+
+test("a parameter in a segment that is not the last one matches", async () => {
+  use(
+    getUserCommentsHandler((input: unknown) => {
+      const params = requiredRecord(requiredRecord(input, "resolver input")["params"], "params");
+      const respond = requiredFunction(input, "respond");
+      return params["id"] === "1" ? respond({ match: 204, status: 204 }) : undefined;
+    }),
+    getRepoIssuesHandler((input: unknown) => {
+      const params = requiredRecord(requiredRecord(input, "resolver input")["params"], "params");
+      const respond = requiredFunction(input, "respond");
+      return params["owner"] === "o" && params["repo"] === "r"
+        ? respond({ match: 204, status: 204 })
+        : undefined;
+    }),
+  );
+
+  assert.equal((await fetch(`${BASE}/users/1.json/comments`)).status, 204);
+  assert.equal((await fetch(`${BASE}/repos/o-r/issues`)).status, 204);
+  // The template still decides: a missing suffix or a deeper path falls through.
+  assert.equal((await fetch(`${BASE}/users/1.json`)).status, 599);
+  assert.equal((await fetch(`${BASE}/users/a/b.json/comments`)).status, 599);
+});
+
 test("origin is enforced: the same path on another host is not intercepted", async () => {
   use(
     getPetMockHandler((input: unknown) => {
@@ -463,6 +542,27 @@ test("returning nothing falls through to the next handler", async () => {
 
   const response = await fetch(`${BASE}/pets/7`);
   assert.equal(response.status, 599);
+});
+
+test("a by-id handler registered first leaves the list path to the list handler", async () => {
+  let byIdCalls = 0;
+  use(
+    getPetMockHandler((input: unknown) => {
+      byIdCalls += 1;
+      const respond = requiredFunction(input, "respond");
+      return respond({ match: 204, status: 204 });
+    }),
+    http.get(`${BASE}/pets`, () => HttpResponse.text("list")),
+  );
+
+  const list = await fetch(`${BASE}/pets`);
+  assert.equal(list.status, 200);
+  assert.equal(await list.text(), "list");
+  assert.equal(byIdCalls, 0);
+
+  const byId = await fetch(`${BASE}/pets/7`);
+  assert.equal(byId.status, 204);
+  assert.equal(byIdCalls, 1);
 });
 
 test("passthrough survives the wrapper", async () => {

@@ -21,3 +21,50 @@ paths:
       responses:
         "204":
           description: Empty collection accepted
+  "/odd/a:b*c[ é{id}":
+    get:
+      operationId: getOddLiteral
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "204":
+          description: Literal matched
+  "/literal/a:b*c[ é":
+    get:
+      operationId: getLiteralOnly
+      responses:
+        "204":
+          description: Literal matched
+  "/users/{id}.json/comments":
+    get:
+      operationId: getUserComments
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "204":
+          description: Mixed segment matched
+  "/repos/{owner}-{repo}/issues":
+    get:
+      operationId: getRepoIssues
+      parameters:
+        - name: owner
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: repo
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "204":
+          description: Two parameters in one segment matched
