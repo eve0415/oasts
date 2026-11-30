@@ -2463,20 +2463,42 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             if !example.is_object() {
                 continue;
             }
-            // A reference that cannot be resolved has already been reported by the loader or by `resolve_object`, and shows nothing.
-            let resolved = self.resolve_object(
-                NodeView {
-                    doc_id,
-                    pointer: append_pointer(&named_pointer, name),
-                    value: example,
-                },
-                "example",
-            );
+            let resolved = self.resolve_example(NodeView {
+                doc_id,
+                pointer: append_pointer(&named_pointer, name),
+                value: example,
+            });
             if let Some(chosen) = resolved.and_then(|resolved| self.example_value(&resolved)) {
                 examples.push((name.clone(), chosen));
             }
         }
         examples
+    }
+
+    /// Follows a named example's `$ref` chain to the Example Object it names, reporting nothing.
+    ///
+    /// The loader reports every reference it walks. One it never walked — an example named `example` or `value`, keys it reads as data wherever they appear — may name a document it never read, and an example is documentation only, so such an example shows nothing rather than failing the compile.
+    fn resolve_example(&self, node: NodeView<'graph>) -> Option<NodeView<'graph>> {
+        follow_ref_chain(node, self.graph.max_ref_depth(), &mut |current| {
+            let Some(reference) = current.value.get("$ref").and_then(Value::as_str) else {
+                return RefChainStep::Done;
+            };
+            match self.graph.resolve(current.doc_id, reference) {
+                Ok(target) => RefChainStep::Next {
+                    member: RefChainMember {
+                        doc_index: target.doc_id.index(),
+                        pointer: target.json_pointer.clone(),
+                    },
+                    node: NodeView {
+                        doc_id: target.doc_id,
+                        pointer: target.json_pointer,
+                        value: target.value,
+                    },
+                },
+                Err(diagnostic) => RefChainStep::Fail(Box::new(diagnostic)),
+            }
+        })
+        .ok()
     }
 
     /// The one form of an Example Object the documentation shows: `dataValue`, then `serializedValue`, then `value`.
@@ -15110,6 +15132,53 @@ mod tests {
         assert_eq!(
             diagnostic_sites(&sink),
             [(CODE_UNSUPPORTED, Severity::Warning, "/jsonSchemaDialect")]
+        );
+    }
+
+    /// An example named like a data keyword is passed over by the loader, so its `$ref` may name a document never read; it then shows nothing and the compile goes on, while one naming a reachable target is shown.
+    #[test]
+    fn an_example_the_loader_never_walked_shows_nothing() {
+        let temp = TempDir::new().expect("temp directory");
+        std::fs::write(
+            temp.path().join("oasts.json"),
+            r#"{"schemaVersion":1,"input":{"path":"openapi.json"},"output":"generated"}"#,
+        )
+        .expect("write config");
+        std::fs::write(
+            temp.path().join("examples.json"),
+            r#"{"Ex":{"value":{"external":true}}}"#,
+        )
+        .expect("write examples");
+        let document = json!({
+            "openapi": "3.2.0",
+            "paths": { "/r": { "get": { "responses": { "200": {
+                "description": "ok",
+                "content": { "application/json": { "examples": {
+                    "example": { "$ref": "./examples.json#/Ex" },
+                    "value": { "$ref": "#/components/examples/Local" }
+                } } }
+            } } } } },
+            "components": { "examples": {
+                "Local": { "dataValue": { "local": true } }
+            } }
+        });
+        std::fs::write(
+            temp.path().join("openapi.json"),
+            serde_json::to_vec(&document).expect("document json"),
+        )
+        .expect("write document");
+        let config =
+            load_single(Some(Path::new("oasts.json")), temp.path()).expect("resolved config");
+        let mut sink = DiagnosticSink::new();
+        let graph = load_graph(&config, &mut InputRecorder::off(), &mut sink).expect("graph");
+        assert_eq!(graph.documents().len(), 1);
+
+        let ir = parse(&graph, &mut sink).expect("supported version");
+
+        assert_eq!(diagnostic_sites(&sink), []);
+        assert_eq!(
+            media_examples(&ir),
+            [("value", &ExampleValue::Data(json!({ "local": true })))]
         );
     }
 }
