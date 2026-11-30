@@ -2351,7 +2351,7 @@ struct MswMethod {
 /// The matcher for an operation's method, or `None` for `TRACE`, which Fetch forbids sending.
 fn msw_method(operation: &Operation) -> Option<MswMethod> {
     let factory = match operation.method_kind {
-        MethodKind::Additional => None,
+        MethodKind::Additional(_) => None,
         MethodKind::Fixed => match operation.method.as_str() {
             "trace" => return None,
             "delete" => Some("delete"),
@@ -4731,9 +4731,7 @@ paths:
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
         let bound = ["renamepet", "listpets", "searchpets"]
             .into_iter()
-            .flat_map(|file| {
-                helper_bindings(generated(&files, &format!("msw/handlers/{file}.ts")))
-            })
+            .flat_map(|file| helper_bindings(generated(&files, &format!("msw/handlers/{file}.ts"))))
             .collect::<BTreeSet<_>>();
         assert_eq!(
             bound,

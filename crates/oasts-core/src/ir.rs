@@ -165,13 +165,38 @@ pub struct NamedSchema {
 pub const QUERY_METHOD: &str = "query";
 
 /// Where an operation's HTTP method came from, which decides how its `method` string is spelled.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub enum MethodKind {
     /// One of the Path Item Object's fixed method fields; `method` is that field name, lowercase.
     #[default]
     Fixed,
     /// An OpenAPI 3.2 `additionalOperations` entry; `method` is its key exactly as written, which is the spelling the request is sent with.
-    Additional,
+    Additional(AdditionalMethod),
+}
+
+impl MethodKind {
+    /// Whether derived names spell the method out as `method` plus its bytes in hex instead of tokenizing it.
+    #[must_use]
+    pub fn spells_out_method(&self) -> bool {
+        matches!(
+            self,
+            Self::Additional(AdditionalMethod::SpelledOut | AdditionalMethod::CaseVariant(_))
+        )
+    }
+}
+
+/// How an `additionalOperations` key stands among the other methods of the path item, webhook or callback expression that declares it.
+///
+/// It is decided while parsing, over every operation the document declares there, so filtering operations out never changes it for one that survives.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AdditionalMethod {
+    /// The key tokenizes into a name fragment no sibling shares, and derived names use that fragment.
+    Plain,
+    /// A sibling shares the key's fragment (`X-PURGE` and `X_PURGE`), so derived names spell it out.
+    SpelledOut,
+    /// Sibling keys differ from this one only by case (`LOCK` and `lock`): every spelling in the group, this one included, sorted.
+    /// Derived names spell each of them out, and a mock that matches methods case-insensitively cannot tell them apart.
+    CaseVariant(Vec<String>),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -214,7 +239,7 @@ impl Operation {
     pub fn wire_method(&self) -> String {
         match self.method_kind {
             MethodKind::Fixed => self.method.to_ascii_uppercase(),
-            MethodKind::Additional => self.method.clone(),
+            MethodKind::Additional(_) => self.method.clone(),
         }
     }
 }

@@ -1287,6 +1287,60 @@ mod tests {
     }
 
     #[test]
+    fn excluding_a_method_never_renames_the_operations_that_survive() {
+        let responses = json!({ "204": { "description": "ok" } });
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": {
+                "/items": {
+                    "get": { "responses": responses },
+                    "additionalOperations": {
+                        "X-PURGE": { "responses": responses },
+                        "X_PURGE": { "responses": responses }
+                    }
+                }
+            }
+        });
+        let names = |filters: Option<Value>| {
+            let (_temp, ir) = ir_from(document.clone());
+            let mut sink = DiagnosticSink::new();
+            let filters = filters.map(filters_from);
+            let filtered = apply(
+                ir,
+                filters.as_ref(),
+                std::path::Path::new("oasts.yaml"),
+                &mut sink,
+            );
+            let analyzed = crate::semantic::analyze_with_options(
+                filtered,
+                &crate::config::NamingConfig::default(),
+                &crate::config::TypesConfig::default(),
+                &mut sink,
+            );
+            assert!(sink.as_slice().is_empty(), "{:#?}", sink.as_slice());
+            analyzed
+                .operation_names
+                .into_iter()
+                .map(|allocated| allocated.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(None),
+            [
+                "getItems",
+                "method582D5055524745Items",
+                "method585F5055524745Items",
+            ]
+        );
+        // The survivors keep the names they get beside the excluded keys, although no surviving sibling still shares their fragment.
+        assert_eq!(
+            names(Some(json!({ "methods": { "exclude": ["X_PURGE"] } }))),
+            ["getItems", "method582D5055524745Items"]
+        );
+    }
+
+    #[test]
     fn an_exclude_pattern_matching_no_operation_is_an_error() {
         let diagnostics = diagnose(
             &filters_from(json!({ "methods": { "exclude": ["patch"] } })),

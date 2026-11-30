@@ -6,7 +6,7 @@ use serde_json::{Map, Value};
 
 use crate::diag::{Diagnostic, DiagnosticSink, Severity};
 use crate::ir::{
-    AdditionalProperties, ArrayConstraints, Body, Callback, CallbackExpression,
+    AdditionalMethod, AdditionalProperties, ArrayConstraints, Body, Callback, CallbackExpression,
     ConditionalApplicator, ContainsApplicator, Discriminator, EncodingHeader, EncodingObject,
     EnumExtensionData, ExclusiveBound, FiniteConstraint, Ir, Link, LinkTarget, MediaType,
     MethodKind, NamedSchema, NamedSecurityScheme, NumericConstraints, OAuthFlow, OAuthFlows,
@@ -823,6 +823,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 self.parse_additional_operations(&node, &context, &mut operations);
             }
         }
+        crate::semantic::classify_additional_methods(&mut operations);
         operations
     }
 
@@ -877,7 +878,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             }
             operations.extend(self.parse_path_item_operation(
                 key,
-                MethodKind::Additional,
+                MethodKind::Additional(AdditionalMethod::Plain),
                 context,
                 NodeView {
                     doc_id: node.doc_id,
@@ -11824,7 +11825,7 @@ mod tests {
             .map(|operation| {
                 (
                     operation.method.as_str(),
-                    operation.method_kind,
+                    operation.method_kind.clone(),
                     operation.source.json_pointer.as_str(),
                 )
             })
@@ -11855,22 +11856,22 @@ mod tests {
                 ("query", MethodKind::Fixed, "/paths/~1items/query"),
                 (
                     "COPY",
-                    MethodKind::Additional,
+                    MethodKind::Additional(AdditionalMethod::Plain),
                     "/paths/~1items/additionalOperations/COPY"
                 ),
                 (
                     "purge",
-                    MethodKind::Additional,
+                    MethodKind::Additional(AdditionalMethod::Plain),
                     "/paths/~1items/additionalOperations/purge"
                 ),
                 (
                     "X-PURGE",
-                    MethodKind::Additional,
+                    MethodKind::Additional(AdditionalMethod::Plain),
                     "/paths/~1items/additionalOperations/X-PURGE"
                 ),
                 (
                     "m~x",
-                    MethodKind::Additional,
+                    MethodKind::Additional(AdditionalMethod::Plain),
                     "/paths/~1items/additionalOperations/m~0x"
                 ),
             ]
@@ -12021,9 +12022,70 @@ mod tests {
             operation_methods(&ir.operations),
             [(
                 "LOCK",
-                MethodKind::Additional,
+                MethodKind::Additional(AdditionalMethod::Plain),
                 "/paths/~1items/additionalOperations/LOCK"
             )]
+        );
+    }
+
+    #[test]
+    fn additional_methods_are_classified_among_every_method_their_path_item_declares() {
+        let responses = json!({ "200": { "description": "ok" } });
+        let (_temp, ir, sink) = parse_value(&json!({
+            "openapi": "3.2.0",
+            "paths": {
+                "/items": {
+                    "get": { "responses": responses },
+                    "additionalOperations": {
+                        "GET-": { "responses": responses },
+                        "X-PURGE": { "responses": responses },
+                        "X_PURGE": { "responses": responses },
+                        "m.copy": { "responses": responses }
+                    }
+                },
+                "/other": {
+                    "additionalOperations": { "X-PURGE": { "responses": responses } }
+                }
+            },
+            "webhooks": {
+                "audit": {
+                    "additionalOperations": {
+                        "A-": { "responses": responses },
+                        "A_": { "responses": responses },
+                        "method-41-2d": { "responses": responses }
+                    }
+                }
+            }
+        }));
+        assert!(sink.as_slice().is_empty(), "{:#?}", sink.as_slice());
+        let kinds = |operations: &[Operation]| {
+            operations
+                .iter()
+                .map(|operation| (operation.method.clone(), operation.method_kind.clone()))
+                .collect::<Vec<_>>()
+        };
+        let additional = |method: &str, classification: AdditionalMethod| {
+            (method.to_owned(), MethodKind::Additional(classification))
+        };
+        assert_eq!(
+            kinds(&ir.operations),
+            [
+                ("get".to_owned(), MethodKind::Fixed),
+                additional("GET-", AdditionalMethod::SpelledOut),
+                additional("X-PURGE", AdditionalMethod::SpelledOut),
+                additional("X_PURGE", AdditionalMethod::SpelledOut),
+                additional("m.copy", AdditionalMethod::Plain),
+                additional("X-PURGE", AdditionalMethod::Plain),
+            ]
+        );
+        // `A-` spelled out is `Method412D`, the plain fragment of `method-41-2d`, so that key is spelled out in a second round.
+        assert_eq!(
+            kinds(&ir.webhooks[0].operations),
+            [
+                additional("A-", AdditionalMethod::SpelledOut),
+                additional("A_", AdditionalMethod::SpelledOut),
+                additional("method-41-2d", AdditionalMethod::SpelledOut),
+            ]
         );
     }
 
@@ -12074,7 +12136,7 @@ mod tests {
                 ("query", MethodKind::Fixed, "/webhooks/audit/query"),
                 (
                     "PURGE",
-                    MethodKind::Additional,
+                    MethodKind::Additional(AdditionalMethod::Plain),
                     "/webhooks/audit/additionalOperations/PURGE"
                 ),
             ]
@@ -12089,7 +12151,7 @@ mod tests {
                 ),
                 (
                     "NOTIFY",
-                    MethodKind::Additional,
+                    MethodKind::Additional(AdditionalMethod::Plain),
                     "/paths/~1subscribe/post/callbacks/onEvent/{$request.body#~1url}/additionalOperations/NOTIFY"
                 ),
             ]
