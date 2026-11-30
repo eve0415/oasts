@@ -1269,7 +1269,8 @@ function urlencodedFields(
   }
   const fields: UrlencodedField[] = [];
   for (const field of plan) {
-    const value = input[field.name];
+    // An own property only, so a field named like an `Object.prototype` member (`constructor`, `toString`) is absent when the caller leaves it out.
+    const value = Object.hasOwn(input, field.name) ? input[field.name] : undefined;
     if (value === undefined) {
       if (field.required) {
         throw new TypeError(`required form field ${field.name} is missing`);
@@ -1453,7 +1454,8 @@ async function serializeMultipart(
   }
   const parts: MultipartPart[] = [];
   for (const field of plan) {
-    const value = input[field.name];
+    // An own property only, so a field named like an `Object.prototype` member (`constructor`, `toString`) is absent when the caller leaves it out.
+    const value = Object.hasOwn(input, field.name) ? input[field.name] : undefined;
     if (value === undefined) {
       if (field.required) {
         throw new TypeError(`required multipart field ${field.name} is missing`);

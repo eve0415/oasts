@@ -79,6 +79,18 @@ describe("querystring parameters", () => {
     assert.equal(url, `${BASE}/items?foo=a%20%2B%20b&bar=true&tags=x,y&page=2`);
   });
 
+  test("a form field named like an Object.prototype member is absent when left out", async () => {
+    const form = urlencodedQuerystring([
+      { name: "constructor", required: false },
+      { name: "toString", required: false },
+      { name: "term", required: false },
+    ]);
+    const omitted = await sentUrl(operation(form), { querystring: { term: "x" } });
+    assert.equal(omitted.url, `${BASE}/items?term=x`);
+    const sent = await sentUrl(operation(form), { querystring: { constructor: "c", term: "x" } });
+    assert.equal(sent.url, `${BASE}/items?constructor=c&term=x`);
+  });
+
   test("a form-urlencoded querystring refuses a missing required field and a non-object value", async () => {
     for (const querystring of [{ foo: "a" }, "page=2", null]) {
       const { url, result } = await sentUrl(operation(metadata), { querystring });
