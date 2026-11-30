@@ -130,8 +130,8 @@ struct ProjectedBody {
 /// Characters RFC 3986 leaves unreserved, which stay raw in a pattern.
 const UNRESERVED_PUNCTUATION: [char; 4] = ['-', '.', '_', '~'];
 
-/// ASCII characters the WHATWG URL parser percent-encodes in a path, plus `\`, which it would
-/// otherwise turn into a separator. Everything outside printable ASCII is encoded as well.
+/// ASCII characters the WHATWG URL parser percent-encodes in a path, plus `\`, which it would otherwise turn into a separator.
+/// Everything outside printable ASCII is encoded as well.
 const PATH_PERCENT_ENCODED: [char; 10] = ['"', '#', '<', '>', '?', '\\', '^', '`', '{', '}'];
 
 /// Renders one operation's path template as an MSW path pattern.
@@ -175,9 +175,7 @@ fn path_pattern(path_template: &[Segment]) -> String {
             }
         }
     }
-    // The root path stays empty: the pattern is then the base URL itself, which matches the
-    // request with and without a trailing slash, while a pattern ending in a slash does not match
-    // a request without one.
+    // The root path stays empty: the pattern is then the base URL itself, which matches the request with and without a trailing slash, while a pattern ending in a slash does not match a request without one.
     pattern
 }
 

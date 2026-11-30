@@ -294,8 +294,8 @@ export async function projectRequestBody(
   }
 }
 
-// Whether zero bytes decode to a value of the media: `""`, an empty byte array, an empty form. JSON
-// has no empty value and an empty multipart body has no closing delimiter to parse.
+// Whether zero bytes decode to a value of the media: `""`, an empty byte array, an empty form.
+// JSON has no empty value and an empty multipart body has no closing delimiter to parse.
 const EMPTY_BODY_REPRESENTABLE = {
   json: false,
   text: true,
@@ -1239,13 +1239,11 @@ function matchPathTemplate(
   return match === null ? null : { names, values: match.slice(1) };
 }
 
-// The WHATWG path percent-encode set — everything outside printable ASCII, plus space and these
-// marks — and the backslash, which a special URL would otherwise turn into a separator.
+// The WHATWG path percent-encode set — everything outside printable ASCII, plus space and these marks — and the backslash, which a special URL would otherwise turn into a separator.
 const PATH_PERCENT_ENCODED = /[^!-~]|["#<>?\\^`{}]/u;
 
 /**
- * A path literal as the URL parser puts it on the wire: a client sends the literal raw and the
- * parser percent-encodes `a b` to `a%20b`, so the raw literal never matches the request pathname.
+ * A path literal as the URL parser puts it on the wire: a client sends the literal raw and the parser percent-encodes `a b` to `a%20b`, so the raw literal never matches the request pathname.
  * Hex digits match in either case, as percent-encoding leaves them.
  */
 function literalPattern(literal: string): string {
