@@ -4017,9 +4017,8 @@ pub(crate) fn collect_schema_refs(schema: &SchemaNode, out: &mut Vec<(SchemaRef,
     }
 }
 
-/// Collects `$ref` targets from the operation schemas that emission renders and validates: parameters, and request-body and response media types, each including every encoding header schema. Encoding headers are
-/// emitted by the client but were previously not collected, so an external
-/// `$ref` there silently degraded to `unknown` with no import or diagnostic.
+/// Collects the `$ref` targets of an operation's schemas, and of its callbacks' operations, so every schema they name is materialized and survives pruning: parameters, response headers, and request-body and response media types including their Encoding Object header schemas.
+/// Emission renders and validates only the request-body encoding headers (`validate_model`, `prewarm_all_of`, `resolve_positions_used`); response encoding headers describe part headers the response decoder never surfaces, so their targets are collected only to keep them resolvable.
 pub(crate) fn collect_operation_refs(operation: &Operation, out: &mut Vec<(SchemaRef, RefOrigin)>) {
     for parameter in &operation.parameters {
         collect_schema_refs(&parameter.schema, out);
