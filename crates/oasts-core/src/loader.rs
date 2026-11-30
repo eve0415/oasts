@@ -1567,18 +1567,16 @@ impl<'a> GraphBuilder<'a> {
     ///
     /// The position is read from the pointer alone, because a path item reached through a `$ref` can sit anywhere in its document, under an extension included.
     fn reads_security_requirement_uris(&self, doc_id: DocId, json_pointer: &str) -> bool {
-        let Some(entry) = self.documents.first() else {
-            return false;
-        };
-        if entry.oas_version < Some(OasVersion::V3_2) {
-            return false;
-        }
         let mut reversed = json_pointer.rsplit('/');
         let last = reversed.next();
         let parent = reversed.next();
-        (json_pointer.is_empty() && doc_id == entry.id)
-            || last.is_some_and(|last| FIXED_METHODS.contains(&last) || last == QUERY_METHOD)
-            || parent == Some("additionalOperations")
+        self.documents.first().is_some_and(|entry| {
+            entry.oas_version >= Some(OasVersion::V3_2)
+                && ((json_pointer.is_empty() && doc_id == entry.id)
+                    || last
+                        .is_some_and(|last| FIXED_METHODS.contains(&last) || last == QUERY_METHOD)
+                    || parent == Some("additionalOperations"))
+        })
     }
 
     /// Loads the Security Scheme Objects that the keys of `requirements` name as URI references, so the parser can resolve them.
@@ -1595,10 +1593,12 @@ impl<'a> GraphBuilder<'a> {
         state: &mut TraversalState,
     ) -> Result<(), Diagnostic> {
         let security_pointer = append_pointer(from.json_pointer, "security");
-        for (index, requirement) in requirements.iter().enumerate() {
-            let Some(requirement) = requirement.as_object() else {
-                continue;
-            };
+        // A requirement that is not an object holds no keys; the parser reports its shape.
+        let requirements = requirements
+            .iter()
+            .enumerate()
+            .filter_map(|(index, requirement)| Some((index, requirement.as_object()?)));
+        for (index, requirement) in requirements {
             for key in requirement.keys() {
                 if !looks_like_uri_reference(key) || self.names_entry_security_scheme(key) {
                     continue;
