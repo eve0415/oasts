@@ -6600,7 +6600,7 @@ paths:
         assert!(stamp.contains("export interface StampWire {\n"), "{stamp}");
         let stamps = generated(&files, "msw/handlers/watchstamps.ts");
         assert!(
-            stamps.contains("body: ReadableStream<Uint8Array> | AsyncIterable<StampWire> | Iterable<StampWire> }"),
+            stamps.contains("body: ReadableStream<Uint8Array> | AsyncIterable<(StampWire) & { data: string; event?: string; id?: string; retry?: number }> | Iterable<(StampWire) & { data: string; event?: string; id?: string; retry?: number }> }"),
             "{stamps}"
         );
         assert!(
@@ -6610,7 +6610,7 @@ paths:
         );
         let paths = generated(&files, "msw/paths.ts");
         assert!(
-            paths.contains("\"text/event-stream\": ReadableStream<Uint8Array> | AsyncIterable<StampWire> | Iterable<StampWire>;\n"),
+            paths.contains("\"text/event-stream\": ReadableStream<Uint8Array> | AsyncIterable<(StampWire) & { data: string; event?: string; id?: string; retry?: number }> | Iterable<(StampWire) & { data: string; event?: string; id?: string; retry?: number }>;\n"),
             "{paths}"
         );
         assert!(
