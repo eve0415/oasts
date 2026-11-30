@@ -11173,6 +11173,10 @@ mod tests {
             ]
         });
         assert!(!defaults_required(document));
+        // A branch no payload can take.
+        let mut document = base.clone();
+        document["components"]["schemas"]["OtherPet"] = json!(false);
+        assert!(!defaults_required(document));
         // An `allOf` sibling of the union itself.
         let mut document = base.clone();
         document["components"]["schemas"]["Pet"]["allOf"] =
