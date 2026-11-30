@@ -5946,28 +5946,7 @@ mod tests {
 
     #[test]
     fn scalar_descriptor_renderers_cover_every_mapping() {
-        let helpers = [
-            HelperId::PathSimple,
-            HelperId::PathSimpleExplode,
-            HelperId::PathLabel,
-            HelperId::PathLabelExplode,
-            HelperId::PathMatrix,
-            HelperId::PathMatrixExplode,
-            HelperId::QueryForm,
-            HelperId::QueryFormExplode,
-            HelperId::QuerySpaceDelimited,
-            HelperId::QuerySpaceDelimitedObject,
-            HelperId::QueryPipeDelimited,
-            HelperId::QueryPipeDelimitedObject,
-            HelperId::QueryDeepObject,
-            HelperId::QueryDeepObjectExtended,
-            HelperId::HeaderSimple,
-            HelperId::HeaderSimpleExplode,
-            HelperId::ContentJsonPath,
-            HelperId::ContentJsonQuery,
-            HelperId::ContentJsonHeader,
-        ];
-        for helper in helpers {
+        for helper in HelperId::ALL {
             assert!(!helper.region_id().is_empty());
             assert!(helper_export_name(helper).starts_with("serialize"));
             assert_eq!(
