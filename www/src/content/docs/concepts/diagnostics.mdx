@@ -45,7 +45,7 @@ The **thousands** digit is the stage that refused, and every code in a stage sha
 | `3xxx` | **Semantics.** Names, value domains, links. | `1` | `OASTS3001` two operations want the same identifier · `OASTS3002` two schemas want the same type name · `OASTS3201` a Link Object's `operationId` names no operation |
 | `4xxx` | **Type emission.** Turning the model into TypeScript. | `1` | `OASTS4105` a compiler-invented name has nowhere left to move · `OASTS4201` an `allOf` proven empty, lowered to `never` |
 | `5xxx` | **Client model.** Projecting operations into the request and response pipeline. | `1` | `OASTS5201` an XML response media · `OASTS5403` an OAuth2 scheme declaring no flows |
-| `6xxx` | **Artifacts.** One sub-band per artifact. | `1` | `OASTS6002` validators cannot check a keyword · `OASTS6201` a path literal MSW's matcher cannot match |
+| `6xxx` | **Artifacts.** One sub-band per artifact. | `1` | `OASTS6002` validators cannot check a keyword · `OASTS6202` an HTTP method MSW has no handler factory for |
 | `9xxx` | **Provisional.** A capability this build gates off rather than refuses. | varies | `OASTS9003` a reserved config block |
 
 The **hundreds** digit sub-divides a stage: `62xx` is MSW's corner of the artifact stage, `22xx` is the schema-keyword corner of document loading.
@@ -156,7 +156,6 @@ The severity column below is the authority. Read that, not the artifact name.
 | `OASTS6004` | validators | error | An applicator's subschema is not fully checkable, so the outer check would be unsound |
 | `OASTS6101` | zod | error | A validation keyword the Zod artifact does not implement |
 | `OASTS6102` | zod | error | A schema degraded to an unknown leaf, so no faithful Zod schema exists |
-| `OASTS6201` | msw | warning | A path literal carrying a character the MSW matcher always reads as a wildcard |
 | `OASTS6202` | msw | warning | An HTTP method for which MSW exposes no handler factory |
 | `OASTS6203` | msw | warning | A parameter's wire form cannot be projected into its TypeScript type |
 | `OASTS6204` | msw | warning | A request or response body cannot be projected between wire form and TypeScript type |
