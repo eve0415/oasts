@@ -42,3 +42,6 @@ required-features = ["cpu-profile"]
 name = "oasts-heap-profile"
 path = "src/bin/heap_profile.rs"
 required-features = ["heap-profile"]
+
+[lints]
+workspace = true

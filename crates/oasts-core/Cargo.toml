@@ -41,3 +41,6 @@ harness = false
 
 [features]
 json-schema = ["dep:schemars"]
+
+[lints]
+workspace = true

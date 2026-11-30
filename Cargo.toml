@@ -12,6 +12,9 @@ description = "OpenAPI-to-TypeScript compiler with fully typed errors, compile-t
 keywords = ["openapi", "typescript", "codegen", "compiler"]
 categories = ["command-line-utilities", "development-tools"]
 
+[workspace.lints.cargo]
+unused_dependencies = "deny"
+
 [profile.release]
 codegen-units = 1
 lto = "fat"

@@ -20,3 +20,6 @@ oasts-fetch = { path = "../oasts-fetch" }
 serde_json = { version = "=1.0.154", features = ["arbitrary_precision", "preserve_order"] }
 sha2 = "=0.11.2"
 tempfile = "=3.27.0"
+
+[lints]
+workspace = true

@@ -12,3 +12,6 @@ categories.workspace = true
 [dependencies]
 oasts-core = { path = "../oasts-core", features = ["json-schema"] }
 serde_json = { version = "=1.0.154", features = ["arbitrary_precision", "preserve_order"] }
+
+[lints]
+workspace = true
