@@ -446,7 +446,10 @@ pub struct OAuthFlow {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResponseEntry {
     pub status: ResponseStatus,
-    pub description: String,
+    /// Required through OpenAPI 3.1; optional from 3.2, where `summary` may stand in for it.
+    pub description: Option<String>,
+    /// The OpenAPI 3.2 short summary; always `None` for an earlier document.
+    pub summary: Option<String>,
     pub media_types: Vec<MediaType>,
     /// Named response headers, in source insertion order.
     pub headers: Vec<(String, ResponseHeader)>,

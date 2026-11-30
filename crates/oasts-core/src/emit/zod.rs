@@ -4272,7 +4272,8 @@ mod tests {
 
         let response = ResponseEntry {
             status: ResponseStatus::Exact("200".to_owned()),
-            description: "ok".to_owned(),
+            description: Some("ok".to_owned()),
+            summary: None,
             media_types: Vec::new(),
             headers: vec![
                 (

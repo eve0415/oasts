@@ -1233,23 +1233,24 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                     "response",
                 )?;
                 let response = response_node.value.as_object()?;
-                let description = response
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .map_or_else(
-                        || {
-                            self.shape_error(
-                                response_node.doc_id,
-                                &response_node.pointer,
-                                "response.description must be a string",
-                            );
-                            String::new()
-                        },
-                        str::to_owned,
-                    );
+                let description = match response.get("description") {
+                    Some(Value::String(description)) => Some(description.clone()),
+                    // OpenAPI 3.2 made the field optional; before it, absence is a shape error.
+                    None if self.version >= OasVersion::V3_2 => None,
+                    Some(_) | None => {
+                        self.shape_error(
+                            response_node.doc_id,
+                            &response_node.pointer,
+                            "response.description must be a string",
+                        );
+                        None
+                    }
+                };
+                let summary = self.parse_response_summary(&response_node, response);
                 Some(ResponseEntry {
                     status,
                     description,
+                    summary,
                     media_types: response.get("content").map_or_else(Vec::new, |content| {
                         let content_pointer = append_pointer(&response_node.pointer, "content");
                         self.parse_media_types(
@@ -1279,6 +1280,34 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 })
             })
             .collect()
+    }
+
+    /// The Response Object `summary` OpenAPI 3.2 added. An earlier document does not define the
+    /// field, so it is reported and ignored rather than read under a later version's meaning.
+    fn parse_response_summary(
+        &mut self,
+        response_node: &NodeView<'graph>,
+        response: &Map<String, Value>,
+    ) -> Option<String> {
+        let value = response.get("summary")?;
+        let pointer = append_pointer(&response_node.pointer, "summary");
+        if self.version < OasVersion::V3_2 {
+            self.sink.push(self.unsupported_diagnostic(
+                response_node.doc_id,
+                &pointer,
+                "response 'summary' requires OpenAPI 3.2 and is ignored",
+            ));
+            return None;
+        }
+        let Some(summary) = value.as_str() else {
+            self.shape_error(
+                response_node.doc_id,
+                &pointer,
+                "response.summary must be a string",
+            );
+            return None;
+        };
+        Some(summary.to_owned())
     }
 
     fn parse_response_headers(&mut self, node: NodeView<'graph>) -> Vec<(String, ResponseHeader)> {
@@ -11310,5 +11339,90 @@ mod tests {
             vec!["pets".to_owned()],
             "a non-string entry is skipped"
         );
+    }
+
+    fn versioned_response_document(version: &str, response: Value) -> Value {
+        json!({
+            "openapi": version,
+            "paths": {
+                "/r": { "get": { "responses": { "200": response } } }
+            }
+        })
+    }
+
+    fn codes_at<'a>(sink: &'a DiagnosticSink, pointer: &str) -> Vec<(&'a str, Severity)> {
+        sink.as_slice()
+            .iter()
+            .filter(|diagnostic| diagnostic.json_pointer.as_deref() == Some(pointer))
+            .map(|diagnostic| (diagnostic.code, diagnostic.severity))
+            .collect()
+    }
+
+    #[test]
+    fn response_description_is_optional_from_3_2_only() {
+        for (version, expected) in [
+            ("3.0.4", vec![(CODE_SHAPE, Severity::Error)]),
+            ("3.1.2", vec![(CODE_SHAPE, Severity::Error)]),
+            ("3.2.0", vec![]),
+        ] {
+            let (_temp, ir, sink) = parse_value(&versioned_response_document(version, json!({})));
+            assert_eq!(
+                codes_at(&sink, "/paths/~1r/get/responses/200"),
+                expected,
+                "{version}"
+            );
+            assert_eq!(ir.operations[0].responses[0].description, None, "{version}");
+        }
+    }
+
+    #[test]
+    fn a_non_string_response_description_is_a_shape_error_in_every_version() {
+        for version in ["3.0.4", "3.1.2", "3.2.0"] {
+            let (_temp, ir, sink) = parse_value(&versioned_response_document(
+                version,
+                json!({ "description": 7 }),
+            ));
+            assert_eq!(
+                codes_at(&sink, "/paths/~1r/get/responses/200"),
+                [(CODE_SHAPE, Severity::Error)],
+                "{version}"
+            );
+            assert_eq!(ir.operations[0].responses[0].description, None, "{version}");
+        }
+    }
+
+    #[test]
+    fn response_summary_is_read_in_3_2_and_reported_before_it() {
+        let (_temp, ir, sink) = parse_value(&versioned_response_document(
+            "3.2.0",
+            json!({ "summary": "Short", "description": "Long" }),
+        ));
+        assert!(sink.as_slice().is_empty(), "{:#?}", sink.as_slice());
+        let response = &ir.operations[0].responses[0];
+        assert_eq!(response.summary.as_deref(), Some("Short"));
+        assert_eq!(response.description.as_deref(), Some("Long"));
+
+        let (_temp, ir, sink) = parse_value(&versioned_response_document(
+            "3.2.0",
+            json!({ "summary": ["Short"] }),
+        ));
+        assert_eq!(
+            codes_at(&sink, "/paths/~1r/get/responses/200/summary"),
+            [(CODE_SHAPE, Severity::Error)]
+        );
+        assert_eq!(ir.operations[0].responses[0].summary, None);
+
+        for version in ["3.0.4", "3.1.2"] {
+            let (_temp, ir, sink) = parse_value(&versioned_response_document(
+                version,
+                json!({ "summary": "Short", "description": "Long" }),
+            ));
+            assert_eq!(
+                codes_at(&sink, "/paths/~1r/get/responses/200/summary"),
+                [(CODE_UNSUPPORTED, Severity::Warning)],
+                "{version}"
+            );
+            assert_eq!(ir.operations[0].responses[0].summary, None, "{version}");
+        }
     }
 }

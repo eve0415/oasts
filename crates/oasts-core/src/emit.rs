@@ -4444,20 +4444,10 @@ fn write_operation_tsdoc(
         operation.description.as_deref(),
         config,
     );
-    if config.description && !operation.responses.is_empty() {
-        tsdoc.remarks.push(Cow::Owned(format!(
-            "Responses\n\n{}",
-            operation
-                .responses
-                .iter()
-                .map(|response| format!(
-                    "- {}: {}",
-                    response_status_label(&response.status),
-                    response.description
-                ))
-                .collect::<Vec<_>>()
-                .join("\n")
-        )));
+    if config.description
+        && let Some(remark) = responses_remark(&operation.responses)
+    {
+        tsdoc.remarks.push(Cow::Owned(remark));
     }
     if config.constraints {
         let mut media_notes = Vec::new();
@@ -4548,20 +4538,10 @@ pub(super) fn write_client_operation_tsdoc(
             operation.description.as_deref(),
             config,
         );
-        if config.description && !operation.responses.is_empty() {
-            tsdoc.remarks.push(Cow::Owned(format!(
-                "Responses\n\n{}",
-                operation
-                    .responses
-                    .iter()
-                    .map(|response| format!(
-                        "- {}: {}",
-                        response_status_label(&response.status),
-                        response.description
-                    ))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            )));
+        if config.description
+            && let Some(remark) = responses_remark(&operation.responses)
+        {
+            tsdoc.remarks.push(Cow::Owned(remark));
         }
         if config.constraints && !decoding_notes.is_empty() {
             tsdoc.remarks.push(Cow::Owned(format!(
@@ -5125,6 +5105,26 @@ fn render_json_pretty_at(value: &Value, indent: usize) -> String {
         }
         _ => render_json_compact(value, ObjectKeyMode::Plain),
     }
+}
+
+/// The "Responses" TSDoc remark: one line per response that documents itself, by `description`
+/// or, where OpenAPI 3.2 lets that be absent, by `summary`. `None` when no response documents
+/// itself, so an operation of undocumented responses carries no empty heading.
+fn responses_remark(responses: &[ResponseEntry]) -> Option<String> {
+    let lines = responses
+        .iter()
+        .filter_map(|response| {
+            let text = response
+                .description
+                .as_deref()
+                .or(response.summary.as_deref())?;
+            Some(format!(
+                "- {}: {text}",
+                response_status_label(&response.status)
+            ))
+        })
+        .collect::<Vec<_>>();
+    (!lines.is_empty()).then(|| format!("Responses\n\n{}", lines.join("\n")))
 }
 
 fn response_status_label(status: &ResponseStatus) -> &str {
@@ -7482,7 +7482,8 @@ mod tests {
             responses: vec![
                 ResponseEntry {
                     status: ResponseStatus::Exact("200".to_owned()),
-                    description: "Opaque response.".to_owned(),
+                    description: Some("Opaque response.".to_owned()),
+                    summary: None,
                     media_types: vec![MediaType {
                         essence: "application/octet-stream".to_owned(),
                         full: "application/octet-stream".to_owned(),
@@ -7502,7 +7503,8 @@ mod tests {
                 },
                 ResponseEntry {
                     status: ResponseStatus::Exact("204".to_owned()),
-                    description: "Empty response.".to_owned(),
+                    description: Some("Empty response.".to_owned()),
+                    summary: None,
                     media_types: Vec::new(),
                     headers: Vec::new(),
                     links: Vec::new(),
@@ -10682,6 +10684,50 @@ mod tests {
             .expect("bare operation");
         assert!(generated_body(bare).contains(" * @remarks\n * Responses\n"));
         assert!(!generated_body(bare).contains("operation for"));
+    }
+
+    #[test]
+    fn the_responses_remark_falls_back_to_summary_and_skips_undocumented_responses() {
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "test", "version": "1" },
+            "paths": {
+                "/mixed": {
+                    "get": {
+                        "responses": {
+                            "200": { "summary": "Found", "description": "The pet." },
+                            "404": { "summary": "Missing" },
+                            "500": {}
+                        }
+                    }
+                },
+                "/silent": {
+                    "get": { "responses": { "204": {} } }
+                }
+            }
+        });
+        let (files, diagnostics) = compile(document, json!({}));
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        let mixed = files
+            .iter()
+            .find(|file| file.relative_path.ends_with("getmixed.ts"))
+            .expect("mixed operation");
+        assert!(
+            generated_body(mixed).contains(
+                " * @remarks\n * Responses\n * \n * - 200: The pet.\n * - 404: Missing\n */\n"
+            ),
+            "{}",
+            generated_body(mixed)
+        );
+        let silent = files
+            .iter()
+            .find(|file| file.relative_path.ends_with("getsilent.ts"))
+            .expect("silent operation");
+        assert!(
+            !generated_body(silent).contains("Responses"),
+            "{}",
+            generated_body(silent)
+        );
     }
 
     #[test]
