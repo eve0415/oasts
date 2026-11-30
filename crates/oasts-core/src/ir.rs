@@ -422,7 +422,7 @@ pub struct MediaType {
     pub encodings: Vec<(String, EncodingObject)>,
     /// Whether the Media Type Object explicitly opts into streaming semantics.
     pub streaming_marked: bool,
-    /// How an OpenAPI 3.2 sequential media type frames its items, decided by the canonical essence. Always `None` before OpenAPI 3.2, where `text/event-stream` is still recognised by its essence.
+    /// How an OpenAPI 3.2 request body or response sequential media type frames its items, decided by the canonical essence. Always `None` before OpenAPI 3.2, where `text/event-stream` is still recognised by its essence, and in parameter, header and querystring content, which is read as one value.
     pub sequence: Option<Sequence>,
     /// Source document line, retained for version-indexed Encoding Object rules.
     pub oas_version: OasVersion,
@@ -430,7 +430,7 @@ pub struct MediaType {
 }
 
 /// The framing of an OpenAPI 3.2 sequential media type (§4.14.3.1), each item of which `MediaType.schema` describes.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Sequence {
     /// `application/jsonl` or `application/x-ndjson`: one JSON value per line.
     JsonLines,
@@ -441,10 +441,13 @@ pub enum Sequence {
 }
 
 /// How an OpenAPI 3.2 server-sent event's `data` field is read.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SseData {
-    /// The event schema's `data` declares a JSON `contentMediaType`, so `data` is JSON-decoded and `MediaType.schema` describes the decoded value.
-    Json,
+    /// The event schema's `data` declares a JSON `contentMediaType` and no `contentEncoding`, so `data` is JSON-decoded and `MediaType.schema` describes the decoded value.
+    Json {
+        /// The event item schema, which applies to each framed event, its `data` still a string, before that `data` is decoded (§4.14.3.1.1).
+        envelope: Box<SchemaNode>,
+    },
     /// `data` stays the field's raw text and `MediaType.schema` describes the whole event object.
     Text,
 }
