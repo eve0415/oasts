@@ -464,6 +464,8 @@ export function encodeFormUrlencodedBody(
         allowReserved,
       );
     })
+    // An empty exploded array or object contributes no pair, so it must not leave an empty one between its neighbours' separators.
+    .filter((pair) => pair.length !== 0)
     .join("&");
 }
 //#endregion

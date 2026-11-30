@@ -285,6 +285,25 @@ describe("delimited query objects", () => {
 });
 
 describe("form-urlencoded body", () => {
+  test("an empty exploded field contributes no pair and no separator", () => {
+    assert.equal(
+      encodeFormUrlencodedBody([
+        { name: "must", value: "m" },
+        { name: "arr", value: [] },
+      ]),
+      "must=m",
+    );
+    assert.equal(
+      encodeFormUrlencodedBody([
+        { name: "arr", value: [] },
+        { name: "must", value: "m" },
+        { name: "obj", value: {} },
+      ]),
+      "must=m",
+    );
+    assert.equal(encodeFormUrlencodedBody([{ name: "arr", value: [] }]), "");
+  });
+
   test("defaults each field to form with explode enabled", () => {
     assert.equal(
       encodeFormUrlencodedBody([
