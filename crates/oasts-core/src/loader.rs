@@ -3116,7 +3116,7 @@ fn child_context(context: WalkContext, pointer: &str, name: &str, value: &Value)
         WalkContext::SchemaArray => WalkContext::Schema,
         WalkContext::Skip => WalkContext::Skip,
         WalkContext::NonSchema => {
-            if name == "schema" {
+            if matches!(name, "schema" | "itemSchema") {
                 WalkContext::Schema
             } else if name == "schemas" && pointer == "/components" {
                 WalkContext::SchemaMap
@@ -5786,6 +5786,11 @@ mod tests {
         );
         for (pointer, name, expected) in [
             ("", "schema", WalkContext::Schema),
+            (
+                "/paths/~1events/get/responses/200/content/application~1jsonl",
+                "itemSchema",
+                WalkContext::Schema,
+            ),
             ("/components", "schemas", WalkContext::SchemaMap),
             ("", "example", WalkContext::Skip),
             ("", "value", WalkContext::Skip),
