@@ -10,15 +10,15 @@ use crate::diag::{Diagnostic, DiagnosticSink, Severity};
 use crate::ir::{
     AdditionalMethod, AdditionalProperties, ArrayConstraints, Body, Callback, CallbackExpression,
     ConditionalApplicator, ContainsApplicator, Discriminator, EncodingHeader, EncodingObject,
-    EnumExtensionData, ExclusiveBound, FIXED_METHODS, FiniteConstraint, FixedMethod, Ir, Link,
-    LinkTarget, MediaType, MethodKind, NamedSchema, NamedSecurityScheme, NumericConstraints,
-    OAuthFlow, OAuthFlows, OasVersion, ObjectConstraints, Operation, Param, ParamLocation,
-    ParamStyle, PatternProperty, PatternPropertyKey, PrimitiveType, PropMeta, QUERY_METHOD,
-    QuerystringParam, RemovedDeclarations, ResponseEntry, ResponseHeader, ResponseStatus,
-    SchemaDocs, SchemaMeta, SchemaNode, SchemaRef, SecKind, SecurityRequirement, Segment,
-    SegmentPart, Sequence, ServerEntry, ServerVariable, SourceRef, SseData, StringConstraints,
-    TupleRest, ValidationApplicators, Webhook, box_if_populated, is_root_component_pointer,
-    mapping_schema_ref,
+    EnumExtensionData, ExampleValue, ExclusiveBound, FIXED_METHODS, FiniteConstraint, FixedMethod,
+    Ir, Link, LinkTarget, MediaType, MethodKind, NamedSchema, NamedSecurityScheme,
+    NumericConstraints, OAuthFlow, OAuthFlows, OasVersion, ObjectConstraints, Operation, Param,
+    ParamLocation, ParamStyle, PatternProperty, PatternPropertyKey, PrimitiveType, PropMeta,
+    QUERY_METHOD, QuerystringParam, RemovedDeclarations, ResponseEntry, ResponseHeader,
+    ResponseStatus, SchemaDocs, SchemaMeta, SchemaNode, SchemaRef, SecKind, SecurityRequirement,
+    Segment, SegmentPart, Sequence, ServerEntry, ServerVariable, SourceRef, SseData,
+    StringConstraints, TupleRest, ValidationApplicators, Webhook, box_if_populated,
+    is_root_component_pointer, mapping_schema_ref,
 };
 use crate::loader::{
     DocId, DocumentGraph, DynamicResolution, SECURITY_SCHEME_TYPES, append_pointer,
@@ -57,6 +57,8 @@ const CODE_SEQUENCE_SCHEMA_NOT_ARRAY: &str = "OASTS2118";
 const CODE_SECURITY_SCHEME_URI_NAME: &str = "OASTS2119";
 /// A Security Scheme Object field that is ignored: a non-boolean OpenAPI 3.2 `deprecated`, an `oauth2MetadataUrl` on a scheme that is not `oauth2`, or one that is not an absolute `https` URL.
 const CODE_SECURITY_SCHEME_FIELD: &str = "OASTS2120";
+/// An OpenAPI 3.2 Example Object combining fields §4.19.1 forbids together, or a `serializedValue` that is not a string.
+const CODE_EXAMPLE_FIELDS: &str = "OASTS2131";
 const CODE_SERVER_VAR_ENUM_EMPTY: &str = "OASTS2121";
 const CODE_SERVER_VAR_DEFAULT: &str = "OASTS2122";
 const CODE_WEBHOOKS_VERSION: &str = "OASTS2123";
@@ -2054,15 +2056,17 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 } else {
                     Vec::new()
                 };
-                (schema, schema_present, sequence, encodings)
+                let examples =
+                    parser.media_type_examples(media.doc_id, &media.pointer, media.value);
+                (schema, schema_present, sequence, encodings, examples)
             };
             // A referenced Media Type Object is parsed once for each place that names it.
-            let (schema, schema_present, sequence, encodings) = if std::ptr::eq(media.value, value)
-            {
-                parse(self)
-            } else {
-                self.parse_held(parse)
-            };
+            let (schema, schema_present, sequence, encodings, examples) =
+                if std::ptr::eq(media.value, value) {
+                    parse(self)
+                } else {
+                    self.parse_held(parse)
+                };
             parsed.push(Some(MediaType {
                 essence: canonical.essence,
                 full: canonical.full,
@@ -2070,7 +2074,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 raw_name: raw_name.clone(),
                 schema,
                 schema_present,
-                examples: media_type_examples(media.value),
+                examples,
                 encodings,
                 streaming_marked: media
                     .value
@@ -2352,6 +2356,99 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 ..SchemaMeta::default()
             },
         }
+    }
+
+    /// Reads a Media Type Object's examples, the shorthand `example` first and then each named one, `$ref` entries resolved.
+    fn media_type_examples(
+        &mut self,
+        doc_id: DocId,
+        pointer: &str,
+        value: &'graph Value,
+    ) -> Vec<(String, ExampleValue)> {
+        let mut examples = Vec::new();
+        if let Some(example) = value.get("example") {
+            examples.push(("example".to_owned(), ExampleValue::Data(example.clone())));
+        }
+        let Some(named) = value.get("examples").and_then(Value::as_object) else {
+            return examples;
+        };
+        let named_pointer = append_pointer(pointer, "examples");
+        for (name, example) in named {
+            // An entry that is not an object names no example, and has always been passed over rather than refused.
+            if !example.is_object() {
+                continue;
+            }
+            let Some(resolved) = self.resolve_object(
+                NodeView {
+                    doc_id,
+                    pointer: append_pointer(&named_pointer, name),
+                    value: example,
+                },
+                "example",
+            ) else {
+                continue;
+            };
+            if let Some(chosen) = self.example_value(&resolved) {
+                examples.push((name.clone(), chosen));
+            }
+        }
+        examples
+    }
+
+    /// The one form of an Example Object the documentation shows: `dataValue`, then `serializedValue`, then `value`.
+    ///
+    /// OpenAPI 3.2 §4.19.1 forbids `value` beside either newer field and `serializedValue` beside `externalValue`; both are reported, and the newer field is the one read. Before 3.2 neither newer field exists, so only `value` is read.
+    fn example_value(&mut self, example: &NodeView<'graph>) -> Option<ExampleValue> {
+        let object = example.value.as_object()?;
+        let data = object.get("dataValue");
+        let serialized = object.get("serializedValue");
+        if self.version < OasVersion::V3_2 {
+            for (field, present) in [("dataValue", data), ("serializedValue", serialized)] {
+                if present.is_some() {
+                    self.sink.push(self.unsupported_diagnostic(
+                        example.doc_id,
+                        &append_pointer(&example.pointer, field),
+                        format!("Example Object '{field}' requires OpenAPI 3.2 and is ignored"),
+                    ));
+                }
+            }
+            return object.get("value").cloned().map(ExampleValue::Data);
+        }
+        if (data.is_some() || serialized.is_some()) && object.contains_key("value") {
+            self.sink.push(self.warning_diagnostic(
+                CODE_EXAMPLE_FIELDS,
+                example.doc_id,
+                &append_pointer(&example.pointer, "value"),
+                "an Example Object with 'dataValue' or 'serializedValue' may not also carry 'value', which is ignored",
+            ));
+        }
+        if serialized.is_some() && object.contains_key("externalValue") {
+            self.sink.push(self.warning_diagnostic(
+                CODE_EXAMPLE_FIELDS,
+                example.doc_id,
+                &append_pointer(&example.pointer, "externalValue"),
+                "an Example Object with 'serializedValue' may not also carry 'externalValue'",
+            ));
+        }
+        let serialized = serialized.and_then(|serialized| {
+            let text = serialized.as_str();
+            if text.is_none() {
+                self.sink.push(self.warning_diagnostic(
+                    CODE_EXAMPLE_FIELDS,
+                    example.doc_id,
+                    &append_pointer(&example.pointer, "serializedValue"),
+                    "Example Object 'serializedValue' must be a string and is ignored",
+                ));
+            }
+            text
+        });
+        if let Some(data) = data {
+            return Some(ExampleValue::Data(data.clone()));
+        }
+        if let Some(serialized) = serialized {
+            return Some(ExampleValue::Serialized(serialized.to_owned()));
+        }
+        object.get("value").cloned().map(ExampleValue::Data)
     }
 
     fn parse_media_schema(
@@ -5761,21 +5858,6 @@ fn render_exclusive_bound(bound: &ExclusiveBound) -> String {
         ExclusiveBound::Boolean(value) => value.to_string(),
         ExclusiveBound::Number(value) => value.to_string(),
     }
-}
-
-fn media_type_examples(value: &Value) -> Vec<(String, Value)> {
-    let mut examples = Vec::new();
-    if let Some(example) = value.get("example") {
-        examples.push(("example".to_owned(), example.clone()));
-    }
-    if let Some(named) = value.get("examples").and_then(Value::as_object) {
-        for (name, example) in named {
-            if let Some(value) = example.get("value") {
-                examples.push((name.clone(), value.clone()));
-            }
-        }
-    }
-    examples
 }
 
 fn is_consumed_format(ty: &str, format: &str) -> bool {
@@ -12118,18 +12200,6 @@ mod tests {
             assert!(is_consumed_format("integer", format));
         }
         assert!(!is_consumed_format("object", "uuid"));
-
-        let examples = media_type_examples(&json!({
-            "example": 1,
-            "examples": { "two": { "value": 2 }, "ignored": {} }
-        }));
-        assert_eq!(
-            examples,
-            vec![
-                ("example".to_owned(), json!(1)),
-                ("two".to_owned(), json!(2))
-            ]
-        );
         assert_eq!(append_pointer("/a", "b/c~d"), "/a/b~1c~0d");
     }
 
@@ -13707,7 +13777,10 @@ mod tests {
         assert!(chained.schema_present);
         assert_eq!(
             chained.examples,
-            [("example".to_owned(), json!({ "name": "Rex" }))]
+            [(
+                "example".to_owned(),
+                ExampleValue::Data(json!({ "name": "Rex" }))
+            )]
         );
         assert!(!chained.streaming_marked);
         let bytes = &response.media_types[1];
@@ -14712,5 +14785,134 @@ mod tests {
                 .collect::<Vec<_>>(),
             [("OASTS2004", Severity::Error)]
         );
+    }
+
+    /// A response whose one media type carries every Example Object shape the documentation reader distinguishes.
+    fn examples_document(version: &str) -> Value {
+        json!({
+            "openapi": version,
+            "paths": { "/r": { "get": { "responses": { "200": {
+                "description": "ok",
+                "content": { "application/json": {
+                    "example": { "short": true },
+                    "examples": {
+                        "data": { "dataValue": { "id": 1 } },
+                        "serialized": { "serializedValue": "id=1" },
+                        "both": { "dataValue": { "id": 2 }, "serializedValue": "id=2" },
+                        "legacy": { "value": { "id": 3 } },
+                        "referenced": { "$ref": "#/components/examples/Shared" },
+                        "referencedLegacy": { "$ref": "#/components/examples/Old" },
+                        "dataAndValue": { "dataValue": { "id": 4 }, "value": { "id": 40 } },
+                        "serializedAndValue": { "serializedValue": "id=5", "value": { "id": 50 } },
+                        "serializedAndExternal": {
+                            "serializedValue": "id=6",
+                            "externalValue": "https://example.com/6"
+                        },
+                        "notString": { "serializedValue": 7, "value": { "id": 7 } },
+                        "external": { "externalValue": "https://example.com/8" },
+                        "scalar": 9
+                    }
+                } }
+            } } } } },
+            "components": { "examples": {
+                "Shared": { "dataValue": { "id": 10 } },
+                "Old": { "value": { "id": 11 } }
+            } }
+        })
+    }
+
+    fn media_examples(ir: &Ir) -> Vec<(&str, &ExampleValue)> {
+        ir.operations[0].responses[0].media_types[0]
+            .examples
+            .iter()
+            .map(|(name, value)| (name.as_str(), value))
+            .collect()
+    }
+
+    fn sorted_sites(sink: &DiagnosticSink) -> Vec<(&str, Severity, &str)> {
+        let mut sites = diagnostic_sites(sink);
+        sites.sort_unstable();
+        sites
+    }
+
+    const EXAMPLES_AT: &str = "/paths/~1r/get/responses/200/content/application~1json/examples";
+
+    #[test]
+    fn example_objects_show_data_value_then_serialized_value_then_value_from_3_2() {
+        let (_temp, ir, sink) = parse_value(&examples_document("3.2.0"));
+        let data = |value: Value| ExampleValue::Data(value);
+        let serialized = |text: &str| ExampleValue::Serialized(text.to_owned());
+        assert_eq!(
+            media_examples(&ir),
+            [
+                ("example", &data(json!({ "short": true }))),
+                ("data", &data(json!({ "id": 1 }))),
+                ("serialized", &serialized("id=1")),
+                ("both", &data(json!({ "id": 2 }))),
+                ("legacy", &data(json!({ "id": 3 }))),
+                ("referenced", &data(json!({ "id": 10 }))),
+                ("referencedLegacy", &data(json!({ "id": 11 }))),
+                ("dataAndValue", &data(json!({ "id": 4 }))),
+                ("serializedAndValue", &serialized("id=5")),
+                ("serializedAndExternal", &serialized("id=6")),
+                ("notString", &data(json!({ "id": 7 }))),
+            ]
+        );
+        let at = |path: &str| format!("{EXAMPLES_AT}/{path}");
+        let expected = [
+            at("dataAndValue/value"),
+            at("notString/serializedValue"),
+            at("notString/value"),
+            at("serializedAndExternal/externalValue"),
+            at("serializedAndValue/value"),
+        ];
+        assert_eq!(
+            sorted_sites(&sink),
+            expected
+                .iter()
+                .map(|pointer| (CODE_EXAMPLE_FIELDS, Severity::Warning, pointer.as_str()))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn example_objects_before_3_2_show_value_and_report_the_newer_fields() {
+        for version in ["3.0.4", "3.1.2"] {
+            let (_temp, ir, sink) = parse_value(&examples_document(version));
+            let data = |value: Value| ExampleValue::Data(value);
+            assert_eq!(
+                media_examples(&ir),
+                [
+                    ("example", &data(json!({ "short": true }))),
+                    ("legacy", &data(json!({ "id": 3 }))),
+                    ("referencedLegacy", &data(json!({ "id": 11 }))),
+                    ("dataAndValue", &data(json!({ "id": 40 }))),
+                    ("serializedAndValue", &data(json!({ "id": 50 }))),
+                    ("notString", &data(json!({ "id": 7 }))),
+                ],
+                "{version}"
+            );
+            let at = |path: &str| format!("{EXAMPLES_AT}/{path}");
+            let mut expected = vec![
+                "/components/examples/Shared/dataValue".to_owned(),
+                at("both/dataValue"),
+                at("both/serializedValue"),
+                at("data/dataValue"),
+                at("dataAndValue/dataValue"),
+                at("notString/serializedValue"),
+                at("serialized/serializedValue"),
+                at("serializedAndExternal/serializedValue"),
+                at("serializedAndValue/serializedValue"),
+            ];
+            expected.sort_unstable();
+            assert_eq!(
+                sorted_sites(&sink),
+                expected
+                    .iter()
+                    .map(|pointer| (CODE_UNSUPPORTED, Severity::Warning, pointer.as_str()))
+                    .collect::<Vec<_>>(),
+                "{version}"
+            );
+        }
     }
 }

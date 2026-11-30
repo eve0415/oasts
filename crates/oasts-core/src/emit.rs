@@ -44,10 +44,10 @@ use crate::config::{
 use crate::diag::{Diagnostic, DiagnosticSink, Severity};
 use crate::inputs::InputRecorder;
 use crate::ir::{
-    AdditionalProperties, Body, Discriminator, Ir, MediaType, Operation, Param, ParamLocation,
-    PatternProperty, PatternPropertyKey, PrimitiveType, PropMeta, QuerystringParam, ResponseEntry,
-    ResponseHeader, ResponseStatus, SchemaDocs, SchemaNode, SchemaRef, SourceRef, TupleRest,
-    finite_parts, mapping_schema_ref,
+    AdditionalProperties, Body, Discriminator, ExampleValue, Ir, MediaType, Operation, Param,
+    ParamLocation, PatternProperty, PatternPropertyKey, PrimitiveType, PropMeta, QuerystringParam,
+    ResponseEntry, ResponseHeader, ResponseStatus, SchemaDocs, SchemaNode, SchemaRef, SourceRef,
+    TupleRest, finite_parts, mapping_schema_ref,
 };
 use crate::media::{is_json, is_xml};
 use crate::num::{first_number_outside_binary64, render_number_value};
@@ -4794,7 +4794,15 @@ struct TsDoc<'a> {
 
 struct DocExample<'a> {
     label: Option<Cow<'a, str>>,
-    value: Cow<'a, Value>,
+    body: DocExampleBody<'a>,
+}
+
+/// What one `@example` block shows.
+enum DocExampleBody<'a> {
+    /// A data value, rendered as pretty-printed JSON.
+    Json(Cow<'a, Value>),
+    /// An example already serialized for its media type, shown as written.
+    Raw(&'a str),
 }
 
 fn write_schema_tsdoc(
@@ -4873,7 +4881,7 @@ fn write_schema_tsdoc(
                 });
                 DocExample {
                     label,
-                    value: Cow::Borrowed(value),
+                    body: DocExampleBody::Json(Cow::Borrowed(value)),
                 }
             })
             .collect();
@@ -5153,7 +5161,10 @@ fn push_media_examples<'a>(
                 "Source: {source} {label} ({})",
                 media_type.essence
             ))),
-            value: Cow::Borrowed(value),
+            body: match value {
+                ExampleValue::Data(value) => DocExampleBody::Json(Cow::Borrowed(value)),
+                ExampleValue::Serialized(text) => DocExampleBody::Raw(text),
+            },
         });
     }
     for value in &media_type.schema.meta().docs.examples {
@@ -5162,7 +5173,7 @@ fn push_media_examples<'a>(
                 "Source: {source} ({})",
                 media_type.essence
             ))),
-            value: Cow::Borrowed(value),
+            body: DocExampleBody::Json(Cow::Borrowed(value)),
         });
     }
 }
@@ -5308,11 +5319,25 @@ fn write_tsdoc(output: &mut String, docs: &TsDoc<'_>, indent: usize) {
             writer.encoded_lines(label);
             writer.plain_line("");
         }
-        writer.plain_line("```json");
-        for line in render_json_pretty(example.value.as_ref()).lines() {
-            writer.neutralized_line(line);
+        match &example.body {
+            DocExampleBody::Json(value) => {
+                writer.plain_line("```json");
+                for line in render_json_pretty(value.as_ref()).lines() {
+                    writer.neutralized_line(line);
+                }
+                writer.plain_line("```");
+            }
+            DocExampleBody::Raw(text) => {
+                let text = normalize_comment_newlines(text);
+                // A fence longer than any backtick run inside it, so no line of the example can close it.
+                let fence = "`".repeat(longest_backtick_run(&text).max(2) + 1);
+                writer.plain_line(&format!("{fence}text"));
+                for line in text.lines() {
+                    writer.neutralized_line(line);
+                }
+                writer.plain_line(&fence);
+            }
         }
-        writer.plain_line("```");
     }
     if let Some(private_remarks) = &docs.private_remarks {
         writer.begin_section();
@@ -5487,6 +5512,14 @@ fn write_comment_inline(output: &mut String, value: &str) {
         index += character_len;
         previous_whitespace = character.is_whitespace();
     }
+}
+
+fn longest_backtick_run(value: &str) -> usize {
+    value
+        .split(|character| character != '`')
+        .map(str::len)
+        .max()
+        .unwrap_or(0)
 }
 
 fn write_neutralized(output: &mut String, mut value: &str) {
@@ -8097,7 +8130,10 @@ mod tests {
                     raw_name: String::new(),
                     schema: request_schema,
                     schema_present: true,
-                    examples: vec![("sample".to_owned(), json!({ "bytes": 2 }))],
+                    examples: vec![(
+                        "sample".to_owned(),
+                        ExampleValue::Data(json!({ "bytes": 2 })),
+                    )],
                     encodings: Vec::new(),
                     streaming_marked: false,
                     sequence: None,
@@ -8118,7 +8154,10 @@ mod tests {
                         raw_name: String::new(),
                         schema: response_schema,
                         schema_present: true,
-                        examples: vec![("sample".to_owned(), json!({ "bytes": 3 }))],
+                        examples: vec![(
+                            "sample".to_owned(),
+                            ExampleValue::Data(json!({ "bytes": 3 })),
+                        )],
                         encodings: Vec::new(),
                         streaming_marked: false,
                         sequence: None,
@@ -11073,11 +11112,11 @@ mod tests {
             examples: vec![
                 DocExample {
                     label: Some(Cow::Owned("Label @tag\r\nnext".to_owned())),
-                    value: Cow::Owned(json!("*/ sourceMappingURL=")),
+                    body: DocExampleBody::Json(Cow::Owned(json!("*/ sourceMappingURL="))),
                 },
                 DocExample {
                     label: None,
-                    value: Cow::Owned(json!([1, true])),
+                    body: DocExampleBody::Json(Cow::Owned(json!([1, true]))),
                 },
             ],
             private_remarks: Some(Cow::Owned(
@@ -11142,6 +11181,48 @@ mod tests {
                 "   * @see {@link u\\{v\\}\\|\\<x\\>  *\\/sourceMappingURL\\= | L\\{a\\}  B}\n",
                 "   */\n",
             ),
+        );
+    }
+
+    /// A serialized example is shown line for line in a fence no line of it can close, with line breaks normalized and a comment close neutralized.
+    #[test]
+    fn serialized_examples_render_as_raw_text_blocks() {
+        let docs = TsDoc {
+            examples: vec![
+                DocExample {
+                    label: Some(Cow::Borrowed("Source: form")),
+                    body: DocExampleBody::Raw("a=1&b=2"),
+                },
+                DocExample {
+                    label: None,
+                    body: DocExampleBody::Raw("first\r\n```\r\n*/ last"),
+                },
+            ],
+            ..TsDoc::default()
+        };
+        let mut output = String::new();
+
+        write_tsdoc(&mut output, &docs, 0);
+
+        assert_eq!(
+            output,
+            concat!(
+                "/**\n",
+                " * @example\n",
+                " * Source: form\n",
+                " * \n",
+                " * ```text\n",
+                " * a=1&b=2\n",
+                " * ```\n",
+                " * \n",
+                " * @example\n",
+                " * ````text\n",
+                " * first\n",
+                " * ```\n",
+                " * *\\/ last\n",
+                " * ````\n",
+                " */\n",
+            )
         );
     }
 

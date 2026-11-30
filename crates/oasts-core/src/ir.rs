@@ -417,7 +417,7 @@ pub struct MediaType {
     /// Whether the Media Type Object declared `schema` rather than leaving it unconstrained. For an OpenAPI 3.2 sequential media type it says whether the per-item schema was declared.
     pub schema_present: bool,
     /// Media-type examples paired with a stable source label.
-    pub examples: Vec<(String, Value)>,
+    pub examples: Vec<(String, ExampleValue)>,
     /// Applicable request-body Encoding Objects, in source insertion order.
     pub encodings: Vec<(String, EncodingObject)>,
     /// Whether the Media Type Object explicitly opts into streaming semantics.
@@ -450,6 +450,15 @@ pub enum SseData {
     },
     /// `data` stays the field's raw text and `MediaType.schema` describes the whole event object.
     Text,
+}
+
+/// One Media Type Object example, in the form the document wrote it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ExampleValue {
+    /// A data value: the shorthand `example`, an Example Object's `value`, or its OpenAPI 3.2 `dataValue`.
+    Data(Value),
+    /// An OpenAPI 3.2 `serializedValue`: the example already encoded as the media type carries it.
+    Serialized(String),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
