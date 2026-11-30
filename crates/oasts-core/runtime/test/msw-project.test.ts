@@ -146,6 +146,13 @@ function projectOptional<const S extends ParameterShape>(
   });
 }
 
+function projectContentHeader<const S extends ParameterShape>(
+  value: string,
+  shape: S,
+): ProjectedValue<S> {
+  return projectRequired(headerContext("p", value), "header", "content-json-header", shape);
+}
+
 function expectDecodeError(project: () => unknown): void {
   assert.throws(project, OastsHandlerError);
 }
@@ -1117,34 +1124,43 @@ describe("MSW malformed parameter projection", () => {
   });
 
   test("content JSON validates every supported schema shape", () => {
-    const content = <const S extends ParameterShape>(value: string, shape: S) =>
-      projectRequired(headerContext("p", value), "header", "content-json-header", shape);
-
-    assert.equal(content("null", { kind: "nullable", value: STRING_SHAPE } as const), null);
-    assert.equal(content('"x"', { kind: "nullable", value: STRING_SHAPE } as const), "x");
-    assert.equal(content("null", { kind: "null" } as const), null);
-    assert.equal(content("true", BOOLEAN_SHAPE), true);
-    assert.equal(content("1.5", NUMBER_SHAPE), 1.5);
-    assert.deepEqual(content("[1,2]", { kind: "array", items: INTEGER_SHAPE } as const), [1, 2]);
-    assert.deepEqual(content('{"x":1}', { kind: "unknown" } as const), { x: 1 });
+    assert.equal(
+      projectContentHeader("null", { kind: "nullable", value: STRING_SHAPE } as const),
+      null,
+    );
+    assert.equal(
+      projectContentHeader('"x"', { kind: "nullable", value: STRING_SHAPE } as const),
+      "x",
+    );
+    assert.equal(projectContentHeader("null", { kind: "null" } as const), null);
+    assert.equal(projectContentHeader("true", BOOLEAN_SHAPE), true);
+    assert.equal(projectContentHeader("1.5", NUMBER_SHAPE), 1.5);
+    assert.deepEqual(
+      projectContentHeader("[1,2]", { kind: "array", items: INTEGER_SHAPE } as const),
+      [1, 2],
+    );
+    assert.deepEqual(projectContentHeader('{"x":1}', { kind: "unknown" } as const), { x: 1 });
 
     const union = { kind: "union", variants: [INTEGER_SHAPE, STRING_SHAPE] } as const;
-    assert.equal(content('"x"', union), "x");
+    assert.equal(projectContentHeader('"x"', union), "x");
     const intersection = {
       kind: "intersection",
       variants: [{ kind: "unknown" }, NUMBER_SHAPE],
     } as const;
-    assert.equal(content("2", intersection), 2);
+    assert.equal(projectContentHeader("2", intersection), 2);
     assert.deepEqual(
-      content('[1,{"x":2}]', {
+      projectContentHeader('[1,{"x":2}]', {
         kind: "literal",
         values: [[1, { x: 2 }], [1], { x: 2 }],
       } as const),
       [1, { x: 2 }],
     );
-    assert.equal(content('"asc"', { kind: "string", enum: ["asc", "desc"] } as const), "asc");
+    assert.equal(
+      projectContentHeader('"asc"', { kind: "string", enum: ["asc", "desc"] } as const),
+      "asc",
+    );
     expectDecodeError(() =>
-      content('"sideways"', { kind: "string", enum: ["asc", "desc"] } as const),
+      projectContentHeader('"sideways"', { kind: "string", enum: ["asc", "desc"] } as const),
     );
 
     for (const [value, shape] of [
@@ -1160,22 +1176,20 @@ describe("MSW malformed parameter projection", () => {
       ["true", { kind: "union", variants: [STRING_SHAPE, NUMBER_SHAPE] }],
       ["1", { kind: "intersection", variants: [] }],
     ] as const) {
-      expectDecodeError(() => content(value, shape));
+      expectDecodeError(() => projectContentHeader(value, shape));
     }
   });
 
   test("content JSON objects enforce required and additional-property shapes", () => {
-    const content = <const S extends ParameterShape>(value: string, shape: S) =>
-      projectRequired(headerContext("p", value), "header", "content-json-header", shape);
-    expectDecodeError(() => content('{"tags":[]}', JSON_SHAPE));
-    expectDecodeError(() => content('{"name":"x","tags":[],"extra":1}', JSON_SHAPE));
+    expectDecodeError(() => projectContentHeader('{"tags":[]}', JSON_SHAPE));
+    expectDecodeError(() => projectContentHeader('{"name":"x","tags":[],"extra":1}', JSON_SHAPE));
 
     const optional = {
       kind: "object",
       properties: { value: { required: false, shape: STRING_SHAPE } },
       additional: true,
     } as const;
-    assert.deepEqual(content('{"extra":{"nested":true}}', optional), {
+    assert.deepEqual(projectContentHeader('{"extra":{"nested":true}}', optional), {
       extra: { nested: true },
     });
     const numericAdditional = {
@@ -1183,11 +1197,11 @@ describe("MSW malformed parameter projection", () => {
       properties: { fixed: { required: true, shape: STRING_SHAPE } },
       additional: NUMBER_SHAPE,
     } as const;
-    assert.deepEqual(content('{"fixed":"x","extra":2}', numericAdditional), {
+    assert.deepEqual(projectContentHeader('{"fixed":"x","extra":2}', numericAdditional), {
       fixed: "x",
       extra: 2,
     });
-    expectDecodeError(() => content('{"fixed":"x","extra":"bad"}', numericAdditional));
+    expectDecodeError(() => projectContentHeader('{"fixed":"x","extra":"bad"}', numericAdditional));
   });
 
   // Projection is serialization run backwards, so every lookup here can legitimately come back
