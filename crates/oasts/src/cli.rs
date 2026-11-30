@@ -325,6 +325,7 @@ mod tests {
             "params-3.2",
             "security-3.2",
             "streaming-3.2",
+            "document-3.2",
         ] {
             let temp = copy_fixture(fixture);
             let output = temp.path().join("generated");

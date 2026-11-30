@@ -1,0 +1,26 @@
+openapi: 3.2.1
+$self: api/shared
+info:
+  title: Shared components
+  version: 1.0.0
+components:
+  schemas:
+    Pet:
+      type: object
+      required:
+        - id
+        - name
+      xml:
+        name: pet
+        nodeType: element
+      properties:
+        id:
+          type: integer
+          xml:
+            nodeType: attribute
+        name:
+          type: string
+        tag:
+          $ref: "#/components/schemas/Tag"
+    Tag:
+      type: string

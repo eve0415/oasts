@@ -1,0 +1,94 @@
+openapi: 3.2.1
+$self: api/openapi
+jsonSchemaDialect: https://spec.openapis.org/oas/3.2/dialect/2025-09-17
+info:
+  title: OpenAPI 3.2 document-level fields
+  summary: A relative $self, a second document reached by its $self, and the annotation-only 3.2 fields.
+  version: 1.0.0
+  description: >-
+    The $self moves this document's base into api/, so a reference to a sibling file climbs out of it and a reference to the shared document by its own $self does not.
+  license:
+    name: Apache-2.0
+    identifier: Apache-2.0
+servers:
+  - url: ./v1
+    name: local
+    description: Resolved against where the document was retrieved from, never its $self.
+tags:
+  - name: pets
+    summary: Pets
+    kind: nav
+  - name: dogs
+    summary: Dogs
+    parent: pets
+    kind: nav
+paths:
+  /pets:
+    get:
+      operationId: listPets
+      tags:
+        - dogs
+      parameters:
+        - name: tag
+          in: query
+          allowEmptyValue: true
+          schema:
+            type: string
+      responses:
+        "200":
+          summary: The pets
+          description: Every pet, read from the shared document by where it is stored.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: ../shared.yaml#/components/schemas/Pet
+              examples:
+                data:
+                  summary: A data value
+                  dataValue:
+                    - id: 1
+                      name: Rex
+                referenced:
+                  $ref: "#/components/examples/Pets"
+    post:
+      operationId: createPet
+      tags:
+        - pets
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: shared#/components/schemas/Pet
+            examples:
+              serialized:
+                serializedValue: id=2&name=Fido%20Jr
+          application/json:
+            schema:
+              $ref: shared#/components/schemas/Pet
+            examples:
+              both:
+                dataValue:
+                  id: 3
+                  name: Spot
+                serializedValue: '{"id":3,"name":"Spot"}'
+      responses:
+        "201":
+          description: The created pet, read from the shared document by its $self.
+          content:
+            application/json:
+              schema:
+                $ref: shared#/components/schemas/Pet
+components:
+  examples:
+    Pets:
+      summary: A referenced example
+      dataValue:
+        - id: 4
+          name: Luna
+  schemas:
+    LegacyName:
+      $schema: http://json-schema.org/draft-07/schema#
+      type: string
