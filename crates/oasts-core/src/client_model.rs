@@ -36,6 +36,8 @@ const CODE_CONTENT_CALLER_SERIALIZED: &str = "OASTS5006";
 const CODE_COOKIE_FALSE_EXPLODE: &str = "OASTS5007";
 /// An OpenAPI 3.2 `form` cookie parameter whose schema admits or may admit an array or an object and that declares `allowReserved: true`. The flag is ignored, because the Cookie header cannot carry the list separator raw and an encoded one is indistinguishable from a value's own comma.
 const CODE_COOKIE_COLLECTION_ALLOW_RESERVED_IGNORED: &str = "OASTS5008";
+/// A query API key reachable from an operation whose querystring is not form-urlencoded. The key is appended to the query string as `&name=value`, after which the query string is no longer the value its media type describes.
+const CODE_QUERY_KEY_AFTER_QUERYSTRING: &str = "OASTS5009";
 const CODE_FORM_SCHEMA_PROPERTIES: &str = "OASTS5106";
 const CODE_URLENCODED_CONTENT_TYPE_IGNORED: &str = "OASTS5109";
 const CODE_MULTIPART_30_STYLE_IGNORED: &str = "OASTS5111";
@@ -545,12 +547,8 @@ pub fn build_client_model(
                 .as_ref()
                 .map(|querystring| plan_querystring(querystring, &projector, deep_object, sink));
             diagnose_security(operation, &effective_security, &analyzed.ir, sink);
-            if let Some(QuerystringPlan {
-                encoding: QuerystringEncoding::FormUrlencoded { fields },
-                ..
-            }) = &querystring_plan
-            {
-                diagnose_querystring_security(fields, &effective_security, &analyzed.ir, sink);
+            if let Some(querystring) = &querystring_plan {
+                diagnose_querystring_security(querystring, &effective_security, &analyzed.ir, sink);
             }
             let auth_plan = plan_auth(
                 operation,
@@ -2313,11 +2311,12 @@ fn reachable_schemes<'ir>(
         .collect()
 }
 
-/// A query API key is appended to the query string a form-urlencoded querystring produced, so a
-/// field the querystring declares under the same name would reach the wire twice (`OASTS5003`, as
-/// for a query parameter). Fields only an open schema admits are caught by the runtime instead.
+/// A query API key is appended to the query string the querystring produced. For a form-urlencoded
+/// querystring a field declared under the same name would reach the wire twice (`OASTS5003`, as for
+/// a query parameter), and fields only an open schema admits are caught by the runtime instead. Any
+/// other media type stops describing the query string once a pair is appended (`OASTS5009`).
 fn diagnose_querystring_security(
-    fields: &[FormFieldPlan],
+    querystring: &QuerystringPlan,
     security: &[SecurityRequirement],
     ir: &Ir,
     sink: &mut DiagnosticSink,
@@ -2328,6 +2327,18 @@ fn diagnose_querystring_security(
             name,
         } = &scheme.kind
         else {
+            continue;
+        };
+        let QuerystringEncoding::FormUrlencoded { fields } = &querystring.encoding else {
+            sink.push(source_diagnostic(
+                CODE_QUERY_KEY_AFTER_QUERYSTRING,
+                format!(
+                    "query API key '{}' is appended to querystring parameter '{}', whose value then no longer is the whole query string its media type describes",
+                    scheme.name, querystring.name
+                ),
+                &querystring.source,
+                Severity::Warning,
+            ));
             continue;
         };
         for field in fields.iter().filter(|field| &field.name == name) {
@@ -10544,10 +10555,19 @@ mod tests {
         // A header API key never shares a wire key with a query field, whatever it is named.
         let (_model, sink) = querystring_model(form("term"), json!([{ "headerKey": [] }]));
         assert!(sink.as_slice().is_empty(), "{:#?}", sink.as_slice());
-        // A JSON querystring names no fields statically.
+        // A JSON querystring names no fields statically, and a query key appended to it leaves a
+        // query string that is no longer JSON.
         let (_model, sink) = querystring_model(
             json!({ "application/json": { "schema": { "type": "object", "properties": { "api_key": {} } } } }),
             json!([{ "queryKey": [] }]),
+        );
+        assert_eq!(
+            diagnostic_codes(&sink),
+            [(CODE_QUERY_KEY_AFTER_QUERYSTRING, Severity::Warning)]
+        );
+        let (_model, sink) = querystring_model(
+            json!({ "text/plain": { "schema": { "type": "string" } } }),
+            json!([{ "headerKey": [] }]),
         );
         assert!(sink.as_slice().is_empty(), "{:#?}", sink.as_slice());
     }
