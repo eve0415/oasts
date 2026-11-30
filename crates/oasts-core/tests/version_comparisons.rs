@@ -84,28 +84,50 @@ impl<'ast> Visit<'ast> for EqualityFinder {
 
     fn visit_macro(&mut self, node: &'ast Macro) {
         // Macro arguments are not parsed as expressions, so their tokens are read as text.
-        let tokens = node.tokens.to_string();
-        if ["==", "!="].iter().any(|operator| {
-            tokens.contains(&format!("{operator} OasVersion :: V3_1"))
-                || tokens.contains(&format!("OasVersion :: V3_1 {operator}"))
-        }) {
-            self.found.push(tokens);
+        let text = node.tokens.to_string();
+        let tokens = text.split_whitespace().collect::<Vec<_>>();
+        let compared = tokens.iter().enumerate().any(|(index, token)| {
+            matches!(*token, "==" | "!=")
+                && ((index > 0 && tokens[index - 1] == "V3_1")
+                    || path_after_ends_in_v3_1(&tokens[index + 1..]))
+        });
+        if compared {
+            self.found.push(text);
         }
         visit::visit_macro(self, node);
     }
 }
 
-fn names_v3_1(expression: &Expr) -> bool {
-    let Expr::Path(path) = expression else {
-        return false;
-    };
-    let segments = path
-        .path
-        .segments
+/// Whether the path spelled at the start of `tokens`, past any `&` or `(`, ends in `V3_1`.
+fn path_after_ends_in_v3_1(tokens: &[&str]) -> bool {
+    let mut path = tokens
         .iter()
-        .map(|segment| segment.ident.to_string())
-        .collect::<Vec<_>>();
-    segments.ends_with(&["OasVersion".to_owned(), "V3_1".to_owned()])
+        .skip_while(|token| matches!(**token, "&" | "("))
+        .peekable();
+    let mut last = None;
+    while let Some(segment) = path.next() {
+        last = Some(*segment);
+        if path.peek() != Some(&&"::") {
+            break;
+        }
+        path.next();
+    }
+    last == Some("V3_1")
+}
+
+/// Whether `expression` names the 3.1 variant, however the path is spelled (`Self::V3_1`, a
+/// glob-imported `V3_1`), parenthesized or borrowed.
+fn names_v3_1(expression: &Expr) -> bool {
+    match expression {
+        Expr::Path(path) => path
+            .path
+            .segments
+            .last()
+            .is_some_and(|segment| segment.ident == "V3_1"),
+        Expr::Paren(inner) => names_v3_1(&inner.expr),
+        Expr::Reference(inner) => names_v3_1(&inner.expr),
+        _ => false,
+    }
 }
 
 fn item_attributes(item: &Item) -> &[Attribute] {
@@ -123,18 +145,12 @@ fn item_attributes(item: &Item) -> &[Attribute] {
     }
 }
 
+/// Whether the item is compiled only for tests: exactly `#[cfg(test)]`. A compound predicate such
+/// as `cfg(any(test, target_family = "wasm"))` also ships, so it is scanned.
 fn is_test_only(attributes: &[Attribute]) -> bool {
     attributes.iter().any(|attribute| {
         attribute.path().is_ident("cfg")
-            && matches!(
-                &attribute.meta,
-                syn::Meta::List(list)
-                    if list
-                        .tokens
-                        .to_string()
-                        .split(|character: char| !character.is_ascii_alphanumeric() && character != '_')
-                        .any(|token| token == "test")
-            )
+            && matches!(&attribute.meta, syn::Meta::List(list) if list.tokens.to_string() == "test")
     })
 }
 
