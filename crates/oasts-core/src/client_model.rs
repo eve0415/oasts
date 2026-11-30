@@ -2416,25 +2416,34 @@ fn diagnose_cookie_object_security(
     }
 }
 
-/// An exploded `style: cookie` object sends each declared property as a cookie of that name, so a property named like another cookie parameter of the operation would send that parameter's cookie a second time (`OASTS5003`, as for a cookie API key of that name).
+/// An exploded `style: cookie` object sends each declared property as a cookie of that name, so a property named like another cookie parameter of the operation would send that parameter's cookie a second time (`OASTS5003`, as for a cookie API key of that name). A cookie parameter's cookie is named either as written or percent-encoded, the form and content styles' spelling, so a property spelling either collides, as the client refuses it at call time.
 fn diagnose_cookie_object_parameters(
     operation: &Operation,
     plans: &[ParameterPlan],
     projector: &PrimitiveDomainProjector<'_>,
     sink: &mut DiagnosticSink,
 ) {
-    for plan in plans
+    let mut objects = plans
         .iter()
         .filter(|plan| plan.resolved.helper == HelperId::CookieStyle)
-    {
+        .peekable();
+    if objects.peek().is_none() {
+        return;
+    }
+    let cookies = operation
+        .parameters
+        .iter()
+        .filter(|parameter| parameter.location == ParamLocation::Cookie)
+        .map(|parameter| (parameter, percent_encoded_name(&parameter.name)))
+        .collect::<Vec<_>>();
+    for plan in objects {
         let Ok(properties) = collect_form_properties(&plan.schema, projector) else {
             continue;
         };
         for property in properties {
-            for parameter in operation.parameters.iter().filter(|parameter| {
-                parameter.location == ParamLocation::Cookie
-                    && parameter.name != plan.name
-                    && parameter.name == property.name
+            for (parameter, _) in cookies.iter().filter(|(parameter, encoded)| {
+                parameter.name != plan.name
+                    && (parameter.name == property.name || *encoded == property.name)
             }) {
                 sink.push(source_diagnostic(
                     "OASTS5003",
@@ -2448,6 +2457,19 @@ fn diagnose_cookie_object_parameters(
             }
         }
     }
+}
+
+/// `name` percent-encoded as one URI component, every byte outside RFC 3986's unreserved set written as `%XX` in uppercase, as the client writes a form or content cookie's name.
+fn percent_encoded_name(name: &str) -> String {
+    let mut encoded = String::with_capacity(name.len());
+    for byte in name.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
 }
 
 /// A query API key is appended to the query string the querystring produced. For a form-urlencoded querystring a field declared under the same name would reach the wire twice (`OASTS5003`, as for a query parameter), while a key only an open schema admits is never serialized, as in a form request body, so it cannot collide. Any other media type stops describing the query string once a pair is appended (`OASTS5009`).
@@ -10687,6 +10709,7 @@ mod tests {
                                 { "$ref": "#/components/schemas/Theme" }
                             ]
                         },
+                        "Spaced": { "type": "object", "properties": { "a%20b": { "type": "string" } } },
                         "Either": {
                             "oneOf": [
                                 { "type": "object", "properties": { "color": { "type": "string" } } },
@@ -10753,6 +10776,19 @@ mod tests {
                 Severity::Error,
                 Some("/paths/~1preferences/get/parameters/0".to_owned())
             )]
+        );
+        // A form cookie is sent under its percent-encoded name, which a property can spell out.
+        assert_eq!(
+            collisions(json!([object("cookie", "Spaced"), cookie("a b", "form")])),
+            [(
+                "cookie parameter 'a b' collides with property 'a%20b' of cookie parameter 'prefs' at the same wire key".to_owned(),
+                Severity::Error,
+                Some("/paths/~1preferences/get/parameters/0".to_owned())
+            )]
+        );
+        assert_eq!(
+            collisions(json!([object("cookie", "Spaced"), cookie("a c", "form")])),
+            []
         );
         // A form cookie sends the whole object under its own name, and a query parameter shares no wire key with a cookie.
         assert_eq!(
