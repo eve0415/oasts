@@ -737,3 +737,38 @@ test("an OpenAPI 3.2 reserved path and cookie value reaches the resolver exactly
   });
   assert.equal(result["outcome"], 404);
 });
+
+test("an OpenAPI 3.2 reserved path and cookie value sends a pre-encoded triple unchanged and the resolver reads its character", async () => {
+  let seen: Readonly<Record<string, unknown>> | undefined;
+  use(
+    getReservedPetHandler(
+      (input: unknown) => {
+        const resolverInput = requiredRecord(input, "resolver input");
+        const request = resolverInput["request"];
+        assert.ok(request instanceof Request);
+        seen = {
+          pathname: new URL(request.url).pathname,
+          cookie: request.headers.get("cookie"),
+          params: resolverInput["params"],
+          cookies: resolverInput["cookies"],
+        };
+        const respond = requiredFunction(input, "respond");
+        return respond({ match: 404, status: 404 });
+      },
+      { baseUrl: BASE },
+    ),
+  );
+
+  const transport = createReservedTransport({ baseUrl: BASE });
+  const result = requiredRecord(
+    await getReservedPet(transport, { path: { petId: "a%2Fb%" }, cookie: { session: "a%2Cb" } }),
+    "getPet result",
+  );
+  assert.deepEqual(seen, {
+    pathname: "/v1/pets/a%2Fb%25",
+    cookie: "session=a%2Cb",
+    params: { petId: "a/b%" },
+    cookies: { session: "a,b" },
+  });
+  assert.equal(result["outcome"], 404);
+});

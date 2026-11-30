@@ -17,6 +17,7 @@ import {
   serializeContentJsonHeader,
   serializeContentJsonPath,
   serializeContentJsonQuery,
+  serializeCookieForm,
   serializeHeaderSimple,
   serializeHeaderSimpleExplode,
   serializePathLabel,
@@ -533,6 +534,23 @@ describe("MSW parameter projection round trips", () => {
     assert.deepEqual(
       projectRequired(cookieContext(jsonWire), "cookie", "content-json-query", JSON_SHAPE),
       json,
+    );
+  });
+
+  // Reserved expansion sends a pre-encoded triple unchanged, so the handler decodes it to the character it encodes, exactly as it decodes a reserved character the serializer itself encoded.
+  test("a scalar reserved path or cookie value decodes its pre-encoded triples", () => {
+    const pathWire = serializePathSimple("p", "a%2Fb,c", true);
+    assert.equal(pathWire, "a%2Fb,c");
+    assert.equal(
+      projectRequired(pathContext(pathWire), "path", "path-simple", STRING_SHAPE),
+      "a/b,c",
+    );
+
+    const cookieWire = serializeCookieForm("p", "a%2Cb/c", true);
+    assert.equal(cookieWire, "p=a%2Cb/c");
+    assert.equal(
+      projectRequired(cookieContext(cookieWire), "cookie", "query-form", STRING_SHAPE),
+      "a,b/c",
     );
   });
 });

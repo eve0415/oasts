@@ -15,6 +15,7 @@ type ComponentPolicy = ReservedPolicy | null;
 
 const UNRESERVED = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~";
 const RESERVED = ":/?#[]@!$&'()*+,;=";
+const HEX_DIGITS = "0123456789ABCDEFabcdef";
 const TCHAR = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!#$%&'*+-.^_`|~";
 const TOKEN_PATTERN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/u;
 const QDTEXT_PATTERN = /^[\t\x20\x21\x23-\x5b\x5d-\x7e\u0080-\u00ff]$/u;
@@ -35,11 +36,16 @@ export function encodeComponent(
 ): string {
   const reserved =
     allowReserved === true ? RESERVED : allowReserved === false ? "" : allowReserved;
+  const bytes = UTF8_ENCODER.encode(text);
   let encoded = "";
 
-  for (const byte of UTF8_ENCODER.encode(text)) {
+  for (const [index, byte] of bytes.entries()) {
     const character = String.fromCharCode(byte);
-    if (UNRESERVED.includes(character) || reserved.includes(character)) {
+    if (
+      UNRESERVED.includes(character) ||
+      reserved.includes(character) ||
+      (allowReserved !== false && isPercentTriple(bytes, index))
+    ) {
       encoded += character;
     } else {
       encoded += `%${byte.toString(16).toUpperCase().padStart(2, "0")}`;
@@ -47,6 +53,17 @@ export function encodeComponent(
   }
 
   return encoded;
+}
+
+// Reserved expansion (RFC 6570 §3.2.3, OAS 3.2 §4.12.2.2) passes a percent-encoded triple through unchanged, so a `%` followed by two hex digits stays raw and only a lone `%` is encoded. The two digits are unreserved and pass on their own, which also keeps their case.
+function isPercentTriple(bytes: Uint8Array, index: number): boolean {
+  return (
+    bytes[index] === 0x25 && isHexDigit(bytes[index + 1]) && isHexDigit(bytes[index + 2])
+  );
+}
+
+function isHexDigit(byte: number | undefined): boolean {
+  return byte !== undefined && HEX_DIGITS.includes(String.fromCharCode(byte));
 }
 
 function isParamArray(value: ParamValue): value is readonly ParamPrimitive[] {

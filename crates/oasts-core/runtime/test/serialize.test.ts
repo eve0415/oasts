@@ -141,6 +141,20 @@ describe("allowReserved outside the query", () => {
     assert.equal(serializeCookieForm("c", 'a b"\\\x01%é', true), "c=a%20b%22%5C%01%25%C3%A9");
   });
 
+  // Reserved expansion leaves a percent-encoded triple unchanged and still encodes a lone "%". A path value's "/" already goes out as %2F, so passing a pre-encoded %2F, %3F or %23 through puts no separator on the wire that a raw one would not.
+  test("a path value passes percent-encoded triples through and encodes a lone %", () => {
+    assert.equal(serializePathSimple("p", "a%2Fb%3fc%23", true), "a%2Fb%3fc%23");
+    assert.equal(serializePathSimple("p", "a/b", true), "a%2Fb");
+    assert.equal(serializePathLabel("p", "%2e%2E", true), ".%2e%2E");
+    assert.equal(serializePathMatrix("p", "100%", true), ";p=100%25");
+    assert.equal(serializePathSimple("p", "a%2Fb", false), "a%252Fb");
+  });
+
+  test("a cookie value passes percent-encoded triples through and encodes a lone %", () => {
+    assert.equal(serializeCookieForm("c", "a%2Cb%3b%", true), "c=a%2Cb%3b%25");
+    assert.equal(serializeCookieForm("c", "a%2Cb", false), "c=a%252Cb");
+  });
+
   test("a cookie value without allowReserved encodes every reserved character", () => {
     assert.equal(
       serializeCookieForm("c", RESERVED, false),
@@ -219,6 +233,17 @@ describe("form-urlencoded body", () => {
         { name: "b", value: "x y" },
       ]),
       "a=1&b=x%20y",
+    );
+  });
+
+  // The Encoding Object's allowReserved is the same reserved expansion as the Parameter Object's.
+  test("an allowReserved field passes percent-encoded triples through", () => {
+    assert.equal(
+      encodeFormUrlencodedBody([
+        { name: "a", value: "x%26y%", allowReserved: true },
+        { name: "b", value: "x%26y" },
+      ]),
+      "a=x%26y%25&b=x%2526y",
     );
   });
 

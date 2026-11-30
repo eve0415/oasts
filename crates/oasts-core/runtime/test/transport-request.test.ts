@@ -649,13 +649,17 @@ describe("request failures", () => {
   // as the bare ones. Nothing can be sent, so the choice is between failing and requesting a
   // different URL than the caller asked for. An empty label parameter serializes to "." and an
   // exploded label over two empty members to "..", which pops a whole segment.
+  // Reserved expansion passes a pre-encoded "%2e" through unchanged, so an allowReserved value spelling a dot segment that way is refused too.
   test("refuses a path segment a URL would resolve away", async () => {
-    for (const [label, serialize, value] of [
-      ["empty label scalar", serializePathLabel, ""],
-      ["empty exploded label scalar", serializePathLabelExplode, ""],
-      ["exploded label over empty members", serializePathLabelExplode, ["", ""]],
-      ["a literal dot-dot value", serializePathSimple, ".."],
-    ] satisfies readonly (readonly [string, ParamPlan["serialize"], unknown])[]) {
+    for (const [label, serialize, value, allowReserved] of [
+      ["empty label scalar", serializePathLabel, "", false],
+      ["empty exploded label scalar", serializePathLabelExplode, "", false],
+      ["exploded label over empty members", serializePathLabelExplode, ["", ""], false],
+      ["a literal dot-dot value", serializePathSimple, "..", false],
+      ["a pre-encoded dot-dot reserved value", serializePathSimple, "%2e%2E", true],
+      ["a half pre-encoded dot-dot reserved value", serializePathSimple, ".%2E", true],
+      ["a pre-encoded dot reserved value", serializePathSimple, "%2E", true],
+    ] satisfies readonly (readonly [string, ParamPlan["serialize"], unknown, boolean])[]) {
       let fetched = false;
       const transport = createTransport({
         fetch: async () => {
@@ -674,9 +678,7 @@ describe("request failures", () => {
                 { kind: "param", name: "p" },
               ],
             ],
-            params: [
-              { name: "p", location: "path", required: true, serialize, allowReserved: false },
-            ],
+            params: [{ name: "p", location: "path", required: true, serialize, allowReserved }],
           }),
           { path: { p: value } },
         ),
@@ -729,9 +731,8 @@ describe("request failures", () => {
     assert.equal(requested, "https://descriptor.example/api/labelNo/.3,4,5");
   });
 
-  // The %2e spellings are dot segments to the URL parser, but a caller cannot produce one through
-  // a serializer: the percent is itself encoded, so "%2E" arrives as "%252E" and addresses a real
-  // segment. Asserted so the guard above is never widened into rejecting it.
+  // The %2e spellings are dot segments to the URL parser, but without allowReserved a caller cannot produce one through a serializer: the percent is itself encoded, so "%2E" arrives as "%252E" and addresses a real segment.
+  // Asserted so the guard above is never widened into rejecting it.
   test("sends a literal percent-encoded dot as an ordinary segment", async () => {
     let requested = "";
     const transport = createTransport({
