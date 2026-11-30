@@ -5315,17 +5315,18 @@ fn render_json_pretty_at(value: &Value, indent: usize) -> String {
     }
 }
 
-/// The "Responses" TSDoc remark: one line per response that documents itself, by `description`
-/// or, where OpenAPI 3.2 lets that be absent, by `summary`. `None` when no response documents
-/// itself, so an operation of undocumented responses carries no empty heading.
+/// The "Responses" TSDoc remark: one line per response that documents itself, by `description` or, where OpenAPI 3.2 lets that be absent, by `summary`.
+/// A blank text documents nothing, so an empty `description` falls back to `summary` and a response with neither gets no line.
+/// `None` when no response documents itself, so an operation of undocumented responses carries no empty heading.
 fn responses_remark(responses: &[ResponseEntry]) -> Option<String> {
+    fn documented(text: Option<&str>) -> Option<&str> {
+        text.filter(|text| !text.trim().is_empty())
+    }
     let lines = responses
         .iter()
         .filter_map(|response| {
-            let text = response
-                .description
-                .as_deref()
-                .or(response.summary.as_deref())?;
+            let text = documented(response.description.as_deref())
+                .or_else(|| documented(response.summary.as_deref()))?;
             Some(format!(
                 "- {}: {text}",
                 response_status_label(&response.status)
@@ -10910,6 +10911,8 @@ mod tests {
                         "responses": {
                             "200": { "summary": "Found", "description": "The pet." },
                             "404": { "summary": "Missing" },
+                            "410": { "summary": "Gone", "description": "" },
+                            "422": { "summary": " ", "description": " \n" },
                             "500": {}
                         }
                     }
@@ -10927,7 +10930,7 @@ mod tests {
             .expect("mixed operation");
         assert!(
             generated_body(mixed).contains(
-                " * @remarks\n * Responses\n * \n * - 200: The pet.\n * - 404: Missing\n */\n"
+                " * @remarks\n * Responses\n * \n * - 200: The pet.\n * - 404: Missing\n * - 410: Gone\n */\n"
             ),
             "{}",
             generated_body(mixed)
