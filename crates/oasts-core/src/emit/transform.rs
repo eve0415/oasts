@@ -94,32 +94,26 @@ pub(crate) fn resolve_dispatch(
     if let Some(discriminator) = discriminator {
         let (mapping_targets, _dangling) = emitter.mapping_targets(discriminator);
         // The OpenAPI 3.2 `defaultMapping` branch converts whatever no tag selects, and it need not require the tag. It must still fix the tag to literals: the dispatch narrows each tagged arm by equality, and a default branch whose tag admits any string stays in every arm's narrowed type, so the tagged conversions would not typecheck.
-        let (default, open) = match emitter.default_branch(branches, discriminator) {
-            Some(index)
-                if emitter
-                    .merged_object_property_finite(
-                        &branches[index],
-                        &discriminator.property_name,
-                        &mut HashSet::new(),
-                    )
-                    .values
-                    .is_some_and(|values| !values.is_empty()) =>
-            {
-                (Some(index), None)
-            }
-            // The default branch is named as the cause only when it is the one branch that keeps the dispatch from narrowing.
-            open => (
-                None,
-                open.filter(|&index| {
-                    emitter.discriminator_branches_fix_a_literal(
-                        branches,
-                        &discriminator.property_name,
-                        Some(index),
-                    )
-                }),
-            ),
-        };
-        open_default = open;
+        let candidate = emitter.default_branch(branches, discriminator);
+        let default = candidate.filter(|&index| {
+            emitter
+                .merged_object_property_finite(
+                    &branches[index],
+                    &discriminator.property_name,
+                    &mut HashSet::new(),
+                )
+                .values
+                .is_some_and(|values| !values.is_empty())
+        });
+        // The default branch is named as the cause only when it is the one branch that keeps the dispatch from narrowing.
+        open_default = candidate.filter(|&index| {
+            default.is_none()
+                && emitter.discriminator_branches_fix_a_literal(
+                    branches,
+                    &discriminator.property_name,
+                    Some(index),
+                )
+        });
         // The dangling-mapping warning belongs to the validation pass, which reports it once; here a
         // value that resolves to nothing simply contributes no tag.
         if let Ok(tags) =
