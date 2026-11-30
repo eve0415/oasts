@@ -8367,6 +8367,7 @@ mod tests {
             "methods-3.2",
             "params-3.2",
             "security-3.2",
+            "streaming-3.2",
         ] {
             let (_config, graph) = load_fixture(name);
             let mut sink = DiagnosticSink::new();

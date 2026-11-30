@@ -1,0 +1,13 @@
+schemaVersion: 1
+input:
+  path: ./openapi.yaml
+output: ./generated-msw
+artifacts:
+  types: true
+  client: true
+  msw: true
+client:
+  authEnforcement: types
+validation:
+  engine: 'off'
+  unchecked: allow

@@ -9,7 +9,7 @@ bin=target/debug/oasts
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 pnpm exec tsc -p crates/oasts-core/runtime
-for f in petstore-3.0 tictactoe-3.1 petstore-3.2 rules-3.2 methods-3.2 params-3.2 security-3.2; do
+for f in petstore-3.0 tictactoe-3.1 petstore-3.2 rules-3.2 methods-3.2 params-3.2 security-3.2 streaming-3.2; do
   cp -r "fixtures/$f" "$work/$f"
   (cd "$work/$f" && "$OLDPWD/$bin" generate)
   pnpm exec tsc --strict --noEmit --skipLibCheck false --target es2022 --module esnext --moduleResolution bundler "$work/$f"/generated/types/**/*.ts
@@ -394,7 +394,7 @@ for identity in composition-identity-3.1 composition-identity-3.0; do
   echo "compile-assert matrix ok: $identity"
 done
 
-for f in client-showcase-3.1 petstore-3.0 petstore-3.2 rules-3.2 methods-3.2 params-3.2 security-3.2 tictactoe-3.1 auth-showcase-3.1 server-variables-enum-3.1 relative-server-3.1 wire-fidelity-3.1 media-classification-3.1 form-composition-3.1 multipart-response-3.0 streaming-3.1; do
+for f in client-showcase-3.1 petstore-3.0 petstore-3.2 rules-3.2 methods-3.2 params-3.2 security-3.2 streaming-3.2 tictactoe-3.1 auth-showcase-3.1 server-variables-enum-3.1 relative-server-3.1 wire-fidelity-3.1 media-classification-3.1 form-composition-3.1 multipart-response-3.0 streaming-3.1; do
   # A fixture whose client config lives in a separate file says so on disk.
   fixture_config=oasts.yaml
   if [[ -f "fixtures/$f/oasts-client.yaml" ]]; then
@@ -568,6 +568,8 @@ generate_and_verify rules-3.2 oasts-msw.yaml "$work/rules-3.2-msw" msw "rules-3.
 generate_and_verify methods-3.2 oasts-msw.yaml "$work/methods-msw" msw "methods-3.2" link
 # An OpenAPI 3.2 querystring projects from the whole query string and a `style: cookie` array from the raw Cookie header, which no row above exercises.
 generate_and_verify params-3.2 oasts-msw.yaml "$work/params-msw" msw "params-3.2" link
+# OpenAPI 3.2 sequential bodies: a resolver returns items the kernel frames, and receives a JSON Lines request body as decoded items, which no row above exercises.
+generate_and_verify streaming-3.2 oasts-msw.yaml "$work/streaming-3.2-msw" msw "streaming-3.2" link
 
 # The tanstack artifact. Descriptors import no TanStack package, so unlike the msw and zod rows this
 # one needs no node_modules link — if it ever does, something started depending on a peer.
@@ -603,6 +605,13 @@ generate_and_verify params-3.2 oasts-tanstack.yaml "$work/params-tanstack" tanst
 pnpm exec tsc --strict --noEmit --skipLibCheck false --target es2022 --module esnext \
   --moduleResolution bundler "$work/params-msw/compile-assert/cases.ts"
 echo "compile-assert matrix ok: params-3.2"
+# Every OpenAPI 3.2 sequential operation is skipped, as every OpenAPI 3.0/3.1 streaming one is.
+generate_and_verify streaming-3.2 oasts-tanstack.yaml "$work/streaming-3.2-tanstack" tanstack "streaming-3.2"
+# The streaming compile-assert reads the client and msw trees together, so the client is generated beside it in the msw row's directory, which already carries the node_modules link.
+(cd "$work/streaming-3.2-msw" && "$OLDPWD/$bin" generate --config oasts.yaml)
+pnpm exec tsc --strict --noEmit --skipLibCheck false --target es2022 --module esnext \
+  --moduleResolution bundler "$work/streaming-3.2-msw/compile-assert/cases.ts"
+echo "compile-assert matrix ok: streaming-3.2"
 
 # Colliding path segments generate, end to end. The unit tests pin the allocated names; these pin
 # that the whole tree still compiles with them, and that the compile-assert matrix agrees on which

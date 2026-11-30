@@ -1,0 +1,156 @@
+openapi: 3.2.1
+info:
+  title: Sequential streaming
+  version: 1.0.0
+servers:
+  - url: https://stream.example.test
+components:
+  schemas:
+    Tick:
+      type: object
+      required:
+        - seq
+        - at
+      properties:
+        seq:
+          type: integer
+        # Converted under a date/time representation: each item's own codec applies it as the
+        # runtime yields the item, so every stream renders its application form.
+        at:
+          type: string
+          format: date-time
+    Notice:
+      type: object
+      required:
+        - reason
+      properties:
+        reason:
+          type: string
+  mediaTypes:
+    # One Media Type Object shared by reference: a request body and a response both read it.
+    TickLines:
+      itemSchema:
+        $ref: '#/components/schemas/Tick'
+paths:
+  # A JSON Lines response typed by `itemSchema`.
+  /feed:
+    get:
+      operationId: watchFeed
+      responses:
+        '200':
+          description: One tick per line.
+          content:
+            application/jsonl:
+              itemSchema:
+                $ref: '#/components/schemas/Tick'
+  # An NDJSON response typed by an array `schema` alone: its `items` describe each line.
+  /feed/legacy:
+    get:
+      operationId: watchLegacyFeed
+      responses:
+        '200':
+          description: One tick per line, described as the whole array.
+          content:
+            application/x-ndjson:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Tick'
+  # An RFC 7464 JSON text sequence response.
+  /notices:
+    get:
+      operationId: watchNotices
+      responses:
+        '200':
+          description: One notice per record.
+          content:
+            application/json-seq:
+              itemSchema:
+                $ref: '#/components/schemas/Notice'
+  # Server-sent events whose `data` is JSON: the decoded data is a Tick, and each framed event is
+  # first checked against the event schema, whose `event` must be `tick`.
+  /ticks:
+    get:
+      operationId: watchTicks
+      responses:
+        '200':
+          description: One tick per event.
+          content:
+            text/event-stream:
+              itemSchema:
+                type: object
+                required:
+                  - data
+                properties:
+                  event:
+                    const: tick
+                  data:
+                    type: string
+                    contentMediaType: application/json
+                    contentSchema:
+                      $ref: '#/components/schemas/Tick'
+                  id:
+                    type: string
+  # Server-sent events described by an array `schema` alone: each event is the object its `items`
+  # describe, and `data` stays the field text.
+  /messages:
+    get:
+      operationId: watchMessages
+      responses:
+        '200':
+          description: One text message per event.
+          content:
+            text/event-stream:
+              schema:
+                type: array
+                items:
+                  type: object
+                  required:
+                    - data
+                  properties:
+                    data:
+                      type: string
+                    event:
+                      type: string
+  # The shared Media Type Object as a JSON Lines request body...
+  /ticks/upload:
+    post:
+      operationId: uploadTicks
+      requestBody:
+        required: true
+        content:
+          application/jsonl:
+            $ref: '#/components/mediaTypes/TickLines'
+      responses:
+        '204':
+          description: Accepted.
+  # ...and as a JSON Lines response.
+  /ticks/export:
+    get:
+      operationId: exportTicks
+      responses:
+        '200':
+          description: Every tick, one per line.
+          content:
+            application/jsonl:
+              $ref: '#/components/mediaTypes/TickLines'
+  # An event-stream request body whose `data` is JSON: the caller hands over events, which are framed
+  # after dispatch.
+  /ticks/publish:
+    post:
+      operationId: publishTicks
+      requestBody:
+        required: true
+        content:
+          text/event-stream:
+            itemSchema:
+              type: object
+              properties:
+                data:
+                  type: string
+                  contentMediaType: application/json
+                  contentSchema:
+                    $ref: '#/components/schemas/Tick'
+      responses:
+        '204':
+          description: Accepted.
