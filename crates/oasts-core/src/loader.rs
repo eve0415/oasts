@@ -666,6 +666,21 @@ pub fn load_graph_with_host(
 pub(crate) const SECURITY_SCHEME_TYPES: [&str; 5] =
     ["apiKey", "http", "mutualTLS", "oauth2", "openIdConnect"];
 
+/// Whether `value`, found at `json_pointer`, can be the Security Scheme Object a security requirement key names: an object declaring a scheme `type`, or a Reference Object where a component scheme sits.
+///
+/// A Reference Object anywhere else, such as a schema that is a `$ref`, is not read as a scheme, since following it as one would resolve it outside the position it is written in.
+pub(crate) fn may_name_security_scheme(json_pointer: &str, value: &Value) -> bool {
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    object
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| SECURITY_SCHEME_TYPES.contains(&kind))
+        || (object.get("$ref").is_some_and(Value::is_string)
+            && json_pointer.rsplit('/').nth(1) == Some("securitySchemes"))
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum WalkContext {
     Schema,
@@ -1673,15 +1688,7 @@ impl<'a> GraphBuilder<'a> {
             return Ok(());
         };
         let names_scheme = evaluate_pointer(&self.documents[target_id.0].value, &json_pointer)
-            .ok()
-            .and_then(Value::as_object)
-            .is_some_and(|object| {
-                object.get("$ref").is_some_and(Value::is_string)
-                    || object
-                        .get("type")
-                        .and_then(Value::as_str)
-                        .is_some_and(|kind| SECURITY_SCHEME_TYPES.contains(&kind))
-            });
+            .is_ok_and(|value| may_name_security_scheme(&json_pointer, value));
         if !names_scheme {
             return Ok(());
         }

@@ -1021,3 +1021,53 @@ fn a_component_that_fails_to_parse_still_reserves_its_name() {
         [requirement(&[("partner_1", &[])])]
     );
 }
+
+#[test]
+fn a_uri_key_reaching_a_schema_reference_is_an_undeclared_scheme() {
+    let mut entry = document(
+        "3.2.0",
+        json!({}),
+        operations(&[("schema", json!([{ "#/components/schemas/Thing": [] }]))]),
+    );
+    entry["components"]["schemas"] = json!({ "Thing": { "$ref": "./a.json" } });
+    // `b.json` resolves against the `$id` of the schema that references it; read from the file's own location, it names nothing.
+    let schema = json!({
+        "$id": "https://schemas.example.test/a.json",
+        "type": "object",
+        "properties": { "b": { "$ref": "b.json" } },
+        "$defs": { "b": { "$id": "b.json", "type": "string" } }
+    });
+    let (_temp, files, sink) = compile_documents(&[("openapi.json", entry), ("a.json", schema)]);
+    assert!(files.is_none());
+    assert_eq!(codes(&sink), [("OASTS5402", Severity::Error)]);
+}
+
+#[test]
+fn a_metadata_url_carrying_whitespace_is_ignored() {
+    let flows = json!({ "clientCredentials": { "tokenUrl": "https://t", "scopes": {} } });
+    let entry = document(
+        "3.2.0",
+        json!({
+            "spaced": { "type": "oauth2", "oauth2MetadataUrl": "https://auth.example.test/a b", "flows": flows },
+            "broken": { "type": "oauth2", "oauth2MetadataUrl": "https://auth.example.test/a\n@x", "flows": flows }
+        }),
+        json!({}),
+    );
+    let (_temp, _graph, ir, sink) = parse_documents(&[("openapi.json", entry)]);
+    for scheme in &ir.security_schemes {
+        assert!(matches!(
+            &scheme.kind,
+            SecKind::OAuth2 {
+                metadata_url: None,
+                ..
+            }
+        ));
+    }
+    assert_eq!(
+        codes(&sink),
+        [
+            ("OASTS2118", Severity::Warning),
+            ("OASTS2118", Severity::Warning)
+        ]
+    );
+}

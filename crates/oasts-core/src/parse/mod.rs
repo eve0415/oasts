@@ -20,7 +20,7 @@ use crate::ir::{
 };
 use crate::loader::{
     DocId, DocumentGraph, DynamicResolution, SECURITY_SCHEME_TYPES, append_pointer,
-    append_pointer_index,
+    append_pointer_index, may_name_security_scheme,
 };
 use crate::media::canonical_content_key;
 use crate::semantic::CODE_ENUM_RULE_14;
@@ -2454,7 +2454,11 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
         }
         let url = value
             .as_str()
-            .filter(|url| url::Url::parse(url).is_ok_and(|parsed| parsed.scheme() == "https"));
+            // The URL parser drops tabs and newlines and tolerates spaces, so the string itself is checked for them first.
+            .filter(|url| {
+                !url.contains(|character: char| character.is_whitespace() || character.is_control())
+                    && url::Url::parse(url).is_ok_and(|parsed| parsed.scheme() == "https")
+            });
         if url.is_none() {
             self.sink.push(self.warning_diagnostic(
                 CODE_SECURITY_SCHEME_FIELD,
@@ -2555,7 +2559,9 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             return None;
         }
         let node = self.graph.resolve_from(doc_id, pointer, key).ok()?;
-        node.value.as_object()?;
+        if !may_name_security_scheme(&node.json_pointer, node.value) {
+            return None;
+        }
         let target = NodeView {
             doc_id: node.doc_id,
             pointer: node.json_pointer,
