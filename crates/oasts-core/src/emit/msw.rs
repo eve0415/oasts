@@ -113,7 +113,7 @@ const PATH_TEMPLATE_HANDLER_IMPORT: &str = "pathTemplateHandler as matchPathTemp
 /// The module declares `<name>Handler`, `<Name>Response`, `<Name>ResolverInput` and `<Name>ResponseBody` for its operation, whose name can be any identifier once an override supplies it, so an imported binding of one of those shapes could be taken by an operation (`operationId: method` declares `methodHandler`).
 /// The four imports whose own names have such a shape are bound under the aliases above instead, and a test checks every binding here against the shapes.
 /// The same list is reserved against component imports, which are aliased away from it.
-const HANDLER_MODULE_IMPORTS: [&str; 18] = [
+const HANDLER_MODULE_IMPORTS: [&str; 17] = [
     "AsyncResponseResolverReturnType",
     HTTP_HANDLER_BINDING,
     HTTP_RESPONSE_BINDING,
@@ -123,7 +123,6 @@ const HANDLER_MODULE_IMPORTS: [&str; 18] = [
     "ProjectionContext",
     "RequestBodyDescriptor",
     "SendableBody",
-    "SseEvent",
     "StrictRequest",
     "http",
     METHOD_HANDLER_BINDING,
@@ -352,6 +351,12 @@ fn emit_paths(
 
     let declared = BTreeSet::from(["paths".to_owned()]);
     let mut reserved = BTreeSet::from(["Uint8Array"]);
+    let names_sse_event = operations
+        .iter()
+        .any(|operation| responses_name_sse_event(operation, projector));
+    if names_sse_event {
+        reserved.insert(SSE_EVENT_BINDING);
+    }
     reserved.extend(super::representation_globals(&model.config.types));
     let (aliases, diagnostics) =
         assign_import_aliases(&declared, &reserved, &component_imports, &source);
@@ -360,9 +365,6 @@ fn emit_paths(
     let extension = import_extension(model);
     let relative_path = format!("{}/paths.ts", model.dirs.msw);
     let mut output = model.header();
-    let names_sse_event = operations
-        .iter()
-        .any(|operation| responses_name_sse_event(operation, projector));
     let has_component_imports = !component_imports.is_empty() || names_sse_event;
     write_component_imports(
         &mut output,
@@ -626,6 +628,9 @@ fn emit_operation(
         ]);
         let mut reserved = BTreeSet::from(HANDLER_MODULE_IMPORTS);
         reserved.extend(["Record", "requestBody"]);
+        if responses_name_sse_event(operation, projector) {
+            reserved.insert(SSE_EVENT_BINDING);
+        }
         reserved.extend(super::representation_globals(&model.config.types));
         reserved.extend(super::querystring_globals(model, operation));
         let (aliases, diagnostics) =
@@ -2667,9 +2672,13 @@ fn no_payload_match_union(operation: &Operation) -> String {
     }
 }
 
-/// The types artifact's `SseEvent`, which an OpenAPI 3.2 event-stream response body names. It is reserved in `HANDLER_MODULE_IMPORTS`, so a component import is aliased away from it.
+/// The types artifact's event type, which an OpenAPI 3.2 event-stream response body names. A module importing it reserves the name, so a component import is aliased away from it.
+const SSE_EVENT_BINDING: &str = "SseEvent";
+
 fn write_sse_event_import(output: &mut String, extension: &str, from_file: &str, types_dir: &str) {
-    output.push_str("import type { SseEvent } from ");
+    output.push_str("import type { ");
+    output.push_str(SSE_EVENT_BINDING);
+    output.push_str(" } from ");
     output.push_str(&render_ts_string(&relative_import(
         from_file,
         &[types_dir, "stream"],
@@ -6505,5 +6514,54 @@ paths:
                 "operation streams media 'text/event-stream', which has no buffered value a handler could project, so no handler is emitted"
             ]
         );
+    }
+
+    #[test]
+    fn a_component_named_like_the_event_type_is_aliased_where_a_module_imports_that_type() {
+        let document = r#"
+openapi: 3.2.0
+info:
+  title: t
+  version: '1'
+components:
+  schemas:
+    SseEvent:
+      type: object
+      properties:
+        n:
+          type: integer
+paths:
+  /ticks:
+    get:
+      operationId: watchTicks
+      responses:
+        '200':
+          description: streamed
+          content:
+            text/event-stream:
+              itemSchema:
+                type: object
+                properties:
+                  data:
+                    type: string
+                    contentMediaType: application/json
+                    contentSchema:
+                      $ref: '#/components/schemas/SseEvent'
+"#;
+        let files = generate(document, MSW_CONFIG);
+        for (path, stream) in [
+            ("msw/handlers/watchticks.ts", "../../types/stream.js"),
+            ("msw/paths.ts", "../types/stream.js"),
+        ] {
+            let module = generated(&files, path);
+            assert!(
+                module.contains(&format!("import type {{ SseEvent }} from \"{stream}\";\n")),
+                "{module}"
+            );
+            assert!(
+                module.contains("SseEvent as "),
+                "the component import is aliased away from the event type: {module}"
+            );
+        }
     }
 }
