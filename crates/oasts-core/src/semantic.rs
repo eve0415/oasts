@@ -526,7 +526,7 @@ fn derive_operation_name_allocation(
     if let Some(operation_id) = &operation.operation_id {
         return normalize_identifier_allocation(operation_id, case);
     }
-    let mut candidate = operation.method.to_ascii_lowercase();
+    let mut candidate = method_name_fragment(&operation.method, TargetCase::Camel)?;
     for segment in &operation.path_template {
         for part in &segment.parts {
             match part {
@@ -788,7 +788,7 @@ fn allocate_webhook_names(
                     stem: &name.allocated.stem,
                     source_name: name.raw_name,
                     prefix: "",
-                    composition_tail: capitalize_token(
+                    composition_tail: suggestion_method_fragment(
                         &ir.webhooks[name.allocated.webhook_index].operations
                             [name.allocated.operation_index]
                             .method,
@@ -821,9 +821,9 @@ fn allocate_webhook_names(
 /// else the normalized webhook name plus the method. The override intentionally wins over the
 /// `operationId`: an explicit user instruction outranks a derived name.
 ///
-/// The method is capitalized directly rather than run through `normalize_identifier`: it is one
-/// of the parser's fixed `METHODS` literals (never document-supplied), so it can never fail to
-/// normalize — exactly the trust `derive_operation_name`'s own fallback already places in it.
+/// The method contributes through [`method_name_fragment`]: an OpenAPI 3.2 `additionalOperations`
+/// key is document-supplied and may carry punctuation (`X-PURGE`, `m.copy`), so it is normalized
+/// like any other name fragment and can fail to yield one.
 fn derive_webhook_stem(
     webhook: &Webhook,
     operation: &Operation,
@@ -833,7 +833,7 @@ fn derive_webhook_stem(
         validate_final_identifier(name_stem).map_err(|error| (name_stem.clone(), error))?;
         return Ok(format!(
             "{name_stem}{}",
-            capitalize_token(&operation.method)
+            pascal_method_fragment(&operation.method)?
         ));
     }
     if let Some(operation_id) = &operation.operation_id {
@@ -844,7 +844,7 @@ fn derive_webhook_stem(
         .map_err(|error| (webhook.name.clone(), error))?;
     Ok(format!(
         "{name_stem}{}",
-        capitalize_token(&operation.method)
+        pascal_method_fragment(&operation.method)?
     ))
 }
 
@@ -939,7 +939,7 @@ fn allocate_callback_names(
                         } else {
                             String::new()
                         },
-                        capitalize_token(name.method)
+                        suggestion_method_fragment(name.method)
                     ),
                 })
                 .collect(),
@@ -1044,8 +1044,8 @@ fn allocate_operation_callbacks<'ir>(
 /// contributes to the identifier — it is preserved verbatim only for later use as a quoted
 /// string key in descriptor emission.
 ///
-/// As in `derive_webhook_stem`, the method is capitalized directly: it is always one of the
-/// parser's fixed `METHODS` literals, never document-supplied, so it cannot fail to normalize.
+/// As in `derive_webhook_stem`, the method contributes through [`method_name_fragment`], since an
+/// `additionalOperations` key is document-supplied.
 fn derive_callback_stem(
     parent_stem: &str,
     callback: &Callback,
@@ -1069,8 +1069,36 @@ fn derive_callback_stem(
     };
     Ok(format!(
         "{parent_stem}{callback_name_stem}{disambiguator}{}",
-        capitalize_token(&operation.method)
+        pascal_method_fragment(&operation.method)?
     ))
+}
+
+/// The name fragment an HTTP method contributes to a derived identifier, in `case`.
+///
+/// A fixed method is one lowercase word, so this is exactly `get` or `Get`. An OpenAPI 3.2
+/// `additionalOperations` key is any RFC 9110 token, so it is tokenized like every other name
+/// fragment — `X-PURGE` gives `xPurge` — and a key with no letter or digit at all (`!`) yields no
+/// fragment, which is reported like any other unnameable input. Lowercasing first keeps a shouted
+/// key (`COPY`) reading as one word rather than one capital per letter. Reserved words are not
+/// escaped here because the fragment is never a whole identifier.
+fn method_name_fragment(method: &str, case: TargetCase) -> Result<String, NormalizeError> {
+    let tokens = identifier_tokens(&method.to_ascii_lowercase())?;
+    if tokens.is_empty() {
+        return Err(NormalizeError::Empty);
+    }
+    Ok(transform_tokens(&tokens, case))
+}
+
+/// [`method_name_fragment`] in Pascal case, failing with the method as the unnameable input.
+fn pascal_method_fragment(method: &str) -> Result<String, (String, NormalizeError)> {
+    method_name_fragment(method, TargetCase::Pascal).map_err(|error| (method.to_owned(), error))
+}
+
+/// The method's fragment for an override suggestion. A method that yields none only reaches a
+/// suggestion through an `operationId`, and then no override fragment can compose with it, so the
+/// suggestion keeps the fragment alone.
+fn suggestion_method_fragment(method: &str) -> String {
+    method_name_fragment(method, TargetCase::Pascal).unwrap_or_default()
 }
 
 /// Whether a schema has a stable raw name that can key `naming.overrides.schemas`.
@@ -6325,5 +6353,234 @@ mod tests {
         };
         let diagnostic = source_diagnostic("TEST", "message", &located);
         assert_eq!((diagnostic.line, diagnostic.col), (Some(3), Some(5)));
+    }
+
+    fn additional_operation(method: &str, path: Vec<Segment>, pointer: &str) -> Operation {
+        let mut additional = operation(path);
+        additional.method = method.to_owned();
+        additional.method_kind = crate::ir::MethodKind::Additional;
+        additional.source = source(pointer);
+        additional
+    }
+
+    #[test]
+    fn additional_operation_methods_are_normalized_into_derived_names() {
+        let items = || vec![segment(vec![SegmentPart::Literal("items".to_owned())])];
+        let mut parent = operation(items());
+        parent.method = "post".to_owned();
+        parent.source = source("/paths/~1items/post");
+        parent.callbacks.push(Callback {
+            name: "onDone".to_owned(),
+            expressions: vec![CallbackExpression {
+                expression: "{$request.body#/url}".to_owned(),
+                operations: vec![
+                    additional_operation("X-NOTIFY", Vec::new(), "/cb/X-NOTIFY"),
+                    additional_operation("~", Vec::new(), "/cb/~0"),
+                ],
+                source: source("/cb"),
+            }],
+            source: source("/cb"),
+        });
+        let mut named_bang = additional_operation("!", Vec::new(), "/webhooks/audit/!");
+        named_bang.operation_id = Some("auditBang".to_owned());
+        let ir = Ir {
+            operations: vec![
+                parent,
+                additional_operation("X-PURGE", items(), "/paths/~1items/X-PURGE"),
+                additional_operation("m.copy", items(), "/paths/~1items/m.copy"),
+                additional_operation("COPY", items(), "/paths/~1items/COPY"),
+                additional_operation("!", items(), "/paths/~1items/!"),
+                additional_operation("2X", items(), "/paths/~1items/2X"),
+            ],
+            webhooks: vec![Webhook {
+                name: "audit".to_owned(),
+                operations: vec![
+                    additional_operation("X-PURGE", Vec::new(), "/webhooks/audit/X-PURGE"),
+                    named_bang,
+                    additional_operation("*", Vec::new(), "/webhooks/audit/*"),
+                ],
+                source: source("/webhooks/audit"),
+            }],
+            ..Ir::default()
+        };
+        let mut sink = DiagnosticSink::new();
+        let analyzed = analyze_with_options(
+            ir,
+            &NamingConfig::default(),
+            &TypesConfig::default(),
+            &mut sink,
+        );
+        assert_eq!(
+            analyzed
+                .operation_names
+                .iter()
+                .map(|allocated| (allocated.operation_index, allocated.name.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (0, "postItems"),
+                (1, "xPurgeItems"),
+                (2, "mCopyItems"),
+                (3, "copyItems"),
+            ]
+        );
+        assert_eq!(
+            analyzed
+                .webhook_names
+                .iter()
+                .map(|allocated| allocated.stem.as_str())
+                .collect::<Vec<_>>(),
+            ["AuditXPurge", "AuditBang"]
+        );
+        assert_eq!(
+            analyzed
+                .callback_names
+                .iter()
+                .map(|allocated| allocated.stem.as_str())
+                .collect::<Vec<_>>(),
+            ["PostItemsOnDoneXNotify"]
+        );
+        let errors = sink
+            .as_slice()
+            .iter()
+            .map(|diagnostic| {
+                (
+                    diagnostic.code,
+                    diagnostic.json_pointer.as_deref().unwrap_or_default(),
+                    diagnostic.message.as_str(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            errors,
+            [
+                (
+                    CODE_OPERATION_NAME,
+                    "/paths/~1items/!",
+                    "invalid operation identifier 'derived name': normalization produced an empty identifier"
+                ),
+                (
+                    CODE_OPERATION_NAME,
+                    "/paths/~1items/2X",
+                    "invalid operation identifier 'derived name': identifier begins with a digit"
+                ),
+                (
+                    CODE_WEBHOOK_NAME,
+                    "/webhooks/audit/*",
+                    "invalid webhook identifier '*': normalization produced an empty identifier"
+                ),
+                (
+                    CODE_WEBHOOK_NAME,
+                    "/cb/~0",
+                    "invalid callback identifier '~': normalization produced an empty identifier"
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn override_suggestions_compose_with_the_normalized_additional_method() {
+        let webhook = |name: &str, operation_id: Option<&str>| {
+            let mut hook = additional_operation(
+                "X-PURGE",
+                Vec::new(),
+                &format!("/webhooks/{name}/additionalOperations/X-PURGE"),
+            );
+            hook.operation_id = operation_id.map(str::to_owned);
+            Webhook {
+                name: name.to_owned(),
+                operations: vec![hook],
+                source: source(&format!("/webhooks/{name}")),
+            }
+        };
+        let ir = Ir {
+            webhooks: vec![
+                webhook("alpha", None),
+                webhook("beta", Some("HookXPurge")),
+                webhook("seeded", None),
+            ],
+            ..Ir::default()
+        };
+        let mut sink = DiagnosticSink::new();
+        let _analyzed = analyze_with_options(
+            ir,
+            &webhook_overrides(&[("alpha", "Hook"), ("seeded", "Hook_1")]),
+            &TypesConfig::default(),
+            &mut sink,
+        );
+        let collision = sink
+            .as_slice()
+            .iter()
+            .find(|diagnostic| diagnostic.code == CODE_WEBHOOK_NAME)
+            .expect("webhook collision diagnostic");
+        // `Hook_1` is not offered for `alpha`: composed with `alpha`'s method it is `Hook_1XPurge`,
+        // the stem `seeded` already holds.
+        assert_eq!(
+            collision.naming_override_suggestions.as_deref(),
+            Some(&vec![
+                NamingOverrideSuggestion {
+                    namespace: NamingOverrideNamespace::Webhooks,
+                    source_name: "alpha".to_owned(),
+                    identifier: "Hook_2".to_owned(),
+                },
+                NamingOverrideSuggestion {
+                    namespace: NamingOverrideNamespace::Webhooks,
+                    source_name: "beta".to_owned(),
+                    identifier: "Beta_1".to_owned(),
+                },
+            ])
+        );
+
+        let callback = |name: &str| Callback {
+            name: name.to_owned(),
+            expressions: vec![CallbackExpression {
+                expression: "{$request.body#/url}".to_owned(),
+                operations: vec![additional_operation(
+                    "X-PURGE",
+                    Vec::new(),
+                    &format!("/paths/~1subscribe/post/callbacks/{name}/x/X-PURGE"),
+                )],
+                source: source(&format!("/paths/~1subscribe/post/callbacks/{name}/x")),
+            }],
+            source: source(&format!("/paths/~1subscribe/post/callbacks/{name}")),
+        };
+        let mut parent = operation(Vec::new());
+        parent.operation_id = Some("subscribe".to_owned());
+        parent.source = source("/paths/~1subscribe/post");
+        parent.callbacks = vec![
+            callback("delivery-status"),
+            callback("deliveryStatus"),
+            callback("seeded"),
+        ];
+        let ir = Ir {
+            operations: vec![parent],
+            ..Ir::default()
+        };
+        let mut sink = DiagnosticSink::new();
+        let _analyzed = analyze_with_options(
+            ir,
+            &callback_overrides(&[("seeded", "DeliveryStatus_1")]),
+            &TypesConfig::default(),
+            &mut sink,
+        );
+        let collision = sink
+            .as_slice()
+            .iter()
+            .find(|diagnostic| diagnostic.code == CODE_WEBHOOK_NAME)
+            .expect("callback collision diagnostic");
+        assert_eq!(
+            collision.naming_override_suggestions.as_deref(),
+            Some(&vec![
+                NamingOverrideSuggestion {
+                    namespace: NamingOverrideNamespace::Callbacks,
+                    source_name: "delivery-status".to_owned(),
+                    identifier: "DeliveryStatus_2".to_owned(),
+                },
+                NamingOverrideSuggestion {
+                    namespace: NamingOverrideNamespace::Callbacks,
+                    source_name: "deliveryStatus".to_owned(),
+                    identifier: "DeliveryStatus_3".to_owned(),
+                },
+            ])
+        );
     }
 }
