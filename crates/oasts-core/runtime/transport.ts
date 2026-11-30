@@ -2178,12 +2178,12 @@ function readCookieValue(jarText: string, name: string): string | null {
   return null;
 }
 
-// Writes each cookie-pair into the document jar and reads them back; a browser silently rejects a
+// Writes each cookie-pair into the document jar and reads it back; a browser silently rejects a
 // cookie it will not store (e.g. a disallowed name), so the round-trip is the only proof it took.
 // A `style: cookie` fragment holds several `; `-joined pairs. A jar keeps one value per name, so a
 // request repeating a name (an exploded array) cannot be delivered this way and is refused before
-// anything is written, and the read-back runs after every write so a later pair cannot shadow an
-// earlier one unnoticed.
+// anything is written. Each write is read back at once, so nothing follows a rejected pair, and
+// every pair is read back again at the end, so a later write that displaced an earlier pair fails.
 function writeVerifiedCookies(jar: CookieJar, cookies: readonly CookieParam[]): boolean {
   const pairs = cookies.flatMap((cookie) =>
     cookie.serialized.split('; ').map((pair) => {
@@ -2194,11 +2194,14 @@ function writeVerifiedCookies(jar: CookieJar, cookies: readonly CookieParam[]): 
   if (new Set(pairs.map((entry) => entry.name)).size !== pairs.length) {
     return false;
   }
-  for (const { pair } of pairs) {
+  for (const { pair, name, value } of pairs) {
     // Explicit `path=/` scopes the cookie to the whole origin. A bare `name=value` inherits the
     // document's default path (RFC 6265 §5.1.4), which can exclude the API route even though the
     // read-back below — resolved against the document URL — still verifies.
     jar.cookie = `${pair}; path=/`;
+    if (readCookieValue(jar.cookie, name) !== value) {
+      return false;
+    }
   }
   const jarText = jar.cookie;
   return pairs.every(({ name, value }) => readCookieValue(jarText, name) === value);

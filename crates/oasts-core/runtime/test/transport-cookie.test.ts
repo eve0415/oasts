@@ -271,6 +271,31 @@ describe("cookie parameter dispatch", () => {
     assert.deepEqual(result.names, ["color"]);
   });
 
+  test("layer 2 -> 3: nothing is written after the jar rejects a pair", async () => {
+    installStrippingRequest();
+    const writes: string[] = [];
+    const rejectingJar = {
+      get cookie(): string {
+        return "";
+      },
+      set cookie(pair: string) {
+        writes.push(pair);
+      },
+    };
+    Reflect.set(globalThis, "document", rejectingJar);
+    Reflect.set(globalThis, "location", { origin: SAME_ORIGIN });
+    const result = requestFailure(
+      await execute(
+        createTransport({ fetch: async () => new Response() }),
+        cookieOperation([sid, color]),
+        { cookie: { sid: "abc", color: { R: 100, G: 200 } } },
+      ),
+    );
+
+    assert.deepEqual(writes, ["sid=abc; path=/"]);
+    assert.equal(result.outcome, "cookie-params-unsendable");
+  });
+
   test("layer 2 -> 3: a later write that displaces an earlier pair fails the read-back", async () => {
     installStrippingRequest();
     // A jar that keeps only the most recent cookie, the way one whose storage is full evicts.
