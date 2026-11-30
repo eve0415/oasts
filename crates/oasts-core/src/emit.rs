@@ -46,7 +46,8 @@ use crate::inputs::InputRecorder;
 use crate::ir::{
     AdditionalProperties, Body, Discriminator, Ir, MediaType, Operation, Param, ParamLocation,
     PatternProperty, PatternPropertyKey, PrimitiveType, PropMeta, ResponseEntry, ResponseHeader,
-    ResponseStatus, SchemaDocs, SchemaNode, SourceRef, TupleRest, finite_parts, mapping_schema_ref,
+    ResponseStatus, SchemaDocs, SchemaNode, SchemaRef, SourceRef, TupleRest, finite_parts,
+    mapping_schema_ref,
 };
 use crate::media::{is_json, is_xml};
 use crate::num::{first_number_outside_binary64, render_number_value};
@@ -1769,7 +1770,22 @@ impl<'model, 'input> Emitter<'model, 'input> {
         discriminator: &Discriminator,
     ) -> Option<usize> {
         let target = discriminator.default_mapping.as_deref()?;
-        let reference = mapping_schema_ref(&discriminator.source, target);
+        let named =
+            self.branch_named_by(branches, &mapping_schema_ref(&discriminator.source, target));
+        // A value no component key could spell, such as `./other-pet.yaml`, is a relative URI reference to a whole document, as OpenAPI 3.2 requires `./` to force.
+        let component_key = target
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'));
+        if named.is_some() || component_key || target.contains('#') {
+            return named;
+        }
+        self.branch_named_by(
+            branches,
+            &mapping_schema_ref(&discriminator.source, &format!("{target}#")),
+        )
+    }
+
+    fn branch_named_by(&self, branches: &[SchemaNode], reference: &SchemaRef) -> Option<usize> {
         let component = self
             .model
             .schema_target(&reference.source_id, &reference.json_pointer)

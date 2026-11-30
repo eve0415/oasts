@@ -2541,4 +2541,68 @@ paths:
                     == "OpenAPI defines '$ref' on a Path Item Object but not on an Operation Object; bundle the document before compiling, or place '$ref' on the whole path item when its target is a Path Item Object"
         }));
     }
+
+    #[test]
+    fn a_default_mapping_may_name_a_sibling_document_by_relative_uri() {
+        let openapi = |default_mapping: &str| {
+            format!(
+                r##"openapi: "3.2.0"
+info: {{ title: pets, version: "1" }}
+paths:
+  /pets:
+    get:
+      operationId: listPets
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Pet"
+components:
+  schemas:
+    Pet:
+      oneOf:
+        - $ref: "#/components/schemas/Cat"
+        - $ref: "./other-pet.yaml"
+      discriminator:
+        propertyName: petType
+        defaultMapping: "{default_mapping}"
+    Cat:
+      type: object
+      required: [petType]
+      properties:
+        petType: {{ const: cat }}
+"##
+            )
+        };
+        let other_pet = "type: object\nproperties:\n  petType: { type: string }\n";
+        let locations = |default_mapping: &str| {
+            let document = openapi(default_mapping);
+            let (sink, _files) = compile_multifile(
+                &[("openapi.yaml", &document), ("other-pet.yaml", other_pet)],
+                false,
+            );
+            sink.as_slice()
+                .iter()
+                .map(|diagnostic| {
+                    (
+                        diagnostic.code,
+                        diagnostic.severity,
+                        diagnostic.json_pointer.as_deref().map(str::to_owned),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(locations("./other-pet.yaml"), []);
+        // Without `./` the value is also a valid component key, which OpenAPI recommends reading as a name, so it names no branch.
+        let pointer = Some("/components/schemas/Pet/discriminator".to_owned());
+        assert_eq!(
+            locations("other-pet.yaml"),
+            [
+                ("OASTS4204", crate::diag::Severity::Warning, pointer.clone()),
+                ("OASTS4208", crate::diag::Severity::Error, pointer)
+            ]
+        );
+    }
 }
