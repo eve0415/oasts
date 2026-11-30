@@ -801,7 +801,7 @@ fn body_transform_refusals(
                 body_transform_refusals(model, Some(&arm.plan), diagnostics);
             }
         }
-        // An OpenAPI 3.2 sequential body's items are framed with `JSON.stringify` after dispatch, unconverted, so a `bigint` the wire type admits would only fail mid-stream.
+        // An OpenAPI 3.2 sequential body's items are framed after dispatch, unconverted, so a `bigint` the wire type admits would only fail mid-stream: `JSON.stringify` cannot write one, and a text event's fields cannot take one.
         Some(
             BodyPlan::TopLevelStream {
                 media,
@@ -817,10 +817,21 @@ fn body_transform_refusals(
             .transform_facts()
             .reaches_kind(&items.schema, TransformKind::IntegerBigInt) =>
         {
+            let framing = match items.kind {
+                SequenceKind::JsonLines | SequenceKind::JsonSeq => {
+                    "each item is framed with JSON.stringify, which cannot write a bigint"
+                }
+                SequenceKind::SseJson => {
+                    "each event's data is framed with JSON.stringify, which cannot write a bigint"
+                }
+                SequenceKind::SseText { .. } => {
+                    "each event is framed as text fields, none of which can take a bigint"
+                }
+            };
             diagnostics.push(source_diagnostic(
                 CODE_UNCONVERTIBLE_TRANSFORM,
                 format!(
-                    "request body '{media}': the item schema applies an int64 transform, but each item is framed with JSON.stringify, which cannot write a bigint; set the integer representation back to number"
+                    "request body '{media}': the item schema applies an int64 transform, but {framing}; set the integer representation back to number"
                 ),
                 source,
             ));
@@ -8265,8 +8276,17 @@ mod sequence_tests {
     #[test]
     fn a_sequential_request_body_refuses_an_int64_item_it_cannot_frame() {
         let int64 = json!({ "type": "object", "properties": { "n": { "type": "integer", "format": "int64" } } });
-        for (media, item) in [
-            ("application/jsonl", int64.clone()),
+        for (media, item, framing) in [
+            (
+                "application/jsonl",
+                int64.clone(),
+                "each item is framed with JSON.stringify, which cannot write a bigint",
+            ),
+            (
+                "application/json-seq",
+                int64.clone(),
+                "each item is framed with JSON.stringify, which cannot write a bigint",
+            ),
             (
                 "text/event-stream",
                 json!({ "type": "object", "properties": { "data": {
@@ -8274,6 +8294,15 @@ mod sequence_tests {
                     "contentMediaType": "application/json",
                     "contentSchema": int64
                 } } }),
+                "each event's data is framed with JSON.stringify, which cannot write a bigint",
+            ),
+            (
+                "text/event-stream",
+                json!({ "type": "object", "properties": {
+                    "data": { "type": "string" },
+                    "retry": { "type": "integer", "format": "int64" }
+                } }),
+                "each event is framed as text fields, none of which can take a bigint",
             ),
         ] {
             let document = json!({
@@ -8294,7 +8323,7 @@ mod sequence_tests {
             assert_eq!(
                 refused.message,
                 format!(
-                    "request body '{media}': the item schema applies an int64 transform, but each item is framed with JSON.stringify, which cannot write a bigint; set the integer representation back to number"
+                    "request body '{media}': the item schema applies an int64 transform, but {framing}; set the integer representation back to number"
                 )
             );
         }
