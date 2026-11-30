@@ -107,6 +107,7 @@ In the order they happen. The first two are refused before a request is made; th
 
 | Code | Severity | Meaning |
 | --- | --- | --- |
+| `OASTS2101` | error | An `openapi` field the compiler cannot read. The entry document's is missing or not a string, or an OpenAPI document — the entry or one it references — names a version other than `3.0.x`, `3.1.x` or `3.2.x`. A referenced document whose `openapi` member is not a string is not an OpenAPI document at all and is read as schemas |
 | `OASTS2105` | warning | A lowercase status range (`4xx`) — canonicalized and reported, not rejected |
 | `OASTS2106` | error | Two keys in one responses object naming the same status once canonicalized |
 | `OASTS2107` | warning | Pruning removed every component schema and no operation survived either |
