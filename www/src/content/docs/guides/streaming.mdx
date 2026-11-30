@@ -285,8 +285,11 @@ export type PublishTicksRequest = {
 await uploadTicks(transport, { body: ticks });
 ```
 
-A `ReadableStream` is sent untouched.
-An iterable is framed lazily, after the request is dispatched, so an item that cannot be framed errors the body `fetch` is already sending, and the result is the `network` outcome.
+A `ReadableStream` is sent untouched, and stays yours to cancel.
+An iterable is read only as the body is read, which is `fetch` sending it unless a middleware reads it first: no item is taken before then, so a generator has not started when the request middleware runs.
+An item that cannot be framed therefore errors the body `fetch` is already sending, and the result is the `network` outcome.
+A call that ends before `fetch` resolves, because the signal was aborted, a middleware threw or `fetch` rejected, closes the iterable by calling its iterator's `return()`, so a generator's `finally` runs if it had started.
+Once `fetch` resolves, the rest of the iterable is left to `fetch`.
 For the same reason items are typed and sent in their wire form: no per-item request validation or conversion runs.
 
 ### int64 under `bigint`
