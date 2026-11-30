@@ -295,9 +295,7 @@ export type ServerTemplate = {
   readonly variables: readonly (readonly [string, string])[];
 };
 
-// Turns an OpenAPI 3.2 `in: querystring` value into the whole query string, chosen by the
-// parameter's content media type. Shipped as a function for the reason `BodyEncoder` is: only an
-// operation that declares a querystring links an encoder.
+// Turns an OpenAPI 3.2 `in: querystring` value into the whole query string, chosen by the parameter's content media type. Shipped as a function for the reason `BodyEncoder` is: only an operation that declares a querystring links an encoder.
 export type QuerystringEncoder = (value: unknown) => string;
 
 export type QuerystringPlan = {
@@ -310,8 +308,7 @@ export type OperationDescriptor = {
   readonly method: string;
   readonly path: readonly (readonly PathPart[])[];
   readonly params: readonly ParamPlan[];
-  // Present only on an operation with a querystring parameter, so every other descriptor keeps its
-  // bytes.
+  // Present only on an operation with a querystring parameter, so every other descriptor keeps its bytes.
   readonly querystring?: QuerystringPlan;
   readonly body: BodyEncoder | null;
   readonly accept: string | null;
@@ -1062,9 +1059,7 @@ function operationUrl(
     const prefix = url.search.length === 0 ? '' : `${url.search.slice(1)}&`;
     url.search = `${prefix}${query.join('&')}`;
   }
-  // A querystring parameter is the whole query string (OAS 3.2 §4.12.1), and no query parameter
-  // can sit beside it. The `?` is written explicitly because the setter strips one leading `?`
-  // from the value itself.
+  // A querystring parameter is the whole query string (OAS 3.2 §4.12.1), and no query parameter can sit beside it. The `?` is written explicitly because the setter strips one leading `?` from the value itself.
   if (descriptor.querystring !== undefined) {
     const value = input.querystring;
     if (value === undefined) {
@@ -1104,14 +1099,12 @@ function querystringString(value: unknown): string {
   return value;
 }
 
-// RFC 3986 §3.4: a query holds pchar, `/` and `?`, which leaves `#`, `[`, `]`, and a `%` that does
-// not start a percent-encoded triple as the reserved characters it cannot hold.
+// RFC 3986 §3.4: a query holds pchar, `/` and `?`, which leaves `#`, `[`, `]`, and a `%` that does not start a percent-encoded triple as the reserved characters it cannot hold.
 const QUERY_RESERVED = "!$&'()*+,;=:@/?";
 const PERCENT_TRIPLE = /%[0-9A-Fa-f]{2}/gu;
 
 /**
- * A text/plain querystring: the caller's string is the query string, kept as written except that
- * every character a URL query cannot hold is percent-encoded. Percent-encoded triples pass through.
+ * A text/plain querystring: the caller's string is the query string, kept as written except that every character a URL query cannot hold is percent-encoded. Percent-encoded triples pass through.
  */
 export const textQuerystring: QuerystringEncoder = (value) => {
   const text = querystringString(value);
@@ -2178,12 +2171,7 @@ function readCookieValue(jarText: string, name: string): string | null {
   return null;
 }
 
-// Writes each cookie-pair into the document jar and reads it back; a browser silently rejects a
-// cookie it will not store (e.g. a disallowed name), so the round-trip is the only proof it took.
-// A `style: cookie` fragment holds several `; `-joined pairs. A jar keeps one value per name, so a
-// request repeating a name (an exploded array) cannot be delivered this way and is refused before
-// anything is written. Each write is read back at once, so nothing follows a rejected pair, and
-// every pair is read back again at the end, so a later write that displaced an earlier pair fails.
+// Writes each cookie-pair into the document jar and reads it back; a browser silently rejects a cookie it will not store (e.g. a disallowed name), so the round-trip is the only proof it took. A `style: cookie` fragment holds several `; `-joined pairs. A jar keeps one value per name, so a request repeating a name (an exploded array) cannot be delivered this way and is refused before anything is written. Each write is read back at once, so nothing follows a rejected pair, and every pair is read back again at the end, so a later write that displaced an earlier pair fails.
 function writeVerifiedCookies(jar: CookieJar, cookies: readonly CookieParam[]): boolean {
   const pairs = cookies.flatMap((cookie) =>
     cookie.serialized.split('; ').map((pair) => {

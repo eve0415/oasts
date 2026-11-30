@@ -57,11 +57,7 @@ export function withRequestSignal<S extends string>(
  * Appends an operation's non-path input to its path key, or leaves the key alone when the caller
  * supplied none of it.
  *
- * Whether an operation *declares* query, header or cookie parameters or a querystring is known at generation time; whether the caller *supplied* any is not.
- * Appending unconditionally would leave an operation that declares only optional parameters with a trailing `{}` element on every key — one that `hashKey` cannot drop, because it drops undefined-valued properties and not empty-object elements.
- * That element makes the query's key one longer than its own path key, so a mutation's
- * invalidation entry could never match it with `exact: true` — prefix invalidation would still
- * work, but the exact form the invalidation list exists to offer would silently miss.
+ * Whether an operation *declares* query, header or cookie parameters or a querystring is known at generation time; whether the caller *supplied* any is not. Appending unconditionally would leave an operation that declares only optional parameters with a trailing `{}` element on every key — one that `hashKey` cannot drop, because it drops undefined-valued properties and not empty-object elements. That element makes the query's key one longer than its own path key, so a mutation's invalidation entry could never match it with `exact: true` — prefix invalidation would still work, but the exact form the invalidation list exists to offer would silently miss.
  *
  * A section that is present but empty is still a supplied section and is kept: `{ query: {} }` is a
  * caller who passed an object, and it stays distinct from a caller who passed nothing.

@@ -72,9 +72,7 @@ pub(crate) struct EmissionModel<'input> {
     /// Which schemas reach a date/time transform, computed once here so every emitter reads one
     /// answer rather than recomputing it or threading it through every render call.
     transform_facts: TransformFacts<'input>,
-    /// The source of every querystring parameter whose value is the caller's pre-serialized string.
-    /// Classified once here, and only for a document that declares a querystring, because the
-    /// classification projects schemas through a projector built over every component.
+    /// The source of every querystring parameter whose value is the caller's pre-serialized string. Classified once here, and only for a document that declares a querystring, because the classification projects schemas through a projector built over every component.
     caller_serialized_querystrings: Vec<SourceRef>,
 }
 
@@ -156,8 +154,7 @@ impl<'input> EmissionModel<'input> {
         &self.transform_facts
     }
 
-    /// Whether a querystring's value is the caller's pre-serialized string, the answer the client
-    /// plans its encoding from (`classify_querystring_media`).
+    /// Whether a querystring's value is the caller's pre-serialized string, the answer the client plans its encoding from (`classify_querystring_media`).
     pub(crate) fn querystring_caller_serialized(&self, querystring: &QuerystringParam) -> bool {
         self.caller_serialized_querystrings
             .contains(&querystring.source)

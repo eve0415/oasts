@@ -4196,15 +4196,12 @@ pub(super) fn operation_parameter_validator_names(
     operation_request_validator_names(operation, stem).0
 }
 
-/// The validator export-type name for `operation`'s querystring parameter, allocated after its
-/// parameters' names: `{stem}Querystring`, the value standing where a `{stem}Query{Name}` would.
+/// The validator export-type name for `operation`'s querystring parameter, allocated after its parameters' names: `{stem}Querystring`, the value standing where a `{stem}Query{Name}` would.
 fn operation_querystring_validator_name(operation: &Operation, stem: &str) -> Option<String> {
     operation_request_validator_names(operation, stem).1
 }
 
-/// The querystring's validator export-type name and schema, when its value is typed. A
-/// caller-serialized querystring is the caller's own wire string, which its schema does not
-/// describe, so it has no validator.
+/// The querystring's validator export-type name and schema, when its value is typed. A caller-serialized querystring is the caller's own wire string, which its schema does not describe, so it has no validator.
 pub(super) fn querystring_validator_position<'operation>(
     model: &EmissionModel<'_>,
     operation: &'operation Operation,
@@ -9065,8 +9062,7 @@ mod tests {
         );
     }
 
-    /// A typed JSON querystring and a caller-serialized one, on two path operations and on two
-    /// webhooks, the typed webhook beside a header parameter.
+    /// A typed JSON querystring and a caller-serialized one, on two path operations and on two webhooks, the typed webhook beside a header parameter.
     fn querystring_validation_document() -> Value {
         let filter = json!({ "type": "object", "properties": { "limit": { "type": "integer" } } });
         let typed = json!({

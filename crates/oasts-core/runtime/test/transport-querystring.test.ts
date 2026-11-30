@@ -72,8 +72,7 @@ const metadata = urlencodedQuerystring([
 
 describe("querystring parameters", () => {
   test("a form-urlencoded querystring is the whole query, encoded as a urlencoded body is", async () => {
-    // OAS 3.2 §4.12.8's form querystring example, with the space sent as %20 rather than `+`
-    // (§4.12.4 accepts either) and `+` itself encoded.
+    // OAS 3.2 §4.12.8's form querystring example, with the space sent as %20 rather than `+` (§4.12.4 accepts either) and `+` itself encoded.
     const { url } = await sentUrl(operation(metadata), {
       querystring: { foo: "a + b", bar: true, tags: ["x", "y"], page: 2 },
     });

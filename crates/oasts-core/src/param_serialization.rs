@@ -42,8 +42,7 @@ pub enum HelperId {
     ContentJsonHeader,
     /// A `form` cookie value under OpenAPI 3.2 `allowReserved`: the reserved characters a Cookie header admits pass raw, while `,` and `;` stay encoded because they would end the pair.
     CookieForm,
-    /// OpenAPI 3.2 `style: cookie`: RFC 6265 `name=value` pairs joined by `; `, never
-    /// percent-encoded, refusing a value outside `cookie-octet`.
+    /// OpenAPI 3.2 `style: cookie`: RFC 6265 `name=value` pairs joined by `; `, never percent-encoded, refusing a value outside `cookie-octet`.
     CookieStyle,
 }
 

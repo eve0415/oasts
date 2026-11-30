@@ -1138,9 +1138,7 @@ pub(super) fn request_transform_binding(model: &EmissionModel<'_>, plan: &Operat
         || request_body_transforms(model, plan.body_plan.as_ref())
 }
 
-/// Whether a querystring carries an application value the operation encoder converts. A JSON value
-/// converts as a JSON content parameter does, int64 included; text converts its date/time leaves as
-/// a schema parameter does; form fields convert as a urlencoded body's do.
+/// Whether a querystring carries an application value the operation encoder converts. A JSON value converts as a JSON content parameter does, int64 included; text converts its date/time leaves as a schema parameter does; form fields convert as a urlencoded body's do.
 pub(super) fn querystring_transforms(model: &EmissionModel<'_>, plan: &QuerystringPlan) -> bool {
     match &plan.encoding {
         QuerystringEncoding::FormUrlencoded { fields } => fields
@@ -2189,8 +2187,7 @@ fn body_uses_json_alias(plan: &BodyPlan) -> bool {
     }
 }
 
-/// The component types a querystring's input member names: its planned fields' for a form value,
-/// its schema's for a typed one, and none for the caller's pre-serialized string.
+/// The component types a querystring's input member names: its planned fields' for a form value, its schema's for a typed one, and none for the caller's pre-serialized string.
 fn collect_querystring_imports(
     renderer: &TypesEmitter<'_, '_>,
     plan: &QuerystringPlan,
@@ -2380,8 +2377,7 @@ fn render_input(
     output
 }
 
-/// The `querystring` input member. A form-urlencoded value renders its planned fields, as a
-/// urlencoded body's input does, because those fields are what the descriptor serializes.
+/// The `querystring` input member. A form-urlencoded value renders its planned fields, as a urlencoded body's input does, because those fields are what the descriptor serializes.
 fn write_querystring_input(
     output: &mut String,
     renderer: &TypesEmitter<'_, '_>,
@@ -2420,8 +2416,7 @@ fn write_querystring_input(
                 2,
             ));
         }
-        // The client cannot serialize this media type, so the input is the caller's pre-serialized
-        // query string rather than the declared schema (OASTS5006).
+        // The client cannot serialize this media type, so the input is the caller's pre-serialized query string rather than the declared schema (OASTS5006).
         QuerystringEncoding::CallerSerialized => output.push_str("string"),
     }
     output.push_str(";\n");
@@ -3641,8 +3636,7 @@ const TRANSPORT_VALUE_IMPORTS: [&str; 21] = [
 /// The name's slot in `TRANSPORT_VALUE_IMPORTS`. Looked up rather than hand-numbered so adding an
 /// import cannot silently renumber the others.
 fn transport_import_index(name: &str) -> usize {
-    // Callers pass either a literal from this table, `body_encoder_name` or
-    // `querystring_encoder_name`, whose match arms are entries in the same table.
+    // Callers pass either a literal from this table, `body_encoder_name` or `querystring_encoder_name`, whose match arms are entries in the same table.
     TRANSPORT_VALUE_IMPORTS
         .iter()
         .position(|candidate| *candidate == name)
@@ -3730,8 +3724,7 @@ fn write_body_descriptor(
     }
 }
 
-/// The field descriptors `urlencodedBody` and `urlencodedQuerystring` both take, one per line at
-/// `indent`.
+/// The field descriptors `urlencodedBody` and `urlencodedQuerystring` both take, one per line at `indent`.
 fn write_urlencoded_fields(output: &mut String, fields: &[FormFieldPlan], indent: usize) {
     for field in fields {
         push_indent(output, indent);
@@ -3756,10 +3749,7 @@ fn write_urlencoded_fields(output: &mut String, fields: &[FormFieldPlan], indent
             FieldSerializationPlan::Content {
                 media: part_media, ..
             } => {
-                // A wrapped field carries the caller-selected media set; every content field
-                // carries per-media payload kinds so the descriptor is self-describing and
-                // never silently falls back to style serialization. The inner binding is the
-                // field's `PartMediaPlan`, distinct from the outer body-level `media` string.
+                // A wrapped field carries the caller-selected media set; every content field carries per-media payload kinds so the descriptor is self-describing and never silently falls back to style serialization. The inner binding is the field's `PartMediaPlan`, distinct from the outer body-level `media` string.
                 if field.wrapper.wrapped {
                     output.push_str(", contentType: ");
                     write_selected_content_type(output, part_media);
@@ -9755,9 +9745,7 @@ mod tests {
         );
     }
 
-    /// One OpenAPI 3.2 operation per querystring media class: a required form-urlencoded value with
-    /// an `encoding` entry, an optional JSON value over a component, a required text value, and an
-    /// optional caller-serialized value over the same component.
+    /// One OpenAPI 3.2 operation per querystring media class: a required form-urlencoded value with an `encoding` entry, an optional JSON value over a component, a required text value, and an optional caller-serialized value over the same component.
     fn querystring_client_document() -> Value {
         let querystring = |name: &str, required: bool, media: Value| json!({ "name": name, "in": "querystring", "required": required, "content": media });
         let operation = |id: &str, parameter: Value| {

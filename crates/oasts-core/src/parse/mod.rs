@@ -42,12 +42,9 @@ const CODE_DUPLICATE_MEDIA_TYPE: &str = "OASTS2112";
 const CODE_RESERVED_HEADER_PARAMETER: &str = "OASTS2113";
 const CODE_HEADER_CONTENT_TYPE: &str = "OASTS2114";
 const CODE_HEADER_DUPLICATE: &str = "OASTS2115";
-/// An OpenAPI 3.2 `in: querystring` parameter that does not take the form the Parameter Object
-/// requires: exactly one `content` entry, and none of `style`, `explode`, `allowReserved` or
-/// `schema`.
+/// An OpenAPI 3.2 `in: querystring` parameter that does not take the form the Parameter Object requires: exactly one `content` entry, and none of `style`, `explode`, `allowReserved` or `schema`.
 const CODE_QUERYSTRING_SHAPE: &str = "OASTS2116";
-/// An operation whose parameters, merged with its path item's, hold more than one querystring
-/// parameter, or a querystring parameter beside an `in: query` one.
+/// An operation whose parameters, merged with its path item's, hold more than one querystring parameter, or a querystring parameter beside an `in: query` one.
 const CODE_QUERYSTRING_CONFLICT: &str = "OASTS2117";
 const CODE_SERVER_VAR_ENUM_EMPTY: &str = "OASTS2121";
 const CODE_SERVER_VAR_DEFAULT: &str = "OASTS2122";
@@ -228,8 +225,7 @@ struct NodeView<'a> {
     value: &'a Value,
 }
 
-/// One `parameters` array split by kind: a querystring parameter has no `(name, in)` wire key, so it
-/// is merged and validated apart from the others.
+/// One `parameters` array split by kind: a querystring parameter has no `(name, in)` wire key, so it is merged and validated apart from the others.
 #[derive(Default)]
 struct ParsedParameters {
     parameters: Vec<Param>,
@@ -1040,10 +1036,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
         }
     }
 
-    /// The operation's one querystring parameter after path-item merging, where an operation-level
-    /// querystring of the same name overrides the path item's as any other parameter does. OAS 3.2
-    /// §4.12.1 allows at most one, and none beside an `in: query` parameter, so either conflict is
-    /// an error and leaves the operation without a querystring.
+    /// The operation's one querystring parameter after path-item merging, where an operation-level querystring of the same name overrides the path item's as any other parameter does. OAS 3.2 §4.12.1 allows at most one, and none beside an `in: query` parameter, so either conflict is an error and leaves the operation without a querystring.
     fn merge_querystrings(
         &mut self,
         path_querystrings: &[QuerystringParam],
@@ -1287,10 +1280,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
         }))
     }
 
-    /// An OpenAPI 3.2 `in: querystring` parameter (§4.12.1, §4.12.2.2). Its single `content`
-    /// entry is parsed as a Media Type Object, `encoding` included, because an
-    /// `application/x-www-form-urlencoded` querystring is encoded the way a request body of that
-    /// media type is. Every violation is reported before the parameter is dropped.
+    /// An OpenAPI 3.2 `in: querystring` parameter (§4.12.1, §4.12.2.2). Its single `content` entry is parsed as a Media Type Object, `encoding` included, because an `application/x-www-form-urlencoded` querystring is encoded the way a request body of that media type is. Every violation is reported before the parameter is dropped.
     fn parse_querystring(
         &mut self,
         node: &NodeView<'graph>,
@@ -2011,8 +2001,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             Some("spaceDelimited") => ParamStyle::SpaceDelimited,
             Some("pipeDelimited") => ParamStyle::PipeDelimited,
             Some("deepObject") => ParamStyle::DeepObject,
-            // OAS 3.2 §4.12.3 adds `cookie` for Parameter Objects only; an Encoding Object takes
-            // the query styles.
+            // OAS 3.2 §4.12.3 adds `cookie` for Parameter Objects only; an Encoding Object takes the query styles.
             Some("cookie") if kind == "parameter" && self.version >= OasVersion::V3_2 => {
                 ParamStyle::Cookie
             }

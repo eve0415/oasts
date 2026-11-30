@@ -1738,8 +1738,7 @@ fn operation_input_schema(
     object_schema(properties, operation.source.clone())
 }
 
-/// The querystring value's rendered client shape: a form-urlencoded value is its planned fields, as
-/// a urlencoded body's is, and any other is its schema.
+/// The querystring value's rendered client shape: a form-urlencoded value is its planned fields, as a urlencoded body's is, and any other is its schema.
 fn querystring_schema(emitter: &Emitter<'_, '_>, plan: &QuerystringPlan) -> SchemaNode {
     match &plan.encoding {
         QuerystringEncoding::FormUrlencoded { fields } => {
@@ -1763,8 +1762,7 @@ fn non_json_request_roots(emitter: &Emitter<'_, '_>, plan: &OperationPlan) -> Ve
         })
         .map(|parameter| parameter.schema.meta().source.clone())
         .collect::<Vec<_>>();
-    // A form querystring's fields keep their integer leaves as a form body's do. A JSON value
-    // converts them, and a text value is a string with none.
+    // A form querystring's fields keep their integer leaves as a form body's do. A JSON value converts them, and a text value is a string with none.
     if let Some(QuerystringEncoding::FormUrlencoded { fields }) = plan
         .querystring_plan
         .as_ref()

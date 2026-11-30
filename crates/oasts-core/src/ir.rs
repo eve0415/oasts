@@ -252,9 +252,7 @@ pub struct Operation {
     pub deprecated: bool,
     pub external_docs: Option<(String, Option<String>)>,
     pub parameters: Vec<Param>,
-    /// The OpenAPI 3.2 `in: querystring` parameter, which carries the whole URL query string as one
-    /// value. Kept apart from `parameters` because it has no per-name wire key, and at most one
-    /// exists per operation.
+    /// The OpenAPI 3.2 `in: querystring` parameter, which carries the whole URL query string as one value. Kept apart from `parameters` because it has no per-name wire key, and at most one exists per operation.
     pub querystring: Option<QuerystringParam>,
     pub request_body: Option<Body>,
     pub responses: Vec<ResponseEntry>,
@@ -358,8 +356,7 @@ pub enum ParamStyle {
     SpaceDelimited,
     PipeDelimited,
     DeepObject,
-    /// OpenAPI 3.2 `style: cookie`: RFC 6265 `name=value` pairs joined by `; `, with no
-    /// percent-encoding. Legal only with `in: cookie`.
+    /// OpenAPI 3.2 `style: cookie`: RFC 6265 `name=value` pairs joined by `; `, with no percent-encoding. Legal only with `in: cookie`.
     Cookie,
 }
 
@@ -382,8 +379,7 @@ pub struct Param {
     pub source: SourceRef,
 }
 
-/// An OpenAPI 3.2 `in: querystring` parameter. Its `name` never reaches the wire; the single
-/// `content` entry decides how the value becomes the query string.
+/// An OpenAPI 3.2 `in: querystring` parameter. Its `name` never reaches the wire; the single `content` entry decides how the value becomes the query string.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct QuerystringParam {
     pub name: String,

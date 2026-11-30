@@ -364,8 +364,7 @@ pub(super) fn emit_callbacks_index(
     )
 }
 
-/// Whether an operation carries anything the request descriptor can point at: any parameter, a
-/// typed querystring, or a JSON request body.
+/// Whether an operation carries anything the request descriptor can point at: any parameter, a typed querystring, or a JSON request body.
 fn operation_has_request_checks(model: &EmissionModel<'_>, operation: &Operation) -> bool {
     !operation.parameters.is_empty()
         || operation

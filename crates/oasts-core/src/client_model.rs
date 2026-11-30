@@ -143,13 +143,11 @@ impl QuerystringPlan {
 /// The serialization a querystring's content media type selects.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum QuerystringEncoding {
-    /// `application/x-www-form-urlencoded`: the fields serialize the way a request body of that
-    /// media type does, its `encoding` map included.
+    /// `application/x-www-form-urlencoded`: the fields serialize the way a request body of that media type does, its `encoding` map included.
     FormUrlencoded { fields: Vec<FormFieldPlan> },
     /// A JSON-family media type: the JSON text, percent-encoded, is the whole query string.
     Json,
-    /// `text/plain` over a string schema: the caller's string, with every character a URL query
-    /// cannot hold percent-encoded.
+    /// `text/plain` over a string schema: the caller's string, with every character a URL query cannot hold percent-encoded.
     Text,
     /// Any other media type: the caller's pre-serialized string, percent-encoded as one component.
     CallerSerialized,
@@ -808,9 +806,7 @@ pub(crate) enum QuerystringMediaClass {
     CallerSerialized,
 }
 
-/// The one decision every artifact reads about a querystring's media type. The client plans its
-/// encoding from it, and the types, validators and zod artifacts read it to type a caller-serialized
-/// value as the caller's `string` rather than as its schema.
+/// The one decision every artifact reads about a querystring's media type. The client plans its encoding from it, and the types, validators and zod artifacts read it to type a caller-serialized value as the caller's `string` rather than as its schema.
 pub(crate) fn classify_querystring_media(
     media: &MediaType,
     projector: &PrimitiveDomainProjector<'_>,
@@ -1981,8 +1977,7 @@ fn invalid_style_combination(
                 | ParamStyle::DeepObject
         ),
         ParamLocation::Header => style == ParamStyle::Simple,
-        // OAS 3.1 §4.8.12: `form` is the only style defined for `in: cookie`; OAS 3.2 §4.12.3 adds
-        // `cookie`, which parsing admits from 3.2 on only.
+        // OAS 3.1 §4.8.12: `form` is the only style defined for `in: cookie`; OAS 3.2 §4.12.3 adds `cookie`, which parsing admits from 3.2 on only.
         ParamLocation::Cookie => matches!(style, ParamStyle::Form | ParamStyle::Cookie),
     };
     if !legal {
@@ -2311,10 +2306,7 @@ pub(crate) fn reachable_schemes<'ir>(
         .collect()
 }
 
-/// A query API key is appended to the query string the querystring produced. For a form-urlencoded
-/// querystring a field declared under the same name would reach the wire twice (`OASTS5003`, as for
-/// a query parameter), and fields only an open schema admits are caught by the runtime instead. Any
-/// other media type stops describing the query string once a pair is appended (`OASTS5009`).
+/// A query API key is appended to the query string the querystring produced. For a form-urlencoded querystring a field declared under the same name would reach the wire twice (`OASTS5003`, as for a query parameter), and fields only an open schema admits are caught by the runtime instead. Any other media type stops describing the query string once a pair is appended (`OASTS5009`).
 fn diagnose_querystring_security(
     querystring: &QuerystringPlan,
     security: &[SecurityRequirement],
@@ -10389,9 +10381,7 @@ mod tests {
         );
     }
 
-    /// The client model for one 3.2 operation whose only parameter is a querystring with `content`,
-    /// under `security`, with a query API key scheme `queryKey` sent as `api_key` and a header API
-    /// key scheme `headerKey` sent as `term`.
+    /// The client model for one 3.2 operation whose only parameter is a querystring with `content`, under `security`, with a query API key scheme `queryKey` sent as `api_key` and a header API key scheme `headerKey` sent as `term`.
     fn querystring_model(content: Value, security: Value) -> (ClientModel, DiagnosticSink) {
         let document = json!({
             "openapi": "3.2.0",
@@ -10555,8 +10545,7 @@ mod tests {
         // A header API key never shares a wire key with a query field, whatever it is named.
         let (_model, sink) = querystring_model(form("term"), json!([{ "headerKey": [] }]));
         assert!(sink.as_slice().is_empty(), "{:#?}", sink.as_slice());
-        // A JSON querystring names no fields statically, and a query key appended to it leaves a
-        // query string that is no longer JSON.
+        // A JSON querystring names no fields statically, and a query key appended to it leaves a query string that is no longer JSON.
         let (_model, sink) = querystring_model(
             json!({ "application/json": { "schema": { "type": "object", "properties": { "api_key": {} } } } }),
             json!([{ "queryKey": [] }]),

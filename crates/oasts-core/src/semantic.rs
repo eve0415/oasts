@@ -495,8 +495,7 @@ fn resolve_links(ir: &Ir, sink: &mut DiagnosticSink) -> Vec<ResolvedLink> {
 }
 
 fn link_parameter_is_declared(operation: &Operation, key: &str) -> bool {
-    // An OpenAPI 3.2 querystring parameter is matched by its name, bare or qualified with its own
-    // `querystring` location, since it has no `ParamLocation`.
+    // An OpenAPI 3.2 querystring parameter is matched by its name, bare or qualified with its own `querystring` location, since it has no `ParamLocation`.
     let querystring_named = |name: &str| {
         operation
             .querystring

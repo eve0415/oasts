@@ -3899,8 +3899,7 @@ impl Emitter<'_, '_> {
         output
     }
 
-    /// The `querystring` member: the value that becomes the whole query string, typed by its schema
-    /// unless the client takes it pre-serialized, which is the same answer the client's `Input` reads.
+    /// The `querystring` member: the value that becomes the whole query string, typed by its schema unless the client takes it pre-serialized, which is the same answer the client's `Input` reads.
     fn render_querystring_member(
         &self,
         output: &mut String,
@@ -3993,8 +3992,7 @@ impl Emitter<'_, '_> {
         })
     }
 
-    /// The parameter schemas a `Request` renders: every parameter's, and the querystring's unless
-    /// its value is the caller's pre-serialized string, which renders `string`.
+    /// The parameter schemas a `Request` renders: every parameter's, and the querystring's unless its value is the caller's pre-serialized string, which renders `string`.
     fn request_parameter_schemas<'operation>(
         &self,
         operation: &'operation Operation,
@@ -4429,8 +4427,7 @@ fn covered_by_merge(branch: &SchemaNode, merged: bool) -> bool {
     merged && !is_named_branch(branch)
 }
 
-/// Every parameter group in the order an operation's input declares them, the querystring directly
-/// after the `query` group it replaces.
+/// Every parameter group in the order an operation's input declares them, the querystring directly after the `query` group it replaces.
 pub(crate) const PARAMETER_GROUPS: [ParameterGroup; 5] = [
     ParameterGroup::Location(ParamLocation::Path),
     ParameterGroup::Location(ParamLocation::Query),
@@ -4439,9 +4436,7 @@ pub(crate) const PARAMETER_GROUPS: [ParameterGroup; 5] = [
     ParameterGroup::Location(ParamLocation::Cookie),
 ];
 
-/// Where an operation's input holds a parameter: one of the four `in:` locations, or the OpenAPI 3.2
-/// `in: querystring` parameter, which is the whole query string and so never sits in the `query`
-/// group.
+/// Where an operation's input holds a parameter: one of the four `in:` locations, or the OpenAPI 3.2 `in: querystring` parameter, which is the whole query string and so never sits in the `query` group.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ParameterGroup {
     Location(ParamLocation),
@@ -4454,9 +4449,7 @@ impl From<ParamLocation> for ParameterGroup {
     }
 }
 
-/// The property name the emitted input gives one parameter group. A location names the group of
-/// parameters declared there; the querystring names its value itself, since an operation has at most
-/// one.
+/// The property name the emitted input gives one parameter group. A location names the group of parameters declared there; the querystring names its value itself, since an operation has at most one.
 ///
 /// One producer for both the types artifact's `Request` and the client artifact's `Input`, because
 /// the two describe the same operation input: a `Request` value has to be assignable to the
@@ -4464,9 +4457,7 @@ impl From<ParamLocation> for ParameterGroup {
 /// operation carried a header or a cookie. Singular throughout, matching the document's own `in:`
 /// values.
 ///
-/// The spelling is shared without the two types always agreeing: a caller-serialized content
-/// parameter is typed by its schema in the `Request` and as the caller's pre-serialized `string` in
-/// the `Input`, so for such a parameter a `Request` value is not assignable to the `Input`.
+/// The spelling is shared without the two types always agreeing: a caller-serialized content parameter is typed by its schema in the `Request` and as the caller's pre-serialized `string` in the `Input`, so for such a parameter a `Request` value is not assignable to the `Input`.
 ///
 /// The descriptor's own `location` string is this same name, and must stay so: the runtime reads a
 /// parameter as `input[plan.location]`, so the literal a descriptor carries is the key it looks up
@@ -13201,9 +13192,7 @@ mod tests {
         );
     }
 
-    /// One OpenAPI 3.2 operation per querystring media class: a required form-urlencoded value over
-    /// a component, an optional JSON value, a required text value, and an optional caller-serialized
-    /// value over a component.
+    /// One OpenAPI 3.2 operation per querystring media class: a required form-urlencoded value over a component, an optional JSON value, a required text value, and an optional caller-serialized value over a component.
     fn querystring_document() -> Value {
         let querystring = |name: &str, required: bool, media: &str, schema: Value| {
             json!({
