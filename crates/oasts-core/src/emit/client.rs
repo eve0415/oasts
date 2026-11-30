@@ -31,8 +31,8 @@ use super::validators::{
 };
 use super::{
     ClientDocKind, Emitter as TypesEmitter, GeneratedFile, ParameterGroup, RequestBodyAccess,
-    TypeAxis, TypePosition, assign_import_aliases, encode_comment_text, import_clause,
-    import_extension, push_indent, render_property_key, render_ts_string,
+    StreamedUnits, TypeAxis, TypePosition, assign_import_aliases, encode_comment_text,
+    import_clause, import_extension, push_indent, render_property_key, render_ts_string,
     request_body_validator_positions, response_media_names, sse_envelope_name, uppercase_first,
     write_client_operation_tsdoc, write_source_metadata,
 };
@@ -604,17 +604,19 @@ fn emit_operation(
         .validation
         .as_ref()
         .is_some_and(|validation| !validation.response);
-    let streaming_response = plan.response_table.iter().any(|response| {
-        matches!(response.payload, PayloadDisposition::Payload)
-            && !matches!(
-                response_body_side(response.kind, &response.match_key),
-                ResponseBody::Error
-            )
-            && response
-                .media
-                .iter()
-                .any(|entry| entry.decoder.is_streaming())
-    });
+    let streamed = StreamedUnits::of(
+        plan.response_table
+            .iter()
+            .filter(|response| {
+                matches!(response.payload, PayloadDisposition::Payload)
+                    && !matches!(
+                        response_body_side(response.kind, &response.match_key),
+                        ResponseBody::Error
+                    )
+            })
+            .flat_map(|response| &response.media)
+            .filter_map(|entry| entry.decoder.stream()),
+    );
     let decoding_notes = multipart_decoding_notes(plan);
     let (validate_request, validate_response) = validation_flags(model);
     let request_checks = request_validation_checks(
@@ -840,7 +842,7 @@ fn emit_operation(
         &model.config.documentation,
         ClientDocKind::Declaration,
         unchecked_response,
-        streaming_response,
+        streamed,
         &decoding_notes,
     );
     output.push_str("export type ");
@@ -866,7 +868,7 @@ fn emit_operation(
         &model.config.documentation,
         ClientDocKind::Declaration,
         unchecked_response,
-        streaming_response,
+        streamed,
         &decoding_notes,
     );
     output.push_str(&result_type);
@@ -903,7 +905,7 @@ fn emit_operation(
         &model.config.documentation,
         ClientDocKind::ResultFunction,
         unchecked_response,
-        streaming_response,
+        streamed,
         &decoding_notes,
     );
     output.push_str("export async function ");
@@ -932,7 +934,7 @@ fn emit_operation(
         &model.config.documentation,
         ClientDocKind::ThrowFunction,
         unchecked_response,
-        streaming_response,
+        streamed,
         &decoding_notes,
     );
     output.push_str("export async function ");
@@ -5984,7 +5986,7 @@ mod tests {
             &config.documentation,
             ClientDocKind::ResultFunction,
             false,
-            false,
+            StreamedUnits::None,
             &[],
         );
         assert!(flat_parameter_docs.contains("@param X-Trace - Line one."));
@@ -9966,6 +9968,59 @@ mod tests {
             .expect("operation module")
             .content;
         assert!(!buffered.contains(REMARK), "{buffered}");
+    }
+
+    #[test]
+    fn a_streaming_remark_names_the_unit_each_branch_streams() {
+        const HEAD: &str = "A streaming branch resolves when the response headers arrive, so `ok: true` attests only the matched status, the selected media type, and that the stream handle was created.";
+        let events = json!({ "text/event-stream": { "itemSchema": { "type": "object", "properties": { "data": { "type": "string" } } } } });
+        let items = json!({ "application/jsonl": { "itemSchema": { "type": "integer" } } });
+        let records = json!({ "application/json-seq": { "itemSchema": { "type": "integer" } } });
+        for (version, responses, sentence) in [
+            (
+                "3.1.0",
+                json!({ "200": { "description": "events", "content": { "text/event-stream": { "schema": { "type": "integer" } } } } }),
+                "Each server-sent event proves its own framing and decoding as it is yielded, and carries the wire form of its schema; a raw byte stream is never checked against a schema at all.",
+            ),
+            (
+                "3.2.0",
+                json!({ "200": { "description": "events", "content": events.clone() } }),
+                "Each server-sent event proves its own framing and decoding as it is yielded; a raw byte stream is never checked against a schema at all.",
+            ),
+            (
+                "3.2.0",
+                json!({ "200": { "description": "items", "content": items.clone() } }),
+                "Each sequence item proves its own framing and decoding as it is yielded; a raw byte stream is never checked against a schema at all.",
+            ),
+            (
+                "3.2.0",
+                json!({ "200": { "description": "records", "content": records.clone() } }),
+                "Each sequence item proves its own framing and decoding as it is yielded; a raw byte stream is never checked against a schema at all.",
+            ),
+            (
+                "3.2.0",
+                json!({
+                    "200": { "description": "events", "content": events.clone() },
+                    "201": { "description": "items", "content": items.clone() }
+                }),
+                "Each server-sent event and each sequence item proves its own framing and decoding as it is yielded; a raw byte stream is never checked against a schema at all.",
+            ),
+        ] {
+            let document = json!({
+                "openapi": version,
+                "info": { "title": "t", "version": "1" },
+                "paths": { "/ticks": { "get": { "operationId": "watchTicks", "responses": responses.clone() } } }
+            });
+            let (files, diagnostics) = emit_all_client_files(&document);
+            assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+            let module = operation_module(&files, "watchticks");
+            let remark = format!(" * @remarks\n * {HEAD} {sentence}\n");
+            assert_eq!(
+                module.matches(&remark).count(),
+                2,
+                "{version} {responses}: {module}"
+            );
+        }
     }
 
     #[test]

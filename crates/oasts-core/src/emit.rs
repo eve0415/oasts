@@ -4906,16 +4906,76 @@ pub(super) enum ClientDocKind {
     ThrowFunction,
 }
 
+/// What an operation's success branches stream, which decides how the streaming remark names each streamed unit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum StreamedUnits {
+    /// No success branch streams.
+    None,
+    /// Server-sent events as OpenAPI 3.0/3.1 reads them, or raw byte streams, and no OpenAPI 3.2 sequential media.
+    Unsequenced,
+    /// OpenAPI 3.2 server-sent events.
+    Events,
+    /// OpenAPI 3.2 JSON Lines or JSON text sequence items.
+    Items,
+    /// Both OpenAPI 3.2 server-sent events and JSON sequence items, on different branches or media types.
+    EventsAndItems,
+}
+
+impl StreamedUnits {
+    /// The units of the given streaming success branches; a raw stream names no unit of its own.
+    pub(super) fn of(kinds: impl IntoIterator<Item = StreamKind>) -> Self {
+        let (mut streams, mut events, mut items) = (false, false, false);
+        for kind in kinds {
+            streams = true;
+            match kind {
+                StreamKind::Sequence(SequenceKind::SseJson | SequenceKind::SseText { .. }) => {
+                    events = true;
+                }
+                StreamKind::Sequence(SequenceKind::JsonLines | SequenceKind::JsonSeq) => {
+                    items = true;
+                }
+                StreamKind::Sse | StreamKind::Raw => {}
+            }
+        }
+        match (streams, events, items) {
+            (false, ..) => Self::None,
+            (true, false, false) => Self::Unsequenced,
+            (true, true, false) => Self::Events,
+            (true, false, true) => Self::Items,
+            (true, true, true) => Self::EventsAndItems,
+        }
+    }
+
+    /// The streaming remark, or `None` when nothing streams.
+    fn remark(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Unsequenced => Some(
+                "A streaming branch resolves when the response headers arrive, so `ok: true` attests only the matched status, the selected media type, and that the stream handle was created. Each server-sent event proves its own framing and decoding as it is yielded, and carries the wire form of its schema; a raw byte stream is never checked against a schema at all.",
+            ),
+            Self::Events => Some(
+                "A streaming branch resolves when the response headers arrive, so `ok: true` attests only the matched status, the selected media type, and that the stream handle was created. Each server-sent event proves its own framing and decoding as it is yielded; a raw byte stream is never checked against a schema at all.",
+            ),
+            Self::Items => Some(
+                "A streaming branch resolves when the response headers arrive, so `ok: true` attests only the matched status, the selected media type, and that the stream handle was created. Each sequence item proves its own framing and decoding as it is yielded; a raw byte stream is never checked against a schema at all.",
+            ),
+            Self::EventsAndItems => Some(
+                "A streaming branch resolves when the response headers arrive, so `ok: true` attests only the matched status, the selected media type, and that the stream handle was created. Each server-sent event and each sequence item proves its own framing and decoding as it is yielded; a raw byte stream is never checked against a schema at all.",
+            ),
+        }
+    }
+}
+
 pub(super) fn write_client_operation_tsdoc(
     output: &mut String,
     operation: &Operation,
     config: &DocumentationConfig,
     kind: ClientDocKind,
     unchecked_response: bool,
-    // Whether any success branch resolves as a stream. Independent of `unchecked_response`: a
+    // What the success branches stream, if anything. Independent of `unchecked_response`: a
     // stream's proof is weaker whatever the validation setting, because the result resolves before
     // a single body byte has been read.
-    streaming_response: bool,
+    streamed: StreamedUnits,
     // Per-response notes the client emitter owns because they describe runtime decoding, not the
     // declared schema — the multipart part-mapping rules, whose behaviour the specification leaves
     // undefined and which therefore has to be readable at the call site.
@@ -4964,13 +5024,8 @@ pub(super) fn write_client_operation_tsdoc(
                     ),
                 );
             }
-            if streaming_response {
-                tsdoc.remarks.insert(
-                    0,
-                    Cow::Borrowed(
-                        "A streaming branch resolves when the response headers arrive, so `ok: true` attests only the matched status, the selected media type, and that the stream handle was created. Each server-sent event proves its own framing and decoding as it is yielded, and carries the wire form of its schema; a raw byte stream is never checked against a schema at all.",
-                    ),
-                );
+            if let Some(remark) = streamed.remark() {
+                tsdoc.remarks.insert(0, Cow::Borrowed(remark));
             }
             if config.enabled && config.description {
                 tsdoc.params = operation
