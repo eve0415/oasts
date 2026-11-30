@@ -3,18 +3,18 @@
   "private": true,
   "type": "module",
   "devDependencies": {
-    "@tanstack/query-core": "5.102.8",
-    "@types/node": "26.4.0",
+    "@tanstack/query-core": "5.108.4",
+    "@types/node": "26.6.11",
     "esbuild": "0.28.2",
     "msw": "2.15.0",
-    "openapi-msw": "2.0.0",
-    "oxfmt": "0.65.0",
-    "oxlint": "1.80.0",
-    "oxlint-tsgolint": "7.0.2001",
-    "rollup": "4.63.1",
+    "openapi-msw": "2.1.1",
+    "oxfmt": "0.80.0",
+    "oxlint": "1.95.0",
+    "oxlint-tsgolint": "7.0.2009",
+    "rollup": "4.68.9",
     "typescript": "7.0.2",
-    "vite": "8.2.2",
-    "zod": "4.5.4"
+    "vite": "8.4.0",
+    "zod": "4.6.7"
   },
   "engines": {
     "node": ">=24"
