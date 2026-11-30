@@ -554,6 +554,7 @@ pub fn build_client_model(
                 &projector,
                 sink,
             );
+            diagnose_cookie_object_parameters(operation, &param_plans, &projector, sink);
             if let Some(querystring) = &querystring_plan {
                 diagnose_querystring_security(querystring, &effective_security, &analyzed.ir, sink);
             }
@@ -2408,6 +2409,40 @@ fn diagnose_cookie_object_security(
                         scheme.name, property.name, plan.name
                     ),
                     &scheme.source,
+                    Severity::Error,
+                ));
+            }
+        }
+    }
+}
+
+/// An exploded `style: cookie` object sends each declared property as a cookie of that name, so a property named like another cookie parameter of the operation would send that parameter's cookie a second time (`OASTS5003`, as for a cookie API key of that name).
+fn diagnose_cookie_object_parameters(
+    operation: &Operation,
+    plans: &[ParameterPlan],
+    projector: &PrimitiveDomainProjector<'_>,
+    sink: &mut DiagnosticSink,
+) {
+    for plan in plans
+        .iter()
+        .filter(|plan| plan.resolved.helper == HelperId::CookieStyle)
+    {
+        let Ok(properties) = collect_form_properties(&plan.schema, projector) else {
+            continue;
+        };
+        for property in properties {
+            for parameter in operation.parameters.iter().filter(|parameter| {
+                parameter.location == ParamLocation::Cookie
+                    && parameter.name != plan.name
+                    && parameter.name == property.name
+            }) {
+                sink.push(source_diagnostic(
+                    "OASTS5003",
+                    format!(
+                        "cookie parameter '{}' collides with property '{}' of cookie parameter '{}' at the same wire key",
+                        parameter.name, property.name, plan.name
+                    ),
+                    &plan.source,
                     Severity::Error,
                 ));
             }
@@ -10636,6 +10671,101 @@ mod tests {
             );
             assert!(querystring_plan(&model).caller_serialized(), "{content}");
         }
+    }
+
+    #[test]
+    fn a_cookie_parameter_named_like_a_property_of_an_exploded_cookie_object_collides() {
+        let collisions = |parameters: Value| {
+            let document = json!({
+                "openapi": "3.2.0",
+                "components": {
+                    "schemas": {
+                        "Theme": { "type": "object", "properties": { "theme": { "type": "string" } } },
+                        "Prefs": {
+                            "allOf": [
+                                { "type": "object", "properties": { "R": { "type": "integer" } } },
+                                { "$ref": "#/components/schemas/Theme" }
+                            ]
+                        },
+                        "Either": {
+                            "oneOf": [
+                                { "type": "object", "properties": { "color": { "type": "string" } } },
+                                { "type": "object", "properties": { "R": { "type": "integer" } } }
+                            ]
+                        }
+                    }
+                },
+                "paths": {
+                    "/preferences": {
+                        "get": {
+                            "operationId": "getPreferences",
+                            "parameters": parameters,
+                            "responses": { "204": { "description": "ok" } }
+                        }
+                    }
+                }
+            });
+            let (_temp, analyzed, config) = analyzed(
+                &document,
+                json!({ "authEnforcement": "types", "baseUrl": { "source": "runtime" } }),
+            );
+            let mut sink = DiagnosticSink::new();
+            let model = build_client_model(&analyzed, &config, &mut sink);
+            assert_eq!(model.operations.len(), 1);
+            sink.as_slice()
+                .iter()
+                .filter(|diagnostic| diagnostic.code == "OASTS5003")
+                .map(|diagnostic| {
+                    (
+                        diagnostic.message.clone(),
+                        diagnostic.severity,
+                        diagnostic.json_pointer.as_deref().map(str::to_owned),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let object = |style: &str, schema: &str| {
+            json!({
+                "name": "prefs",
+                "in": "cookie",
+                "style": style,
+                "schema": { "$ref": format!("#/components/schemas/{schema}") }
+            })
+        };
+        let cookie = |name: &str, style: &str| json!({ "name": name, "in": "cookie", "style": style, "schema": { "type": "string" } });
+        // A property reached through `allOf` and `$ref` collides with a cookie parameter of any style.
+        for style in ["cookie", "form"] {
+            assert_eq!(
+                collisions(json!([object("cookie", "Prefs"), cookie("theme", style)])),
+                [(
+                    "cookie parameter 'theme' collides with property 'theme' of cookie parameter 'prefs' at the same wire key".to_owned(),
+                    Severity::Error,
+                    Some("/paths/~1preferences/get/parameters/0".to_owned())
+                )],
+                "{style}"
+            );
+        }
+        // A property one `oneOf` branch declares is sent whenever that branch's value is.
+        assert_eq!(
+            collisions(json!([object("cookie", "Either"), cookie("color", "cookie")])),
+            [(
+                "cookie parameter 'color' collides with property 'color' of cookie parameter 'prefs' at the same wire key".to_owned(),
+                Severity::Error,
+                Some("/paths/~1preferences/get/parameters/0".to_owned())
+            )]
+        );
+        // A form cookie sends the whole object under its own name, and a query parameter shares no wire key with a cookie.
+        assert_eq!(
+            collisions(json!([object("form", "Prefs"), cookie("theme", "cookie")])),
+            []
+        );
+        assert_eq!(
+            collisions(json!([
+                object("cookie", "Prefs"),
+                { "name": "theme", "in": "query", "schema": { "type": "string" } }
+            ])),
+            []
+        );
     }
 
     #[test]
