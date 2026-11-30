@@ -9,7 +9,7 @@ bin=target/debug/oasts
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 pnpm exec tsc -p crates/oasts-core/runtime
-for f in petstore-3.0 tictactoe-3.1 petstore-3.2 rules-3.2 methods-3.2 params-3.2; do
+for f in petstore-3.0 tictactoe-3.1 petstore-3.2 rules-3.2 methods-3.2 params-3.2 security-3.2; do
   cp -r "fixtures/$f" "$work/$f"
   (cd "$work/$f" && "$OLDPWD/$bin" generate)
   pnpm exec tsc --strict --noEmit --skipLibCheck false --target es2022 --module esnext --moduleResolution bundler "$work/$f"/generated/types/**/*.ts
@@ -394,7 +394,7 @@ for identity in composition-identity-3.1 composition-identity-3.0; do
   echo "compile-assert matrix ok: $identity"
 done
 
-for f in client-showcase-3.1 petstore-3.0 petstore-3.2 rules-3.2 methods-3.2 params-3.2 tictactoe-3.1 auth-showcase-3.1 server-variables-enum-3.1 relative-server-3.1 wire-fidelity-3.1 media-classification-3.1 form-composition-3.1 multipart-response-3.0 streaming-3.1; do
+for f in client-showcase-3.1 petstore-3.0 petstore-3.2 rules-3.2 methods-3.2 params-3.2 security-3.2 tictactoe-3.1 auth-showcase-3.1 server-variables-enum-3.1 relative-server-3.1 wire-fidelity-3.1 media-classification-3.1 form-composition-3.1 multipart-response-3.0 streaming-3.1; do
   # A fixture whose client config lives in a separate file says so on disk.
   fixture_config=oasts.yaml
   if [[ -f "fixtures/$f/oasts-client.yaml" ]]; then
@@ -407,6 +407,8 @@ pnpm exec tsc --strict --noEmit --skipLibCheck false --target es2022 --module es
 echo "compile-assert matrix ok: client-showcase-3.1"
 pnpm exec tsc --strict --noEmit --skipLibCheck false --target es2022 --module esnext --moduleResolution bundler "$work/client-rules-3.2/compile-assert/cases.ts"
 echo "compile-assert matrix ok: rules-3.2"
+pnpm exec tsc --strict --noEmit --skipLibCheck false --target es2022 --module esnext --moduleResolution bundler "$work/client-security-3.2/compile-assert/cases.ts"
+echo "compile-assert matrix ok: security-3.2"
 
 # The date/time transform showcase, one row per representation plus the validation-bound build.
 # Each row is a distinct emitted pipeline, not a re-run of the same one: the two Temporal modes

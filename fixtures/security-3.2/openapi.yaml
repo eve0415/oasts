@@ -1,0 +1,94 @@
+openapi: 3.2.1
+info:
+  title: OpenAPI 3.2 security
+  version: 1.0.0
+  description: >-
+    An oauth2 scheme with the device authorization flow and authorization server metadata, a deprecated API key, and security requirements keyed by URI references: a fragment naming a component of this document, a relative reference into another document, and both together.
+servers:
+  - url: https://security.example.test/v1
+components:
+  securitySchemes:
+    deviceAuth:
+      type: oauth2
+      oauth2MetadataUrl: https://auth.example.test/.well-known/oauth-authorization-server
+      flows:
+        deviceAuthorization:
+          deviceAuthorizationUrl: https://auth.example.test/device
+          tokenUrl: https://auth.example.test/token
+          refreshUrl: https://auth.example.test/refresh
+          scopes:
+            read:devices: Read the devices on the account
+            offline_access: Keep access while the device is offline
+        clientCredentials:
+          tokenUrl: https://auth.example.test/token
+          scopes:
+            write:devices: Change the devices on the account
+    legacyKey:
+      type: apiKey
+      in: header
+      name: X-Legacy-Key
+      deprecated: true
+  schemas:
+    Device:
+      type: object
+      required:
+        - id
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+paths:
+  /devices:
+    get:
+      operationId: listDevices
+      security:
+        - "#/components/securitySchemes/deviceAuth":
+            - read:devices
+      responses:
+        "200":
+          description: The devices on the account.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Device"
+  /devices/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+    put:
+      operationId: renameDevice
+      security:
+        - "#/components/securitySchemes/deviceAuth":
+            - write:devices
+          ./schemes.yaml#/components/securitySchemes/partnerToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Device"
+      responses:
+        "204":
+          description: Renamed.
+  /legacy:
+    get:
+      operationId: legacyLookup
+      security:
+        - legacyKey: []
+      responses:
+        "204":
+          description: Found.
+  /partners:
+    get:
+      operationId: listPartners
+      security:
+        - ./schemes.yaml#/components/securitySchemes/partnerToken: []
+      responses:
+        "204":
+          description: Listed.

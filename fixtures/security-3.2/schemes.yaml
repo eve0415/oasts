@@ -1,0 +1,6 @@
+components:
+  securitySchemes:
+    partnerToken:
+      type: apiKey
+      in: header
+      name: X-Partner-Token
