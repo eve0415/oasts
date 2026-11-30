@@ -47,10 +47,10 @@ const CODE_HEADER_DUPLICATE: &str = "OASTS2115";
 const CODE_QUERYSTRING_SHAPE: &str = "OASTS2116";
 /// An operation whose parameters, merged with its path item's, hold more than one querystring parameter, or a querystring parameter beside an `in: query` one.
 const CODE_QUERYSTRING_CONFLICT: &str = "OASTS2117";
-/// A Security Scheme Object field that is ignored: a non-boolean OpenAPI 3.2 `deprecated`, an `oauth2MetadataUrl` on a scheme that is not `oauth2`, or one that is not an absolute `https` URL.
-const CODE_SECURITY_SCHEME_FIELD: &str = "OASTS2118";
 /// An OpenAPI 3.2 component security scheme name that looks like a URI reference. A requirement key equal to a component name is read as that name, so such a name can capture a key meant as a URI (OAS 3.2 §4.30, §6.3).
 const CODE_SECURITY_SCHEME_URI_NAME: &str = "OASTS2119";
+/// A Security Scheme Object field that is ignored: a non-boolean OpenAPI 3.2 `deprecated`, an `oauth2MetadataUrl` on a scheme that is not `oauth2`, or one that is not an absolute `https` URL.
+const CODE_SECURITY_SCHEME_FIELD: &str = "OASTS2120";
 const CODE_SERVER_VAR_ENUM_EMPTY: &str = "OASTS2121";
 const CODE_SERVER_VAR_DEFAULT: &str = "OASTS2122";
 const CODE_WEBHOOKS_VERSION: &str = "OASTS2123";

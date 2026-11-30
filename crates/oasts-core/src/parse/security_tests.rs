@@ -692,22 +692,22 @@ fn security_scheme_3_2_fields_are_read_and_checked() {
         warnings,
         [
             (
-                "OASTS2118",
+                "OASTS2120",
                 Severity::Warning,
                 "/components/securitySchemes/insecure/oauth2MetadataUrl"
             ),
             (
-                "OASTS2118",
+                "OASTS2120",
                 Severity::Warning,
                 "/components/securitySchemes/relative/oauth2MetadataUrl"
             ),
             (
-                "OASTS2118",
+                "OASTS2120",
                 Severity::Warning,
                 "/components/securitySchemes/key/oauth2MetadataUrl"
             ),
             (
-                "OASTS2118",
+                "OASTS2120",
                 Severity::Warning,
                 "/components/securitySchemes/key/deprecated"
             ),
@@ -1066,8 +1066,8 @@ fn a_metadata_url_carrying_whitespace_is_ignored() {
     assert_eq!(
         codes(&sink),
         [
-            ("OASTS2118", Severity::Warning),
-            ("OASTS2118", Severity::Warning)
+            ("OASTS2120", Severity::Warning),
+            ("OASTS2120", Severity::Warning)
         ]
     );
 }
