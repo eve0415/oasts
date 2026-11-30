@@ -8710,7 +8710,7 @@ mod tests {
             .find(|diagnostic| diagnostic.code == "OASTS3101")
             .expect("empty enum diagnostic");
         assert_eq!(diagnostic.severity, Severity::Warning);
-        assert!(diagnostic.message.contains("OpenAPI 3.1 (SHOULD)"));
+        assert!(diagnostic.message.contains("OpenAPI 3.1 or later (SHOULD)"));
         assert!(generated_body(&files[0]).ends_with("export type Empty = never;\n"));
     }
 
@@ -11342,7 +11342,7 @@ mod tests {
     #[test]
     fn official_fixtures_emit_deterministically() {
         let fixture_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
-        for name in ["petstore-3.0", "tictactoe-3.1"] {
+        for name in ["petstore-3.0", "tictactoe-3.1", "petstore-3.2"] {
             let directory = fixture_root.join(name);
             let config = load_single(Some(&directory.join("oasts.yaml")), &directory)
                 .expect("fixture config");

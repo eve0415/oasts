@@ -126,10 +126,24 @@ pub struct RemovedDeclarations {
     pub callbacks: Vec<String>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// A supported OpenAPI minor line. Ordered oldest first, so a rule one line introduces and every later line keeps is written `version >= OasVersion::V3_1`.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum OasVersion {
     V3_0,
     V3_1,
+    V3_2,
+}
+
+impl OasVersion {
+    /// The `major.minor` the line is written as.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::V3_0 => "3.0",
+            Self::V3_1 => "3.1",
+            Self::V3_2 => "3.2",
+        }
+    }
 }
 
 impl Default for OasVersion {
@@ -985,6 +999,15 @@ mod tests {
     use std::mem::size_of;
 
     use super::*;
+
+    #[test]
+    fn versions_order_oldest_first_and_label_their_minor_line() {
+        assert!(OasVersion::V3_0 < OasVersion::V3_1);
+        assert!(OasVersion::V3_1 < OasVersion::V3_2);
+        assert_eq!(OasVersion::V3_0.label(), "3.0");
+        assert_eq!(OasVersion::V3_1.label(), "3.1");
+        assert_eq!(OasVersion::V3_2.label(), "3.2");
+    }
 
     /// `into_meta` is the owned counterpart of `meta()`, and its arms are what a lowering relies on
     /// to carry a node's source location and annotations onto the node that replaces it. Every

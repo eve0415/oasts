@@ -107,9 +107,11 @@ In the order they happen. The first two are refused before a request is made; th
 
 | Code | Severity | Meaning |
 | --- | --- | --- |
+| `OASTS2101` | error | An `openapi` field the compiler cannot read. The entry document's is missing or not a string, or an OpenAPI document — the entry or one it references — names a version other than `3.0.x`, `3.1.x` or `3.2.x`. A referenced document whose `openapi` member is an object or a boolean, such as a schema map with an entry of that name, is not an OpenAPI document at all and is read as schemas |
 | `OASTS2105` | warning | A lowercase status range (`4xx`) — canonicalized and reported, not rejected |
 | `OASTS2106` | error | Two keys in one responses object naming the same status once canonicalized |
 | `OASTS2107` | warning | Pruning removed every component schema and no operation survived either |
+| `OASTS2108` | warning | A referenced OpenAPI document declaring a different minor version from the entry document. It is interpreted under the entry document's version |
 | `OASTS2201` | warning | A schema construct this OpenAPI version does not define — a 3.1-only keyword in a 3.0 document, a boolean schema in 3.0, a parameter with neither `schema` nor `content`. The construct is dropped; the type widens to `unknown` only where no representable sibling remains |
 | `OASTS2205` | warning | A narrowing keyword the emitted TypeScript cannot apply, where the leaf does *not* widen to `unknown`. The validators artifact enforces it instead |
 | `OASTS2215` | error | A `$recursiveRef` written with a value other than `"#"` |

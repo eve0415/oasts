@@ -1967,9 +1967,9 @@ fn analyze_finite_values(
                     "enum must contain at least one member in OpenAPI 3.0 (MUST)",
                     analysis.sink,
                 ),
-                OasVersion::V3_1 => enum_warning(
+                OasVersion::V3_1 | OasVersion::V3_2 => enum_warning(
                     meta,
-                    "enum should contain at least one member in OpenAPI 3.1 (SHOULD); the schema admits no value and is lowered to never",
+                    "enum should contain at least one member in OpenAPI 3.1 or later (SHOULD); the schema admits no value and is lowered to never",
                     analysis.sink,
                 ),
             }

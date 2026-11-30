@@ -1,4 +1,4 @@
-//! OpenAPI 3.0/3.1 parsing into the version-neutral IR.
+//! OpenAPI 3.0/3.1/3.2 parsing into the version-neutral IR.
 
 use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use rayon::prelude::*;
@@ -32,6 +32,8 @@ const CODE_OPERATION_REF: &str = "OASTS2104";
 const CODE_RESPONSE_STATUS_CASE: &str = "OASTS2105";
 /// Two keys in one responses object that name the same status once canonicalized.
 const CODE_RESPONSE_STATUS_DUPLICATE: &str = "OASTS2106";
+/// A referenced OpenAPI document declaring a different minor line from the entry document. One compile reads every document under one line, so it is interpreted under the entry's.
+const CODE_VERSION_MISMATCH: &str = "OASTS2108";
 const CODE_MEDIA_TYPE: &str = "OASTS2111";
 const CODE_DUPLICATE_MEDIA_TYPE: &str = "OASTS2112";
 const CODE_RESERVED_HEADER_PARAMETER: &str = "OASTS2113";
@@ -78,54 +80,83 @@ const PARALLEL_PARSE_MIN_ITEMS: usize = 64;
 /// 3.0's dialect is not JSON Schema at all, so there they stay unrepresentable.
 const DYNAMIC_REF_KEYWORDS: [&str; 2] = ["$dynamicRef", "$recursiveRef"];
 
-/// Detects the entry document's supported OpenAPI line.
-pub fn detect_version(graph: &DocumentGraph, sink: &mut DiagnosticSink) -> Option<OasVersion> {
-    let document = graph.entry();
-    let Some(version) = document.value.get("openapi").and_then(Value::as_str) else {
-        sink.push(
-            Diagnostic::input(
-                CODE_VERSION,
-                "entry document is missing a string 'openapi' field",
-            )
-            .with_source(&document.source_id)
-            .with_json_pointer("/openapi"),
-        );
+/// Reads an `openapi` field value as a supported OpenAPI line: `3.0.N`, `3.1.N` or `3.2.N` with a numeric patch. Every other spelling, a pre-release suffix included, is unsupported.
+///
+/// The one parser of the field: the loader calls it for every document whose root is an OpenAPI Object, and the parser reads the entry document's answer back from the graph.
+#[must_use]
+pub fn detect_version(version: &str) -> Option<OasVersion> {
+    let mut parts = version.split('.');
+    let (Some("3"), Some(minor), Some(patch), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
         return None;
     };
-    let mut parts = version.split('.');
-    let detected = match (parts.next(), parts.next(), parts.next(), parts.next()) {
-        (Some("3"), Some("0"), Some(patch), None)
-            if !patch.is_empty() && patch.bytes().all(|byte| byte.is_ascii_digit()) =>
-        {
-            Some(OasVersion::V3_0)
-        }
-        (Some("3"), Some("1"), Some(patch), None)
-            if !patch.is_empty() && patch.bytes().all(|byte| byte.is_ascii_digit()) =>
-        {
-            Some(OasVersion::V3_1)
-        }
-        _ => None,
-    };
-    if detected.is_none() {
-        sink.push(
-            Diagnostic::input(
-                CODE_VERSION,
-                format!("unsupported OpenAPI version '{version}'; expected 3.0.x or 3.1.x"),
-            )
-            .with_source(&document.source_id)
-            .with_json_pointer("/openapi"),
-        );
+    if patch.is_empty() || !patch.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
     }
-    detected
+    match minor {
+        "0" => Some(OasVersion::V3_0),
+        "1" => Some(OasVersion::V3_1),
+        "2" => Some(OasVersion::V3_2),
+        _ => None,
+    }
+}
+
+/// The error for an `openapi` field [`detect_version`] does not accept.
+pub(crate) fn unsupported_version(version: &Value, source_id: &str) -> Diagnostic {
+    let written = version
+        .as_str()
+        .map_or_else(|| version.to_string(), |text| format!("'{text}'"));
+    Diagnostic::input(
+        CODE_VERSION,
+        format!("unsupported OpenAPI version {written}; expected 3.0.x, 3.1.x or 3.2.x"),
+    )
+    .with_source(source_id)
+    .with_json_pointer("/openapi")
+}
+
+/// The warning for a referenced OpenAPI document whose line differs from the entry document's.
+pub(crate) fn version_mismatch(
+    source_id: &str,
+    declared: OasVersion,
+    entry: OasVersion,
+) -> Diagnostic {
+    let (declared, entry) = (declared.label(), entry.label());
+    let mut warning = Diagnostic::input(
+        CODE_VERSION_MISMATCH,
+        format!(
+            "document declares OpenAPI {declared} but the entry document declares OpenAPI {entry}; it is interpreted under OpenAPI {entry}"
+        ),
+    )
+    .with_source(source_id)
+    .with_json_pointer("/openapi");
+    warning.severity = Severity::Warning;
+    warning
+}
+
+/// The entry document's OpenAPI line, as the loader read it.
+fn entry_version(graph: &DocumentGraph, sink: &mut DiagnosticSink) -> Option<OasVersion> {
+    let document = graph.entry();
+    if document.oas_version.is_some() {
+        return document.oas_version;
+    }
+    sink.push(match document.value.get("openapi") {
+        Some(version @ Value::String(_)) => unsupported_version(version, &document.source_id),
+        _ => Diagnostic::input(
+            CODE_VERSION,
+            "entry document is missing a string 'openapi' field",
+        )
+        .with_source(&document.source_id)
+        .with_json_pointer("/openapi"),
+    });
+    None
 }
 
 /// Parses the loaded entry document. Unsupported schema leaves remain in the
 /// returned IR as `SchemaNode::Unknown` while diagnostics accumulate.
 pub fn parse(graph: &DocumentGraph, sink: &mut DiagnosticSink) -> Option<Ir> {
-    match detect_version(graph, sink)? {
-        OasVersion::V3_0 => Some(Parser::new(graph, OasVersion::V3_0, sink).parse_ir()),
-        OasVersion::V3_1 => Some(Parser::new(graph, OasVersion::V3_1, sink).parse_ir()),
-    }
+    let version = entry_version(graph, sink)?;
+    Some(Parser::new(graph, version, sink).parse_ir())
 }
 
 struct Parser<'graph, 'sink> {
@@ -173,9 +204,9 @@ impl ParsedFinite {
             // hand the object and tuple paths a finite constraint carrying no values, which
             // asserts a restriction the document did not make in a dialect that cannot express it.
             declared: object.contains_key("enum")
-                || (version == OasVersion::V3_1 && object.contains_key("const")),
+                || (version >= OasVersion::V3_1 && object.contains_key("const")),
             enum_values: object.get("enum").and_then(Value::as_array).cloned(),
-            const_value: (version == OasVersion::V3_1)
+            const_value: (version >= OasVersion::V3_1)
                 .then(|| object.get("const").cloned())
                 .flatten(),
         }
@@ -1758,7 +1789,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 if raw_enum_empty {
                     let enum_pointer = append_pointer(&pointer, "enum");
                     let message = format!("server variable '{name}' declares an empty enum");
-                    if self.version == OasVersion::V3_1 {
+                    if self.version >= OasVersion::V3_1 {
                         self.sink.push(self.input_diagnostic(
                             CODE_SERVER_VAR_ENUM_EMPTY,
                             node.doc_id,
@@ -1779,7 +1810,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                     let message = format!(
                         "server variable '{name}' default '{default}' is not one of its enum values"
                     );
-                    if self.version == OasVersion::V3_1 {
+                    if self.version >= OasVersion::V3_1 {
                         self.sink.push(self.input_diagnostic(
                             CODE_SERVER_VAR_DEFAULT,
                             node.doc_id,
@@ -2081,7 +2112,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
     fn parse_schema_dispatch(&mut self, node: NodeView<'graph>) -> SchemaNode {
         if let Some(boolean) = node.value.as_bool() {
             let meta = self.schema_meta(&node, None);
-            if self.version == OasVersion::V3_1 {
+            if self.version >= OasVersion::V3_1 {
                 return if boolean {
                     SchemaNode::Any { meta }
                 } else {
@@ -2098,11 +2129,11 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             return self.unsupported_schema(
                 node.doc_id,
                 &node.pointer,
-                "schema must be an object or an OpenAPI 3.1 boolean schema",
+                "schema must be an object or a boolean schema (OpenAPI 3.1 or later)",
             );
         };
         let mut meta = self.schema_meta(&node, Some(object));
-        if self.version == OasVersion::V3_1
+        if self.version >= OasVersion::V3_1
             && meta.validation_applicators().property_names.is_some()
         {
             self.sink.push(self.warning_diagnostic(
@@ -2139,15 +2170,15 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             let pointer = append_pointer(&node.pointer, "enum");
             let message = match self.version {
                 OasVersion::V3_0 => "enum must contain at least one member in OpenAPI 3.0 (MUST)",
-                OasVersion::V3_1 => {
-                    "enum should contain at least one member in OpenAPI 3.1 (SHOULD); the schema admits no value and is lowered to never"
+                OasVersion::V3_1 | OasVersion::V3_2 => {
+                    "enum should contain at least one member in OpenAPI 3.1 or later (SHOULD); the schema admits no value and is lowered to never"
                 }
             };
             let diagnostic = match self.version {
                 OasVersion::V3_0 => {
                     self.input_diagnostic(CODE_ENUM_RULE_14, node.doc_id, &pointer, message)
                 }
-                OasVersion::V3_1 => {
+                OasVersion::V3_1 | OasVersion::V3_2 => {
                     self.warning_diagnostic(CODE_ENUM_RULE_14, node.doc_id, &pointer, message)
                 }
             };
@@ -2232,7 +2263,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 };
             }
         }
-        if self.version == OasVersion::V3_1 {
+        if self.version >= OasVersion::V3_1 {
             for keyword in [
                 "contains",
                 "minContains",
@@ -2292,7 +2323,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
         // A dynamic reference is an applicator, exactly like `$ref`, so it counts as one piece of
         // the conjunction below. Under 3.0 it is not a keyword at all and falls through to the
         // unsupported path instead.
-        let dynamic = if self.version == OasVersion::V3_1 {
+        let dynamic = if self.version >= OasVersion::V3_1 {
             DYNAMIC_REF_KEYWORDS
                 .iter()
                 .find_map(|keyword| object.get(*keyword).map(|value| (*keyword, value)))
@@ -2408,7 +2439,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 meta,
             };
         }
-        if self.version == OasVersion::V3_1 && object.contains_key("prefixItems") {
+        if self.version >= OasVersion::V3_1 && object.contains_key("prefixItems") {
             return self.parse_tuple(node, object, meta);
         }
         self.parse_typed_schema(node, object, meta)
@@ -2477,7 +2508,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             });
         }
         if has_typed {
-            let typed = if self.version == OasVersion::V3_1 && object.contains_key("prefixItems") {
+            let typed = if self.version >= OasVersion::V3_1 && object.contains_key("prefixItems") {
                 self.parse_tuple(node, object, typed_meta)
             } else {
                 self.parse_typed_schema(node, object, typed_meta)
@@ -2751,7 +2782,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
         object: &'graph Map<String, Value>,
         mut meta: SchemaMeta,
     ) -> SchemaNode {
-        if self.version == OasVersion::V3_1
+        if self.version >= OasVersion::V3_1
             && let Some(types) = object.get("type").and_then(Value::as_array)
         {
             let mut names = Vec::new();
@@ -2867,7 +2898,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
         let finite = ParsedFinite::from_object(object, self.version);
         if object.contains_key("properties")
             || object.contains_key("additionalProperties")
-            || (self.version == OasVersion::V3_1 && object.contains_key("dependentRequired"))
+            || (self.version >= OasVersion::V3_1 && object.contains_key("dependentRequired"))
         {
             return self.parse_object(node, object, finite, meta);
         }
@@ -2980,7 +3011,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             "number" => self.parse_primitive(object, PrimitiveType::Number, finite, meta),
             "integer" => self.parse_primitive(object, PrimitiveType::Integer, finite, meta),
             "boolean" => self.parse_primitive(object, PrimitiveType::Boolean, finite, meta),
-            "null" if self.version == OasVersion::V3_1 => {
+            "null" if self.version >= OasVersion::V3_1 => {
                 self.parse_primitive(object, PrimitiveType::Null, finite, meta)
             }
             "object" => self.parse_object(node, object, finite, meta),
@@ -3115,7 +3146,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 })))
             }
         };
-        let dependent_required = if self.version == OasVersion::V3_1 {
+        let dependent_required = if self.version >= OasVersion::V3_1 {
             collect_dependent_required(object)
         } else {
             Vec::new()
@@ -3194,7 +3225,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 unsatisfiable: false,
             }
         };
-        if self.version == OasVersion::V3_1
+        if self.version >= OasVersion::V3_1
             && object
                 .get("type")
                 .and_then(Value::as_array)
@@ -3273,14 +3304,14 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
         }
         let examples = match self.version {
             OasVersion::V3_0 => object.get("example").cloned().into_iter().collect(),
-            OasVersion::V3_1 => match object.get("examples") {
+            OasVersion::V3_1 | OasVersion::V3_2 => match object.get("examples") {
                 None => Vec::new(),
                 Some(Value::Array(values)) => values.clone(),
                 Some(_) => {
                     self.shape_error(
                         node.doc_id,
                         &append_pointer(&node.pointer, "examples"),
-                        "schema examples must be an array in OpenAPI 3.1",
+                        "schema examples must be an array in OpenAPI 3.1 or later",
                     );
                     Vec::new()
                 }
@@ -3302,7 +3333,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 .get("writeOnly")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
-            content_encoding: (self.version == OasVersion::V3_1)
+            content_encoding: (self.version >= OasVersion::V3_1)
                 .then(|| string_field(object, "contentEncoding"))
                 .flatten(),
             docs: SchemaDocs {
@@ -3350,7 +3381,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             ValidationApplicators::default()
         } else {
             let mut pattern_properties = Vec::new();
-            if self.version == OasVersion::V3_1
+            if self.version >= OasVersion::V3_1
                 && let Some(value) = object.get("patternProperties")
             {
                 let pointer = append_pointer(&node.pointer, "patternProperties");
@@ -3388,7 +3419,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                     self.shape_error(node.doc_id, &pointer, "patternProperties must be an object");
                 }
             }
-            let min_contains = if self.version == OasVersion::V3_1 {
+            let min_contains = if self.version >= OasVersion::V3_1 {
                 object.get("minContains").and_then(|value| {
                     value.as_u64().or_else(|| {
                         self.shape_error(
@@ -3402,7 +3433,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             } else {
                 None
             };
-            let max_contains = if self.version == OasVersion::V3_1 {
+            let max_contains = if self.version >= OasVersion::V3_1 {
                 object.get("maxContains").and_then(|value| {
                     value.as_u64().or_else(|| {
                         self.shape_error(
@@ -3416,7 +3447,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             } else {
                 None
             };
-            let contains = (self.version == OasVersion::V3_1)
+            let contains = (self.version >= OasVersion::V3_1)
                 .then(|| object.get("contains"))
                 .flatten()
                 .map(|value| {
@@ -3431,7 +3462,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                     })
                 });
             let mut dependent_schemas = Vec::new();
-            if self.version == OasVersion::V3_1
+            if self.version >= OasVersion::V3_1
                 && let Some(value) = object.get("dependentSchemas")
             {
                 let pointer = append_pointer(&node.pointer, "dependentSchemas");
@@ -3453,7 +3484,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                     self.shape_error(node.doc_id, &pointer, "dependentSchemas must be an object");
                 }
             }
-            let conditional = (self.version == OasVersion::V3_1)
+            let conditional = (self.version >= OasVersion::V3_1)
                 .then(|| object.get("if"))
                 .flatten()
                 .map(|value| {
@@ -3487,7 +3518,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                         value,
                     }))
                 }),
-                property_names: (self.version == OasVersion::V3_1)
+                property_names: (self.version >= OasVersion::V3_1)
                     .then(|| object.get("propertyNames"))
                     .flatten()
                     .map(|value| {
@@ -3501,7 +3532,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 contains,
                 dependent_schemas,
                 conditional,
-                unevaluated_properties: (self.version == OasVersion::V3_1)
+                unevaluated_properties: (self.version >= OasVersion::V3_1)
                     .then(|| object.get("unevaluatedProperties"))
                     .flatten()
                     .map(|value| {
@@ -3511,7 +3542,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                             value,
                         }))
                     }),
-                unevaluated_items: (self.version == OasVersion::V3_1)
+                unevaluated_items: (self.version >= OasVersion::V3_1)
                     .then(|| object.get("unevaluatedItems"))
                     .flatten()
                     .map(|value| {
@@ -4172,7 +4203,7 @@ fn collect_numeric_constraints(
             .get(key)
             .and_then(Value::as_bool)
             .map(ExclusiveBound::Boolean),
-        OasVersion::V3_1 => object
+        OasVersion::V3_1 | OasVersion::V3_2 => object
             .get(key)
             .and_then(Value::as_number)
             .cloned()
@@ -4455,7 +4486,7 @@ fn has_typed_or_constraint_content(object: &Map<String, Value>, version: OasVers
         "contentEncoding",
     ];
     BOTH_VERSIONS.iter().any(|key| object.contains_key(*key))
-        || (version == OasVersion::V3_1 && V3_1_ONLY.iter().any(|key| object.contains_key(*key)))
+        || (version >= OasVersion::V3_1 && V3_1_ONLY.iter().any(|key| object.contains_key(*key)))
 }
 
 /// Whether the lowered node carries a `not` that admits every instance, and so admits nothing
@@ -5246,7 +5277,7 @@ mod tests {
         assert!(sink.as_slice().iter().any(|diagnostic| {
             diagnostic.code == CODE_ENUM_RULE_14
                 && diagnostic.severity == Severity::Warning
-                && diagnostic.message.contains("OpenAPI 3.1 (SHOULD)")
+                && diagnostic.message.contains("OpenAPI 3.1 or later (SHOULD)")
         }));
         assert!(matches!(ir.schemas[0].schema, SchemaNode::Tuple { .. }));
         assert!(matches!(ir.schemas[1].schema, SchemaNode::Never { .. }));
@@ -5584,7 +5615,7 @@ mod tests {
     fn empty_schema_enum_obeys_version_rule_and_lowers_to_never() {
         for (version, severity, rule) in [
             ("3.0.3", Severity::Error, "OpenAPI 3.0 (MUST)"),
-            ("3.1.0", Severity::Warning, "OpenAPI 3.1 (SHOULD)"),
+            ("3.1.0", Severity::Warning, "OpenAPI 3.1 or later (SHOULD)"),
         ] {
             let document = schemas_doc(
                 version,
@@ -7080,27 +7111,89 @@ mod tests {
 
     #[test]
     fn detects_supported_and_rejects_other_versions() {
-        for version in ["3.0.3", "3.1.0"] {
-            let (_temp, graph) = graph_for(&json!({ "openapi": version }));
-            let mut sink = DiagnosticSink::new();
-            assert!(detect_version(&graph, &mut sink).is_some());
-            assert!(!sink.has_errors());
+        for (version, expected) in [
+            ("3.0.3", OasVersion::V3_0),
+            ("3.1.0", OasVersion::V3_1),
+            ("3.2.0", OasVersion::V3_2),
+            ("3.2.1", OasVersion::V3_2),
+            ("3.2.10", OasVersion::V3_2),
+        ] {
+            assert_eq!(detect_version(version), Some(expected), "{version}");
         }
-        for document in [
-            json!({ "openapi": "2.0" }),
-            json!({ "openapi": "3.2.0" }),
-            json!({}),
+        for version in [
+            "2.0",
+            "3.3.0",
+            "4.0.0",
+            "3.2",
+            "3.2.",
+            "3.2.0-rc1",
+            "3.2.x",
+            "3.2.0.1",
+            "",
+        ] {
+            assert_eq!(detect_version(version), None, "{version}");
+        }
+    }
+
+    #[test]
+    fn parses_the_entry_under_the_line_the_loader_read() {
+        for (version, expected) in [
+            ("3.0.3", OasVersion::V3_0),
+            ("3.1.0", OasVersion::V3_1),
+            ("3.2.0", OasVersion::V3_2),
+        ] {
+            let (_temp, ir, sink) = parse_value(&json!({ "openapi": version }));
+            assert_eq!(ir.version, expected, "{version}");
+            assert!(sink.as_slice().is_empty(), "{:?}", sink.as_slice());
+        }
+    }
+
+    #[test]
+    fn reports_an_entry_without_a_supported_version() {
+        for (document, message) in [
+            (
+                json!({ "openapi": "3.3.0" }),
+                "unsupported OpenAPI version '3.3.0'; expected 3.0.x, 3.1.x or 3.2.x",
+            ),
+            (
+                json!({ "openapi": "2.0" }),
+                "unsupported OpenAPI version '2.0'; expected 3.0.x, 3.1.x or 3.2.x",
+            ),
+            (
+                json!({ "openapi": 3.1 }),
+                "entry document is missing a string 'openapi' field",
+            ),
+            (
+                json!({}),
+                "entry document is missing a string 'openapi' field",
+            ),
         ] {
             let (_temp, graph) = graph_for(&document);
             let mut sink = DiagnosticSink::new();
-            assert!(detect_version(&graph, &mut sink).is_none());
-            assert!(sink.has_errors());
+            assert!(parse(&graph, &mut sink).is_none(), "{document}");
+            let reported = sink
+                .as_slice()
+                .iter()
+                .map(|diagnostic| {
+                    (
+                        diagnostic.code,
+                        diagnostic.severity,
+                        diagnostic.message.as_str(),
+                        diagnostic.json_pointer.as_deref(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                reported,
+                [("OASTS2101", Severity::Error, message, Some("/openapi"))],
+                "{document}"
+            );
         }
     }
 
     #[test]
     fn official_fixtures_parse_without_input_errors() {
-        for name in ["petstore-3.0", "tictactoe-3.1"] {
+        for name in ["petstore-3.0", "tictactoe-3.1", "petstore-3.2"] {
             let (_config, graph) = load_fixture(name);
             let mut sink = DiagnosticSink::new();
             let ir = parse(&graph, &mut sink).expect("supported fixture");
@@ -8607,27 +8700,29 @@ mod tests {
     }
 
     #[test]
-    fn server_variable_empty_enum_errors_in_31() {
-        let document = json!({
-            "openapi": "3.1.0",
-            "servers": [{
-                "url": "https://{region}.example.test",
-                "variables": { "region": { "default": "us", "enum": [] } }
-            }]
-        });
-        let (_temp, ir, sink) = parse_value(&document);
-        let diagnostic = sink
-            .as_slice()
-            .iter()
-            .find(|diagnostic| diagnostic.code == CODE_SERVER_VAR_ENUM_EMPTY)
-            .expect("empty enum diagnostic");
-        assert_eq!(diagnostic.severity, Severity::Error);
-        assert_eq!(
-            diagnostic.json_pointer.as_deref(),
-            Some("/servers/0/variables/region/enum")
-        );
-        assert!(sink.has_errors());
-        assert!(ir.root_servers[0].variables[0].1.enum_values.is_empty());
+    fn server_variable_empty_enum_errors_from_31() {
+        for version in ["3.1.0", "3.2.0"] {
+            let document = json!({
+                "openapi": version,
+                "servers": [{
+                    "url": "https://{region}.example.test",
+                    "variables": { "region": { "default": "us", "enum": [] } }
+                }]
+            });
+            let (_temp, ir, sink) = parse_value(&document);
+            let diagnostic = sink
+                .as_slice()
+                .iter()
+                .find(|diagnostic| diagnostic.code == CODE_SERVER_VAR_ENUM_EMPTY)
+                .expect("empty enum diagnostic");
+            assert_eq!(diagnostic.severity, Severity::Error, "{version}");
+            assert_eq!(
+                diagnostic.json_pointer.as_deref(),
+                Some("/servers/0/variables/region/enum")
+            );
+            assert!(sink.has_errors());
+            assert!(ir.root_servers[0].variables[0].1.enum_values.is_empty());
+        }
     }
 
     #[test]
@@ -8654,26 +8749,28 @@ mod tests {
     }
 
     #[test]
-    fn server_variable_default_not_in_enum_errors_in_31() {
-        let document = json!({
-            "openapi": "3.1.0",
-            "servers": [{
-                "url": "https://{region}.example.test",
-                "variables": { "region": { "default": "ap", "enum": ["us", "eu"] } }
-            }]
-        });
-        let (_temp, _ir, sink) = parse_value(&document);
-        let diagnostic = sink
-            .as_slice()
-            .iter()
-            .find(|diagnostic| diagnostic.code == CODE_SERVER_VAR_DEFAULT)
-            .expect("default membership diagnostic");
-        assert_eq!(diagnostic.severity, Severity::Error);
-        assert_eq!(
-            diagnostic.json_pointer.as_deref(),
-            Some("/servers/0/variables/region/default")
-        );
-        assert!(sink.has_errors());
+    fn server_variable_default_not_in_enum_errors_from_31() {
+        for version in ["3.1.0", "3.2.0"] {
+            let document = json!({
+                "openapi": version,
+                "servers": [{
+                    "url": "https://{region}.example.test",
+                    "variables": { "region": { "default": "ap", "enum": ["us", "eu"] } }
+                }]
+            });
+            let (_temp, _ir, sink) = parse_value(&document);
+            let diagnostic = sink
+                .as_slice()
+                .iter()
+                .find(|diagnostic| diagnostic.code == CODE_SERVER_VAR_DEFAULT)
+                .expect("default membership diagnostic");
+            assert_eq!(diagnostic.severity, Severity::Error, "{version}");
+            assert_eq!(
+                diagnostic.json_pointer.as_deref(),
+                Some("/servers/0/variables/region/default")
+            );
+            assert!(sink.has_errors());
+        }
     }
 
     #[test]

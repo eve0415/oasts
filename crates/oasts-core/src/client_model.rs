@@ -1194,7 +1194,7 @@ fn field_plan(
     projector: &PrimitiveDomainProjector<'_>,
 ) -> FormFieldPlan {
     let style_applicable = encoding.is_some_and(|encoding| {
-        (!multipart || media.oas_version == OasVersion::V3_1)
+        (!multipart || media.oas_version >= OasVersion::V3_1)
             && (encoding.style.is_some()
                 || encoding.explode.is_some()
                 || encoding.allow_reserved_explicit)
@@ -1389,7 +1389,7 @@ fn default_part_media_impl(
         SchemaNode::Primitive {
             ty: PrimitiveType::String,
             ..
-        } if version == OasVersion::V3_1 && encoding.is_some() => {
+        } if version >= OasVersion::V3_1 && encoding.is_some() => {
             ("application/octet-stream", false)
         }
         SchemaNode::Primitive {
@@ -1406,13 +1406,13 @@ fn default_part_media_impl(
             default_part_media_impl(items, version, items_encoding, projector, visited)
         }
         SchemaNode::Array { .. } => ("text/plain", false),
-        SchemaNode::Any { .. } | SchemaNode::Finite { .. } if version == OasVersion::V3_1 => {
+        SchemaNode::Any { .. } | SchemaNode::Finite { .. } if version >= OasVersion::V3_1 => {
             // Mirror the `Primitive{String}` arm above: a schemaless 3.1 field carrying
             // `contentEncoding` transmits the already-encoded string on the wire (OAS 3.1.1), so it
             // is not a binary upload. Without the annotation the schemaless default stays binary.
             ("application/octet-stream", encoding.is_none())
         }
-        SchemaNode::AllOf { branches, .. } if version == OasVersion::V3_1 && encoding.is_some() => {
+        SchemaNode::AllOf { branches, .. } if version >= OasVersion::V3_1 && encoding.is_some() => {
             // A lowered conjunction (`SchemaMeta::split_for_conjunction`) scatters the original
             // schema's shape and its `contentEncoding` across sibling branches. Classify through
             // them with the reunited `encoding` so a `{$ref, contentEncoding}` part matches the
@@ -2212,7 +2212,7 @@ fn diagnose_form_media(
             ));
         }
         let style_applicable = encoding.is_some_and(|encoding| {
-            (!multipart || media.oas_version == OasVersion::V3_1)
+            (!multipart || media.oas_version >= OasVersion::V3_1)
                 && (encoding.style.is_some()
                     || encoding.explode.is_some()
                     || encoding.allow_reserved_explicit)
@@ -2256,11 +2256,7 @@ fn diagnose_form_media(
                     Severity::Error,
                 ));
             }
-            // Multipart-only: 3.0 multipart style keywords never reach this branch (`style_applicable`
-            // requires `multipart => V3_1`), so `multipart` alone is the correct 3.1 gate. Independent
-            // of the query-legality check above — both can fire on the same field, since they test
-            // different things (is this a legal style/explode combination at all, vs. does multipart
-            // define any per-part wire mapping for it).
+            // Multipart-only: 3.0 multipart style keywords never reach this branch (`style_applicable` requires `multipart => >= V3_1`), so `multipart` alone is the correct 3.1-or-later gate. Independent of the query-legality check above — both can fire on the same field, since they test different things: whether the style/explode combination is legal at all, and whether multipart defines any per-part wire mapping for it.
             if multipart
                 && multipart_style_admission_rejected(
                     style,
@@ -8204,31 +8200,39 @@ mod tests {
 
     #[test]
     fn multipart_31_style_keywords_no_1426() {
-        let document = json!({
-            "openapi": "3.1.0",
-            "paths": { "/forms": { "post": {
-                "requestBody": { "content": {
-                    "multipart/form-data": {
-                        "schema": { "type": "object", "properties": { "field": { "type": "string" } } },
-                        "encoding": { "field": { "style": "form", "explode": true, "allowReserved": true } }
-                    }
-                }},
-                "responses": { "204": { "description": "ok" } }
-            }}}
-        });
-        let diagnostics = client_diagnostics(&document);
-        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        for version in ["3.1.0", "3.2.0"] {
+            let document = json!({
+                "openapi": version,
+                "paths": { "/forms": { "post": {
+                    "requestBody": { "content": {
+                        "multipart/form-data": {
+                            "schema": { "type": "object", "properties": { "field": { "type": "string" } } },
+                            "encoding": { "field": { "style": "form", "explode": true, "allowReserved": true } }
+                        }
+                    }},
+                    "responses": { "204": { "description": "ok" } }
+                }}}
+            });
+            let diagnostics = client_diagnostics(&document);
+            assert!(diagnostics.is_empty(), "{version}: {diagnostics:#?}");
+        }
     }
 
     #[test]
     fn oasts1427_rejects_undefined_multipart_style_combinations() {
+        for version in ["3.1.0", "3.2.0"] {
+            rejects_undefined_multipart_style_combinations(version);
+        }
+    }
+
+    fn rejects_undefined_multipart_style_combinations(version: &str) {
         // Four ways a 3.1 multipart field can have no defined per-part serialization: an array
         // explicitly opting out of the repeated-parts default (`explode: false`), an array under a
         // delimited/deep style (which multipart never defines, unlike urlencoded), an array whose
         // items are objects even under the otherwise-supported form+explode:true pair, and an
         // object with any explicit style keyword at all.
         let document = json!({
-            "openapi": "3.1.0",
+            "openapi": version,
             "paths": { "/forms": { "post": {
                 "requestBody": { "content": {
                     "multipart/form-data": {
@@ -9481,6 +9485,7 @@ mod tests {
         for (version, expected_code) in [
             ("3.0.3", Some(CODE_NON_OAUTH_REQUIREMENT_SCOPES)),
             ("3.1.0", None),
+            ("3.2.0", None),
         ] {
             let document = json!({
                 "openapi": version,
@@ -9525,7 +9530,7 @@ mod tests {
         // so the 3.0-only non-oauth-scopes gate (OASTS5409) still fires; the same document as 3.1 is
         // clean. (Regression: media inference defaulted a media-less document to 3.1 and silently
         // skipped the gate.)
-        for (version, expected) in [("3.0.3", 1usize), ("3.1.0", 0usize)] {
+        for (version, expected) in [("3.0.3", 1usize), ("3.1.0", 0usize), ("3.2.0", 0usize)] {
             let document = json!({
                 "openapi": version,
                 "components": { "securitySchemes": {

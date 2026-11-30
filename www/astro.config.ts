@@ -10,7 +10,7 @@ const nimbusConfig = defineNimbusConfig({
   site: "https://oasts.eve0415.workers.dev",
   title: "oasts",
   description:
-    "Compile OpenAPI 3.0/3.1 into TypeScript types and a zero-dependency typed client.",
+    "Compile OpenAPI 3.0/3.1/3.2 into TypeScript types and a zero-dependency typed client.",
   locale: "en",
   github: "https://github.com/eve0415/oasts",
   // `{path}` arrives relative to the Astro root, and this site is a

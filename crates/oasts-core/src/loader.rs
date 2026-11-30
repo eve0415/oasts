@@ -20,6 +20,8 @@ use url::Url;
 use crate::config::{INTEGRITY_PREFIX, ResolvedConfig, without_credentials};
 use crate::diag::{Diagnostic, DiagnosticSink, Severity};
 use crate::inputs::InputRecorder;
+use crate::ir::OasVersion;
+use crate::parse::{detect_version, unsupported_version, version_mismatch};
 use crate::source::{
     DocumentSource, FetchPolicy, FetchStep, FetcherHandle, RemoteFetcher, SourceHandle, is_rooted,
 };
@@ -55,6 +57,9 @@ pub(crate) const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
 pub struct DocId(usize);
 
 impl DocId {
+    /// The entry document, which is always the first one admitted.
+    const ENTRY: Self = Self(0);
+
     /// Returns the graph-local numeric index.
     #[must_use]
     pub const fn index(self) -> usize {
@@ -186,6 +191,25 @@ pub struct Document {
     /// Digest of the source bytes, taken at load; the bytes themselves are not
     /// retained — everything downstream needs only the parsed value and this hash.
     pub sha256: [u8; 32],
+    /// The OpenAPI line the root declares. `None` when the root is not an OpenAPI Object, and for an entry document whose `openapi` field is missing, not a string or unsupported, which the parser reports.
+    pub oas_version: Option<OasVersion>,
+}
+
+/// Why a document could not join the graph, which decides where a referenced one's failure is reported.
+#[derive(Debug)]
+enum LoadFailure {
+    /// The document was refused, could not be obtained, or would push the graph past a limit, so the failure is reported at the `$ref` that asked for it.
+    Retrieval(Diagnostic),
+    /// The document's own bytes or contents are at fault, so the failure is reported against that document, at the position inside it that the diagnostic names.
+    Content(Diagnostic),
+}
+
+impl From<LoadFailure> for Diagnostic {
+    fn from(failure: LoadFailure) -> Self {
+        match failure {
+            LoadFailure::Retrieval(diagnostic) | LoadFailure::Content(diagnostic) => diagnostic,
+        }
+    }
 }
 
 /// Location of a resolved node in the document graph.
@@ -499,7 +523,7 @@ impl DocumentGraph {
                 // §9.4.2 leaves as undefined behaviour rather than a resolvable target.
                 // `schema_base_at` above already indexed this document, so the ID is known good.
                 let document = &self.documents[base_doc.0];
-                if document.value.get("openapi").is_some() {
+                if is_openapi_root(base_doc, &document.value) {
                     return Ok(DynamicResolution::NonSchemaRoot);
                 }
                 NodeLocation {
@@ -847,7 +871,7 @@ impl<'a> GraphBuilder<'a> {
         }
     }
 
-    fn load_document(&mut self, requested_path: &Path) -> Result<DocId, Diagnostic> {
+    fn load_document(&mut self, requested_path: &Path) -> Result<DocId, LoadFailure> {
         // Resolved file URLs usually produce the same canonical absolute path already stored for
         // the document. Reuse that entry before asking the filesystem to canonicalize every `$ref`.
         if let Some(id) = self.path_to_id.get(requested_path) {
@@ -857,7 +881,7 @@ impl<'a> GraphBuilder<'a> {
         // written yet fails here, and the path it named is the one whose appearance fixes it.
         self.inputs.record(requested_path);
         let canonical_path = self.source.canonicalize(requested_path).map_err(|error| {
-            io_error(
+            LoadFailure::Retrieval(io_error(
                 CODE_DOCUMENT_IO,
                 format!(
                     "failed to canonicalize document '{}': {error}",
@@ -865,37 +889,41 @@ impl<'a> GraphBuilder<'a> {
                 ),
                 None,
                 None,
-            )
+            ))
         })?;
         self.inputs.record(&canonical_path);
-        let source_id =
-            logical_source_id(&canonical_path, &self.workspace_root, &self.allow_roots)?;
+        let source_id = logical_source_id(&canonical_path, &self.workspace_root, &self.allow_roots)
+            .map_err(LoadFailure::Retrieval)?;
 
         if let Some(id) = self.path_to_id.get(&canonical_path) {
             return Ok(*id);
         }
 
-        self.reserve_document(&source_id)?;
+        self.reserve_document(&source_id)
+            .map_err(LoadFailure::Retrieval)?;
 
         // Size limits gate on metadata BEFORE reading, so an oversized target
         // is never buffered into memory just to be rejected.
-        let byte_len = document_byte_len(&self.source, &canonical_path, &source_id)?;
+        let byte_len = document_byte_len(&self.source, &canonical_path, &source_id)
+            .map_err(LoadFailure::Retrieval)?;
         let next_total = self.admit_bytes(byte_len, &source_id)?;
 
         let raw = self.source.read(&canonical_path).map_err(|error| {
-            io_error(
+            LoadFailure::Retrieval(io_error(
                 CODE_DOCUMENT_IO,
-                format!("failed to read document: {error}"),
+                format!("failed to read document '{source_id}': {error}"),
                 Some(&source_id),
                 None,
-            )
+            ))
         })?;
-        let id = self.admit(
-            DocumentLocation::File(canonical_path.clone()),
-            source_id,
-            &raw,
-            next_total,
-        )?;
+        let id = self
+            .admit(
+                DocumentLocation::File(canonical_path.clone()),
+                source_id,
+                &raw,
+                next_total,
+            )
+            .map_err(LoadFailure::Content)?;
         self.path_to_id.insert(canonical_path, id);
         Ok(id)
     }
@@ -906,24 +934,28 @@ impl<'a> GraphBuilder<'a> {
     /// authorized, then one it authorized but did not pin, and only then a host with no way to
     /// retrieve anything. That order means a configuration mistake is always reported as itself,
     /// and the capability refusal is reached only by a request that was otherwise well-formed.
-    fn load_remote_document(&mut self, url: &Url) -> Result<DocId, Diagnostic> {
+    fn load_remote_document(&mut self, url: &Url) -> Result<DocId, LoadFailure> {
         let source_id = url.as_str().to_owned();
         if let Some(id) = self.uri_to_id.get(&source_id) {
             return Ok(*id);
         }
 
-        self.authorize_remote(url, &source_id)?;
+        self.authorize_remote(url, &source_id)
+            .map_err(LoadFailure::Retrieval)?;
         let Some(fetcher) = self.fetcher.get() else {
-            return Err(input_error(
+            return Err(LoadFailure::Retrieval(input_error(
                 CODE_REMOTE_UNAVAILABLE,
                 format!("this host cannot retrieve documents, and '{source_id}' is not local"),
                 Some(&source_id),
                 None,
-            ));
+            )));
         };
 
-        self.reserve_document(&source_id)?;
-        let raw = self.retrieve(fetcher, url, &source_id)?;
+        self.reserve_document(&source_id)
+            .map_err(LoadFailure::Retrieval)?;
+        let raw = self
+            .retrieve(fetcher, url, &source_id)
+            .map_err(LoadFailure::Retrieval)?;
         // The policy caps the transfer, but the cap is the host's to enforce and the graph's
         // accounting is the core's; charging the bytes here keeps one document's size and the
         // graph total answerable by the same limits whichever way it arrived.
@@ -941,33 +973,35 @@ impl<'a> GraphBuilder<'a> {
         match self.config.remote.integrity.get(&source_id) {
             Some(pinned) if *pinned == observed => {}
             Some(pinned) => {
-                return Err(input_error(
+                return Err(LoadFailure::Retrieval(input_error(
                     CODE_REMOTE_INTEGRITY,
                     format!(
                         "'{source_id}' served bytes digesting to {observed}, but remote.integrity pins {pinned}; the document changed, or the response was not the one that was pinned"
                     ),
                     Some(&source_id),
                     None,
-                ));
+                )));
             }
             None => {
-                return Err(input_error(
+                return Err(LoadFailure::Retrieval(input_error(
                     CODE_REMOTE_UNPINNED,
                     format!(
                         "'{source_id}' is not pinned, and an unpinned document cannot be compiled reproducibly; record what it served by adding to remote.integrity: \"{source_id}\": \"{observed}\""
                     ),
                     Some(&source_id),
                     None,
-                ));
+                )));
             }
         }
 
-        let id = self.admit(
-            DocumentLocation::Remote(url.clone()),
-            source_id.clone(),
-            &raw,
-            next_total,
-        )?;
+        let id = self
+            .admit(
+                DocumentLocation::Remote(url.clone()),
+                source_id.clone(),
+                &raw,
+                next_total,
+            )
+            .map_err(LoadFailure::Content)?;
         self.uri_to_id.insert(source_id, id);
         Ok(id)
     }
@@ -1089,23 +1123,25 @@ impl<'a> GraphBuilder<'a> {
     }
 
     /// Charges `byte_len` against both size limits, returning the graph total it would produce.
-    fn admit_bytes(&self, byte_len: u64, source_id: &str) -> Result<u64, Diagnostic> {
+    ///
+    /// A document over `maxDocumentBytes` is too large on its own, while one that only takes the graph past `maxTotalBytes` is refused for what it would add, as a document past `maxDocuments` is.
+    fn admit_bytes(&self, byte_len: u64, source_id: &str) -> Result<u64, LoadFailure> {
         if byte_len > self.config.limits.max_document_bytes {
-            return Err(limit_error(
+            return Err(LoadFailure::Content(limit_error(
                 CODE_MAX_DOCUMENT_BYTES,
                 "maxDocumentBytes",
                 self.config.limits.max_document_bytes,
                 source_id,
-            ));
+            )));
         }
         let next_total = self.total_bytes.saturating_add(byte_len);
         if next_total > self.config.limits.max_total_bytes {
-            return Err(limit_error(
+            return Err(LoadFailure::Retrieval(limit_error(
                 CODE_MAX_TOTAL_BYTES,
                 "maxTotalBytes",
                 self.config.limits.max_total_bytes,
                 source_id,
-            ));
+            )));
         }
         Ok(next_total)
     }
@@ -1123,6 +1159,7 @@ impl<'a> GraphBuilder<'a> {
         if let Some(warning) = warning {
             self.warnings.push(warning);
         }
+        let oas_version = self.declared_version(&value, &source_id)?;
         let sha256 = Sha256::digest(raw).into();
         let id = DocId(self.documents.len());
         if contains_anchor {
@@ -1145,9 +1182,38 @@ impl<'a> GraphBuilder<'a> {
             source_id,
             value,
             sha256,
+            oas_version,
         }));
         self.total_bytes = next_total;
         Ok(id)
+    }
+
+    /// Reads the OpenAPI line of a document about to be admitted.
+    ///
+    /// The entry document is admitted first, so an empty graph means `value` is the entry, whose unsupported version the parser reports. Under a supported entry, any later OpenAPI document must declare a supported line too, and one declaring a different line is read under the entry's. Under an unsupported entry nothing is checked, so the entry's own error is the one the compile stops on. A root whose `openapi` member is a schema declares no line.
+    fn declared_version(
+        &mut self,
+        value: &Value,
+        source_id: &str,
+    ) -> Result<Option<OasVersion>, Diagnostic> {
+        let Some(field) = value
+            .get("openapi")
+            .filter(|field| !is_schema_shaped(field))
+        else {
+            return Ok(None);
+        };
+        let declared = field.as_str().and_then(detect_version);
+        let Some(entry_version) = self.documents.first().and_then(|entry| entry.oas_version) else {
+            return Ok(declared);
+        };
+        let Some(declared) = declared else {
+            return Err(unsupported_version(field, source_id));
+        };
+        if entry_version != declared {
+            self.warnings
+                .push(version_mismatch(source_id, declared, entry_version));
+        }
+        Ok(Some(declared))
     }
 
     fn walk_node(
@@ -1379,15 +1445,11 @@ impl<'a> GraphBuilder<'a> {
                     Retrieval::File(target_path) => self.load_document(&target_path),
                     Retrieval::Remote(url) => self.load_remote_document(&url),
                 }
-                .map_err(|mut diagnostic| {
-                    if diagnostic.source_id.is_none()
-                        && let Some(source_id) = self.source_id(from.doc_id)
-                    {
-                        diagnostic = diagnostic.with_source(source_id);
-                    }
-                    // load_document diagnostics identify the failing file, never a position inside the
-                    // referencing document — the $ref location is always ours to stamp.
-                    diagnostic.with_json_pointer(&reference_pointer)
+                .map_err(|failure| match failure {
+                    LoadFailure::Retrieval(diagnostic) => diagnostic
+                        .with_source(self.documents[from.doc_id.0].source_id.as_str())
+                        .with_json_pointer(&reference_pointer),
+                    LoadFailure::Content(diagnostic) => diagnostic,
                 })?;
             pointer_or_anchor(
                 &target_url,
@@ -1533,7 +1595,7 @@ fn base_at_document(
 
     let mut value = &document.value;
     let mut pointer = String::new();
-    let mut context = if document.value.get("openapi").is_some() {
+    let mut context = if is_openapi_root(document.id, &document.value) {
         WalkContext::NonSchema
     } else {
         match expected_position {
@@ -1706,13 +1768,29 @@ fn collect_dynamic_identifiers(
     Ok(())
 }
 
+/// Whether `value`, the root of document `doc_id`, is an OpenAPI Object rather than a schema.
+///
+/// A referenced root whose `openapi` member is a schema — an object or a boolean, as in a schema map with an entry of that name — is a schema resource. Any other `openapi` value, a number included, can only be an OpenAPI version, read or refused as one. The entry is meant to be an OpenAPI document whatever it declares, so the parser reports a value it cannot read.
+fn is_openapi_root(doc_id: DocId, value: &Value) -> bool {
+    match value.get("openapi") {
+        Some(field) if is_schema_shaped(field) => doc_id == DocId::ENTRY,
+        Some(_) => true,
+        None => false,
+    }
+}
+
+/// Whether `value` could be a JSON Schema, which is always an object or a boolean.
+const fn is_schema_shaped(value: &Value) -> bool {
+    matches!(value, Value::Object(_) | Value::Bool(_))
+}
+
 fn collect_anchors(
     value: &Value,
     base: Url,
     scan: AnchorScan<'_>,
     identifiers: &mut IdentifierRegistry,
 ) -> Result<(), Diagnostic> {
-    let context = if value.get("openapi").is_some() {
+    let context = if is_openapi_root(scan.doc_id, value) {
         WalkContext::NonSchema
     } else {
         WalkContext::Schema
@@ -1902,7 +1980,7 @@ fn document_byte_len(
     source.byte_len(path).map_err(|error| {
         io_error(
             CODE_DOCUMENT_IO,
-            format!("failed to read document metadata: {error}"),
+            format!("failed to read document metadata for '{source_id}': {error}"),
             Some(source_id),
             None,
         )
@@ -3371,6 +3449,457 @@ mod tests {
             )
             .expect("cross-file node should resolve");
         assert_eq!(pet.value["$ref"], "nested.yaml#/Friend");
+    }
+
+    /// Writes an entry declaring `entry` whose one schema is taken from `other.yaml`, written as `other`.
+    fn referencing_graph(directory: &Path, entry: &str, other: &str) -> ResolvedConfig {
+        write(
+            directory,
+            "workspace/entry.yaml",
+            &format!(
+                "openapi: {entry}\ncomponents:\n  schemas:\n    Pet:\n      $ref: ./other.yaml#/components/schemas/Pet\n"
+            ),
+        );
+        write(directory, "workspace/other.yaml", other);
+        resolved_config(directory, "")
+    }
+
+    #[test]
+    fn records_the_line_every_openapi_document_declares() {
+        let directory = TempDir::new().expect("tempdir should be created");
+        let config = referencing_graph(
+            directory.path(),
+            "3.2.1",
+            "openapi: 3.2.0\ncomponents:\n  schemas:\n    Pet: { type: string }\n",
+        );
+        let graph = load_ok(&config);
+        let versions = graph
+            .documents()
+            .iter()
+            .map(|document| (document.source_id.as_str(), document.oas_version))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            versions,
+            [
+                ("workspace/entry.yaml", Some(OasVersion::V3_2)),
+                ("workspace/other.yaml", Some(OasVersion::V3_2)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_document_without_an_openapi_root_declares_no_line() {
+        let directory = TempDir::new().expect("tempdir should be created");
+        let config = referencing_graph(
+            directory.path(),
+            "3.1.0",
+            "components:\n  schemas:\n    Pet: { type: string }\n",
+        );
+        let graph = load_ok(&config);
+        let versions = graph
+            .documents()
+            .iter()
+            .map(|document| document.oas_version)
+            .collect::<Vec<_>>();
+        assert_eq!(versions, [Some(OasVersion::V3_1), None]);
+    }
+
+    #[test]
+    fn warns_when_a_referenced_document_declares_another_line() {
+        for (entry, other, message) in [
+            (
+                "3.1.0",
+                "3.0.3",
+                "document declares OpenAPI 3.0 but the entry document declares OpenAPI 3.1; it is interpreted under OpenAPI 3.1",
+            ),
+            (
+                "3.2.0",
+                "3.1.1",
+                "document declares OpenAPI 3.1 but the entry document declares OpenAPI 3.2; it is interpreted under OpenAPI 3.2",
+            ),
+        ] {
+            let directory = TempDir::new().expect("tempdir should be created");
+            let config = referencing_graph(
+                directory.path(),
+                entry,
+                &format!(
+                    "openapi: {other}\ncomponents:\n  schemas:\n    Pet: {{ type: string }}\n"
+                ),
+            );
+            let mut sink = DiagnosticSink::new();
+            load_graph(&config, &mut InputRecorder::off(), &mut sink).expect("graph should load");
+            let reported = sink
+                .as_slice()
+                .iter()
+                .map(|diagnostic| {
+                    (
+                        diagnostic.code,
+                        diagnostic.severity,
+                        diagnostic.category,
+                        diagnostic.message.as_str(),
+                        diagnostic.source_id.as_deref(),
+                        diagnostic.json_pointer.as_deref(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                reported,
+                [(
+                    "OASTS2108",
+                    Severity::Warning,
+                    Category::Input,
+                    message,
+                    Some("workspace/other.yaml"),
+                    Some("/openapi"),
+                )]
+            );
+        }
+    }
+
+    #[test]
+    fn a_referenced_document_under_an_unsupported_entry_is_not_compared() {
+        for (other, expected) in [("3.1.0", Some(OasVersion::V3_1)), ("3.3.0", None)] {
+            let directory = TempDir::new().expect("tempdir should be created");
+            let config = referencing_graph(
+                directory.path(),
+                "3.3.0",
+                &format!(
+                    "openapi: {other}\ncomponents:\n  schemas:\n    Pet: {{ type: string }}\n"
+                ),
+            );
+            let graph = load_ok(&config);
+            let versions = graph
+                .documents()
+                .iter()
+                .map(|document| document.oas_version)
+                .collect::<Vec<_>>();
+            assert_eq!(versions, [None, expected], "{other}");
+            // The entry's own version is the error the compile reports.
+            let mut sink = DiagnosticSink::new();
+            assert!(crate::parse::parse(&graph, &mut sink).is_none());
+            let reported = sink
+                .as_slice()
+                .iter()
+                .map(|diagnostic| (diagnostic.code, diagnostic.source_id.as_deref()))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                reported,
+                [("OASTS2101", Some("workspace/entry.yaml"))],
+                "{other}"
+            );
+        }
+    }
+
+    /// An error raised inside a referenced document while it is admitted keeps the pointer into that document, rather than taking the `$ref` site in the document that referenced it.
+    #[test]
+    fn an_error_inside_a_referenced_document_points_into_that_document() {
+        let directory = TempDir::new().expect("tempdir should be created");
+        write(
+            directory.path(),
+            "workspace/entry.yaml",
+            "openapi: 3.1.0\ncomponents:\n  schemas:\n    Pet:\n      $ref: ./pet.yaml\n    Other:\n      $ref: ./other.yaml\n",
+        );
+        write(
+            directory.path(),
+            "workspace/pet.yaml",
+            "$id: https://example.test/pet\ntype: string\n",
+        );
+        write(
+            directory.path(),
+            "workspace/other.yaml",
+            "$id: https://example.test/pet\ntype: string\n",
+        );
+        let config = resolved_config(directory.path(), "");
+        let diagnostic = assert_load_code(&config, "OASTS2028");
+        assert_eq!(
+            diagnostic.source_id.as_deref(),
+            Some("workspace/other.yaml")
+        );
+        assert_eq!(diagnostic.json_pointer.as_deref(), Some("/$id"));
+    }
+
+    #[test]
+    fn rejects_a_referenced_document_with_an_unsupported_line() {
+        for (declared, message) in [
+            (
+                "'3.3.0'",
+                "unsupported OpenAPI version '3.3.0'; expected 3.0.x, 3.1.x or 3.2.x",
+            ),
+            (
+                "'3.1'",
+                "unsupported OpenAPI version '3.1'; expected 3.0.x, 3.1.x or 3.2.x",
+            ),
+            (
+                "3.1",
+                "unsupported OpenAPI version 3.1; expected 3.0.x, 3.1.x or 3.2.x",
+            ),
+        ] {
+            let directory = TempDir::new().expect("tempdir should be created");
+            let config = referencing_graph(
+                directory.path(),
+                "3.1.0",
+                &format!(
+                    "openapi: {declared}\ncomponents:\n  schemas:\n    Pet: {{ type: string }}\n"
+                ),
+            );
+            let diagnostic = assert_load_code(&config, "OASTS2101");
+            assert_eq!(diagnostic.severity, Severity::Error);
+            assert_eq!(diagnostic.message, message);
+            assert_eq!(
+                diagnostic.source_id.as_deref(),
+                Some("workspace/other.yaml")
+            );
+            assert_eq!(diagnostic.json_pointer.as_deref(), Some("/openapi"));
+        }
+    }
+
+    /// A referenced root whose `openapi` member is itself a schema — a schema map with an entry of that name — is an ordinary schema resource: its `$anchor`s and `$id`s count, and its version is not read.
+    #[test]
+    fn a_referenced_root_whose_openapi_member_is_a_schema_is_a_schema_resource() {
+        for openapi in ["{ type: string }", "true"] {
+            let directory = TempDir::new().expect("tempdir should be created");
+            write(
+                directory.path(),
+                "workspace/entry.yaml",
+                concat!(
+                    "openapi: 3.1.0\n",
+                    "components:\n",
+                    "  schemas:\n",
+                    "    Pet:\n",
+                    "      $ref: ./defs.yaml#/Pet\n",
+                    "    Tag:\n",
+                    "      $ref: ./defs.yaml#tag\n",
+                    "    Friend:\n",
+                    "      $ref: ./defs.yaml#/$defs/Group/$defs/Friend\n",
+                ),
+            );
+            write(
+                directory.path(),
+                "workspace/defs.yaml",
+                &format!(
+                    concat!(
+                        "openapi: {}\n",
+                        "Pet:\n",
+                        "  type: string\n",
+                        "$defs:\n",
+                        "  Tag:\n",
+                        "    $anchor: tag\n",
+                        "    type: string\n",
+                        "  Group:\n",
+                        "    $id: sub/group.yaml\n",
+                        "    $defs:\n",
+                        "      Friend:\n",
+                        "        $ref: friend.yaml\n",
+                        "  Node:\n",
+                        "    $recursiveRef: '#'\n",
+                    ),
+                    openapi
+                ),
+            );
+            write(
+                directory.path(),
+                "workspace/sub/friend.yaml",
+                "type: integer\n",
+            );
+            let config = resolved_config(directory.path(), "");
+            let graph = load_ok(&config);
+            let defs = graph
+                .documents()
+                .iter()
+                .find(|document| document.source_id == "workspace/defs.yaml")
+                .expect("the referenced document is loaded");
+            assert_eq!(defs.oas_version, None, "{openapi}");
+            assert!(
+                graph
+                    .documents()
+                    .iter()
+                    .any(|document| document.source_id == "workspace/sub/friend.yaml"),
+                "{openapi}"
+            );
+            assert_eq!(
+                graph
+                    .resolve_recursive_ref(defs.id, "/$defs/Node")
+                    .expect("the root is a schema"),
+                DynamicResolution::Plain,
+                "{openapi}"
+            );
+        }
+    }
+
+    /// The entry is meant to be an OpenAPI document, so a non-string `openapi` there does not turn it into a schema: its anchors still register, and the load reaches the parser, which reports the field.
+    #[test]
+    fn an_entry_whose_openapi_member_is_not_a_string_still_loads_as_an_openapi_document() {
+        for openapi in ["{ type: string }", "3.1"] {
+            let directory = TempDir::new().expect("tempdir should be created");
+            write(
+                directory.path(),
+                "workspace/entry.yaml",
+                &format!(
+                    "openapi: {openapi}\ncomponents:\n  schemas:\n    Tag:\n      $anchor: tag\n      type: string\n    Pet:\n      $ref: '#tag'\n"
+                ),
+            );
+            let config = resolved_config(directory.path(), "");
+            let graph = load_ok(&config);
+            assert_eq!(graph.entry().oas_version, None, "{openapi}");
+            assert_eq!(
+                graph
+                    .resolve_recursive_ref(graph.entry().id, "/components/schemas")
+                    .expect("the root is the OpenAPI Object"),
+                DynamicResolution::NonSchemaRoot,
+                "{openapi}"
+            );
+            let mut sink = DiagnosticSink::new();
+            assert!(crate::parse::parse(&graph, &mut sink).is_none());
+            let reported = sink
+                .as_slice()
+                .iter()
+                .map(|diagnostic| {
+                    (
+                        diagnostic.code,
+                        diagnostic.message.as_str(),
+                        diagnostic.json_pointer.as_deref(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                reported,
+                [(
+                    "OASTS2101",
+                    "entry document is missing a string 'openapi' field",
+                    Some("/openapi")
+                )],
+                "{openapi}"
+            );
+        }
+    }
+
+    /// Loads `config` through `fetcher`, which must fail, and returns the one error it reports.
+    fn reported_error(config: &ResolvedConfig, fetcher: FetcherHandle) -> Diagnostic {
+        let mut sink = DiagnosticSink::new();
+        let graph = load_graph_with_host(
+            config,
+            SourceHandle::Fs,
+            fetcher,
+            &mut InputRecorder::off(),
+            &mut sink,
+        );
+        assert!(graph.is_none());
+        let errors = sink
+            .as_slice()
+            .iter()
+            .filter(|diagnostic| diagnostic.severity == Severity::Error)
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(errors.len(), 1, "{errors:#?}");
+        errors.into_iter().next().expect("one error was reported")
+    }
+
+    /// A referenced file that is refused or cannot be obtained is reported at the `$ref` that asked for it, and one whose own bytes are at fault is reported against that file.
+    #[test]
+    fn a_referenced_file_failure_is_reported_where_it_can_be_fixed() {
+        const AT_REF: (&str, Option<&str>) =
+            ("workspace/entry.yaml", Some("/components/schemas/Pet/$ref"));
+        let oversized = format!("Pet: {{ type: string }}\n# {}\n", "x".repeat(1_100));
+        for (reference, pet, limits, code, (source, pointer)) in [
+            (
+                "https://cdn.example/pet.yaml",
+                None,
+                "",
+                "OASTS2021",
+                AT_REF,
+            ),
+            ("./missing.yaml", None, "", "OASTS1003", AT_REF),
+            ("../outside.yaml", None, "", "OASTS2001", AT_REF),
+            (
+                "./pet.yaml#/Pet",
+                Some("Pet: { type: string }\n"),
+                "limits:\n  maxDocuments: 1\n",
+                "OASTS2013",
+                AT_REF,
+            ),
+            (
+                "./pet.yaml#/Pet",
+                Some(oversized.as_str()),
+                "limits:\n  maxTotalBytes: 1024\n",
+                "OASTS2012",
+                AT_REF,
+            ),
+            (
+                "./pet.yaml#/Pet",
+                Some(oversized.as_str()),
+                "limits:\n  maxDocumentBytes: 1024\n",
+                "OASTS2011",
+                ("workspace/pet.yaml", None),
+            ),
+            (
+                "./pet.yaml#/Pet",
+                Some("Pet: [\n"),
+                "",
+                "OASTS2003",
+                ("workspace/pet.yaml", None),
+            ),
+            (
+                "./pet.yaml#/Pet",
+                Some("openapi: 3.3.0\nPet: { type: string }\n"),
+                "",
+                "OASTS2101",
+                ("workspace/pet.yaml", Some("/openapi")),
+            ),
+        ] {
+            let directory = TempDir::new().expect("tempdir should be created");
+            write(
+                directory.path(),
+                "workspace/entry.yaml",
+                &format!(
+                    "openapi: 3.1.0\ncomponents:\n  schemas:\n    Pet:\n      $ref: {reference}\n"
+                ),
+            );
+            write(directory.path(), "outside.yaml", "Pet: { type: string }\n");
+            if let Some(pet) = pet {
+                write(directory.path(), "workspace/pet.yaml", pet);
+            }
+            let config = resolved_config(directory.path(), limits);
+            let diagnostic = reported_error(&config, FetcherHandle::None);
+            assert_eq!(
+                (
+                    diagnostic.code,
+                    diagnostic.source_id.as_deref(),
+                    diagnostic.json_pointer.as_deref()
+                ),
+                (code, Some(source), pointer),
+                "{reference} {limits}"
+            );
+        }
+    }
+
+    /// The `$ref` a failure is reported at is the one in the document that wrote it, not the entry's.
+    #[test]
+    fn a_failure_past_the_first_reference_is_reported_at_the_reference_that_reached_it() {
+        let directory = TempDir::new().expect("tempdir should be created");
+        write(
+            directory.path(),
+            "workspace/entry.yaml",
+            "openapi: 3.1.0\ncomponents:\n  schemas:\n    Pet:\n      $ref: ./pet.yaml#/Pet\n",
+        );
+        write(
+            directory.path(),
+            "workspace/pet.yaml",
+            "Pet:\n  properties:\n    owner:\n      $ref: ./missing.yaml\n",
+        );
+        let config = resolved_config(directory.path(), "");
+        let diagnostic = reported_error(&config, FetcherHandle::None);
+        assert_eq!(
+            (
+                diagnostic.code,
+                diagnostic.source_id.as_deref(),
+                diagnostic.json_pointer.as_deref()
+            ),
+            (
+                "OASTS1003",
+                Some("workspace/pet.yaml"),
+                Some("/Pet/properties/owner/$ref")
+            )
+        );
     }
 
     #[test]
@@ -5144,6 +5673,7 @@ mod tests {
             source_id: "workspace/relative.yaml".to_owned(),
             value: json!({}),
             sha256: [0; 32],
+            oas_version: None,
         };
         let graph = DocumentGraph {
             source: SourceHandle::Fs,
@@ -5416,6 +5946,91 @@ mod tests {
     const OTHER_URI: &str = "https://mirror.example.test/openapi.yaml";
     const ENTRY_DOCUMENT: &str =
         "openapi: 3.1.0\ncomponents:\n  schemas:\n    Pet:\n      type: string\n";
+
+    /// A referenced URI that is refused or cannot be retrieved is reported at the `$ref` that asked for it, and one that served bytes which are at fault is reported against that URI.
+    #[test]
+    fn a_referenced_uri_failure_is_reported_where_it_can_be_fixed() {
+        const PET_URI: &str = "https://cdn.example.test/pet.yaml";
+        const PET: &str = "Pet: { type: string }\n";
+        const AT_REF: (&str, Option<&str>) =
+            ("workspace/entry.yaml", Some("/components/schemas/Pet/$ref"));
+        let oversized = format!("{PET}# {}\n", "x".repeat(1_100));
+        let redirect = Ok(FetchStep::Redirect(
+            "https://elsewhere.example.test/pet.yaml".to_owned(),
+        ));
+        for (answer, pinned, extra, seated, code, (source, pointer)) in [
+            (None, None, "", true, "OASTS2024", AT_REF),
+            (Some(redirect), None, "", true, "OASTS2021", AT_REF),
+            (None, None, "", false, "OASTS2025", AT_REF),
+            (Some(body(PET)), None, "", true, "OASTS2022", AT_REF),
+            (
+                Some(body(PET)),
+                Some("Pet: { type: integer }\n"),
+                "",
+                true,
+                "OASTS2023",
+                AT_REF,
+            ),
+            (
+                Some(body(PET)),
+                Some(PET),
+                "limits:\n  maxDocuments: 1\n",
+                true,
+                "OASTS2013",
+                AT_REF,
+            ),
+            // A retriever that enforces the transfer cap fails the request instead, as an `OASTS2024` at the `$ref`; this is the core's own check, for one that does not.
+            (
+                Some(body(&oversized)),
+                Some(oversized.as_str()),
+                "limits:\n  maxDocumentBytes: 1024\n",
+                true,
+                "OASTS2011",
+                (PET_URI, None),
+            ),
+            (
+                Some(body("Pet: [\n")),
+                Some("Pet: [\n"),
+                "",
+                true,
+                "OASTS2003",
+                (PET_URI, None),
+            ),
+        ] {
+            let directory = TempDir::new().expect("tempdir should be created");
+            write(
+                directory.path(),
+                "workspace/entry.yaml",
+                &format!(
+                    "openapi: 3.1.0\ncomponents:\n  schemas:\n    Pet:\n      $ref: {PET_URI}#/Pet\n"
+                ),
+            );
+            let pins = pinned.map(|document| (PET_URI, document));
+            let config = resolved_config(
+                directory.path(),
+                &format!(
+                    "{extra}{}",
+                    remote_block(&["cdn.example.test"], "", pins.as_slice())
+                ),
+            );
+            let fetcher = RecordingFetcher::new(answer.map(|answer| (PET_URI, answer)));
+            let handle = if seated {
+                FetcherHandle::from(fetcher as Arc<dyn RemoteFetcher>)
+            } else {
+                FetcherHandle::None
+            };
+            let diagnostic = reported_error(&config, handle);
+            assert_eq!(
+                (
+                    diagnostic.code,
+                    diagnostic.source_id.as_deref(),
+                    diagnostic.json_pointer.as_deref()
+                ),
+                (code, Some(source), pointer),
+                "{code}"
+            );
+        }
+    }
 
     #[test]
     fn a_retrieved_entry_is_identified_by_the_uri_that_was_requested() {

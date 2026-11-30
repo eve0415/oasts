@@ -9,7 +9,7 @@ bin=target/debug/oasts
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 pnpm exec tsc -p crates/oasts-core/runtime
-for f in petstore-3.0 tictactoe-3.1; do
+for f in petstore-3.0 tictactoe-3.1 petstore-3.2; do
   cp -r "fixtures/$f" "$work/$f"
   (cd "$work/$f" && "$OLDPWD/$bin" generate)
   pnpm exec tsc --strict --noEmit --skipLibCheck false --target es2022 --module esnext --moduleResolution bundler "$work/$f"/generated/types/**/*.ts
@@ -394,7 +394,7 @@ for identity in composition-identity-3.1 composition-identity-3.0; do
   echo "compile-assert matrix ok: $identity"
 done
 
-for f in client-showcase-3.1 petstore-3.0 tictactoe-3.1 auth-showcase-3.1 server-variables-enum-3.1 relative-server-3.1 wire-fidelity-3.1 media-classification-3.1 form-composition-3.1 multipart-response-3.0 streaming-3.1; do
+for f in client-showcase-3.1 petstore-3.0 petstore-3.2 tictactoe-3.1 auth-showcase-3.1 server-variables-enum-3.1 relative-server-3.1 wire-fidelity-3.1 media-classification-3.1 form-composition-3.1 multipart-response-3.0 streaming-3.1; do
   # A fixture whose client config lives in a separate file says so on disk.
   fixture_config=oasts.yaml
   if [[ -f "fixtures/$f/oasts-client.yaml" ]]; then
@@ -466,6 +466,7 @@ validators_runs=(
   "validators-identical-delegate-3.1 oasts.yaml"
   "variant-name-shadow-3.0 oasts.yaml"
   "petstore-3.0 oasts-validators.yaml"
+  "petstore-3.2 oasts-validators.yaml"
   "webhooks-showcase-3.1 oasts-validators.yaml"
 )
 for run in "${validators_runs[@]}"; do
@@ -510,12 +511,15 @@ echo "validators conformance ok: webhooks-showcase-3.1"
 #   - petstore under mini: the showcase has no response headers, so its output never reaches the
 #     one emission site whose type identity is flavor-sensitive — the response-header schema, which
 #     renders as `z.custom<T>()`, `ZodCustom` under classic and `ZodMiniCustom` under mini.
+#   - petstore-3.2 under both flavors: a 3.2 document through the zod artifact.
 zod_runs=(
   "validators-showcase-3.1 oasts-zod.yaml zod-showcase"
   "validators-showcase-3.1 oasts-zod-mini.yaml zod-showcase-mini"
   "validators-showcase-3.1 oasts-zod-client.yaml zod-showcase-client"
   "validators-showcase-3.1 oasts-zod-mini-client.yaml zod-showcase-mini-client"
   "petstore-3.0 oasts-zod-mini.yaml zod-petstore-mini"
+  "petstore-3.2 oasts-zod.yaml zod-petstore-3.2"
+  "petstore-3.2 oasts-zod-mini.yaml zod-petstore-3.2-mini"
 )
 for run in "${zod_runs[@]}"; do
   read -r fixture config dir <<<"$run"
@@ -553,6 +557,7 @@ generate_and_verify streaming-3.1 oasts-transform-validated.yaml "$work/streamin
 # Streaming responses reach a resolver as a byte stream it framed itself; the two streaming request
 # bodies are skipped, and this row is what proves the skip leaves the rest of the tree compiling.
 generate_and_verify streaming-3.1 oasts-msw.yaml "$work/streaming-msw" msw "streaming-3.1" link
+generate_and_verify petstore-3.2 oasts-msw.yaml "$work/petstore-3.2-msw" msw "petstore-3.2 (msw)" link
 
 # The tanstack artifact. Descriptors import no TanStack package, so unlike the msw and zod rows this
 # one needs no node_modules link — if it ever does, something started depending on a peer.
@@ -562,6 +567,8 @@ generate_and_verify tanstack-showcase-3.1 oasts-tanstack.yaml "$work/tanstack-sh
 # module set that still resolves rather than a descriptor index naming files that were never written.
 generate_and_verify streaming-3.1 oasts-tanstack.yaml "$work/streaming-tanstack" tanstack \
   "streaming-3.1"
+generate_and_verify petstore-3.2 oasts-tanstack.yaml "$work/petstore-3.2-tanstack" tanstack \
+  "petstore-3.2 (tanstack)"
 # The same document under a non-string date/time representation. A query key must hold wire values,
 # so the descriptor encodes before it keys — and so must the invalidation list, or a mutation would
 # name an entity key holding an application value that no query ever stored.
