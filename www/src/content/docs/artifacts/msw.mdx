@@ -46,7 +46,7 @@ That is the same serialization matrix the [client](/artifacts/client) encodes wi
 
 An OpenAPI 3.2 `in: querystring` parameter arrives as the resolver's `querystring` member, decoded from the whole query string by its media type: a form's fields as an object, with the query API keys the client appends after it left out, or the JSON or text value.
 A text querystring is percent-decoded as a whole, so a triple the client passed through unchanged arrives decoded: the text `x=%41` arrives as `x=A`.
-It is always a string, typed as its schema without `null` when the schema admits one, so `?null` arrives as the text `"null"`.
+It is always a string, typed as its schema without `null` when the schema admits one: `?null` arrives as the text `"null"` where the schema admits that string, and is refused with `parameter-decode` where it does not.
 A `style: cookie` parameter is read from the raw `Cookie` header, so an exploded array keeps every value its repeated name carries, and its values arrive without percent-decoding, as the style sends them.
 An exploded `style: cookie` object reads only the cookies its declared properties name, because cookies are ambient: under `setupWorker` a request carries every cookie of the page, so an additional property, a cookie another cookie parameter names, and a cookie API key are never folded into the object, and an object none of whose properties arrived is an absent parameter.
 A request without a `Cookie` header, which is what a `setupWorker` service worker sees because browsers keep that header from it, is read from the cookie record MSW parses instead: that record keeps one value per name and percent-decodes every value, so there `a%20b` arrives as `a b`.
