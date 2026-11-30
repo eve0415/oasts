@@ -153,10 +153,6 @@ function chunkStream(chunks: readonly Uint8Array[]): ReadableStream<Uint8Array> 
   });
 }
 
-function zeroByteRequest(): Request {
-  return new Request("https://api.test/items", { method: "POST", body: new Uint8Array() });
-}
-
 function bodyRequest(contentType: string | null, body: BodyInit): Request {
   const headers = new Headers();
   if (contentType !== null) {
@@ -460,11 +456,11 @@ describe("MSW request body projection round trips", () => {
   // msw 3 hands a POST sent without a body to the resolver as a present, zero-byte stream with no
   // Content-Type, where msw 2 handed it `null`.
   test("a zero-byte body without a Content-Type is absent, and stays readable", async () => {
-    const required = zeroByteRequest();
+    const required = bodyRequest(null, new Uint8Array());
     await expectBlocked("body-missing", () => projectRequestBody(required, JSON_DESCRIPTOR), null);
     assert.equal(required.bodyUsed, false);
 
-    const optional = zeroByteRequest();
+    const optional = bodyRequest(null, new Uint8Array());
     assert.equal(
       await projectRequestBody<unknown>(optional, { ...JSON_DESCRIPTOR, required: false }),
       undefined,
@@ -567,7 +563,7 @@ describe("MSW request body projection round trips", () => {
   });
 
   test("a consumed zero-byte body without a Content-Type is a content-type mismatch", async () => {
-    const consumed = zeroByteRequest();
+    const consumed = bodyRequest(null, new Uint8Array());
     await consumed.arrayBuffer();
     await expectBlocked("content-type-mismatch", () =>
       projectRequestBody(consumed, JSON_DESCRIPTOR),

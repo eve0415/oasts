@@ -107,20 +107,16 @@ before(async () => {
     await load("uploadmultipartmock"),
     "uploadMultipartMockHandler",
   );
+  const loadEmptyPath = async (base: string): Promise<unknown> =>
+    import(pathToFileURL(path.join(generatedRoot, `empty-path/msw/handlers/${base}.ts`)).href);
   getEmptyMatrixHandler = requiredFunction(
-    await import(
-      pathToFileURL(path.join(generatedRoot, "empty-path/msw/handlers/getemptymatrix.ts")).href
-    ),
+    await loadEmptyPath("getemptymatrix"),
     "getEmptyMatrixHandler",
   );
   getOddLiteralHandler = requiredFunction(
-    await import(
-      pathToFileURL(path.join(generatedRoot, "empty-path/msw/handlers/getoddliteral.ts")).href
-    ),
+    await loadEmptyPath("getoddliteral"),
     "getOddLiteralHandler",
   );
-  const loadEmptyPath = async (base: string): Promise<unknown> =>
-    import(pathToFileURL(path.join(generatedRoot, `empty-path/msw/handlers/${base}.ts`)).href);
   getLiteralOnlyHandler = requiredFunction(
     await loadEmptyPath("getliteralonly"),
     "getLiteralOnlyHandler",
@@ -544,17 +540,19 @@ test("returning nothing falls through to the next handler", async () => {
   assert.equal(response.status, 599);
 });
 
+const recordPathname =
+  (pathnames: string[]) =>
+  ({ request }: { readonly request: Request }): void => {
+    pathnames.push(new URL(request.url).pathname);
+  };
+
 // A near miss must reach MSW's unhandled-request strategy, as it did when the pattern itself was exact.
 // No catch-all is registered here, and the server runs the strict strategy, so nothing reaches the network.
 test("a request no operation's exact template admits is unhandled, not passed through", async () => {
   const unhandled: string[] = [];
   const matched: string[] = [];
-  const recordUnhandled = ({ request }: { readonly request: Request }): void => {
-    unhandled.push(new URL(request.url).pathname);
-  };
-  const recordMatched = ({ request }: { readonly request: Request }): void => {
-    matched.push(new URL(request.url).pathname);
-  };
+  const recordUnhandled = recordPathname(unhandled);
+  const recordMatched = recordPathname(matched);
   let resolverCalls = 0;
   const resolver = (input: unknown): unknown => {
     resolverCalls += 1;
