@@ -4,6 +4,7 @@ pub mod config;
 pub mod diag;
 pub mod driver;
 pub mod emit;
+mod fetch_method;
 pub mod filter;
 mod headers;
 pub mod inputs;

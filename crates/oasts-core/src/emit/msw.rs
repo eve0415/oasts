@@ -62,9 +62,6 @@ const CODE_UNMATCHABLE_METHOD: &str = "OASTS6202";
 /// An `additionalOperations` key differs from a sibling only by case (`LOCK` and `lock`), and MSW matches methods case-insensitively, so the artifact emits a handler for none of them.
 const CODE_CASE_VARIANT_METHOD: &str = "OASTS6208";
 
-/// The methods Fetch refuses to send (Fetch §2.2.1 "forbidden method"), lowercase; it compares them ignoring case.
-const FETCH_FORBIDDEN_METHODS: [&str; 3] = ["connect", "trace", "track"];
-
 /// A parameter's declared wire form cannot be inverted into its generated TypeScript type.
 const CODE_PARAMETER_PROJECTION: &str = "OASTS6203";
 
@@ -2386,10 +2383,7 @@ enum UnmockableMethod<'ir> {
 /// The matcher for an operation's method, or why there can be none.
 /// A Fetch-forbidden method is reported as such even within a case-only group, since no spelling of it could be sent.
 fn msw_method(operation: &Operation) -> Result<MswMethod, UnmockableMethod<'_>> {
-    if FETCH_FORBIDDEN_METHODS
-        .iter()
-        .any(|forbidden| operation.method.eq_ignore_ascii_case(forbidden))
-    {
+    if crate::fetch_method::is_forbidden(&operation.method) {
         return Err(UnmockableMethod::FetchForbidden);
     }
     let factory = match &operation.method_kind {
