@@ -19,9 +19,9 @@ use crate::diag::{
     Diagnostic, DiagnosticSink, NamingOverrideNamespace, NamingOverrideSuggestion, Severity,
 };
 use crate::ir::{
-    AdditionalMethod, AdditionalProperties, Callback, ExclusiveBound, Ir, LinkTarget, MethodKind,
-    NamedSchema, OasVersion, Operation, ParamLocation, SchemaMeta, SchemaNode, SegmentPart,
-    SourceRef, TupleRest, Webhook, finite_parts, is_root_component_pointer,
+    AdditionalMethod, AdditionalProperties, Callback, ExclusiveBound, FixedMethod, Ir, LinkTarget,
+    MethodKind, NamedSchema, OasVersion, Operation, ParamLocation, SchemaMeta, SchemaNode,
+    SegmentPart, SourceRef, TupleRest, Webhook, finite_parts, is_root_component_pointer,
 };
 use crate::num::{finite_binary64, first_number_outside_binary64, render_number};
 
@@ -1110,6 +1110,7 @@ fn operation_method_fragment(operation: &Operation, case: TargetCase) -> String 
 /// A spelled-out fragment can in turn equal another key's plain one (`method.58.2d.50.55.52.47.45` and a spelled-out `X-PURGE` are both `Method582D5055524745`), so the pass repeats until no fragment is shared.
 /// It ends because each further round spells out another key, and the spelled-out fragments of distinct keys differ even ignoring case.
 /// Keys that differ only by case (`LOCK` and `lock`) share a fragment, so they are spelled out by the same rule, and each also records the whole group, since nothing that matches methods case-insensitively can tell them apart.
+/// A fixed method joins such a group under the uppercase spelling a request sends it with (`PATCH` beside a `patch` key) and records it too, while keeping its own fragment.
 /// The decision reads only the method keys, never `operationId` or a naming override, so adding either never renames a sibling.
 /// The parser runs it over every operation the document declares in one place, before any filter, so excluding an operation never renames one that survives.
 /// Operations with no additional sibling are left alone, without allocating.
@@ -1154,27 +1155,32 @@ pub(crate) fn classify_additional_methods(operations: &mut [Operation]) {
             break;
         }
     }
-    let mut case_groups = HashMap::<String, Vec<String>>::new();
+    let mut case_groups = HashMap::<String, Vec<String>>::with_capacity(operations.len());
     for operation in operations.iter() {
-        if matches!(operation.method_kind, MethodKind::Additional(_)) {
-            case_groups
-                .entry(operation.method.to_ascii_lowercase())
-                .or_default()
-                .push(operation.method.clone());
-        }
+        case_groups
+            .entry(operation.method.to_ascii_lowercase())
+            .or_default()
+            .push(operation.wire_method());
+    }
+    for group in case_groups.values_mut() {
+        group.sort_unstable();
     }
     for (operation, spelled_out) in operations.iter_mut().zip(spelled_out) {
-        let MethodKind::Additional(classification) = &mut operation.method_kind else {
-            continue;
-        };
-        *classification = match case_groups.get(&operation.method.to_ascii_lowercase()) {
-            Some(group) if group.len() > 1 => {
-                let mut group = group.clone();
-                group.sort_unstable();
-                AdditionalMethod::CaseVariant(group)
+        let group = case_groups
+            .get(&operation.method.to_ascii_lowercase())
+            .filter(|group| group.len() > 1);
+        operation.method_kind = match (&operation.method_kind, group) {
+            (MethodKind::Fixed(_), Some(group)) => {
+                MethodKind::Fixed(FixedMethod::CaseVariant(group.clone()))
             }
-            _ if spelled_out => AdditionalMethod::SpelledOut,
-            _ => AdditionalMethod::Plain,
+            (MethodKind::Fixed(_), None) => MethodKind::Fixed(FixedMethod::Plain),
+            (MethodKind::Additional(_), Some(group)) => {
+                MethodKind::Additional(AdditionalMethod::CaseVariant(group.clone()))
+            }
+            (MethodKind::Additional(_), None) if spelled_out => {
+                MethodKind::Additional(AdditionalMethod::SpelledOut)
+            }
+            (MethodKind::Additional(_), None) => MethodKind::Additional(AdditionalMethod::Plain),
         };
     }
 }
@@ -3010,7 +3016,7 @@ mod tests {
     fn operation(path: Vec<Segment>) -> Operation {
         Operation {
             method: "get".to_owned(),
-            method_kind: crate::ir::MethodKind::Fixed,
+            method_kind: crate::ir::MethodKind::Fixed(crate::ir::FixedMethod::Plain),
             path_template: path,
             tags: Vec::new(),
             path: None,
@@ -6439,6 +6445,51 @@ mod tests {
         additional.method_kind = crate::ir::MethodKind::Additional(AdditionalMethod::Plain);
         additional.source = source(pointer);
         additional
+    }
+
+    #[test]
+    fn a_fixed_method_joins_the_case_only_group_of_the_keys_spelled_like_it() {
+        let fixed = |method: &str| {
+            let mut fixed = operation(Vec::new());
+            fixed.method = method.to_owned();
+            fixed
+        };
+        let mut operations = vec![
+            fixed("patch"),
+            fixed("get"),
+            additional_operation("patch", Vec::new(), "/a/patch"),
+            additional_operation("Patch", Vec::new(), "/a/Patch"),
+            additional_operation("LOCK", Vec::new(), "/a/LOCK"),
+        ];
+        classify_additional_methods(&mut operations);
+        let group = || vec!["PATCH".to_owned(), "Patch".to_owned(), "patch".to_owned()];
+        assert_eq!(
+            operations
+                .iter()
+                .map(|operation| operation.method_kind.clone())
+                .collect::<Vec<_>>(),
+            [
+                MethodKind::Fixed(FixedMethod::CaseVariant(group())),
+                MethodKind::Fixed(FixedMethod::Plain),
+                MethodKind::Additional(AdditionalMethod::CaseVariant(group())),
+                MethodKind::Additional(AdditionalMethod::CaseVariant(group())),
+                MethodKind::Additional(AdditionalMethod::Plain),
+            ]
+        );
+        // The fixed method keeps its own fragment, so only the keys beside it are spelled out.
+        assert_eq!(
+            operations
+                .iter()
+                .map(|operation| operation_method_fragment(operation, TargetCase::Pascal))
+                .collect::<Vec<_>>(),
+            [
+                "Patch",
+                "Get",
+                "Method7061746368",
+                "Method5061746368",
+                "Lock"
+            ]
+        );
     }
 
     #[test]

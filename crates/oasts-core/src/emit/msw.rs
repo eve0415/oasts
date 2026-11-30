@@ -41,9 +41,8 @@ use crate::client_model::{
 use crate::composition::{finite_values, json_equal};
 use crate::diag::Diagnostic;
 use crate::ir::{
-    AdditionalMethod, AdditionalProperties, MethodKind, Operation, Param, ParamLocation,
-    ParamStyle, PrimitiveType, ResponseStatus, SchemaNode, Segment, SegmentPart, ServerEntry,
-    SourceRef,
+    AdditionalProperties, MethodKind, Operation, Param, ParamLocation, ParamStyle, PrimitiveType,
+    ResponseStatus, SchemaNode, Segment, SegmentPart, ServerEntry, SourceRef,
 };
 use crate::loader::HEX_DIGITS;
 use crate::response_media::{
@@ -2376,7 +2375,7 @@ struct MswMethod {
 enum UnmockableMethod<'ir> {
     /// Fetch forbids sending the method, so no fetch request can reach a handler.
     FetchForbidden,
-    /// The method shares its path item with keys that differ from it only by case, every spelling listed.
+    /// The method shares its path item with methods that differ from it only by case, every spelling listed.
     CaseVariant(&'ir [String]),
 }
 
@@ -2386,12 +2385,12 @@ fn msw_method(operation: &Operation) -> Result<MswMethod, UnmockableMethod<'_>> 
     if crate::fetch_method::is_forbidden(&operation.method) {
         return Err(UnmockableMethod::FetchForbidden);
     }
+    if let Some(group) = operation.method_kind.case_variants() {
+        return Err(UnmockableMethod::CaseVariant(group));
+    }
     let factory = match &operation.method_kind {
-        MethodKind::Additional(AdditionalMethod::CaseVariant(group)) => {
-            return Err(UnmockableMethod::CaseVariant(group));
-        }
-        MethodKind::Additional(AdditionalMethod::Plain | AdditionalMethod::SpelledOut) => None,
-        MethodKind::Fixed => match operation.method.as_str() {
+        MethodKind::Additional(_) => None,
+        MethodKind::Fixed(_) => match operation.method.as_str() {
             "delete" => Some("delete"),
             "get" => Some("get"),
             "head" => Some("head"),

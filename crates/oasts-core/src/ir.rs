@@ -165,13 +165,18 @@ pub struct NamedSchema {
 pub const QUERY_METHOD: &str = "query";
 
 /// Where an operation's HTTP method came from, which decides how its `method` string is spelled.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MethodKind {
     /// One of the Path Item Object's fixed method fields; `method` is that field name, lowercase.
-    #[default]
-    Fixed,
+    Fixed(FixedMethod),
     /// An OpenAPI 3.2 `additionalOperations` entry; `method` is its key exactly as written, which is the spelling the request is sent with.
     Additional(AdditionalMethod),
+}
+
+impl Default for MethodKind {
+    fn default() -> Self {
+        Self::Fixed(FixedMethod::Plain)
+    }
 }
 
 impl MethodKind {
@@ -183,6 +188,28 @@ impl MethodKind {
             Self::Additional(AdditionalMethod::SpelledOut | AdditionalMethod::CaseVariant(_))
         )
     }
+
+    /// Every spelling of the case-only group the method belongs to, sorted, or `None` when no other method of its path item differs from it only by case.
+    #[must_use]
+    pub fn case_variants(&self) -> Option<&[String]> {
+        match self {
+            Self::Fixed(FixedMethod::CaseVariant(group))
+            | Self::Additional(AdditionalMethod::CaseVariant(group)) => Some(group),
+            Self::Fixed(FixedMethod::Plain)
+            | Self::Additional(AdditionalMethod::Plain | AdditionalMethod::SpelledOut) => None,
+        }
+    }
+}
+
+/// How a fixed method stands among the `additionalOperations` keys of the path item, webhook or callback expression that declares it, decided while parsing like [`AdditionalMethod`].
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum FixedMethod {
+    /// No `additionalOperations` key differs from the method as a request sends it only by case.
+    #[default]
+    Plain,
+    /// `additionalOperations` keys differ from the method as a request sends it only by case (`patch` beside the fixed `patch`, which is sent as `PATCH`): every spelling in the group, this method's uppercase one included, sorted.
+    /// Derived names keep the fixed method's own fragment, but a mock that matches methods case-insensitively cannot tell the group apart.
+    CaseVariant(Vec<String>),
 }
 
 /// How an `additionalOperations` key stands among the other methods of the path item, webhook or callback expression that declares it.
@@ -194,8 +221,8 @@ pub enum AdditionalMethod {
     Plain,
     /// A sibling shares the key's fragment (`X-PURGE` and `X_PURGE`), so derived names spell it out.
     SpelledOut,
-    /// Sibling keys differ from this one only by case (`LOCK` and `lock`): every spelling in the group, this one included, sorted.
-    /// Derived names spell each of them out, and a mock that matches methods case-insensitively cannot tell them apart.
+    /// Other methods of the path item differ from this key only by case as a request sends them (`LOCK` and `lock`, or `patch` and the fixed `patch`, which is sent as `PATCH`): every spelling in the group, this one included, sorted.
+    /// Derived names spell each key in it out, and a mock that matches methods case-insensitively cannot tell them apart.
     CaseVariant(Vec<String>),
 }
 
@@ -238,7 +265,7 @@ impl Operation {
     #[must_use]
     pub fn wire_method(&self) -> String {
         match self.method_kind {
-            MethodKind::Fixed => self.method.to_ascii_uppercase(),
+            MethodKind::Fixed(_) => self.method.to_ascii_uppercase(),
             MethodKind::Additional(_) => self.method.clone(),
         }
     }

@@ -760,7 +760,7 @@ mod tests {
     fn empty_operation(pointer: &str) -> Operation {
         Operation {
             method: "get".to_owned(),
-            method_kind: crate::ir::MethodKind::Fixed,
+            method_kind: crate::ir::MethodKind::Fixed(crate::ir::FixedMethod::Plain),
             path_template: Vec::new(),
             tags: Vec::new(),
             path: None,

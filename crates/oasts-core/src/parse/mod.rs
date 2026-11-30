@@ -8,14 +8,14 @@ use crate::diag::{Diagnostic, DiagnosticSink, Severity};
 use crate::ir::{
     AdditionalMethod, AdditionalProperties, ArrayConstraints, Body, Callback, CallbackExpression,
     ConditionalApplicator, ContainsApplicator, Discriminator, EncodingHeader, EncodingObject,
-    EnumExtensionData, ExclusiveBound, FiniteConstraint, Ir, Link, LinkTarget, MediaType,
-    MethodKind, NamedSchema, NamedSecurityScheme, NumericConstraints, OAuthFlow, OAuthFlows,
-    OasVersion, ObjectConstraints, Operation, Param, ParamLocation, ParamStyle, PatternProperty,
-    PatternPropertyKey, PrimitiveType, PropMeta, QUERY_METHOD, RemovedDeclarations, ResponseEntry,
-    ResponseHeader, ResponseStatus, SchemaDocs, SchemaMeta, SchemaNode, SchemaRef, SecKind,
-    SecurityRequirement, Segment, SegmentPart, ServerEntry, ServerVariable, SourceRef,
-    StringConstraints, TupleRest, ValidationApplicators, Webhook, box_if_populated,
-    is_root_component_pointer, mapping_schema_ref,
+    EnumExtensionData, ExclusiveBound, FiniteConstraint, FixedMethod, Ir, Link, LinkTarget,
+    MediaType, MethodKind, NamedSchema, NamedSecurityScheme, NumericConstraints, OAuthFlow,
+    OAuthFlows, OasVersion, ObjectConstraints, Operation, Param, ParamLocation, ParamStyle,
+    PatternProperty, PatternPropertyKey, PrimitiveType, PropMeta, QUERY_METHOD,
+    RemovedDeclarations, ResponseEntry, ResponseHeader, ResponseStatus, SchemaDocs, SchemaMeta,
+    SchemaNode, SchemaRef, SecKind, SecurityRequirement, Segment, SegmentPart, ServerEntry,
+    ServerVariable, SourceRef, StringConstraints, TupleRest, ValidationApplicators, Webhook,
+    box_if_populated, is_root_component_pointer, mapping_schema_ref,
 };
 use crate::loader::{
     DocId, DocumentGraph, DynamicResolution, append_pointer, append_pointer_index,
@@ -769,7 +769,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             let pointer = append_pointer(&path_item.pointer, method);
             operations.extend(self.parse_path_item_operation(
                 method,
-                MethodKind::Fixed,
+                MethodKind::Fixed(FixedMethod::Plain),
                 &context,
                 NodeView {
                     doc_id: path_item.doc_id,
@@ -783,7 +783,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             if self.reads_oas32_path_item_field(path_item.doc_id, &pointer, QUERY_METHOD) {
                 operations.extend(self.parse_path_item_operation(
                     QUERY_METHOD,
-                    MethodKind::Fixed,
+                    MethodKind::Fixed(FixedMethod::Plain),
                     &context,
                     NodeView {
                         doc_id: path_item.doc_id,
@@ -11824,8 +11824,16 @@ mod tests {
         assert_eq!(
             operation_methods(&ir.operations),
             [
-                ("get", MethodKind::Fixed, "/paths/~1items/get"),
-                ("query", MethodKind::Fixed, "/paths/~1items/query"),
+                (
+                    "get",
+                    MethodKind::Fixed(FixedMethod::Plain),
+                    "/paths/~1items/get"
+                ),
+                (
+                    "query",
+                    MethodKind::Fixed(FixedMethod::Plain),
+                    "/paths/~1items/query"
+                ),
                 (
                     "COPY",
                     MethodKind::Additional(AdditionalMethod::Plain),
@@ -11887,7 +11895,11 @@ mod tests {
             );
             assert_eq!(
                 operation_methods(&ir.operations),
-                [("get", MethodKind::Fixed, "/paths/~1items/get")],
+                [(
+                    "get",
+                    MethodKind::Fixed(FixedMethod::Plain),
+                    "/paths/~1items/get"
+                )],
                 "{version}"
             );
         }
@@ -12054,7 +12066,7 @@ mod tests {
         assert_eq!(
             kinds(&ir.operations),
             [
-                ("get".to_owned(), MethodKind::Fixed),
+                ("get".to_owned(), MethodKind::Fixed(FixedMethod::Plain)),
                 additional("GET-", AdditionalMethod::SpelledOut),
                 additional("X-PURGE", AdditionalMethod::SpelledOut),
                 additional("X_PURGE", AdditionalMethod::SpelledOut),
@@ -12119,7 +12131,11 @@ mod tests {
         assert_eq!(
             operation_methods(&ir.webhooks[0].operations),
             [
-                ("query", MethodKind::Fixed, "/webhooks/audit/query"),
+                (
+                    "query",
+                    MethodKind::Fixed(FixedMethod::Plain),
+                    "/webhooks/audit/query"
+                ),
                 (
                     "PURGE",
                     MethodKind::Additional(AdditionalMethod::Plain),
@@ -12132,7 +12148,7 @@ mod tests {
             [
                 (
                     "query",
-                    MethodKind::Fixed,
+                    MethodKind::Fixed(FixedMethod::Plain),
                     "/paths/~1subscribe/post/callbacks/onEvent/{$request.body#~1url}/query"
                 ),
                 (

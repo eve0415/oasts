@@ -1028,7 +1028,7 @@ fn address_of(path_template: &[Segment]) -> Vec<String> {
 
 /// Whether an operation is a read, i.e. whether it is a candidate for a query descriptor. `QUERY` is one: RFC 10008 defines it as safe and idempotent, a read whose input travels in the body. A custom `additionalOperations` method promises neither, so it stays a mutation.
 fn is_read(operation: &Operation) -> bool {
-    operation.method_kind == MethodKind::Fixed
+    matches!(operation.method_kind, MethodKind::Fixed(_))
         && matches!(operation.method.as_str(), "get" | "head" | QUERY_METHOD)
 }
 
@@ -1037,7 +1037,7 @@ const QUERY_KEY_MARKER: &str = "[\"QUERY\"]";
 
 /// Whether an operation is the fixed `query` method, whose keys carry [`QUERY_KEY_MARKER`].
 fn is_query_method(operation: &Operation) -> bool {
-    operation.method_kind == MethodKind::Fixed && operation.method == QUERY_METHOD
+    matches!(operation.method_kind, MethodKind::Fixed(_)) && operation.method == QUERY_METHOD
 }
 
 /// Whether every arm of a request body tells two bodies apart once hashed into a key. TanStack hashes a key with `JSON.stringify`, which writes a `Blob`, a `File` or a `FormData` as `{}`, so two different binary or multipart bodies would share one cache entry.
