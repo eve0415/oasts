@@ -401,9 +401,11 @@ const ANNOTATION_KEYWORDS: [&str; 10] = [
 
 /// Whether a raw schema object carries nothing but annotations and `x-` extensions, and so admits every value as `{}` does.
 fn is_annotation_only(object: &Map<String, Value>) -> bool {
-    object
-        .keys()
-        .all(|key| key.starts_with("x-") || ANNOTATION_KEYWORDS.contains(&key.as_str()))
+    object.keys().all(|key| is_annotation_key(key))
+}
+
+fn is_annotation_key(key: &str) -> bool {
+    key.starts_with("x-") || ANNOTATION_KEYWORDS.contains(&key)
 }
 
 /// How a server-sent event's `data` is read, with the raw `contentSchema` of JSON data.
@@ -2196,12 +2198,21 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
     ) -> Option<(NodeView<'graph>, SchemaNode)> {
         let array = self.follow_schema_refs(whole, declares_array_shape)?;
         if !array.value.as_object().is_some_and(is_array_schema) {
-            let restrictive = match array.value {
-                Value::Bool(admits) => !*admits,
-                Value::Object(object) => !is_annotation_only(object),
-                // A value that is not a schema at all was already reported as such when it is written in place, but parsing a `$ref` does not parse its target, so one reached through a reference is reported here.
-                _ => !std::ptr::eq(array.value, whole.value),
-            };
+            let referenced = !std::ptr::eq(array.value, whole.value);
+            // Since OpenAPI 3.1 a keyword beside `$ref` constrains as well, so a reference to a schema admitting everything still narrows when one is written beside it.
+            let constrained_beside_ref = referenced
+                && whole.value.as_object().is_some_and(|object| {
+                    object
+                        .keys()
+                        .any(|key| key != "$ref" && !is_annotation_key(key))
+                });
+            let restrictive = constrained_beside_ref
+                || match array.value {
+                    Value::Bool(admits) => !*admits,
+                    Value::Object(object) => !is_annotation_only(object),
+                    // A value that is not a schema at all was already reported as such when it is written in place, but parsing a `$ref` does not parse its target, so one reached through a reference is reported here.
+                    _ => referenced,
+                };
             if restrictive {
                 self.sink.push(self.warning_diagnostic(
                     CODE_SEQUENCE_SCHEMA_NOT_ARRAY,
@@ -14640,19 +14651,26 @@ mod tests {
                 "{schema}"
             );
         }
-        // One constraint beside the annotations is enough to narrow what the schema admits.
-        let (_, diagnostics) = streamed_response(
-            "3.2.0",
-            json!({ "application/jsonl": { "schema": { "description": "text", "minLength": 1 } } }),
-            json!({}),
-        );
-        assert_eq!(
-            diagnostics
-                .iter()
-                .map(|(code, ..)| code.as_str())
-                .collect::<Vec<_>>(),
-            [CODE_SEQUENCE_SCHEMA_NOT_ARRAY]
-        );
+        // One constraint beside the annotations, or beside a reference to a schema admitting everything, is enough to narrow what the schema admits.
+        for schema in [
+            json!({ "description": "text", "minLength": 1 }),
+            json!({ "$ref": "#/components/schemas/Annotated", "minLength": 1 }),
+            json!({ "$ref": "#/components/schemas/Empty", "const": 5, "description": "five" }),
+        ] {
+            let (_, diagnostics) = streamed_response(
+                "3.2.0",
+                json!({ "application/jsonl": { "schema": schema.clone() } }),
+                json!({ "Annotated": annotations.clone(), "Empty": {} }),
+            );
+            assert_eq!(
+                diagnostics
+                    .iter()
+                    .map(|(code, ..)| code.as_str())
+                    .collect::<Vec<_>>(),
+                [CODE_SEQUENCE_SCHEMA_NOT_ARRAY],
+                "{schema}"
+            );
+        }
     }
 
     #[test]
