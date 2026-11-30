@@ -734,6 +734,8 @@ pub(crate) fn may_name_security_scheme(
 enum WalkContext {
     Schema,
     NonSchema,
+    /// An Example Object: walked as any other OpenAPI object, except that its example fields hold data, which may look like a `$ref` without being one.
+    Example,
     SchemaMap,
     SchemaArray,
     Skip,
@@ -743,7 +745,7 @@ impl WalkContext {
     const fn position(self) -> PositionKind {
         match self {
             Self::Schema => PositionKind::Schema,
-            Self::NonSchema | Self::SchemaMap | Self::SchemaArray | Self::Skip => {
+            Self::NonSchema | Self::Example | Self::SchemaMap | Self::SchemaArray | Self::Skip => {
                 PositionKind::NonSchema
             }
         }
@@ -1458,8 +1460,10 @@ impl<'a> GraphBuilder<'a> {
 
         match container {
             Container::Object(object) => {
-                if matches!(context, WalkContext::Schema | WalkContext::NonSchema)
-                    && let Some(reference_value) = object.get("$ref")
+                if matches!(
+                    context,
+                    WalkContext::Schema | WalkContext::NonSchema | WalkContext::Example
+                ) && let Some(reference_value) = object.get("$ref")
                 {
                     let Some(reference) = reference_value.as_str() else {
                         return Err(input_error(
@@ -1474,7 +1478,7 @@ impl<'a> GraphBuilder<'a> {
                             doc_id,
                             json_pointer,
                         },
-                        context.position(),
+                        context,
                         &effective_base,
                         reference,
                         ref_depth,
@@ -1498,8 +1502,10 @@ impl<'a> GraphBuilder<'a> {
                 }
 
                 for (name, child) in object {
-                    if matches!(context, WalkContext::Schema | WalkContext::NonSchema)
-                        && matches!(name.as_str(), "$ref" | "$id")
+                    if matches!(
+                        context,
+                        WalkContext::Schema | WalkContext::NonSchema | WalkContext::Example
+                    ) && matches!(name.as_str(), "$ref" | "$id")
                     {
                         continue;
                     }
@@ -1555,15 +1561,17 @@ impl<'a> GraphBuilder<'a> {
         Ok(())
     }
 
+    /// Follows the `$ref` of the node at `from`, walking its target in the context the reference was written in: a schema position reaches a schema, and an example position an Example Object.
     fn follow_reference(
         &mut self,
         from: WalkPointer<'_>,
-        position: PositionKind,
+        context: WalkContext,
         base: &Url,
         reference: &str,
         ref_depth: u64,
         state: &mut TraversalState,
     ) -> Result<(), Diagnostic> {
+        let position = context.position();
         let reference_pointer = append_pointer(from.json_pointer, "$ref");
         let target_url = resolve_identity_uri(
             base,
@@ -1676,9 +1684,9 @@ impl<'a> GraphBuilder<'a> {
         });
         let target_doc_id = target.doc_id;
         let mut target_pointer = target.json_pointer;
-        let target_context = match position {
-            PositionKind::Schema => WalkContext::Schema,
-            PositionKind::NonSchema => WalkContext::NonSchema,
+        let target_context = match context {
+            WalkContext::Schema | WalkContext::Example => context,
+            _ => WalkContext::NonSchema,
         };
         let result = self.walk_resolved_node(
             ResolvedWalkNode {
@@ -3296,7 +3304,7 @@ pub(crate) fn append_pointer_index(pointer: &str, index: usize) -> String {
 fn array_child_context(context: WalkContext) -> WalkContext {
     match context {
         WalkContext::Schema | WalkContext::SchemaArray => WalkContext::Schema,
-        WalkContext::NonSchema => WalkContext::NonSchema,
+        WalkContext::NonSchema | WalkContext::Example => WalkContext::NonSchema,
         WalkContext::SchemaMap | WalkContext::Skip => WalkContext::Skip,
     }
 }
@@ -3317,15 +3325,18 @@ fn child_context(
         WalkContext::SchemaMap => WalkContext::Schema,
         WalkContext::SchemaArray => WalkContext::Schema,
         WalkContext::Skip => WalkContext::Skip,
-        WalkContext::NonSchema => {
+        WalkContext::Example if matches!(name, "dataValue" | "serializedValue") => {
+            WalkContext::Skip
+        }
+        WalkContext::NonSchema | WalkContext::Example => {
             if name == "schema" || (item_schema && name == "itemSchema") {
                 WalkContext::Schema
             } else if name == "schemas" && pointer == "/components" {
                 WalkContext::SchemaMap
-            } else if matches!(name, "example" | "value")
-                || (name == "dataValue" && names_an_example(pointer))
-            {
+            } else if matches!(name, "example" | "value") {
                 WalkContext::Skip
+            } else if pointer.rsplit('/').next() == Some("examples") {
+                WalkContext::Example
             } else {
                 WalkContext::NonSchema
             }
@@ -3363,13 +3374,6 @@ fn child_context(
             }
         }
     }
-}
-
-/// Whether `pointer` is an entry of an `examples` map, where an Example Object lives.
-///
-/// `dataValue` is data only inside an Example Object; anywhere else, such as a header of that name, it is a name the document chose.
-fn names_an_example(pointer: &str) -> bool {
-    pointer.rsplit('/').nth(1) == Some("examples")
 }
 
 fn input_error(
@@ -5972,6 +5976,7 @@ mod tests {
         for context in [
             WalkContext::Schema,
             WalkContext::NonSchema,
+            WalkContext::Example,
             WalkContext::SchemaMap,
             WalkContext::SchemaArray,
             WalkContext::Skip,
@@ -6005,6 +6010,7 @@ mod tests {
             ("/components", "schemas", WalkContext::SchemaMap),
             ("", "example", WalkContext::Skip),
             ("", "value", WalkContext::Skip),
+            ("/components/examples", "Named", WalkContext::Example),
             ("", "other", WalkContext::NonSchema),
         ] {
             assert_eq!(
@@ -7849,6 +7855,38 @@ mod tests {
                 "{claimed}"
             );
         }
+    }
+
+    /// An Example Object reached through a `$ref` from an `examples` entry is still one, whether the reference names a whole file or a pointer into one, so a `$ref` inside its `dataValue`, `serializedValue` or `value` is data.
+    #[test]
+    fn a_referenced_example_objects_data_is_never_walked() {
+        let directory = TempDir::new().expect("tempdir should be created");
+        write(
+            directory.path(),
+            "workspace/entry.yaml",
+            "openapi: 3.2.0\npaths:\n  /r:\n    get:\n      responses:\n        '200':\n          description: ok\n          content:\n            application/json:\n              examples:\n                whole:\n                  $ref: example.yaml\n                pointed:\n                  $ref: examples.yaml#/Ex\n",
+        );
+        write(
+            directory.path(),
+            "workspace/example.yaml",
+            "summary: A JSON Reference payload\ndataValue:\n  $ref: missing.yaml\n",
+        );
+        write(
+            directory.path(),
+            "workspace/examples.yaml",
+            "Ex:\n  serializedValue:\n    $ref: missing.yaml\n  value:\n    $ref: missing.yaml\n",
+        );
+        let config = resolved_config(directory.path(), "");
+
+        let graph = load_ok(&config);
+
+        assert_eq!(
+            edge_targets(&graph),
+            [
+                ("example.yaml".to_owned(), 1, String::new()),
+                ("examples.yaml#/Ex".to_owned(), 2, "/Ex".to_owned()),
+            ]
+        );
     }
 
     /// `dataValue` is data only inside an Example Object; a header of that name is a header like any other.
