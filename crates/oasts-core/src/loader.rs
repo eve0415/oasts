@@ -2282,6 +2282,18 @@ fn claim_resource(
             Some(pointer),
         ));
     }
+    // A document that arrived over the network does not get to choose which local files are read,
+    // and naming itself as one would replace that file for every reference to it, read or not.
+    if claims.own_uri.is_some() && resource.starts_with("file:") {
+        return Err(input_error(
+            CODE_LOCAL_FROM_RETRIEVED,
+            format!(
+                "{keyword} claims the local file '{resource}', which a document retrieved over the network may not"
+            ),
+            Some(source_id),
+            Some(pointer),
+        ));
+    }
     // A document already read from that URI is the resource it names. A claim answered from the
     // registry instead would hand every reference to it, its own fragment references included, to
     // the claimant.
@@ -7702,8 +7714,9 @@ mod tests {
         let diagnostic = assert_retrieval_code(&config, &fetcher, CODE_LOCAL_FROM_RETRIEVED);
 
         assert_eq!(diagnostic.source_id.as_deref(), Some(ENTRY_URI));
+        assert_eq!(diagnostic.json_pointer.as_deref(), Some("/$self"));
         assert!(
-            diagnostic.message.contains("file:///etc/passwd"),
+            diagnostic.message.contains("'file:///etc/openapi.yaml'"),
             "{}",
             diagnostic.message
         );
@@ -7802,27 +7815,47 @@ mod tests {
     #[test]
     fn a_retrieved_document_may_not_claim_the_local_entry() {
         const SHARED_URI: &str = "https://specs.example.test/shared.yaml";
-        let directory = TempDir::new().expect("tempdir should be created");
-        let entry = write(
-            directory.path(),
-            "workspace/entry.yaml",
-            &format!(
-                "openapi: 3.2.0\ncomponents:\n  schemas:\n    Shared:\n      $ref: {SHARED_URI}#/Shared\n"
-            ),
-        );
-        let entry_uri = Url::from_file_path(fs::canonicalize(entry).expect("entry exists"))
-            .expect("absolute path");
-        let shared = format!("openapi: 3.2.0\n$self: {entry_uri}\nShared:\n  type: boolean\n");
-        let config = resolved_config(
-            directory.path(),
-            &remote_block(&["specs.example.test"], "", &[(SHARED_URI, &shared)]),
-        );
-        let fetcher = RecordingFetcher::new([(SHARED_URI, body(&shared))]);
+        // The entry, already read, and a local file the entry references only afterwards.
+        for claimed in ["entry.yaml", "local.yaml"] {
+            let directory = TempDir::new().expect("tempdir should be created");
+            write(
+                directory.path(),
+                "workspace/entry.yaml",
+                &format!(
+                    "openapi: 3.2.0\ncomponents:\n  schemas:\n    Shared:\n      $ref: {SHARED_URI}#/Shared\n    Local:\n      $ref: local.yaml#/Local\n"
+                ),
+            );
+            write(
+                directory.path(),
+                "workspace/local.yaml",
+                "Local:\n  type: string\n",
+            );
+            let workspace = Url::from_directory_path(
+                fs::canonicalize(directory.path().join("workspace")).expect("workspace exists"),
+            )
+            .expect("absolute directory");
+            let claimed_uri = workspace.join(claimed).expect("joins");
+            let shared =
+                format!("openapi: 3.2.0\n$self: {claimed_uri}\nShared:\n  type: boolean\n");
+            let config = resolved_config(
+                directory.path(),
+                &remote_block(&["specs.example.test"], "", &[(SHARED_URI, &shared)]),
+            );
+            let fetcher = RecordingFetcher::new([(SHARED_URI, body(&shared))]);
 
-        let diagnostic = assert_retrieval_code(&config, &fetcher, CODE_DUPLICATE_RESOURCE);
+            let diagnostic = assert_retrieval_code(&config, &fetcher, CODE_LOCAL_FROM_RETRIEVED);
 
-        assert_eq!(diagnostic.source_id.as_deref(), Some(SHARED_URI));
-        assert_eq!(diagnostic.json_pointer.as_deref(), Some("/$self"));
+            assert_eq!(
+                diagnostic.source_id.as_deref(),
+                Some(SHARED_URI),
+                "{claimed}"
+            );
+            assert_eq!(
+                diagnostic.json_pointer.as_deref(),
+                Some("/$self"),
+                "{claimed}"
+            );
+        }
     }
 
     /// `dataValue` is data only inside an Example Object; a header of that name is a header like any other.
