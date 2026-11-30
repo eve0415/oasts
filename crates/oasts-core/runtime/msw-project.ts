@@ -1025,7 +1025,7 @@ export type PathTemplate = readonly (readonly PathTemplatePart[])[];
 export type ProjectionContext = {
   readonly request: Request;
   /** The raw path parameter values the operation's handler matched, by wire name. */
-  readonly pathParameters?: Readonly<Record<string, string>>;
+  readonly pathParameters?: Readonly<Record<string, string | undefined>>;
   readonly cookies?: Readonly<Record<string, string>>;
 };
 
@@ -1185,7 +1185,7 @@ class PathTemplateHttpHandler<
     }
     const parameters = matchPathTemplate(
       args.request,
-      resolvedBaseUrl(this.#baseUrl, args.resolutionContext?.baseUrl),
+      resolvedBaseUrl(this.#baseUrl, args.resolutionContext?.baseUrl, args.request.url),
       this.#pathTemplate,
     );
     return {
@@ -1217,25 +1217,28 @@ function rawPathParameter(
   context: ProjectionContext,
   parameterName: string,
 ): string | typeof MISSING {
-  return context.pathParameters !== undefined &&
-    Object.hasOwn(context.pathParameters, parameterName)
-    ? context.pathParameters[parameterName]
-    : MISSING;
+  for (const [name, value] of Object.entries(context.pathParameters ?? {})) {
+    if (name === parameterName) {
+      return value ?? MISSING;
+    }
+  }
+  return MISSING;
 }
 
 /**
- * The base URL the way MSW resolves the start of the handler's pattern, or `null` where MSW leaves the pattern relative.
- * MSW resolves a relative pattern against the resolution base it was given, else against the document location, else not at all, and a relative pattern then matches no absolute request URL.
+ * The base URL the way MSW resolves the start of the handler's pattern.
+ * MSW resolves a relative pattern against the resolution base it was given, else against the document location, else leaves it relative.
+ * A relative pattern then matches no absolute request URL unless it starts with a wildcard, which the template check does not reproduce, so the request URL serves as the last resort only to keep the result a URL.
  * The trailing `/` makes the base resolve as the start of the whole pattern: resolved alone, `v1` would replace the last segment of the resolution base and `""` would keep its whole path, where MSW puts `""` followed by `/items/*` at the root.
  */
-function resolvedBaseUrl(baseUrl: string, resolutionBase: string | undefined): URL | null {
-  const base = `${baseUrl}/`;
-  if (URL.canParse(base)) {
-    return new URL(base);
-  }
+function resolvedBaseUrl(
+  baseUrl: string,
+  resolutionBase: string | undefined,
+  requestUrl: string,
+): URL {
   const origin =
     resolutionBase !== undefined && resolutionBase !== "" ? resolutionBase : documentLocation();
-  return origin !== undefined && URL.canParse(base, origin) ? new URL(base, origin) : null;
+  return new URL(`${baseUrl}/`, origin ?? requestUrl);
 }
 
 function documentLocation(): string | undefined {
@@ -1251,12 +1254,9 @@ function documentLocation(): string | undefined {
 /** The template's raw parameter values by name when the request path is exactly `baseUrl` followed by the template. */
 function matchPathTemplate(
   request: Request,
-  baseUrl: URL | null,
+  baseUrl: URL,
   pathTemplate: PathTemplate,
-): Record<string, string> | null {
-  if (baseUrl === null) {
-    return null;
-  }
+): Record<string, string | undefined> | null {
   let pattern = escapeRegex(baseUrl.pathname.replace(/\/$/u, ""));
   const names: string[] = [];
   for (const segment of pathTemplate) {

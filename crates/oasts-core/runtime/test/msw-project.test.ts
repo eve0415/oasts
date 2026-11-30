@@ -1400,5 +1400,13 @@ describe("MSW path template matching", () => {
       () => projectParameter({ request: new Request(`${BASE}/items/7`) }, PROJECTED_P),
       OastsHandlerError,
     );
+    assert.throws(
+      () =>
+        projectParameter(
+          { request: new Request(`${BASE}/items/7`), pathParameters: { p: undefined } },
+          PROJECTED_P,
+        ),
+      OastsHandlerError,
+    );
   });
 });
