@@ -42,6 +42,8 @@ const CODE_HEADER_DUPLICATE: &str = "OASTS2115";
 const CODE_SERVER_VAR_ENUM_EMPTY: &str = "OASTS2121";
 const CODE_SERVER_VAR_DEFAULT: &str = "OASTS2122";
 const CODE_WEBHOOKS_VERSION: &str = "OASTS2123";
+/// A variable named more than once in one server URL template, which OpenAPI 3.2 §4.6 forbids.
+const CODE_SERVER_VAR_REPEATED: &str = "OASTS2124";
 const CODE_UNSUPPORTED: &str = "OASTS2201";
 const CODE_PATH_PARAMETER: &str = "OASTS2202";
 const CODE_PHANTOM_REQUIRED: &str = "OASTS2203";
@@ -1747,6 +1749,13 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                     );
                     return None;
                 };
+                if self.version >= OasVersion::V3_2 {
+                    self.diagnose_repeated_server_variables(
+                        node.doc_id,
+                        &append_pointer(&pointer, "url"),
+                        url,
+                    );
+                }
                 let variables = server.get("variables").map_or_else(Vec::new, |variables| {
                     self.parse_server_variables(NodeView {
                         doc_id: node.doc_id,
@@ -1761,6 +1770,38 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 })
             })
             .collect()
+    }
+
+    /// Reports each variable a server URL template names more than once. The template grammar
+    /// (`server-variable = "{" server-variable-name "}"`, where a name is anything but a brace)
+    /// makes every brace pair one variable expression.
+    fn diagnose_repeated_server_variables(&mut self, doc_id: DocId, pointer: &str, url: &str) {
+        let mut seen: Vec<&str> = Vec::new();
+        let mut reported: Vec<&str> = Vec::new();
+        let mut rest = url;
+        while let Some(open) = rest.find('{') {
+            let after_open = &rest[open + 1..];
+            let Some(close) = after_open.find('}') else {
+                break;
+            };
+            let name = &after_open[..close];
+            if seen.contains(&name) {
+                if !reported.contains(&name) {
+                    reported.push(name);
+                    self.sink.push(self.input_diagnostic(
+                        CODE_SERVER_VAR_REPEATED,
+                        doc_id,
+                        pointer,
+                        format!(
+                            "server URL '{url}' names variable '{name}' more than once; OpenAPI 3.2 allows each variable once per URL template"
+                        ),
+                    ));
+                }
+            } else {
+                seen.push(name);
+            }
+            rest = &after_open[close + 1..];
+        }
     }
 
     fn parse_server_variables(&mut self, node: NodeView<'graph>) -> Vec<(String, ServerVariable)> {
@@ -11479,5 +11520,47 @@ mod tests {
                 "{version}"
             );
         }
+    }
+
+    #[test]
+    fn a_3_2_server_url_may_name_each_variable_once() {
+        let document = |version: &str, url: &str| {
+            json!({
+                "openapi": version,
+                "servers": [{
+                    "url": url,
+                    "variables": {
+                        "region": { "default": "eu" },
+                        "zone": { "default": "a" }
+                    }
+                }],
+                "paths": {}
+            })
+        };
+        let codes = |version: &str, url: &str| {
+            let (_temp, _ir, sink) = parse_value(&document(version, url));
+            sink.as_slice()
+                .iter()
+                .map(|diagnostic| {
+                    (
+                        diagnostic.code,
+                        diagnostic.severity,
+                        diagnostic.json_pointer.as_deref().map(str::to_owned),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let repeated = "https://{region}.example.test/{zone}/{region}/{region}";
+        assert_eq!(
+            codes("3.2.0", repeated),
+            [(
+                CODE_SERVER_VAR_REPEATED,
+                Severity::Error,
+                Some("/servers/0/url".to_owned())
+            )]
+        );
+        assert!(codes("3.2.0", "https://{region}.example.test/{zone}").is_empty());
+        assert!(codes("3.2.0", "https://{region}.example.test/{").is_empty());
+        assert!(codes("3.1.1", repeated).is_empty());
     }
 }
