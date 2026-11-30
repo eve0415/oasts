@@ -137,8 +137,11 @@ describe("allowReserved outside the query", () => {
     assert.equal(serializeCookieForm("c", 'a b"\\\x01%é', true), "c=a%20b%22%5C%01%25%C3%A9");
   });
 
-  test("a cookie value without allowReserved matches the query serializer", () => {
-    assert.equal(serializeCookieForm("c", RESERVED, false), serializeQueryForm("c", RESERVED, false));
+  test("a cookie value without allowReserved encodes every reserved character", () => {
+    assert.equal(
+      serializeCookieForm("c", RESERVED, false),
+      "c=%3A%2F%3F%23%5B%5D%40%21%24%26%27%28%29%2A%2B%2C%3B%3D",
+    );
   });
 });
 
