@@ -1419,19 +1419,17 @@ impl<'a> GraphBuilder<'a> {
                     Retrieval::File(target_path) => self.load_document(&target_path),
                     Retrieval::Remote(url) => self.load_remote_document(&url),
                 }
-                .map_err(|mut diagnostic| {
-                    if diagnostic.source_id.is_none()
-                        && let Some(source_id) = self.source_id(from.doc_id)
-                    {
-                        diagnostic = diagnostic.with_source(source_id);
+                .map_err(|diagnostic| {
+                    // A diagnostic that names a file describes that file — its size, its syntax,
+                    // a field such as its `openapi` — and any pointer it carries points into it.
+                    // One that names no file failed before the target was identified, such as a
+                    // path that does not exist, and belongs at the `$ref` that asked for it.
+                    match (&diagnostic.source_id, self.source_id(from.doc_id)) {
+                        (None, Some(source_id)) => diagnostic
+                            .with_source(source_id)
+                            .with_json_pointer(&reference_pointer),
+                        _ => diagnostic,
                     }
-                    // load_document diagnostics identify the failing file, never a position inside the
-                    // referencing document, so a missing location is the $ref's to stamp. One that
-                    // already has a pointer names a field of the failing file, such as its `openapi`.
-                    if diagnostic.json_pointer.is_some() {
-                        return diagnostic;
-                    }
-                    diagnostic.with_json_pointer(&reference_pointer)
                 })?;
             pointer_or_anchor(
                 &target_url,
@@ -3751,6 +3749,39 @@ mod tests {
                     Some("/openapi")
                 )],
                 "{openapi}"
+            );
+        }
+    }
+
+    /// A referenced document that fails on its own bytes — too large, or not YAML at all — is
+    /// reported against that file with no position, rather than at a `$ref` pointer that exists
+    /// only in the document that referenced it.
+    #[test]
+    fn a_referenced_document_failing_on_its_own_bytes_is_reported_against_that_file() {
+        for (other, limits, code) in [
+            (
+                format!("Pet: {{ type: string }}\n# {}\n", "x".repeat(1_100)),
+                "limits:\n  maxDocumentBytes: 1024\n",
+                CODE_MAX_DOCUMENT_BYTES,
+            ),
+            ("Pet: [\n".to_owned(), "", CODE_DOCUMENT_PARSE),
+        ] {
+            let directory = TempDir::new().expect("tempdir should be created");
+            write(
+                directory.path(),
+                "workspace/entry.yaml",
+                "openapi: 3.1.0\ncomponents:\n  schemas:\n    Pet:\n      $ref: ./other.yaml#/Pet\n",
+            );
+            write(directory.path(), "workspace/other.yaml", &other);
+            let config = resolved_config(directory.path(), limits);
+            let diagnostic = assert_load_code(&config, code);
+            assert_eq!(
+                (
+                    diagnostic.source_id.as_deref(),
+                    diagnostic.json_pointer.as_deref()
+                ),
+                (Some("workspace/other.yaml"), None),
+                "{code}"
             );
         }
     }
