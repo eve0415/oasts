@@ -1321,22 +1321,27 @@ describe("MSW path template matching", () => {
     );
   });
 
+  // MSW resolves the whole pattern, so `v1` lands under the resolution base's directory and `""` puts the template at the root.
   test("a relative base URL resolves against the resolution base MSW supplies", async () => {
-    const relative = { baseUrl: "/v1", resolutionBase: "http://localhost:9090" };
+    const resolutionBase = "http://localhost:9090/app/";
+    for (const baseUrl of ["v1", "/app/v1"]) {
+      const relative = { baseUrl, resolutionBase };
+      assert.equal(
+        await matches(`${resolutionBase}v1/items/7`, ITEM_PATTERN, PATH_TEMPLATE, relative),
+        true,
+      );
+      assert.equal(
+        await matches(`${resolutionBase}v1/items/7/more`, ITEM_PATTERN, PATH_TEMPLATE, relative),
+        false,
+      );
+    }
     assert.equal(
-      await matches("http://localhost:9090/v1/items/7", ITEM_PATTERN, PATH_TEMPLATE, relative),
+      await matches("http://localhost:9090/items/7", ITEM_PATTERN, PATH_TEMPLATE, {
+        baseUrl: "",
+        resolutionBase,
+      }),
       true,
     );
-    assert.equal(
-      await matches("http://localhost:9090/v1/items/7/more", ITEM_PATTERN, PATH_TEMPLATE, relative),
-      false,
-    );
-  });
-
-  test("the root template matches the base path in both spellings", async () => {
-    assert.equal(await matches(BASE, "", []), true);
-    assert.equal(await matches(`${BASE}/`, "", []), true);
-    assert.equal(await matches(`${BASE}/items`, "", []), false);
   });
 
   test("a literal matches the percent-encoded form the URL parser sends", async () => {

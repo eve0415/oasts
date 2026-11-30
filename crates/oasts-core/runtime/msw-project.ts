@@ -1176,7 +1176,12 @@ class PathTemplateHttpHandler<
   override async predicate(args: Parameters<HttpHandler["predicate"]>[0]): Promise<boolean> {
     return (
       (await super.predicate(args)) &&
-      matchPathTemplate(args.request, this.#baseUrl, this.#pathTemplate) !== null
+      matchPathTemplate(
+        args.request,
+        this.#baseUrl,
+        this.#pathTemplate,
+        args.resolutionContext?.baseUrl,
+      ) !== null
     );
   }
 }
@@ -1212,13 +1217,19 @@ function rawPathParameter(
   return MISSING;
 }
 
+/**
+ * Matches the request path against `baseUrl` followed by the template.
+ * The base resolves as the start of the handler's whole pattern does, so a relative `baseUrl` lands where MSW puts it: against the resolution base MSW supplies, or else against the request URL.
+ * Resolved alone instead, `v1` would replace the last segment of that base and `""` would keep its whole path, where MSW puts `""` followed by `/items/*` at the root.
+ */
 function matchPathTemplate(
   request: Request,
   baseUrl: string,
   pathTemplate: ProjectionContext["pathTemplate"],
+  resolutionBase?: string,
 ): { readonly names: readonly string[]; readonly values: readonly string[] } | null {
   const requestUrl = new URL(request.url);
-  const resolvedBaseUrl = new URL(baseUrl, requestUrl);
+  const resolvedBaseUrl = new URL(`${baseUrl}/`, resolutionBase ?? requestUrl);
   let pattern = escapeRegex(resolvedBaseUrl.pathname.replace(/\/$/u, ""));
   const names: string[] = [];
   for (const segment of pathTemplate) {
@@ -1231,9 +1242,6 @@ function matchPathTemplate(
         names.push(part.parameter);
       }
     }
-  }
-  if (pathTemplate.length === 0 && pattern === "") {
-    pattern = "/";
   }
   const match = new RegExp(`^${pattern}/?$`, "u").exec(requestUrl.pathname);
   return match === null ? null : { names, values: match.slice(1) };
