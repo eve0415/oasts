@@ -316,6 +316,7 @@ mod tests {
             "petstore-3.2",
             "rules-3.2",
             "methods-3.2",
+            "params-3.2",
         ] {
             let temp = copy_fixture(fixture);
             let output = temp.path().join("generated");

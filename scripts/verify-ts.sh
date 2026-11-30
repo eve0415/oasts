@@ -9,7 +9,7 @@ bin=target/debug/oasts
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 pnpm exec tsc -p crates/oasts-core/runtime
-for f in petstore-3.0 tictactoe-3.1 petstore-3.2 rules-3.2 methods-3.2; do
+for f in petstore-3.0 tictactoe-3.1 petstore-3.2 rules-3.2 methods-3.2 params-3.2; do
   cp -r "fixtures/$f" "$work/$f"
   (cd "$work/$f" && "$OLDPWD/$bin" generate)
   pnpm exec tsc --strict --noEmit --skipLibCheck false --target es2022 --module esnext --moduleResolution bundler "$work/$f"/generated/types/**/*.ts
@@ -394,7 +394,7 @@ for identity in composition-identity-3.1 composition-identity-3.0; do
   echo "compile-assert matrix ok: $identity"
 done
 
-for f in client-showcase-3.1 petstore-3.0 petstore-3.2 rules-3.2 methods-3.2 tictactoe-3.1 auth-showcase-3.1 server-variables-enum-3.1 relative-server-3.1 wire-fidelity-3.1 media-classification-3.1 form-composition-3.1 multipart-response-3.0 streaming-3.1; do
+for f in client-showcase-3.1 petstore-3.0 petstore-3.2 rules-3.2 methods-3.2 params-3.2 tictactoe-3.1 auth-showcase-3.1 server-variables-enum-3.1 relative-server-3.1 wire-fidelity-3.1 media-classification-3.1 form-composition-3.1 multipart-response-3.0 streaming-3.1; do
   # A fixture whose client config lives in a separate file says so on disk.
   fixture_config=oasts.yaml
   if [[ -f "fixtures/$f/oasts-client.yaml" ]]; then
@@ -564,6 +564,8 @@ generate_and_verify petstore-3.2 oasts-msw.yaml "$work/petstore-3.2-msw" msw "pe
 generate_and_verify rules-3.2 oasts-msw.yaml "$work/rules-3.2-msw" msw "rules-3.2 (msw)" link
 # QUERY and additionalOperations handlers match through MSW's HttpHandler with a method string rather than an `http` factory, which is the one path the rows above never take.
 generate_and_verify methods-3.2 oasts-msw.yaml "$work/methods-msw" msw "methods-3.2" link
+# An OpenAPI 3.2 querystring projects from the whole query string and a `style: cookie` array from the raw Cookie header, which no row above exercises.
+generate_and_verify params-3.2 oasts-msw.yaml "$work/params-msw" msw "params-3.2" link
 
 # The tanstack artifact. Descriptors import no TanStack package, so unlike the msw and zod rows this
 # one needs no node_modules link — if it ever does, something started depending on a peer.
@@ -591,6 +593,14 @@ generate_and_verify methods-3.2 oasts-tanstack.yaml "$work/methods-tanstack" tan
 pnpm exec tsc --strict --noEmit --skipLibCheck false --target es2022 --module esnext \
   --moduleResolution bundler "$work/methods-msw/compile-assert/cases.ts"
 echo "compile-assert matrix ok: methods-3.2"
+# A querystring value is part of a read's key, after the query section.
+generate_and_verify params-3.2 oasts-tanstack.yaml "$work/params-tanstack" tanstack "params-3.2"
+# The params compile-assert reads the client, msw and tanstack trees together, so all three are generated beside it in the msw row's directory, which already carries the node_modules link.
+(cd "$work/params-msw" && "$OLDPWD/$bin" generate --config oasts.yaml \
+  && "$OLDPWD/$bin" generate --config oasts-tanstack.yaml)
+pnpm exec tsc --strict --noEmit --skipLibCheck false --target es2022 --module esnext \
+  --moduleResolution bundler "$work/params-msw/compile-assert/cases.ts"
+echo "compile-assert matrix ok: params-3.2"
 
 # Colliding path segments generate, end to end. The unit tests pin the allocated names; these pin
 # that the whole tree still compiles with them, and that the compile-assert matrix agrees on which

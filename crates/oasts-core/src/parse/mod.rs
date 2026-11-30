@@ -7620,6 +7620,7 @@ mod tests {
             "petstore-3.2",
             "rules-3.2",
             "methods-3.2",
+            "params-3.2",
         ] {
             let (_config, graph) = load_fixture(name);
             let mut sink = DiagnosticSink::new();
