@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 
+import { getResponse, HttpResponse } from "msw";
+
 import {
-  matchesPathTemplate,
+  pathTemplateHandler,
   projectParameter,
   type ParameterHelper,
   type ParameterShape,
@@ -1271,33 +1273,81 @@ describe("MSW malformed parameter projection", () => {
 
 describe("MSW path template matching", () => {
   const BASE = "https://api.test/v1";
-  const matches = (url: string, pathTemplate: ProjectionContext["pathTemplate"]): boolean =>
-    matchesPathTemplate(new Request(url), BASE, pathTemplate);
+  const ITEM_PATTERN = "/items/*";
+  const matches = async (
+    url: string,
+    pathPattern: string,
+    pathTemplate: ProjectionContext["pathTemplate"],
+    options: { readonly baseUrl?: string; readonly resolutionBase?: string } = {},
+  ): Promise<boolean> => {
+    const handler = pathTemplateHandler(
+      "GET",
+      options.baseUrl ?? BASE,
+      pathPattern,
+      pathTemplate,
+      () => HttpResponse.text("matched"),
+    );
+    const response = await getResponse(
+      [handler],
+      new Request(url),
+      options.resolutionBase === undefined ? undefined : { baseUrl: options.resolutionBase },
+    );
+    return response !== undefined;
+  };
 
-  // MSW's optional-parameter pattern also matches these near misses; the template must not.
-  test("only the exact template matches, with or without a trailing slash", () => {
-    assert.equal(matches(`${BASE}/items/7`, PATH_TEMPLATE), true);
-    assert.equal(matches(`${BASE}/items/7/`, PATH_TEMPLATE), true);
-    assert.equal(matches(`${BASE}/items/`, PATH_TEMPLATE), true);
-    assert.equal(matches(`${BASE}/items`, PATH_TEMPLATE), false);
-    assert.equal(matches(`${BASE}/items/7/more`, PATH_TEMPLATE), false);
-    assert.equal(matches(`${BASE}/other/7`, PATH_TEMPLATE), false);
-    assert.equal(matches("https://api.test/v2/items/7", PATH_TEMPLATE), false);
+  // The wildcard pattern also admits these near misses; the template must not.
+  test("only the exact template matches, with or without a trailing slash", async () => {
+    assert.equal(await matches(`${BASE}/items/7`, ITEM_PATTERN, PATH_TEMPLATE), true);
+    assert.equal(await matches(`${BASE}/items/7/`, ITEM_PATTERN, PATH_TEMPLATE), true);
+    assert.equal(await matches(`${BASE}/items/`, ITEM_PATTERN, PATH_TEMPLATE), true);
+    assert.equal(await matches(`${BASE}/items`, ITEM_PATTERN, PATH_TEMPLATE), false);
+    assert.equal(await matches(`${BASE}/items/7/more`, ITEM_PATTERN, PATH_TEMPLATE), false);
+    assert.equal(await matches(`${BASE}/other/7`, ITEM_PATTERN, PATH_TEMPLATE), false);
+    assert.equal(await matches("https://api.test/v2/items/7", ITEM_PATTERN, PATH_TEMPLATE), false);
   });
 
-  test("the root template matches the base path in both spellings", () => {
-    assert.equal(matches(BASE, []), true);
-    assert.equal(matches(`${BASE}/`, []), true);
-    assert.equal(matches(`${BASE}/items`, []), false);
+  // The template compares paths only, so these rest on MSW's own pattern and method still taking part.
+  test("MSW's pattern still decides the origin and the method", async () => {
+    assert.equal(
+      await matches("https://other.test/v1/items/7", ITEM_PATTERN, PATH_TEMPLATE),
+      false,
+    );
+    const handler = pathTemplateHandler("GET", BASE, ITEM_PATTERN, PATH_TEMPLATE, () =>
+      HttpResponse.text("matched"),
+    );
+    assert.equal(
+      await getResponse([handler], new Request(`${BASE}/items/7`, { method: "DELETE" })),
+      undefined,
+    );
   });
 
-  test("a literal matches the percent-encoded form the URL parser sends", () => {
+  test("a relative base URL resolves against the resolution base MSW supplies", async () => {
+    const relative = { baseUrl: "/v1", resolutionBase: "http://localhost:9090" };
+    assert.equal(
+      await matches("http://localhost:9090/v1/items/7", ITEM_PATTERN, PATH_TEMPLATE, relative),
+      true,
+    );
+    assert.equal(
+      await matches("http://localhost:9090/v1/items/7/more", ITEM_PATTERN, PATH_TEMPLATE, relative),
+      false,
+    );
+  });
+
+  test("the root template matches the base path in both spellings", async () => {
+    assert.equal(await matches(BASE, "", []), true);
+    assert.equal(await matches(`${BASE}/`, "", []), true);
+    assert.equal(await matches(`${BASE}/items`, "", []), false);
+  });
+
+  test("a literal matches the percent-encoded form the URL parser sends", async () => {
     const template = [[{ literal: "a b\\é" }, { parameter: "p" }]] as const;
     // The URL constructor encodes the space and the é; a raw `\` would become a separator.
-    assert.equal(matches(`${BASE}/a b%5Cé7`, template), true);
-    assert.equal(matches(`${BASE}/a%20b%5c%c3%a97`, template), true);
-    assert.equal(matches(`${BASE}/a+b%5Cé7`, template), false);
-    assert.equal(matches(`${BASE}/a b%5CE7`, template), false);
+    // A pattern admitting every path leaves the decision to the template alone.
+    const pattern = "/*";
+    assert.equal(await matches(`${BASE}/a b%5Cé7`, pattern, template), true);
+    assert.equal(await matches(`${BASE}/a%20b%5c%c3%a97`, pattern, template), true);
+    assert.equal(await matches(`${BASE}/a+b%5Cé7`, pattern, template), false);
+    assert.equal(await matches(`${BASE}/a b%5CE7`, pattern, template), false);
     assert.equal(
       projectParameter(
         { request: new Request(`${BASE}/a b%5Cé7`), baseUrl: BASE, pathTemplate: template },

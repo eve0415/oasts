@@ -136,20 +136,15 @@ const PATH_PERCENT_ENCODED: [char; 10] = ['"', '#', '<', '>', '?', '\\', '^', '`
 
 /// Renders one operation's path template as an MSW path pattern.
 ///
-/// Every parameter becomes an unnamed wildcard (`*`). The pattern only has to admit every request
-/// the template does, including the empty value an exploded collection serializes to: the
-/// generated resolver re-checks the request against the exact template and returns `undefined`
-/// otherwise, which makes MSW try the next handler. A wildcard also matches across a `/`, which
-/// that re-check takes back. Named parameters do not work here: msw strips everything from a `?`
-/// that does not end a segment as a query string, so `:id?.json/comments` registers as `:id`, and a
-/// required `:id` never matches an empty value. MSW's own `params` is never handed to the resolver,
-/// so nothing needs the names.
+/// Every parameter becomes an unnamed wildcard (`*`).
+/// The pattern only has to admit every request the template does, including the empty value an exploded collection serializes to.
+/// A wildcard also matches across a `/`, so the generated handler checks each request against the exact template as part of matching, through the runtime's `pathTemplateHandler`.
+/// A plain `:id` would stop at a `/` but never matches an empty value, and msw strips everything from a `?` that does not end a segment as a query string, so `:id?.json/comments` registers as `:id`.
+/// MSW's own `params` is never handed to the resolver, so nothing needs the names.
 ///
 /// Literal characters, each rule measured against msw 3.0.8 with a wildcard on either side:
-/// - a character the URL parser percent-encodes is written in that uppercase `%XX` form, the only
-///   spelling that still matches after a non-empty wildcard;
-/// - other ASCII punctuation is backslash-escaped, because the matcher gives some of it meaning
-///   (`*` is the wildcard, `:` starts a parameter, a raw `[` before a wildcard never matches);
+/// - a character the URL parser percent-encodes is written in that uppercase `%XX` form, the only spelling that still matches after a non-empty wildcard;
+/// - other ASCII punctuation is backslash-escaped, because the matcher gives some of it meaning (`*` is the wildcard, `:` starts a parameter, a raw `[` before a wildcard never matches);
 /// - letters, digits and the unreserved marks stay raw.
 fn path_pattern(path_template: &[Segment]) -> String {
     let mut pattern = String::new();
@@ -591,8 +586,7 @@ fn emit_operation(
     };
     emission.diagnostics.extend(alias_diagnostics);
     let has_projected_parameters = !projected_parameters.is_empty();
-    // MSW's pattern is looser than the template wherever a parameter appears (see
-    // `path_pattern`), so those handlers carry the template to re-check every request against.
+    // MSW's pattern is looser than the template wherever a parameter appears (see `path_pattern`), so those handlers match through the runtime's template-checking handler instead of `http`.
     let has_path_parameters = operation
         .path_template
         .iter()
@@ -612,7 +606,9 @@ fn emit_operation(
     let extension = import_extension(model);
     let relative_path = format!("{}/handlers/{file_base}.ts", model.dirs.msw);
     let mut output = model.header();
-    output.push_str("import { http } from \"msw\";\n");
+    if !has_path_parameters {
+        output.push_str("import { http } from \"msw\";\n");
+    }
     output.push_str(
         "import type { AsyncResponseResolverReturnType, HttpHandler, HttpResponse, StrictRequest } from \"msw\";\n\n",
     );
@@ -621,7 +617,7 @@ fn emit_operation(
     output.push_str(";\n");
     let mut project_imports = Vec::new();
     if has_path_parameters {
-        project_imports.push("matchesPathTemplate");
+        project_imports.push("pathTemplateHandler");
     }
     if has_projected_parameters {
         project_imports.push("projectParameter");
@@ -750,19 +746,23 @@ fn emit_operation(
         output.push_str(&body.descriptor);
         output.push_str(";\n");
     }
-    output.push_str("  return http.");
-    output.push_str(method);
-    output.push_str("<never, never, ");
-    output.push_str(&response_body_name);
-    output.push_str(">(`${resolvedBaseUrl}${pathPattern}`, ");
+    if has_path_parameters {
+        output.push_str("  return pathTemplateHandler<never, never, ");
+        output.push_str(&response_body_name);
+        output.push_str(">(");
+        output.push_str(&render_ts_string(&method.to_ascii_uppercase()));
+        output.push_str(", resolvedBaseUrl, pathPattern, pathTemplate, ");
+    } else {
+        output.push_str("  return http.");
+        output.push_str(method);
+        output.push_str("<never, never, ");
+        output.push_str(&response_body_name);
+        output.push_str(">(`${resolvedBaseUrl}${pathPattern}`, ");
+    }
     if projected_body.is_some() {
         output.push_str("async ");
     }
     output.push_str("({ request, cookies: rawCookies }) => {\n");
-    if has_path_parameters {
-        // First, before anything reads the body: the handler MSW tries next needs it unread.
-        output.push_str("    if (!matchesPathTemplate(request, resolvedBaseUrl, pathTemplate)) {\n      return undefined;\n    }\n");
-    }
     if has_projected_parameters {
         output.push_str("    const projectionContext: ProjectionContext = {\n      request,\n      baseUrl: resolvedBaseUrl,\n      pathTemplate,\n      cookies: rawCookies,\n    };\n");
     }
@@ -4483,7 +4483,7 @@ paths:
     }
 
     #[test]
-    fn every_msw_http_method_maps_to_its_lowercase_factory() {
+    fn every_msw_http_method_maps_to_its_factory_or_its_template_handler_method() {
         let document = r#"
 openapi: 3.1.0
 info: { title: Methods, version: 1.0.0 }
@@ -4496,11 +4496,30 @@ paths:
     patch: { operationId: patchCall, responses: { "204": { description: ok } } }
     post: { operationId: postCall, responses: { "204": { description: ok } } }
     put: { operationId: putCall, responses: { "204": { description: ok } } }
+  /methods/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    delete: { operationId: deleteOne, responses: { "204": { description: ok } } }
+    get: { operationId: getOne, responses: { "204": { description: ok } } }
+    head: { operationId: headOne, responses: { "204": { description: ok } } }
+    options: { operationId: optionsOne, responses: { "204": { description: ok } } }
+    patch: { operationId: patchOne, responses: { "204": { description: ok } } }
+    post: { operationId: postOne, responses: { "204": { description: ok } } }
+    put: { operationId: putOne, responses: { "204": { description: ok } } }
 "#;
         let files = generate(document, MSW_CONFIG);
         for method in ["delete", "get", "head", "options", "patch", "post", "put"] {
-            let handler = generated(&files, &format!("msw/handlers/{method}call.ts"));
-            assert!(handler.contains(&format!("return http.{method}<")));
+            let literal = generated(&files, &format!("msw/handlers/{method}call.ts"));
+            assert!(literal.contains(&format!("return http.{method}<")));
+            let parameterised = generated(&files, &format!("msw/handlers/{method}one.ts"));
+            let upper = method.to_ascii_uppercase();
+            assert!(
+                parameterised.contains(&format!(
+                    ">(\"{upper}\", resolvedBaseUrl, pathPattern, pathTemplate, "
+                )),
+                "{parameterised}"
+            );
+            assert!(!parameterised.contains("return http."));
         }
     }
 
@@ -4548,7 +4567,7 @@ paths:
     }
 
     #[test]
-    fn only_a_parameterised_path_rechecks_the_template_before_anything_else() {
+    fn only_a_parameterised_path_matches_through_the_template_handler() {
         let document = r#"
 openapi: 3.1.0
 info: { title: Paths, version: 1.0.0 }
@@ -4568,20 +4587,14 @@ paths:
 "#;
         let files = generate(document, MSW_CONFIG);
         let parameterised = generated(&files, "msw/handlers/renamepet.ts");
-        let check = parameterised
-            .find("if (!matchesPathTemplate(request, resolvedBaseUrl, pathTemplate)) {\n      return undefined;\n    }")
-            .expect("a parameterised handler re-checks the template");
-        let body = parameterised
-            .find("await projectRequestBody")
-            .expect("the body is projected");
-        assert!(
-            check < body,
-            "the template check must run before the body is read"
-        );
-        assert!(parameterised.contains("import { matchesPathTemplate, "));
+        assert!(parameterised.contains("import { pathTemplateHandler, "));
+        assert!(parameterised.contains("return pathTemplateHandler<"));
+        assert!(!parameterised.contains("import { http }"));
+        assert!(!parameterised.contains("return undefined;"));
 
         let literal = generated(&files, "msw/handlers/listpets.ts");
-        assert!(!literal.contains("matchesPathTemplate"));
+        assert!(literal.contains("import { http } from \"msw\";"));
+        assert!(!literal.contains("pathTemplateHandler"));
         assert!(!literal.contains("pathTemplate"));
     }
 

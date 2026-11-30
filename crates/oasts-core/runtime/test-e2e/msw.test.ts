@@ -544,6 +544,50 @@ test("returning nothing falls through to the next handler", async () => {
   assert.equal(response.status, 599);
 });
 
+// A near miss must reach MSW's unhandled-request strategy, as it did when the pattern itself was exact.
+// No catch-all is registered here, and the server runs the strict strategy, so nothing reaches the network.
+test("a request no operation's exact template admits is unhandled, not passed through", async () => {
+  const unhandled: string[] = [];
+  const matched: string[] = [];
+  const recordUnhandled = ({ request }: { readonly request: Request }): void => {
+    unhandled.push(new URL(request.url).pathname);
+  };
+  const recordMatched = ({ request }: { readonly request: Request }): void => {
+    matched.push(new URL(request.url).pathname);
+  };
+  let resolverCalls = 0;
+  const resolver = (input: unknown): unknown => {
+    resolverCalls += 1;
+    return requiredFunction(input, "respond")({ match: 204, status: 204 });
+  };
+  server.close();
+  server.listen({ onUnhandledFrame: "error" });
+  server.events.on("request:unhandled", recordUnhandled);
+  server.events.on("request:match", recordMatched);
+  const originalConsoleError = console.error;
+  console.error = () => undefined;
+  try {
+    server.resetHandlers(
+      asHandler(getPetMockHandler(resolver)),
+      asHandler(getUserCommentsHandler(resolver)),
+    );
+    for (const nearMiss of ["/pets/1/photos", "/users/a/b.json/comments"]) {
+      await assert.rejects(fetch(`${BASE}${nearMiss}`), TypeError);
+    }
+    assert.equal((await fetch(`${BASE}/pets/1`)).status, 204);
+  } finally {
+    console.error = originalConsoleError;
+    server.events.removeListener("request:unhandled", recordUnhandled);
+    server.events.removeListener("request:match", recordMatched);
+    server.close();
+    server.listen({ onUnhandledFrame: "bypass" });
+  }
+
+  assert.deepEqual(unhandled, ["/v1/pets/1/photos", "/v1/users/a/b.json/comments"]);
+  assert.deepEqual(matched, ["/v1/pets/1"]);
+  assert.equal(resolverCalls, 1);
+});
+
 test("a by-id handler registered first leaves the list path to the list handler", async () => {
   let byIdCalls = 0;
   use(

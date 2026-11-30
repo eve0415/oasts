@@ -1,4 +1,4 @@
-import type { DefaultBodyType } from "msw";
+import { HttpHandler, type DefaultBodyType, type HttpResponseResolver, type PathParams } from "msw";
 
 import { OastsHandlerError, type ApplicationPath, type SourcePointer } from "./msw-runtime.ts";
 
@@ -1141,19 +1141,54 @@ function cookieValue(context: ProjectionContext, name: string): string | typeof 
 }
 
 /**
- * Whether the request path is exactly the operation's path template under `baseUrl`.
+ * An MSW handler for a parameterised path that matches only the operation's exact path template.
  *
- * MSW's pattern for a parameterised path is looser than the template: each parameter is a
- * wildcard, which also matches across a `/`. A generated resolver asks this first
- * and returns `undefined` on a mismatch, which makes MSW try the next matching handler — so a
- * by-id handler registered before the list handler on the same prefix does not answer the list.
+ * MSW's pattern for such a path is looser than the template, because each parameter is a wildcard that also matches across a `/`.
+ * The pattern still decides origin, base path and trailing slash, with any resolution base MSW supplies, and the template check then narrows the match.
+ * A request that fails it does not match this handler at all, so MSW tries the next handler and reports a request no handler matches as unhandled.
+ * Rejecting it from the resolver instead would make MSW treat it as matched and let it through to the network.
  */
-export function matchesPathTemplate(
-  request: Request,
+class PathTemplateHttpHandler<
+  Params extends PathParams<keyof Params>,
+  RequestBody extends DefaultBodyType,
+  ResponseBody extends DefaultBodyType,
+> extends HttpHandler {
+  readonly #baseUrl: string;
+  readonly #pathTemplate: ProjectionContext["pathTemplate"];
+
+  constructor(
+    method: string,
+    baseUrl: string,
+    pathPattern: string,
+    pathTemplate: ProjectionContext["pathTemplate"],
+    resolver: HttpResponseResolver<Params, RequestBody, ResponseBody>,
+  ) {
+    super(method, `${baseUrl}${pathPattern}`, resolver);
+    this.#baseUrl = baseUrl;
+    this.#pathTemplate = pathTemplate;
+  }
+
+  override async predicate(args: Parameters<HttpHandler["predicate"]>[0]): Promise<boolean> {
+    return (
+      (await super.predicate(args)) &&
+      matchPathTemplate(args.request, this.#baseUrl, this.#pathTemplate) !== null
+    );
+  }
+}
+
+/** Takes the same type arguments as `http.get` and the other `http` factories. */
+export function pathTemplateHandler<
+  Params extends PathParams<keyof Params>,
+  RequestBody extends DefaultBodyType,
+  ResponseBody extends DefaultBodyType,
+>(
+  method: string,
   baseUrl: string,
+  pathPattern: string,
   pathTemplate: ProjectionContext["pathTemplate"],
-): boolean {
-  return matchPathTemplate(request, baseUrl, pathTemplate) !== null;
+  resolver: HttpResponseResolver<Params, RequestBody, ResponseBody>,
+): HttpHandler {
+  return new PathTemplateHttpHandler(method, baseUrl, pathPattern, pathTemplate, resolver);
 }
 
 function rawPathParameter(
