@@ -23,7 +23,7 @@ use super::{
     write_source_metadata,
 };
 use crate::client_model::{BodyPlan, ClientModel, DecoderClass, OperationPlan, PayloadDisposition};
-use crate::ir::{Operation, ParamLocation, Segment, SegmentPart, SourceRef};
+use crate::ir::{MethodKind, Operation, ParamLocation, Segment, SegmentPart, SourceRef};
 use crate::semantic::{TargetCase, normalize_identifier, normalize_interior_identifier};
 
 /// A read operation carries no payload on at least one success branch, so it emits no query
@@ -1024,12 +1024,44 @@ fn address_of(path_template: &[Segment]) -> Vec<String> {
         .collect()
 }
 
-/// Whether an operation is a read, i.e. whether it is a candidate for a query descriptor.
+/// Whether an operation is a read, i.e. whether it is a candidate for a query descriptor. `QUERY`
+/// is one: RFC 10008 defines it as safe and idempotent, a read whose input travels in the body. A
+/// custom `additionalOperations` method promises neither, so it stays a mutation.
 fn is_read(operation: &Operation) -> bool {
-    matches!(
-        operation.method.to_ascii_uppercase().as_str(),
-        "GET" | "HEAD"
-    )
+    operation.method_kind == MethodKind::Fixed
+        && matches!(operation.method.as_str(), "get" | "head" | QUERY_METHOD)
+}
+
+/// The fixed `query` method, whose keys carry [`QUERY_KEY_MARKER`].
+const QUERY_METHOD: &str = "query";
+
+/// The key element a `QUERY` descriptor appends to its path key, so it never shares a cache entry
+/// with a `GET` on the same path. An array holding only a string is a shape no path segment
+/// produces — a literal is a bare string, a parameter a single-key object, and a mixed segment an
+/// array that always holds a parameter element — and the input object is never an array, so the
+/// marker cannot coincide with any element a `GET` key carries at the same depth. It sits before
+/// the input object, so invalidating the path key by prefix still reaches every `QUERY` entry.
+const QUERY_KEY_MARKER: &str = "[\"QUERY\"]";
+
+fn is_query_method(operation: &Operation) -> bool {
+    operation.method_kind == MethodKind::Fixed && operation.method == QUERY_METHOD
+}
+
+/// Whether every arm of a request body tells two bodies apart once hashed into a key. TanStack
+/// hashes a key with `JSON.stringify`, which writes a `Blob`, a `File` or a `FormData` as `{}`, so
+/// two different binary or multipart bodies would share one cache entry.
+fn body_is_keyable(plan: &BodyPlan) -> bool {
+    match plan {
+        BodyPlan::ContentTypeDiscriminated { arms, .. } => {
+            arms.iter().all(|arm| body_is_keyable(&arm.plan))
+        }
+        BodyPlan::Json { .. } | BodyPlan::TopLevelText { .. } | BodyPlan::FormUrlencoded { .. } => {
+            true
+        }
+        BodyPlan::TopLevelBinary { .. }
+        | BodyPlan::Multipart { .. }
+        | BodyPlan::TopLevelStream { .. } => false,
+    }
 }
 
 /// Whether any arm of this body can be a stream. A discriminated body is checked arm by arm: the
@@ -1119,11 +1151,12 @@ fn is_query_eligible(plan: &OperationPlan) -> Result<(), &'static str> {
 
 /// The non-path input sections an operation declares, in canonical order.
 ///
-/// A request body is included when one is declared. Only reads reach this, and Fetch forbids a body
-/// on `GET` or `HEAD` — so such a call always fails at request construction and the body can never
-/// actually vary a response. It is keyed anyway: leaving it out would make two descriptor calls
-/// that differ only in their body produce the same key, which is a claim about cache identity that
-/// is wrong on its own terms, whatever the transport later does with the request.
+/// A request body is included when one is declared. Only reads reach this. A `QUERY` body is the
+/// query itself, so it is what tells two of its calls apart. Fetch forbids a body on `GET` or
+/// `HEAD`, so such a call always fails at request construction and the body can never actually vary
+/// a response; it is keyed anyway, because leaving it out would make two descriptor calls that
+/// differ only in their body produce the same key, which is a claim about cache identity that is
+/// wrong on its own terms, whatever the transport later does with the request.
 fn input_sections(operation: &Operation) -> Vec<&'static str> {
     let mut sections = Vec::new();
     for (location, name) in [
@@ -1295,7 +1328,21 @@ fn emit_operation(
         return;
     }
     let body = if is_read(operation) {
-        if let Err(reason) = is_query_eligible(plan) {
+        // Only a `QUERY` body reaches the server, so only there does an unkeyable body make two
+        // different requests share one cache entry.
+        let unkeyable_body = is_query_method(operation)
+            && plan
+                .body_plan
+                .as_ref()
+                .is_some_and(|body| !body_is_keyable(body));
+        let eligibility = if unkeyable_body {
+            Err(
+                "its QUERY request body can be binary or multipart, which a query key hashes as an empty object and so cannot tell apart",
+            )
+        } else {
+            is_query_eligible(plan)
+        };
+        if let Err(reason) = eligibility {
             emission.diagnostics.push(warning_diagnostic(
                 CODE_INELIGIBLE_QUERY,
                 format!("operation '{allocated_name}' emits no query descriptor: {reason}"),
@@ -1401,8 +1448,16 @@ fn query_body(
     // internally — so this encode exists only to build the key.
     let key_input = if encodes { "wire" } else { "input" };
     let sections = input_sections(operation);
-    let key = if sections.is_empty() {
+    let path_key = if is_query_method(operation) {
+        format!(
+            "[...{}, {QUERY_KEY_MARKER}] as const",
+            binding_call(binding, operation, key_input)
+        )
+    } else {
         binding_call(binding, operation, key_input)
+    };
+    let key = if sections.is_empty() {
+        path_key
     } else {
         // Whether the caller supplied any of the declared sections is a runtime fact, so the
         // append is a runtime decision. See `withInput` for why appending unconditionally breaks
@@ -1411,11 +1466,7 @@ fn query_body(
             .iter()
             .map(|section| format!("{section}: {key_input}.{section}"))
             .collect();
-        format!(
-            "withInput({}, {{ {} }})",
-            binding_call(binding, operation, key_input),
-            fields.join(", ")
-        )
+        format!("withInput({path_key}, {{ {} }})", fields.join(", "))
     };
 
     let mut runtime_imports = BTreeSet::from(["withRequestSignal".to_owned()]);
@@ -2648,6 +2699,148 @@ paths:
             collision.message.contains("'/pets' and '/pets/'"),
             "{collision:?}"
         );
+    }
+
+    #[test]
+    fn query_is_a_read_keyed_apart_from_get_and_custom_methods_stay_mutations() {
+        const METHODS: &str = r#"
+openapi: 3.2.0
+info:
+  title: Methods
+  version: 1.0.0
+paths:
+  /search:
+    get:
+      operationId: listResults
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema:
+                type: object
+    query:
+      operationId: searchResults
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema:
+                type: object
+    additionalOperations:
+      COPY:
+        operationId: copyResults
+        responses:
+          '200':
+            description: ok
+            content:
+              application/json:
+                schema:
+                  type: object
+  /plain:
+    query:
+      operationId: plainQuery
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema:
+                type: object
+  /upload:
+    query:
+      operationId: uploadQuery
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema:
+                type: object
+  /form:
+    query:
+      operationId: formQuery
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                file:
+                  type: string
+                  format: binary
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema:
+                type: object
+"#;
+        let (files, diagnostics) = emit(METHODS, TANSTACK_CONFIG);
+        let get = emitted(&files, "tanstack/operations/listresults.ts");
+        assert!(get.contains("    queryKey: apiSearchAll,\n"), "{get}");
+        let query = emitted(&files, "tanstack/operations/searchresults.ts");
+        assert!(
+            query.contains(
+                "    queryKey: withInput([...apiSearchAll, [\"QUERY\"]] as const, { body: input.body }),\n"
+            ),
+            "{query}"
+        );
+        assert!(
+            query.contains("export function searchResultsQuery<"),
+            "{query}"
+        );
+        let plain = emitted(&files, "tanstack/operations/plainquery.ts");
+        assert!(
+            plain.contains("    queryKey: [...apiPlainAll, [\"QUERY\"]] as const,\n"),
+            "{plain}"
+        );
+        let copy = emitted(&files, "tanstack/operations/copyresults.ts");
+        assert!(
+            copy.contains("export function copyResultsMutation<"),
+            "{copy}"
+        );
+        assert!(!copy.contains("queryKey"), "{copy}");
+        for (operation, file) in [
+            ("uploadQuery", "tanstack/operations/uploadquery.ts"),
+            ("formQuery", "tanstack/operations/formquery.ts"),
+        ] {
+            assert!(
+                files
+                    .iter()
+                    .all(|generated| generated.relative_path != file)
+            );
+            let refusal = diagnostics
+                .iter()
+                .find(|diagnostic| diagnostic.message.contains(&format!("'{operation}'")))
+                .expect("refusal");
+            assert_eq!(refusal.code, CODE_INELIGIBLE_QUERY);
+            assert!(
+                refusal
+                    .message
+                    .contains("its QUERY request body can be binary or multipart"),
+                "{refusal:?}"
+            );
+        }
     }
 
     #[test]
