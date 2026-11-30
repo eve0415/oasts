@@ -491,6 +491,8 @@ pub struct NamedSecurityScheme {
     pub name: String,
     /// Supported security scheme classification.
     pub kind: SecKind,
+    /// The OpenAPI 3.2 `deprecated` flag; always `false` for an earlier document.
+    pub deprecated: bool,
     /// Source identity of this Security Scheme Object.
     pub source: SourceRef,
 }
@@ -512,7 +514,11 @@ pub enum SecKind {
         name: String,
     },
     /// OAuth 2.0 authentication with its declared flows.
-    OAuth2 { flows: OAuthFlows },
+    OAuth2 {
+        flows: OAuthFlows,
+        /// The OpenAPI 3.2 `oauth2MetadataUrl` (RFC 8414 authorization server metadata), kept only when it is an absolute `https` URL.
+        metadata_url: Option<String>,
+    },
     /// OpenID Connect discovery using the declared URL.
     OpenIdConnect { url: String },
     /// Mutual TLS authentication.
@@ -521,7 +527,7 @@ pub enum SecKind {
     Other,
 }
 
-/// The four OAuth 2.0 flow kinds declared by OpenAPI.
+/// The OAuth 2.0 flow kinds declared by OpenAPI: four through 3.1, and the device authorization flow from 3.2.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OAuthFlows {
     /// Whether the required `flows` field was present on the Security Scheme Object.
@@ -530,6 +536,8 @@ pub struct OAuthFlows {
     pub password: Option<OAuthFlow>,
     pub client_credentials: Option<OAuthFlow>,
     pub authorization_code: Option<OAuthFlow>,
+    /// The OpenAPI 3.2 device authorization flow (RFC 8628); always `None` for an earlier document.
+    pub device_authorization: Option<OAuthFlow>,
 }
 
 impl OAuthFlows {
@@ -540,6 +548,7 @@ impl OAuthFlows {
             && self.password.is_none()
             && self.client_credentials.is_none()
             && self.authorization_code.is_none()
+            && self.device_authorization.is_none()
     }
 
     /// Returns declared scope names in first-seen order without duplicates.
@@ -551,6 +560,7 @@ impl OAuthFlows {
             self.password.as_ref(),
             self.client_credentials.as_ref(),
             self.authorization_code.as_ref(),
+            self.device_authorization.as_ref(),
         ]
         .into_iter()
         .flatten()
@@ -569,6 +579,8 @@ impl OAuthFlows {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OAuthFlow {
     pub authorization_url: Option<String>,
+    /// The device authorization flow's `deviceAuthorizationUrl`; read only on that flow.
+    pub device_authorization_url: Option<String>,
     pub token_url: Option<String>,
     pub refresh_url: Option<String>,
     pub scopes: Vec<(String, String)>,
