@@ -3,9 +3,7 @@ info:
   title: OpenAPI 3.2 parameters
   version: 1.0.0
   description: >-
-    The querystring parameter location with form-urlencoded, JSON and text content, a query API
-    key beside a querystring, and cookie parameters in the cookie style as a primitive, an exploded
-    array and an exploded object.
+    The querystring parameter location with form-urlencoded, JSON and text content, a query API key beside a querystring, and cookie parameters in the cookie style as a primitive, an exploded array and an exploded object.
 servers:
   - url: https://params.example.test/v1
 components:
