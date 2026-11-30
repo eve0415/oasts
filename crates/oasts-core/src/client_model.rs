@@ -10662,7 +10662,8 @@ mod tests {
                 json!({ "authEnforcement": "types", "baseUrl": { "source": "runtime" } }),
             );
             let mut sink = DiagnosticSink::new();
-            build_client_model(&analyzed, &config, &mut sink);
+            let model = build_client_model(&analyzed, &config, &mut sink);
+            assert_eq!(model.operations.len(), 1);
             sink.as_slice()
                 .iter()
                 .filter(|diagnostic| diagnostic.code == "OASTS5003")
