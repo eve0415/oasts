@@ -3553,6 +3553,35 @@ mod tests {
         }
     }
 
+    /// An error raised inside a referenced document while it is admitted keeps the pointer into
+    /// that document, rather than taking the `$ref` site in the document that referenced it.
+    #[test]
+    fn an_error_inside_a_referenced_document_points_into_that_document() {
+        let directory = TempDir::new().expect("tempdir should be created");
+        write(
+            directory.path(),
+            "workspace/entry.yaml",
+            "openapi: 3.1.0\ncomponents:\n  schemas:\n    Pet:\n      $ref: ./pet.yaml\n    Other:\n      $ref: ./other.yaml\n",
+        );
+        write(
+            directory.path(),
+            "workspace/pet.yaml",
+            "$id: https://example.test/pet\ntype: string\n",
+        );
+        write(
+            directory.path(),
+            "workspace/other.yaml",
+            "$id: https://example.test/pet\ntype: string\n",
+        );
+        let config = resolved_config(directory.path(), "");
+        let diagnostic = assert_load_code(&config, "OASTS2028");
+        assert_eq!(
+            diagnostic.source_id.as_deref(),
+            Some("workspace/other.yaml")
+        );
+        assert_eq!(diagnostic.json_pointer.as_deref(), Some("/$id"));
+    }
+
     #[test]
     fn rejects_a_referenced_document_with_an_unsupported_line() {
         for (declared, message) in [
