@@ -1281,7 +1281,7 @@ fn request_validation_checks(
             validator: format!("validate{type_name}"),
             base_path: format!(
                 "[{}, {}]",
-                render_ts_string(super::parameter_group_name(parameter.location)),
+                render_ts_string(super::parameter_group_name(parameter.location.into())),
                 render_ts_string(&parameter.name)
             ),
             guarded: true,
@@ -1593,7 +1593,7 @@ fn input_member(member: InputMember<'_>, root: &str) -> String {
         InputMember::Parameter { location, name } => {
             // `location` is always one of the four fixed identifiers (path/query/header/cookie), so
             // it is always dot-accessed; only a non-identifier parameter name needs a bracket key.
-            let location = super::parameter_group_name(location);
+            let location = super::parameter_group_name(location.into());
             let key = render_property_key(name);
             if key == name {
                 format!("{root}.{location}?.{name}")
@@ -2227,7 +2227,7 @@ fn render_input(
         output.push_str("  ");
         // Shared with the types artifact's `Request`, with the descriptor's `location` literal,
         // and with the input-member access, because all four name the same property.
-        output.push_str(super::parameter_group_name(location));
+        output.push_str(super::parameter_group_name(location.into()));
         if !group.iter().any(|(_, parameter, _)| parameter.required) {
             output.push('?');
         }
@@ -3039,7 +3039,7 @@ fn write_descriptor(
             output.push_str(&render_ts_string(&parameter_plan.name));
             output.push_str(", location: ");
             output.push_str(&render_ts_string(super::parameter_group_name(
-                parameter_plan.resolved.location,
+                parameter_plan.resolved.location.into(),
             )));
             output.push_str(", required: ");
             output.push_str(if parameter.required { "true" } else { "false" });
@@ -5994,13 +5994,14 @@ mod tests {
                 helper_export_name(helper).starts_with("serializeContentJson"),
             );
         }
-        for (location, expected) in [
-            (ParamLocation::Path, "path"),
-            (ParamLocation::Query, "query"),
-            (ParamLocation::Header, "header"),
-            (ParamLocation::Cookie, "cookie"),
+        for (group, expected) in [
+            (ParamLocation::Path.into(), "path"),
+            (ParamLocation::Query.into(), "query"),
+            (ParamLocation::Header.into(), "header"),
+            (ParamLocation::Cookie.into(), "cookie"),
+            (crate::emit::ParameterGroup::Querystring, "querystring"),
         ] {
-            assert_eq!(crate::emit::parameter_group_name(location), expected);
+            assert_eq!(crate::emit::parameter_group_name(group), expected);
         }
         for (style, expected) in [
             (ParamStyle::Form, "form"),

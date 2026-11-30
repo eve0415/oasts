@@ -801,20 +801,26 @@ pub(crate) fn parameter_plan(
     }
 }
 
-fn plan_querystring(
-    querystring: &QuerystringParam,
+/// Which serialization a querystring's content media type selects, without the planned fields.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum QuerystringMediaClass {
+    FormUrlencoded,
+    Json,
+    Text,
+    CallerSerialized,
+}
+
+/// The one decision every artifact reads about a querystring's media type. The client plans its
+/// encoding from it, and the types, validators and zod artifacts read it to type a caller-serialized
+/// value as the caller's `string` rather than as its schema.
+pub(crate) fn classify_querystring_media(
+    media: &MediaType,
     projector: &PrimitiveDomainProjector<'_>,
-    deep_object: DeepObjectEncoding,
-    sink: &mut DiagnosticSink,
-) -> QuerystringPlan {
-    let media = &querystring.media;
-    let encoding = if media.essence == "application/x-www-form-urlencoded" {
-        diagnose_form_media(media, projector, deep_object, sink);
-        QuerystringEncoding::FormUrlencoded {
-            fields: form_fields(media, false, projector),
-        }
+) -> QuerystringMediaClass {
+    if media.essence == "application/x-www-form-urlencoded" {
+        QuerystringMediaClass::FormUrlencoded
     } else if is_json(&media.essence) {
-        QuerystringEncoding::Json
+        QuerystringMediaClass::Json
     } else if media.essence == "text/plain"
         && matches!(
             projector.project(&media.schema),
@@ -822,9 +828,30 @@ fn plan_querystring(
                 if domain_is_required_with_optional_null(domain, Domain::STRING)
         )
     {
-        QuerystringEncoding::Text
+        QuerystringMediaClass::Text
     } else {
-        sink.push(source_diagnostic(
+        QuerystringMediaClass::CallerSerialized
+    }
+}
+
+fn plan_querystring(
+    querystring: &QuerystringParam,
+    projector: &PrimitiveDomainProjector<'_>,
+    deep_object: DeepObjectEncoding,
+    sink: &mut DiagnosticSink,
+) -> QuerystringPlan {
+    let media = &querystring.media;
+    let encoding = match classify_querystring_media(media, projector) {
+        QuerystringMediaClass::FormUrlencoded => {
+            diagnose_form_media(media, projector, deep_object, sink);
+            QuerystringEncoding::FormUrlencoded {
+                fields: form_fields(media, false, projector),
+            }
+        }
+        QuerystringMediaClass::Json => QuerystringEncoding::Json,
+        QuerystringMediaClass::Text => QuerystringEncoding::Text,
+        QuerystringMediaClass::CallerSerialized => {
+            sink.push(source_diagnostic(
             CODE_CONTENT_CALLER_SERIALIZED,
             format!(
                 "querystring parameter '{}' media type '{}' is caller-serialized; input is the pre-serialized string",
@@ -833,7 +860,8 @@ fn plan_querystring(
             &querystring.source,
             Severity::Warning,
         ));
-        QuerystringEncoding::CallerSerialized
+            QuerystringEncoding::CallerSerialized
+        }
     };
     QuerystringPlan {
         name: querystring.name.clone(),

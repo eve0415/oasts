@@ -45,9 +45,9 @@ use crate::diag::{Diagnostic, DiagnosticSink, Severity};
 use crate::inputs::InputRecorder;
 use crate::ir::{
     AdditionalProperties, Body, Discriminator, Ir, MediaType, Operation, Param, ParamLocation,
-    PatternProperty, PatternPropertyKey, PrimitiveType, PropMeta, ResponseEntry, ResponseHeader,
-    ResponseStatus, SchemaDocs, SchemaNode, SchemaRef, SourceRef, TupleRest, finite_parts,
-    mapping_schema_ref,
+    PatternProperty, PatternPropertyKey, PrimitiveType, PropMeta, QuerystringParam, ResponseEntry,
+    ResponseHeader, ResponseStatus, SchemaDocs, SchemaNode, SchemaRef, SourceRef, TupleRest,
+    finite_parts, mapping_schema_ref,
 };
 use crate::media::{is_json, is_xml};
 use crate::num::{first_number_outside_binary64, render_number_value};
@@ -3520,7 +3520,7 @@ impl Emitter<'_, '_> {
 
         let mut content = self.header();
         let mut imports = BTreeMap::<String, BTreeSet<String>>::new();
-        for schema in operation.parameter_schemas() {
+        for schema in self.request_parameter_schemas(operation) {
             self.collect_operation_imports(
                 schema,
                 TypePosition::Request,
@@ -3541,7 +3541,7 @@ impl Emitter<'_, '_> {
         }
         // The request twin names the wire form of every component its payload reaches.
         if self.request_transforms(operation) {
-            for schema in operation.parameter_schemas() {
+            for schema in self.request_parameter_schemas(operation) {
                 self.collect_operation_imports(
                     schema,
                     TypePosition::Request,
@@ -3820,16 +3820,17 @@ impl Emitter<'_, '_> {
     }
 
     fn render_request(&self, operation: &Operation, axis: TypeAxis, indent: usize) -> String {
-        let groups = [
-            ParamLocation::Path,
-            ParamLocation::Query,
-            ParamLocation::Header,
-            ParamLocation::Cookie,
-        ]
-        .map(|location| (location, parameter_group_name(location)));
         let mut output = String::from("{\n");
         let mut has_members = false;
-        for (location, group_name) in groups {
+        for group in PARAMETER_GROUPS {
+            let ParameterGroup::Location(location) = group else {
+                if let Some(querystring) = &operation.querystring {
+                    has_members = true;
+                    self.render_querystring_member(&mut output, querystring, axis, indent + 2);
+                }
+                continue;
+            };
+            let group_name = parameter_group_name(group);
             let parameters = operation
                 .parameters
                 .iter()
@@ -3898,6 +3899,49 @@ impl Emitter<'_, '_> {
         output
     }
 
+    /// The `querystring` member: the value that becomes the whole query string, typed by its schema
+    /// unless the client takes it pre-serialized, which is the same answer the client's `Input` reads.
+    fn render_querystring_member(
+        &self,
+        output: &mut String,
+        querystring: &QuerystringParam,
+        axis: TypeAxis,
+        indent: usize,
+    ) {
+        write_schema_tsdoc(
+            output,
+            schema_field_docs(
+                querystring.description.as_deref(),
+                querystring.deprecated,
+                &querystring.media.schema,
+            ),
+            DocKind::Parameter,
+            &self.model.config.documentation,
+            indent,
+            false,
+        );
+        push_indent(output, indent);
+        if self.model.config.types.readonly {
+            output.push_str("readonly ");
+        }
+        output.push_str(parameter_group_name(ParameterGroup::Querystring));
+        if !querystring.required {
+            output.push('?');
+        }
+        output.push_str(": ");
+        if self.model.querystring_caller_serialized(querystring) {
+            output.push_str("string");
+        } else {
+            output.push_str(&self.render_type(
+                &querystring.media.schema,
+                TypePosition::Request,
+                axis,
+                indent,
+            ));
+        }
+        output.push_str(";\n");
+    }
+
     pub(super) fn render_parameter_group(
         &self,
         parameters: &[&Param],
@@ -3949,10 +3993,28 @@ impl Emitter<'_, '_> {
         })
     }
 
+    /// The parameter schemas a `Request` renders: every parameter's, and the querystring's unless
+    /// its value is the caller's pre-serialized string, which renders `string`.
+    fn request_parameter_schemas<'operation>(
+        &self,
+        operation: &'operation Operation,
+    ) -> impl Iterator<Item = &'operation SchemaNode> {
+        operation
+            .parameters
+            .iter()
+            .map(|parameter| &parameter.schema)
+            .chain(
+                operation
+                    .querystring
+                    .iter()
+                    .filter(|querystring| !self.model.querystring_caller_serialized(querystring))
+                    .map(|querystring| &querystring.media.schema),
+            )
+    }
+
     /// Whether any request parameter or the selected JSON request body converts.
     pub(super) fn request_transforms(&self, operation: &Operation) -> bool {
-        operation
-            .parameter_schemas()
+        self.request_parameter_schemas(operation)
             .any(|schema| self.model.transform_facts().reaches(schema))
             || operation
                 .request_body
@@ -4367,13 +4429,44 @@ fn covered_by_merge(branch: &SchemaNode, merged: bool) -> bool {
     merged && !is_named_branch(branch)
 }
 
-/// The property name the emitted input gives one parameter location's group.
+/// Every parameter group in the order an operation's input declares them, the querystring directly
+/// after the `query` group it replaces.
+pub(crate) const PARAMETER_GROUPS: [ParameterGroup; 5] = [
+    ParameterGroup::Location(ParamLocation::Path),
+    ParameterGroup::Location(ParamLocation::Query),
+    ParameterGroup::Querystring,
+    ParameterGroup::Location(ParamLocation::Header),
+    ParameterGroup::Location(ParamLocation::Cookie),
+];
+
+/// Where an operation's input holds a parameter: one of the four `in:` locations, or the OpenAPI 3.2
+/// `in: querystring` parameter, which is the whole query string and so never sits in the `query`
+/// group.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ParameterGroup {
+    Location(ParamLocation),
+    Querystring,
+}
+
+impl From<ParamLocation> for ParameterGroup {
+    fn from(location: ParamLocation) -> Self {
+        Self::Location(location)
+    }
+}
+
+/// The property name the emitted input gives one parameter group. A location names the group of
+/// parameters declared there; the querystring names its value itself, since an operation has at most
+/// one.
 ///
 /// One producer for both the types artifact's `Request` and the client artifact's `Input`, because
 /// the two describe the same operation input: a `Request` value has to be assignable to the
 /// parameter an `Input` declares, and two independent spellings made that false wherever an
 /// operation carried a header or a cookie. Singular throughout, matching the document's own `in:`
 /// values.
+///
+/// The spelling is shared without the two types always agreeing: a caller-serialized content
+/// parameter is typed by its schema in the `Request` and as the caller's pre-serialized `string` in
+/// the `Input`, so for such a parameter a `Request` value is not assignable to the `Input`.
 ///
 /// The descriptor's own `location` string is this same name, and must stay so: the runtime reads a
 /// parameter as `input[plan.location]`, so the literal a descriptor carries is the key it looks up
@@ -4385,12 +4478,13 @@ fn covered_by_merge(branch: &SchemaNode, merged: bool) -> bool {
 /// The msw artifact deliberately keeps its own spelling: its resolver argument is a handler's
 /// destructured context mirroring MSW's vocabulary, where `params` and `cookies` are MSW's own
 /// property names. Nothing assigns a `Request` into it, and it could not align if it tried.
-pub(crate) const fn parameter_group_name(location: ParamLocation) -> &'static str {
-    match location {
-        ParamLocation::Path => "path",
-        ParamLocation::Query => "query",
-        ParamLocation::Header => "header",
-        ParamLocation::Cookie => "cookie",
+pub(crate) const fn parameter_group_name(group: ParameterGroup) -> &'static str {
+    match group {
+        ParameterGroup::Location(ParamLocation::Path) => "path",
+        ParameterGroup::Location(ParamLocation::Query) => "query",
+        ParameterGroup::Location(ParamLocation::Header) => "header",
+        ParameterGroup::Location(ParamLocation::Cookie) => "cookie",
+        ParameterGroup::Querystring => "querystring",
     }
 }
 
@@ -13097,6 +13191,138 @@ mod tests {
                 "  };\n",
                 "}\n"
             )
+        );
+    }
+
+    /// One OpenAPI 3.2 operation per querystring media class: a required form-urlencoded value over
+    /// a component, an optional JSON value, a required text value, and an optional caller-serialized
+    /// value over a component.
+    fn querystring_document() -> Value {
+        let querystring = |name: &str, required: bool, media: &str, schema: Value| {
+            json!({
+                "name": name,
+                "in": "querystring",
+                "required": required,
+                "content": { media: { "schema": schema } }
+            })
+        };
+        let operation = |id: &str, parameter: Value| {
+            json!({
+                "get": {
+                    "operationId": id,
+                    "parameters": [
+                        parameter,
+                        { "name": "trace", "in": "header", "schema": { "type": "string" } }
+                    ],
+                    "responses": { "204": { "description": "ok" } }
+                }
+            })
+        };
+        let mut form = querystring(
+            "terms",
+            true,
+            "application/x-www-form-urlencoded",
+            json!({ "$ref": "#/components/schemas/Terms" }),
+        );
+        form["description"] = json!("Every search term.");
+        form["deprecated"] = json!(true);
+        json!({
+            "openapi": "3.2.0",
+            "info": { "title": "test", "version": "1" },
+            "components": {
+                "schemas": {
+                    "Terms": {
+                        "type": "object",
+                        "properties": { "term": { "type": "string" } }
+                    },
+                    "Filter": {
+                        "type": "object",
+                        "properties": { "limit": { "type": "integer" } }
+                    }
+                }
+            },
+            "paths": {
+                "/form": operation("formSearch", form),
+                "/json": operation(
+                    "jsonSearch",
+                    querystring(
+                        "filter",
+                        false,
+                        "application/json",
+                        json!({ "$ref": "#/components/schemas/Filter" })
+                    )
+                ),
+                "/text": operation(
+                    "textSearch",
+                    querystring("selector", true, "text/plain", json!({ "type": "string" }))
+                ),
+                "/raw": operation(
+                    "rawSearch",
+                    querystring(
+                        "path",
+                        false,
+                        "application/jsonpath",
+                        json!({ "$ref": "#/components/schemas/Filter" })
+                    )
+                )
+            }
+        })
+    }
+
+    #[test]
+    fn a_request_declares_the_querystring_value_after_the_query_group() {
+        let (files, _) = compile(
+            querystring_document(),
+            json!({ "artifacts": { "types": true } }),
+        );
+        let request = |operation: &str| {
+            let content = &find_file(&files, &format!("types/operations/{operation}.ts")).content;
+            let start = content.find("Request = {").expect("request type");
+            let end = start + content[start..].find("\n};").expect("request end");
+            content[start..end + 3].to_owned()
+        };
+        let header = "  header?: {\n    trace?: string;\n  };\n};";
+        assert_eq!(
+            request("formsearch"),
+            format!(
+                "Request = {{\n  /**\n   * Every search term.\n   * \n   * @deprecated This parameter is deprecated.\n   */\n  querystring: Terms;\n{header}"
+            )
+        );
+        assert_eq!(
+            request("jsonsearch"),
+            format!("Request = {{\n  querystring?: Filter;\n{header}")
+        );
+        assert_eq!(
+            request("textsearch"),
+            format!("Request = {{\n  querystring: string;\n{header}")
+        );
+        // The caller supplies the pre-serialized query string, so the component is not named.
+        assert_eq!(
+            request("rawsearch"),
+            format!("Request = {{\n  querystring?: string;\n{header}")
+        );
+        assert!(
+            find_file(&files, "types/operations/formsearch.ts")
+                .content
+                .contains("import type { Terms } from \"../components/terms.js\";\n")
+        );
+        assert!(
+            !find_file(&files, "types/operations/rawsearch.ts")
+                .content
+                .contains("import")
+        );
+    }
+
+    #[test]
+    fn a_readonly_request_marks_the_querystring_readonly() {
+        let (files, _) = compile(
+            querystring_document(),
+            json!({ "artifacts": { "types": true }, "types": { "readonly": true } }),
+        );
+        assert!(
+            find_file(&files, "types/operations/textsearch.ts")
+                .content
+                .contains("Request = {\n  readonly querystring: string;\n  readonly header?: {\n")
         );
     }
 }

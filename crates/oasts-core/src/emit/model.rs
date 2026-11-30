@@ -1,8 +1,13 @@
 use foldhash::{HashMap, HashMapExt, HashSet};
 
+use crate::client_model::{
+    PrimitiveDomainProjector, QuerystringMediaClass, classify_querystring_media,
+};
 use crate::config::ResolvedConfig;
 use crate::diag::DiagnosticSink;
-use crate::ir::{AdditionalProperties, Operation, SchemaNode, SourceRef, TupleRest};
+use crate::ir::{
+    AdditionalProperties, OasVersion, Operation, QuerystringParam, SchemaNode, SourceRef, TupleRest,
+};
 use crate::semantic::Analyzed;
 
 use crate::transform::TransformFacts;
@@ -67,6 +72,10 @@ pub(crate) struct EmissionModel<'input> {
     /// Which schemas reach a date/time transform, computed once here so every emitter reads one
     /// answer rather than recomputing it or threading it through every render call.
     transform_facts: TransformFacts<'input>,
+    /// The source of every querystring parameter whose value is the caller's pre-serialized string.
+    /// Classified once here, and only for a document that declares a querystring, because the
+    /// classification projects schemas through a projector built over every component.
+    caller_serialized_querystrings: Vec<SourceRef>,
 }
 
 /// The two mutable side-channels emission writes: the diagnostic sink and the case-folded
@@ -131,7 +140,9 @@ impl<'input> EmissionModel<'input> {
             webhook_files: vec![None; analyzed.webhook_names.len()],
             callback_files: vec![None; analyzed.callback_names.len()],
             transform_facts: TransformFacts::compute(&analyzed.ir, config),
+            caller_serialized_querystrings: Vec::new(),
         };
+        model.caller_serialized_querystrings = model.classify_querystrings();
         model.allocate_paths(registrar);
         model.resolve_variant_shapes(registrar);
         // After variance, because a wire name composes onto `variant_name(position)` — including the
@@ -143,6 +154,37 @@ impl<'input> EmissionModel<'input> {
     /// The transform reachability this compile was configured for.
     pub(crate) fn transform_facts(&self) -> &TransformFacts<'input> {
         &self.transform_facts
+    }
+
+    /// Whether a querystring's value is the caller's pre-serialized string, the answer the client
+    /// plans its encoding from (`classify_querystring_media`).
+    pub(crate) fn querystring_caller_serialized(&self, querystring: &QuerystringParam) -> bool {
+        self.caller_serialized_querystrings
+            .contains(&querystring.source)
+    }
+
+    fn classify_querystrings(&self) -> Vec<SourceRef> {
+        // `in: querystring` exists only from OpenAPI 3.2, so an earlier document skips the walk.
+        if self.analyzed.ir.version < OasVersion::V3_2 {
+            return Vec::new();
+        }
+        let querystrings = self
+            .every_operation()
+            .into_iter()
+            .filter_map(|operation| operation.querystring.as_ref())
+            .collect::<Vec<_>>();
+        if querystrings.is_empty() {
+            return Vec::new();
+        }
+        let projector = PrimitiveDomainProjector::new(&self.analyzed.ir);
+        querystrings
+            .into_iter()
+            .filter(|querystring| {
+                classify_querystring_media(&querystring.media, &projector)
+                    == QuerystringMediaClass::CallerSerialized
+            })
+            .map(|querystring| querystring.source.clone())
+            .collect()
     }
 
     /// Names each transforming component's wire twins, one per declaring position.
