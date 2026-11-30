@@ -17,8 +17,7 @@ use crate::ir::{
     QuerystringParam, RemovedDeclarations, ResponseEntry, ResponseHeader, ResponseStatus,
     SchemaDocs, SchemaMeta, SchemaNode, SchemaRef, SecKind, SecurityRequirement, Segment,
     SegmentPart, Sequence, ServerEntry, ServerVariable, SourceRef, SseData, StringConstraints,
-    TupleRest,
-    ValidationApplicators, Webhook, box_if_populated, is_root_component_pointer,
+    TupleRest, ValidationApplicators, Webhook, box_if_populated, is_root_component_pointer,
     mapping_schema_ref,
 };
 use crate::loader::{

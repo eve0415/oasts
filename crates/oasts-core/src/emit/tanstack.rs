@@ -22,7 +22,9 @@ use super::{
     parameter_group_name, render_literal_key, render_property_key, render_ts_string,
     source_diagnostic, uppercase_first, warning_diagnostic, write_source_metadata,
 };
-use crate::client_model::{BodyPlan, ClientModel, FormFieldPlan, OperationPlan, PayloadDisposition};
+use crate::client_model::{
+    BodyPlan, ClientModel, FormFieldPlan, OperationPlan, PayloadDisposition,
+};
 use crate::ir::{
     MethodKind, Operation, ParamLocation, QUERY_METHOD, Segment, SegmentPart, SourceRef,
 };
