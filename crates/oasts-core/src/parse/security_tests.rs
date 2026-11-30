@@ -1215,3 +1215,35 @@ fn a_uri_key_reaching_a_reference_inside_a_component_scheme_is_an_undeclared_sch
     assert!(files.is_none());
     assert_eq!(codes(&sink), [("OASTS5402", Severity::Error)]);
 }
+
+#[test]
+fn a_reference_object_with_a_type_outside_a_component_is_not_a_scheme() {
+    let entry = document(
+        "3.2.0",
+        json!({}),
+        operations(&[(
+            "sibling",
+            json!([{ "./frag.json#/x-ext/notAComponent": [] }]),
+        )]),
+    );
+    // A Reference Object's other members are ignored, so the `type` beside `$ref` does not make it a scheme.
+    let fragment = json!({ "x-ext": { "notAComponent": {
+        "$ref": "./target.json",
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-Sibling"
+    } } });
+    let target = header_key("X-Target");
+    let (_temp, graph, ir, sink) = parse_documents(&[
+        ("openapi.json", entry),
+        ("frag.json", fragment),
+        ("target.json", target),
+    ]);
+    assert!(sink.as_slice().is_empty(), "{:?}", sink.as_slice());
+    assert_eq!(graph.documents().len(), 2);
+    assert!(scheme_names(&ir).is_empty());
+    assert_eq!(
+        operation_security(&ir, "sibling"),
+        [requirement(&[("./frag.json#/x-ext/notAComponent", &[])])]
+    );
+}

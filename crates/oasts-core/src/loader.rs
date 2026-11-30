@@ -669,6 +669,7 @@ pub(crate) const SECURITY_SCHEME_TYPES: [&str; 5] =
 /// Whether `value`, found at `json_pointer` of a document, can be the Security Scheme Object a security requirement key names: an object declaring a scheme `type`, or a Reference Object where a component scheme sits, directly at `/components/securitySchemes/<name>` of a document whose root is an OpenAPI Object (`openapi_root`).
 ///
 /// A Reference Object anywhere else, such as a schema that is a `$ref` or a schema property named `securitySchemes`, is not read as a scheme, since following it as one would resolve it outside the position it is written in.
+/// An object with a string `$ref` is a Reference Object whatever else it declares, because a Reference Object's other members are ignored.
 pub(crate) fn may_name_security_scheme(
     json_pointer: &str,
     value: &Value,
@@ -677,15 +678,16 @@ pub(crate) fn may_name_security_scheme(
     let Some(object) = value.as_object() else {
         return false;
     };
+    if object.get("$ref").is_some_and(Value::is_string) {
+        return openapi_root
+            && json_pointer
+                .strip_prefix("/components/securitySchemes/")
+                .is_some_and(|name| !name.contains('/'));
+    }
     object
         .get("type")
         .and_then(Value::as_str)
         .is_some_and(|kind| SECURITY_SCHEME_TYPES.contains(&kind))
-        || (openapi_root
-            && object.get("$ref").is_some_and(Value::is_string)
-            && json_pointer
-                .strip_prefix("/components/securitySchemes/")
-                .is_some_and(|name| !name.contains('/')))
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
