@@ -1644,8 +1644,23 @@ describe("MSW style: cookie projection", () => {
       projectCookie(cookieHeaderContext("theme=dark"), "greeting", STRING_SHAPE),
       undefined,
     );
-    expectDecodeError(() =>
-      projectCookie(cookieHeaderContext("theme=dark; theme=light"), "theme", STRING_SHAPE),
+  });
+
+  test("a repeated primitive is refused as a cookie, not as a query parameter", () => {
+    const repeated = (location: string, name: string) => (error: unknown) => {
+      assert.ok(error instanceof OastsHandlerError);
+      assert.equal(error.code, "parameter-decode");
+      assert.ok(error.cause instanceof TypeError);
+      assert.equal(error.cause.message, `${location} ${name} occurs more than once`);
+      return true;
+    };
+    assert.throws(
+      () => projectCookie(cookieHeaderContext("theme=dark; theme=light"), "theme", STRING_SHAPE),
+      repeated("cookie", "theme"),
+    );
+    assert.throws(
+      () => projectRequired(queryContext("p=a&p=b"), "query", "query-form-explode", STRING_SHAPE),
+      repeated("query parameter", "p"),
     );
   });
 

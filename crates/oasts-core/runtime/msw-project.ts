@@ -536,7 +536,7 @@ function decodeUrlencodedField(
   fieldNames: readonly string[],
 ): unknown {
   if (field.decoder === "json") {
-    const raw = singleQueryValue(pairs, field.name);
+    const raw = singleQueryValue(pairs, field.name, "query parameter");
     return raw === MISSING ? MISSING : JSON.parse(decodeComponent(raw));
   }
   const descriptor: ParameterDescriptor = {
@@ -1194,7 +1194,11 @@ function projectWireValue(context: ProjectionContext, descriptor: ParameterDescr
       const raw = cookieValue(context, descriptor.name);
       return raw === MISSING ? MISSING : decodeJson(decodeComponent(raw), descriptor.shape);
     }
-    const raw = singleQueryValue(queryPairs(context.request.url), descriptor.name);
+    const raw = singleQueryValue(
+      queryPairs(context.request.url),
+      descriptor.name,
+      "query parameter",
+    );
     return raw === MISSING ? MISSING : decodeJson(decodeComponent(raw), descriptor.shape);
   }
   if (descriptor.helper === "content-json-header") {
@@ -1223,6 +1227,7 @@ function projectWireValue(context: ProjectionContext, descriptor: ParameterDescr
         descriptor.shape,
         null,
         decodeScalar,
+        "cookie",
       );
     }
     const raw = cookieValue(context, descriptor.name);
@@ -1499,14 +1504,21 @@ function queryPair(segment: string): QueryPair {
   };
 }
 
-function singleQueryValue(pairs: readonly QueryPair[], name: string): string | typeof MISSING {
+/** What a name-value pair names, for the message that refuses a repeated one. */
+type PairOwner = "query parameter" | "cookie";
+
+function singleQueryValue(
+  pairs: readonly QueryPair[],
+  name: string,
+  owner: PairOwner,
+): string | typeof MISSING {
   const matching = pairs.filter((pair) => pair.name === name);
   const [first] = matching;
   if (first === undefined) {
     return MISSING;
   }
   if (matching.length !== 1) {
-    throw new TypeError(`query parameter ${name} occurs more than once`);
+    throw new TypeError(`${owner} ${name} occurs more than once`);
   }
   return first.rawValue;
 }
@@ -1561,7 +1573,7 @@ function decodeHeaderValue(raw: string, helper: ParameterHelper, shape: Paramete
 function decodeQueryValue(pairs: readonly QueryPair[], descriptor: ParameterDescriptor): unknown {
   const { helper, name, shape } = descriptor;
   if (helper === "query-form") {
-    const raw = singleQueryValue(pairs, name);
+    const raw = singleQueryValue(pairs, name, "query parameter");
     return raw === MISSING ? MISSING : decodeSimple(raw, false, shape, ",");
   }
   if (helper === "query-form-explode") {
@@ -1571,6 +1583,7 @@ function decodeQueryValue(pairs: readonly QueryPair[], descriptor: ParameterDesc
       descriptor.shape,
       descriptor.queryParameterNames,
       decodeComponentValue,
+      "query parameter",
     );
   }
   if (
@@ -1579,7 +1592,7 @@ function decodeQueryValue(pairs: readonly QueryPair[], descriptor: ParameterDesc
     helper === "query-pipe-delimited" ||
     helper === "query-pipe-delimited-object"
   ) {
-    const raw = singleQueryValue(pairs, name);
+    const raw = singleQueryValue(pairs, name, "query parameter");
     if (raw === MISSING) {
       return MISSING;
     }
@@ -1602,6 +1615,7 @@ function decodeFormExplode(
   shape: ParameterShape,
   parameterNames: readonly string[] | null,
   decodeValue: (raw: string, shape: ParameterShape) => unknown,
+  owner: PairOwner,
 ): unknown {
   const direct = pairs.filter((pair) => pair.name === name);
   const soleDirect = direct.length === 1 ? direct[0] : undefined;
@@ -1624,7 +1638,7 @@ function decodeFormExplode(
         );
         return claimed.length === 0 ? MISSING : decodeObjectPairs(claimed, structural, decodeValue);
       }
-      const raw = singleQueryValue(pairs, name);
+      const raw = singleQueryValue(pairs, name, owner);
       return raw === MISSING ? MISSING : decodeValue(raw, structural);
     },
   );
@@ -1680,7 +1694,8 @@ function decodeDeepObject(
           : decodeObjectPairs(nested, structural, decodeComponentValue);
       }
       if (extended) {
-        const raw = direct.length === 0 ? MISSING : singleQueryValue(direct, name);
+        const raw =
+          direct.length === 0 ? MISSING : singleQueryValue(direct, name, "query parameter");
         return raw === MISSING ? MISSING : decodeComponentValue(raw, structural);
       }
       throw new TypeError("deep-object serialization requires an object schema");
