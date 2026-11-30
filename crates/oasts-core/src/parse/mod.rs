@@ -13459,10 +13459,12 @@ mod tests {
         let kind = match schema {
             SchemaNode::Ref { target, .. } => format!("ref {}", target.json_pointer),
             SchemaNode::Primitive { ty, .. } => format!("{ty:?}"),
-            SchemaNode::Object { .. } => "object".to_owned(),
-            SchemaNode::Array { .. } => "array".to_owned(),
-            SchemaNode::Any { .. } => "any".to_owned(),
-            other => format!("{other:?}"),
+            // Every other variant is named by the first word of its debug form, lowercased.
+            other => format!("{other:?}")
+                .split(' ')
+                .next()
+                .unwrap_or_default()
+                .to_lowercase(),
         };
         format!("{kind} @{}", schema.meta().source.json_pointer)
     }
