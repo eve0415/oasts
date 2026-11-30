@@ -121,13 +121,11 @@ pub(crate) fn version_mismatch(
     declared: OasVersion,
     entry: OasVersion,
 ) -> Diagnostic {
+    let (declared, entry) = (declared.label(), entry.label());
     let mut warning = Diagnostic::input(
         CODE_VERSION_MISMATCH,
         format!(
-            "document declares OpenAPI {} but the entry document declares OpenAPI {}; it is interpreted under OpenAPI {}",
-            declared.label(),
-            entry.label(),
-            entry.label()
+            "document declares OpenAPI {declared} but the entry document declares OpenAPI {entry}; it is interpreted under OpenAPI {entry}"
         ),
     )
     .with_source(source_id)
