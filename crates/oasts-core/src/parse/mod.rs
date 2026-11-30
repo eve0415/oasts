@@ -4017,9 +4017,7 @@ pub(crate) fn collect_schema_refs(schema: &SchemaNode, out: &mut Vec<(SchemaRef,
     }
 }
 
-/// Collects `$ref` targets from the operation schemas that emission renders and
-/// validates: parameters, request-body media types (including every request
-/// encoding header schema), and response media types. Encoding headers are
+/// Collects `$ref` targets from the operation schemas that emission renders and validates: parameters, and request-body and response media types, each including every encoding header schema. Encoding headers are
 /// emitted by the client but were previously not collected, so an external
 /// `$ref` there silently degraded to `unknown` with no import or diagnostic.
 pub(crate) fn collect_operation_refs(operation: &Operation, out: &mut Vec<(SchemaRef, RefOrigin)>) {
@@ -4039,6 +4037,11 @@ pub(crate) fn collect_operation_refs(operation: &Operation, out: &mut Vec<(Schem
     for response in &operation.responses {
         for media_type in &response.media_types {
             collect_schema_refs(&media_type.schema, out);
+            for (_, encoding) in &media_type.encodings {
+                for (_, header) in &encoding.headers {
+                    collect_schema_refs(&header.schema, out);
+                }
+            }
         }
         for (_, header) in &response.headers {
             collect_schema_refs(&header.schema, out);

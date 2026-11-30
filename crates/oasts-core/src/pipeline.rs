@@ -1559,6 +1559,77 @@ paths:
         );
     }
 
+    /// A 3.2 operation whose multipart response part header is the only use of `header_ref`.
+    fn response_part_header_document(header_ref: &str) -> String {
+        format!(
+            r##"openapi: "3.2.0"
+info:
+  title: encoding
+  version: "1"
+paths:
+  /album:
+    get:
+      operationId: get-album
+      tags: [keep]
+      responses:
+        "200":
+          description: ok
+          content:
+            multipart/form-data:
+              schema:
+                type: object
+                properties:
+                  photo: {{ type: string }}
+              encoding:
+                photo:
+                  headers:
+                    X-Meta:
+                      schema:
+                        $ref: "{header_ref}"
+components:
+  schemas:
+    HeaderMeta:
+      type: object
+      properties:
+        trace: {{ type: string }}
+"##
+        )
+    }
+
+    #[test]
+    fn external_ref_in_a_3_2_response_encoding_header_schema_is_materialized() {
+        let openapi = response_part_header_document("./schemas/part.yaml#/PartMeta");
+        let part = "PartMeta:\n  type: object\n  properties:\n    trace: { type: string }\n";
+        let (sink, files) = compile_multifile(
+            &[("openapi.yaml", &openapi), ("schemas/part.yaml", part)],
+            true,
+        );
+        assert!(!sink.has_errors(), "diagnostics: {:?}", sink.as_slice());
+        let files = files.expect("emission succeeds");
+        let paths = emitted_paths(&files);
+        assert!(
+            paths.contains("types/components/partmeta.ts"),
+            "response encoding header schema must materialize a type file: {paths:?}"
+        );
+    }
+
+    #[test]
+    fn a_3_2_response_encoding_header_schema_survives_orphan_pruning() {
+        let openapi = response_part_header_document("#/components/schemas/HeaderMeta");
+        let (sink, files) = compile_multifile_with_filters(
+            &[("openapi.yaml", &openapi)],
+            json!({ "tags": { "include": ["keep"] } }),
+            true,
+        );
+        assert!(!sink.has_errors(), "diagnostics: {:?}", sink.as_slice());
+        let files = files.expect("emission succeeds");
+        let paths = emitted_paths(&files);
+        assert!(
+            paths.contains("types/components/headermeta.ts"),
+            "a component only a response encoding header uses must survive pruning: {paths:?}"
+        );
+    }
+
     #[test]
     fn all_of_self_reference_terminates_and_renders_the_named_type() {
         // A component whose property `allOf`s a `$ref` back to itself must render the bare
