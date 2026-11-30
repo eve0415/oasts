@@ -189,7 +189,7 @@ An absolute one, such as `https://example.com/api/openapi`, moves every relative
 `$self` names the document, not the API, so server URLs are emitted as written and never re-based onto it.
 
 A `$self` that is not a URI reference, or that carries a fragment, is refused with `OASTS2008`.
-One claiming a URI `remote.integrity` pins is `OASTS2027`, one in a retrieved document claiming a local file is `OASTS2026`, and one repeating another document's `$self`, a schema's `$id`, or the location a document was already read from is `OASTS2028`.
+One claiming a URI `remote.integrity` pins is `OASTS2027`, one in a retrieved document claiming a local file is `OASTS2026`, and one repeating another document's `$self` or a schema's `$id`, or naming another local file the compile could read, under any spelling of it, is `OASTS2028`.
 In a document whose own `openapi` is 3.0 or 3.1, `$self` is reported with `OASTS2201` and ignored.
 
 ## Order
