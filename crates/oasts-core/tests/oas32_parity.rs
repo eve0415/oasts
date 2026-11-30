@@ -18,6 +18,10 @@ use oasts_core::pipeline::compile;
 use oasts_core::source::FetcherHandle;
 use tempfile::TempDir;
 
+mod common;
+
+use common::workspace_root;
+
 /// Outputs a 3.2 rule changes on purpose, as `(fixture, key)`. A key is
 /// `<config file>/<spec>/<output path>`, or `<config file>/<spec>/<diagnostics>` for the
 /// diagnostic list, where `<spec>` is empty for a single-spec config.
@@ -247,12 +251,4 @@ fn copy_tree(from: &Path, to: &Path) {
             fs::copy(&path, to.join(name)).expect("fixture file copy");
         }
     }
-}
-
-fn workspace_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .expect("oasts-core is inside the workspace crates directory")
-        .to_owned()
 }

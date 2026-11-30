@@ -16,6 +16,10 @@ use syn::{
     Pat, PatGuard, PatIdent, Token,
 };
 
+mod common;
+
+use common::workspace_root;
+
 #[test]
 fn production_code_compares_openapi_lines_by_order() {
     let mut paths = Vec::new();
@@ -354,12 +358,4 @@ fn rust_paths(directory: &Path, paths: &mut Vec<PathBuf>) {
             paths.push(path);
         }
     }
-}
-
-fn workspace_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .expect("oasts-core is inside the workspace crates directory")
-        .to_owned()
 }

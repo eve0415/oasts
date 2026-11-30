@@ -12,6 +12,10 @@ use syn::{
     ImplItemFn, ItemConst, ItemFn, Macro, Member, Pat, Signature, Token,
 };
 
+mod common;
+
+use common::workspace_root;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct FactoryRule {
     code_argument: usize,
@@ -438,14 +442,6 @@ fn node_sources() -> Vec<NodeSource> {
             }
         })
         .collect()
-}
-
-fn workspace_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .expect("oasts-core is inside the workspace crates directory")
-        .to_owned()
 }
 
 fn source_paths(directory: &Path, extension: &OsStr, paths: &mut Vec<PathBuf>) {
