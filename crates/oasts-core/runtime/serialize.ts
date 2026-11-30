@@ -353,8 +353,10 @@ export function serializeCookieForm(
 //#endregion
 
 //#region oxs:helper:cookie-style
-// RFC 6265 §4.2.1 `cookie-octet`: printable US-ASCII except the space, `"`, `,`, `;` and `\`.
-const COOKIE_OCTETS_PATTERN = /^[\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]*$/u;
+// RFC 6265 §4.2.1 `cookie-value`: `cookie-octet`s (printable US-ASCII except the space, `"`, `,`,
+// `;` and `\`), bare or wrapped in one pair of double quotes.
+const COOKIE_VALUE_PATTERN =
+  /^(?:[\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]*|"[\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]*")$/u;
 
 // One cookie-pair passed through unchanged (OAS 3.2 Appendix D: `style: cookie` neither applies
 // nor removes percent-encoding), so a name that is not a token or a value outside `cookie-octet`
@@ -364,8 +366,8 @@ function cookiePair(name: string, value: ParamPrimitive): string {
   if (!TOKEN_PATTERN.test(name)) {
     throw new EncodeError(`cookie name ${name} is not an RFC 6265 token`);
   }
-  if (!COOKIE_OCTETS_PATTERN.test(text)) {
-    throw new EncodeError(`cookie ${name} has a value outside the RFC 6265 cookie-octet set`);
+  if (!COOKIE_VALUE_PATTERN.test(text)) {
+    throw new EncodeError(`cookie ${name} has a value that is not an RFC 6265 cookie-value`);
   }
   return `${name}=${text}`;
 }

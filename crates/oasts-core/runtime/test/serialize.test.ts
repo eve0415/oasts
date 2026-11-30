@@ -199,6 +199,14 @@ describe("cookie style serialization", () => {
     assert.equal(serializeCookieStyle("c", octets, false), `c=${octets}`);
   });
 
+  test("a double-quoted value passes through with its quotes", () => {
+    assert.equal(serializeCookieStyle("c", '"abc"', false), 'c="abc"');
+    assert.equal(serializeCookieStyle("c", '""', false), 'c=""');
+    for (const value of ['"a', 'a"', '"a"b"', '"a b"', '"""']) {
+      assert.throws(() => serializeCookieStyle("c", value, false), EncodeError, value);
+    }
+  });
+
   test("a value outside cookie-octet is refused rather than escaped", () => {
     for (const value of [" ", '"', ",", ";", "\\", "\x7f", "\x01", "é"]) {
       assert.throws(() => serializeCookieStyle("c", `a${value}`, false), EncodeError, value);
