@@ -46,7 +46,7 @@ const CODE_DUPLICATE_RESOURCE: &str = "OASTS2028";
 const CODE_UNUSED_PIN: &str = "OASTS2029";
 const SERDE_JSON_NUMBER_TOKEN: &str = "$serde_json::private::Number";
 /// Percent-encoding writes uppercase hex, which is what `percent_encoding` emits.
-const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
+pub(crate) const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
 
 /// Stable index of a document within one graph.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]

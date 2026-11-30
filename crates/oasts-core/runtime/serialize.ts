@@ -1712,6 +1712,10 @@ export function readRawStream(
       // provide. The SSE teardown swallows it for the same reason.
       await reader.cancel(reason).catch(IGNORE_CANCEL_FAILURE);
     },
-  });
+    // No read-ahead: upstream is read only for a read the consumer has asked for. With the default
+    // of 1 the stream pulls again as soon as a chunk is handed over, and an upstream failure on that
+    // pull errors the stream before the consumer's `break` — the break then rejects with a failure
+    // the consumer never read, and whether it does depends on the host's microtask scheduling.
+  }, { highWaterMark: 0 });
 }
 //#endregion

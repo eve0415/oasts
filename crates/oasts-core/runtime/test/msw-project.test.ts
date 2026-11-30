@@ -1,11 +1,15 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 
+import { getResponse, HttpResponse } from "msw";
+
 import {
+  pathTemplateHandler,
   projectParameter,
   type ParameterHelper,
   type ParameterShape,
   type ProjectedValue,
+  type PathTemplate,
   type ProjectionContext,
 } from "../msw-project.ts";
 import { OastsHandlerError } from "../msw-runtime.ts";
@@ -67,19 +71,18 @@ const JSON_SHAPE = {
   additional: false,
 } as const;
 
-function pathContext(serialized: string, baseUrl = "https://api.test/v1"): ProjectionContext {
+// The value as it arrives on the wire, after the URL parser has encoded it, which is what the handler's match captures.
+function pathContext(serialized: string): ProjectionContext {
+  const request = new Request(`https://api.test/v1/items/${serialized}`);
   return {
-    request: new Request(`${baseUrl}/items/${serialized}`),
-    baseUrl,
-    pathTemplate: PATH_TEMPLATE,
+    request,
+    pathParameters: { p: new URL(request.url).pathname.slice("/v1/items/".length) },
   };
 }
 
 function queryContext(serialized: string): ProjectionContext {
   return {
     request: new Request(`https://api.test/v1/items/value?${serialized}`),
-    baseUrl: "https://api.test/v1",
-    pathTemplate: PATH_TEMPLATE,
   };
 }
 
@@ -88,8 +91,6 @@ function headerContext(name: string, serialized: string): ProjectionContext {
     request: new Request("https://api.test/v1/items/value", {
       headers: { [name]: serialized },
     }),
-    baseUrl: "https://api.test/v1",
-    pathTemplate: PATH_TEMPLATE,
   };
 }
 
@@ -100,8 +101,6 @@ function cookieContext(serialized: string): ProjectionContext {
   }
   return {
     request: new Request("https://api.test/v1/items/value"),
-    baseUrl: "https://api.test/v1",
-    pathTemplate: PATH_TEMPLATE,
     cookies: { [serialized.slice(0, equals)]: serialized.slice(equals + 1) },
   };
 }
@@ -144,6 +143,13 @@ function projectOptional<const S extends ParameterShape>(
     applicationPath: [name],
     queryParameterNames,
   });
+}
+
+function projectContentHeader<const S extends ParameterShape>(
+  value: string,
+  shape: S,
+): ProjectedValue<S> {
+  return projectRequired(headerContext("p", value), "header", "content-json-header", shape);
 }
 
 function expectDecodeError(project: () => unknown): void {
@@ -573,8 +579,6 @@ describe("MSW malformed parameter projection", () => {
   test("missing values and path mismatches are decode errors only when required", () => {
     const noQuery: ProjectionContext = {
       request: new Request("https://api.test/v1/items/value"),
-      baseUrl: "https://api.test/v1",
-      pathTemplate: PATH_TEMPLATE,
     };
     assert.equal(projectOptional(noQuery, "query", "query-form", STRING_SHAPE), undefined);
     assert.equal(projectOptional(noQuery, "query", "content-json-query", STRING_SHAPE), undefined);
@@ -595,15 +599,13 @@ describe("MSW malformed parameter projection", () => {
     expectDecodeError(() => projectRequired(noQuery, "query", "query-form", STRING_SHAPE));
     const wrongPath: ProjectionContext = {
       request: new Request("https://api.test/v1/other/value"),
-      baseUrl: "https://api.test/v1",
-      pathTemplate: PATH_TEMPLATE,
+      pathParameters: {},
     };
     expectDecodeError(() => projectRequired(wrongPath, "path", "path-simple", STRING_SHAPE));
 
     const root: ProjectionContext = {
       request: new Request("https://api.test/"),
-      baseUrl: "https://api.test",
-      pathTemplate: [],
+      pathParameters: {},
     };
     assert.equal(projectOptional(root, "path", "path-simple", STRING_SHAPE), undefined);
   });
@@ -794,8 +796,7 @@ describe("MSW malformed parameter projection", () => {
     const encodedName = "p!";
     const context: ProjectionContext = {
       request: new Request("https://api.test/v1/items/;p%21=x"),
-      baseUrl: "https://api.test/v1",
-      pathTemplate: [[{ literal: "items" }], [{ parameter: encodedName }]],
+      pathParameters: { [encodedName]: ";p%21=x" },
     };
     assert.equal(projectRequired(context, "path", "path-matrix", STRING_SHAPE, encodedName), "x");
   });
@@ -1117,34 +1118,43 @@ describe("MSW malformed parameter projection", () => {
   });
 
   test("content JSON validates every supported schema shape", () => {
-    const content = <const S extends ParameterShape>(value: string, shape: S) =>
-      projectRequired(headerContext("p", value), "header", "content-json-header", shape);
-
-    assert.equal(content("null", { kind: "nullable", value: STRING_SHAPE } as const), null);
-    assert.equal(content('"x"', { kind: "nullable", value: STRING_SHAPE } as const), "x");
-    assert.equal(content("null", { kind: "null" } as const), null);
-    assert.equal(content("true", BOOLEAN_SHAPE), true);
-    assert.equal(content("1.5", NUMBER_SHAPE), 1.5);
-    assert.deepEqual(content("[1,2]", { kind: "array", items: INTEGER_SHAPE } as const), [1, 2]);
-    assert.deepEqual(content('{"x":1}', { kind: "unknown" } as const), { x: 1 });
+    assert.equal(
+      projectContentHeader("null", { kind: "nullable", value: STRING_SHAPE } as const),
+      null,
+    );
+    assert.equal(
+      projectContentHeader('"x"', { kind: "nullable", value: STRING_SHAPE } as const),
+      "x",
+    );
+    assert.equal(projectContentHeader("null", { kind: "null" } as const), null);
+    assert.equal(projectContentHeader("true", BOOLEAN_SHAPE), true);
+    assert.equal(projectContentHeader("1.5", NUMBER_SHAPE), 1.5);
+    assert.deepEqual(
+      projectContentHeader("[1,2]", { kind: "array", items: INTEGER_SHAPE } as const),
+      [1, 2],
+    );
+    assert.deepEqual(projectContentHeader('{"x":1}', { kind: "unknown" } as const), { x: 1 });
 
     const union = { kind: "union", variants: [INTEGER_SHAPE, STRING_SHAPE] } as const;
-    assert.equal(content('"x"', union), "x");
+    assert.equal(projectContentHeader('"x"', union), "x");
     const intersection = {
       kind: "intersection",
       variants: [{ kind: "unknown" }, NUMBER_SHAPE],
     } as const;
-    assert.equal(content("2", intersection), 2);
+    assert.equal(projectContentHeader("2", intersection), 2);
     assert.deepEqual(
-      content('[1,{"x":2}]', {
+      projectContentHeader('[1,{"x":2}]', {
         kind: "literal",
         values: [[1, { x: 2 }], [1], { x: 2 }],
       } as const),
       [1, { x: 2 }],
     );
-    assert.equal(content('"asc"', { kind: "string", enum: ["asc", "desc"] } as const), "asc");
+    assert.equal(
+      projectContentHeader('"asc"', { kind: "string", enum: ["asc", "desc"] } as const),
+      "asc",
+    );
     expectDecodeError(() =>
-      content('"sideways"', { kind: "string", enum: ["asc", "desc"] } as const),
+      projectContentHeader('"sideways"', { kind: "string", enum: ["asc", "desc"] } as const),
     );
 
     for (const [value, shape] of [
@@ -1160,22 +1170,20 @@ describe("MSW malformed parameter projection", () => {
       ["true", { kind: "union", variants: [STRING_SHAPE, NUMBER_SHAPE] }],
       ["1", { kind: "intersection", variants: [] }],
     ] as const) {
-      expectDecodeError(() => content(value, shape));
+      expectDecodeError(() => projectContentHeader(value, shape));
     }
   });
 
   test("content JSON objects enforce required and additional-property shapes", () => {
-    const content = <const S extends ParameterShape>(value: string, shape: S) =>
-      projectRequired(headerContext("p", value), "header", "content-json-header", shape);
-    expectDecodeError(() => content('{"tags":[]}', JSON_SHAPE));
-    expectDecodeError(() => content('{"name":"x","tags":[],"extra":1}', JSON_SHAPE));
+    expectDecodeError(() => projectContentHeader('{"tags":[]}', JSON_SHAPE));
+    expectDecodeError(() => projectContentHeader('{"name":"x","tags":[],"extra":1}', JSON_SHAPE));
 
     const optional = {
       kind: "object",
       properties: { value: { required: false, shape: STRING_SHAPE } },
       additional: true,
     } as const;
-    assert.deepEqual(content('{"extra":{"nested":true}}', optional), {
+    assert.deepEqual(projectContentHeader('{"extra":{"nested":true}}', optional), {
       extra: { nested: true },
     });
     const numericAdditional = {
@@ -1183,11 +1191,11 @@ describe("MSW malformed parameter projection", () => {
       properties: { fixed: { required: true, shape: STRING_SHAPE } },
       additional: NUMBER_SHAPE,
     } as const;
-    assert.deepEqual(content('{"fixed":"x","extra":2}', numericAdditional), {
+    assert.deepEqual(projectContentHeader('{"fixed":"x","extra":2}', numericAdditional), {
       fixed: "x",
       extra: 2,
     });
-    expectDecodeError(() => content('{"fixed":"x","extra":"bad"}', numericAdditional));
+    expectDecodeError(() => projectContentHeader('{"fixed":"x","extra":"bad"}', numericAdditional));
   });
 
   // Projection is serialization run backwards, so every lookup here can legitimately come back
@@ -1250,6 +1258,172 @@ describe("MSW malformed parameter projection", () => {
         kind: "union",
         variants: [NUMBER_SHAPE, BOOLEAN_SHAPE],
       }),
+    );
+  });
+});
+
+describe("MSW path template matching", () => {
+  const BASE = "https://api.test/v1";
+  const ITEM_PATTERN = "/items/*";
+  const PROJECTED_P = {
+    location: "path",
+    name: "p",
+    helper: "path-simple",
+    required: true,
+    shape: STRING_SHAPE,
+    sourcePointer: SOURCE_POINTER,
+    applicationPath: ["p"],
+    queryParameterNames: [],
+  } as const;
+
+  // The handler projects `p` from the match MSW hands its resolver, as a generated handler does, so a request that matches but cannot be projected rejects here rather than reading as a miss.
+  const projected = async (
+    url: string,
+    pathPattern: string,
+    pathTemplate: PathTemplate,
+    options: { readonly baseUrl?: string; readonly resolutionBase?: string } = {},
+  ): Promise<string | null> => {
+    const handler = pathTemplateHandler<Record<string, string>, never, string>(
+      "GET",
+      options.baseUrl ?? BASE,
+      pathPattern,
+      pathTemplate,
+      ({ request, params }) => {
+        const value = projectParameter({ request, pathParameters: params }, PROJECTED_P);
+        return HttpResponse.text(typeof value === "string" ? value : "not a string");
+      },
+    );
+    const response = await getResponse(
+      [handler],
+      new Request(url),
+      options.resolutionBase === undefined ? undefined : { baseUrl: options.resolutionBase },
+    );
+    return response === undefined ? null : response.text();
+  };
+
+  // The wildcard pattern also admits these near misses; the template must not.
+  test("only the exact template matches, with or without a trailing slash", async () => {
+    assert.equal(await projected(`${BASE}/items/7`, ITEM_PATTERN, PATH_TEMPLATE), "7");
+    assert.equal(await projected(`${BASE}/items/7/`, ITEM_PATTERN, PATH_TEMPLATE), "7");
+    assert.equal(await projected(`${BASE}/items/`, ITEM_PATTERN, PATH_TEMPLATE), "");
+    assert.equal(await projected(`${BASE}/items`, ITEM_PATTERN, PATH_TEMPLATE), null);
+    assert.equal(await projected(`${BASE}/items/7/more`, ITEM_PATTERN, PATH_TEMPLATE), null);
+    assert.equal(await projected(`${BASE}/other/7`, ITEM_PATTERN, PATH_TEMPLATE), null);
+    assert.equal(await projected("https://api.test/v2/items/7", ITEM_PATTERN, PATH_TEMPLATE), null);
+  });
+
+  // The template compares paths only, so these rest on MSW's own pattern and method still taking part.
+  test("MSW's pattern still decides the origin and the method", async () => {
+    assert.equal(
+      await projected("https://other.test/v1/items/7", ITEM_PATTERN, PATH_TEMPLATE),
+      null,
+    );
+    const handler = pathTemplateHandler("GET", BASE, ITEM_PATTERN, PATH_TEMPLATE, () =>
+      HttpResponse.text("matched"),
+    );
+    assert.equal(
+      await getResponse([handler], new Request(`${BASE}/items/7`, { method: "DELETE" })),
+      undefined,
+    );
+  });
+
+  // MSW resolves the whole pattern, so `v1` lands under the resolution base's directory and `""` puts the template at the root.
+  test("a relative base URL resolves against the resolution base MSW supplies", async () => {
+    const resolutionBase = "http://localhost:9090/app/";
+    for (const baseUrl of ["v1", "/app/v1"]) {
+      const relative = { baseUrl, resolutionBase };
+      assert.equal(
+        await projected(`${resolutionBase}v1/items/7`, ITEM_PATTERN, PATH_TEMPLATE, relative),
+        "7",
+      );
+      assert.equal(
+        await projected(`${resolutionBase}v1/items/7/more`, ITEM_PATTERN, PATH_TEMPLATE, relative),
+        null,
+      );
+    }
+    assert.equal(
+      await projected("http://localhost:9090/items/7", ITEM_PATTERN, PATH_TEMPLATE, {
+        baseUrl: "",
+        resolutionBase,
+      }),
+      "7",
+    );
+  });
+
+  // Without a resolution base MSW falls back to the document location, and without either a relative pattern matches nothing.
+  test("a relative base URL resolves against the document location when MSW supplies no base", async () => {
+    const relative = { baseUrl: "v1" };
+    const url = "http://localhost:9090/app/v1/items/7";
+    assert.equal(await projected(url, ITEM_PATTERN, PATH_TEMPLATE, relative), null);
+    assert.equal(Reflect.get(globalThis, "location"), undefined);
+    Object.defineProperty(globalThis, "location", {
+      configurable: true,
+      value: { href: "http://localhost:9090/app/index.html" },
+    });
+    try {
+      assert.equal(await projected(url, ITEM_PATTERN, PATH_TEMPLATE, relative), "7");
+      assert.equal(await projected(`${url}/more`, ITEM_PATTERN, PATH_TEMPLATE, relative), null);
+      // A resolution base still wins over the location.
+      assert.equal(
+        await projected("http://localhost:9090/v1/items/7", ITEM_PATTERN, PATH_TEMPLATE, {
+          ...relative,
+          resolutionBase: "http://localhost:9090/",
+        }),
+        "7",
+      );
+    } finally {
+      Reflect.deleteProperty(globalThis, "location");
+    }
+  });
+
+  // A handler outlives one request, and MSW may hand each request a different resolution base.
+  test("one handler matches each request against the base that request resolves", async () => {
+    const handler = pathTemplateHandler<Record<string, string>, never, string>(
+      "GET",
+      "v1",
+      ITEM_PATTERN,
+      PATH_TEMPLATE,
+      ({ request, params }) => {
+        const value = projectParameter({ request, pathParameters: params }, PROJECTED_P);
+        return HttpResponse.text(typeof value === "string" ? value : "not a string");
+      },
+    );
+    const respond = async (url: string, baseUrl: string): Promise<string | null> => {
+      const response = await getResponse([handler], new Request(url), { baseUrl });
+      return response === undefined ? null : response.text();
+    };
+    const app = "http://localhost:9090/app/";
+    const other = "http://localhost:9090/other/";
+    assert.equal(await respond(`${app}v1/items/7`, app), "7");
+    assert.equal(await respond(`${app}v1/items/8`, app), "8");
+    assert.equal(await respond(`${app}v1/items/8/more`, app), null);
+    assert.equal(await respond(`${other}v1/items/9`, other), "9");
+    assert.equal(await respond(`${app}v1/items/7`, app), "7");
+  });
+
+  test("a literal matches the percent-encoded form the URL parser sends", async () => {
+    const template = [[{ literal: "a b\\é" }, { parameter: "p" }]] as const;
+    // The URL constructor encodes the space and the é; a raw `\` would become a separator.
+    // A pattern admitting every path leaves the decision to the template alone.
+    const pattern = "/*";
+    assert.equal(await projected(`${BASE}/a b%5Cé7`, pattern, template), "7");
+    assert.equal(await projected(`${BASE}/a%20b%5c%c3%a97`, pattern, template), "7");
+    assert.equal(await projected(`${BASE}/a+b%5Cé7`, pattern, template), null);
+    assert.equal(await projected(`${BASE}/a b%5CE7`, pattern, template), null);
+  });
+
+  test("a parameter the template does not capture is absent from the projection", () => {
+    assert.throws(
+      () =>
+        projectParameter(
+          { request: new Request(`${BASE}/items/7`), pathParameters: { other: "7" } },
+          PROJECTED_P,
+        ),
+      OastsHandlerError,
+    );
+    assert.throws(
+      () => projectParameter({ request: new Request(`${BASE}/items/7`) }, PROJECTED_P),
+      OastsHandlerError,
     );
   });
 });

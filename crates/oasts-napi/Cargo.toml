@@ -14,14 +14,14 @@ categories.workspace = true
 crate-type = ["cdylib"]
 
 [dependencies]
-napi = { version = "=3.12.2", features = ["napi9"] }
-napi-derive = "=3.6.3"
+napi = { version = "=3.16.3", features = ["napi9"] }
+napi-derive = "=3.7.2"
 oasts-core = { path = "../oasts-core" }
 oasts-fetch = { path = "../oasts-fetch" }
-serde_json = { version = "=1.0.151", features = ["arbitrary_precision", "preserve_order"] }
+serde_json = { version = "=1.0.154", features = ["arbitrary_precision", "preserve_order"] }
 
 [build-dependencies]
-napi-build = "=2.4.1"
+napi-build = "=2.7.0"
 
 [dev-dependencies]
 tempfile = "=3.27.0"

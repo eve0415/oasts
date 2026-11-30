@@ -1,4 +1,4 @@
-import type { DefaultBodyType } from "msw";
+import { HttpHandler, type DefaultBodyType, type HttpResponseResolver, type PathParams } from "msw";
 
 import { OastsHandlerError, type ApplicationPath, type SourcePointer } from "./msw-runtime.ts";
 
@@ -256,24 +256,27 @@ export async function projectRequestBody(
   request: Request,
   descriptor: RequestBodyDescriptor,
 ): Promise<unknown> {
-  if (request.body === null) {
-    if (!descriptor.required) {
-      return undefined;
-    }
-    throw bodyError(
-      "body-missing",
-      descriptor.sourcePointer,
-      null,
-      new TypeError("body is absent"),
-    );
+  // msw 3 hands a request sent without a body to the resolver as a present, zero-byte stream where msw 2 handed `fetch` without a body a `null` one, and keeps any Content-Type the request named.
+  // A request with no body and one with an empty body therefore look the same, so a zero-byte body is read as the bodiless request msw 2 reported as absent.
+  // It counts as absent when nothing names its media type, when the named media type is not one the operation declares, or when the selected media cannot represent an empty value.
+  // msw 2 checked for a missing body before it read the Content-Type, so an absent required body reports `body-missing` rather than a content-type mismatch.
+  const content = await requestBodyContent(request);
+  const contentType = request.headers.get("content-type");
+  if (content === "none") {
+    return absentRequestBody(descriptor);
   }
 
-  const contentType = request.headers.get("content-type");
   let selected: SelectedRequestBodyMedia;
   try {
     selected = selectRequestBodyMedia(contentType, descriptor.media);
   } catch (cause) {
+    if (content === "empty") {
+      return absentRequestBody(descriptor);
+    }
     throw bodyError("content-type-mismatch", descriptor.sourcePointer, null, cause);
+  }
+  if (content === "empty" && !EMPTY_BODY_REPRESENTABLE[selected.descriptor.kind]) {
+    return absentRequestBody(descriptor);
   }
 
   try {
@@ -288,6 +291,67 @@ export async function projectRequestBody(
       ["body"],
       cause,
     );
+  }
+}
+
+// Whether zero bytes decode to a value of the media: `""`, an empty byte array, an empty form.
+// JSON has no empty value and an empty multipart body has no closing delimiter to parse.
+const EMPTY_BODY_REPRESENTABLE = {
+  json: false,
+  text: true,
+  binary: true,
+  urlencoded: true,
+  multipart: false,
+} as const satisfies Record<RequestBodyMediaKind, boolean>;
+
+function absentRequestBody(descriptor: RequestBodyDescriptor): undefined {
+  if (!descriptor.required) {
+    return undefined;
+  }
+  throw bodyError("body-missing", descriptor.sourcePointer, null, new TypeError("body is absent"));
+}
+
+/**
+ * Whether the request carries no body, an empty one, or at least one byte.
+ * The answer comes from the first non-empty chunk of a clone, so the original stays unread and the rest of the body is never buffered.
+ * A consumed or locked body cannot be cloned and an unreadable one cannot be measured.
+ * All three count as bytes, and decoding the original then reports the failure.
+ */
+async function requestBodyContent(request: Request): Promise<"none" | "empty" | "bytes"> {
+  let stream: ReadableStream<Uint8Array> | null;
+  try {
+    stream = request.clone().body;
+  } catch {
+    return "bytes";
+  }
+  if (stream === null) {
+    return "none";
+  }
+  const reader = stream.getReader();
+  let content: "empty" | "bytes";
+  try {
+    content = await firstChunkContent(reader);
+  } catch {
+    // An errored stream rejects `cancel` too, and there is nothing left to release.
+    return "bytes";
+  }
+  // Drops the clone's queue so the rest of the body is not buffered twice.
+  // Not awaited, because a cancelled clone settles only once the original is cancelled too, which reading it never does.
+  void reader.cancel();
+  return content;
+}
+
+async function firstChunkContent(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+): Promise<"empty" | "bytes"> {
+  for (;;) {
+    const chunk = await reader.read();
+    if (chunk.done) {
+      return "empty";
+    }
+    if (chunk.value.byteLength > 0) {
+      return "bytes";
+    }
   }
 }
 
@@ -956,10 +1020,12 @@ function serializeBodyMediaType(parsed: ParsedBodyMediaType): string {
 
 export type PathTemplatePart = { readonly literal: string } | { readonly parameter: string };
 
+export type PathTemplate = readonly (readonly PathTemplatePart[])[];
+
 export type ProjectionContext = {
   readonly request: Request;
-  readonly baseUrl: string;
-  readonly pathTemplate: readonly (readonly PathTemplatePart[])[];
+  /** The raw path parameter values the operation's handler matched, by wire name. */
+  readonly pathParameters?: Readonly<Record<string, string>>;
   readonly cookies?: Readonly<Record<string, string>>;
 };
 
@@ -1065,54 +1131,202 @@ function projectWireValue(context: ProjectionContext, descriptor: ParameterDescr
 }
 
 function cookieValue(context: ProjectionContext, name: string): string | typeof MISSING {
-  const cookies = context.cookies;
-  if (cookies === undefined) {
-    return MISSING;
+  return context.cookies === undefined ? MISSING : ownValue(context.cookies, name);
+}
+
+/**
+ * The record's own value for the key, so an inherited member such as `toString` or `constructor` is not read as one.
+ * A key the record lacks reads `undefined` and fails the first test, which is why no request reaches a separate arm for a present-but-undefined value, a state a string-valued record cannot hold.
+ */
+function ownValue(record: Readonly<Record<string, string>>, key: string): string | typeof MISSING {
+  const value = record[key];
+  return value !== undefined && Object.hasOwn(record, key) ? value : MISSING;
+}
+
+/**
+ * An MSW handler for a parameterised path that matches only the operation's exact path template.
+ *
+ * MSW's pattern for such a path is looser than the template, because each parameter is a wildcard that also matches across a `/`.
+ * The pattern still decides origin, base path and trailing slash, and the template check then narrows the match while MSW parses the request.
+ * A request that fails it does not match this handler at all, so MSW tries the next handler and reports a request no handler matches as unhandled.
+ * Rejecting it from the resolver instead would make MSW treat it as matched and let it through to the network.
+ * The parameter values the template captured replace MSW's wildcard captures as the resolver's `params`, so projection reads the same match that admitted the request.
+ */
+class PathTemplateHttpHandler<
+  Params extends PathParams<keyof Params>,
+  RequestBody extends DefaultBodyType,
+  ResponseBody extends DefaultBodyType,
+> extends HttpHandler {
+  readonly #baseUrl: string;
+  readonly #template: TemplatePattern;
+  #compiled: CompiledTemplatePattern | undefined;
+
+  constructor(
+    method: string,
+    baseUrl: string,
+    pathPattern: string,
+    pathTemplate: PathTemplate,
+    resolver: HttpResponseResolver<Params, RequestBody, ResponseBody>,
+  ) {
+    super(method, `${baseUrl}${pathPattern}`, resolver);
+    this.#baseUrl = baseUrl;
+    this.#template = templatePattern(pathTemplate);
   }
-  // An own-entry scan rather than a keyed read. It keeps an inherited member (`toString`,
-  // `constructor`) from being read as a cookie the way `Object.hasOwn` did, and unlike a keyed read
-  // it needs no arm for a present-but-undefined value — a state a string-valued record cannot hold,
-  // and so a branch no request could ever take.
-  for (const [key, value] of Object.entries(cookies)) {
-    if (key === name) {
-      return value;
+
+  override async parse(
+    args: Parameters<HttpHandler["parse"]>[0],
+  ): Promise<Awaited<ReturnType<HttpHandler["parse"]>>> {
+    const parsed = await super.parse(args);
+    if (!parsed.match.matches) {
+      return parsed;
     }
+    const basePathname = resolvedBaseUrl(
+      this.#baseUrl,
+      args.resolutionContext?.baseUrl,
+      args.request.url,
+    ).pathname;
+    const parameters = matchPathTemplate(
+      args.request.url,
+      this.#pattern(basePathname),
+      this.#template.names,
+    );
+    return {
+      match:
+        parameters === null
+          ? { matches: false, params: {} }
+          : { matches: true, params: parameters },
+      cookies: parsed.cookies,
+    };
   }
-  return MISSING;
+
+  /**
+   * The template compiled behind a base pathname.
+   * The base resolves the same way on every request in practice, so the last compiled pattern is kept and reused while its base pathname stays the same.
+   */
+  #pattern(basePathname: string): RegExp {
+    const compiled = this.#compiled;
+    if (compiled !== undefined && compiled.basePathname === basePathname) {
+      return compiled.pattern;
+    }
+    const pattern = new RegExp(
+      `^${escapeRegex(basePathname.replace(/\/$/u, ""))}${this.#template.source}/?$`,
+      "u",
+    );
+    this.#compiled = { basePathname, pattern };
+    return pattern;
+  }
+}
+
+/** Takes the same type arguments as `http.get` and the other `http` factories. */
+export function pathTemplateHandler<
+  Params extends PathParams<keyof Params>,
+  RequestBody extends DefaultBodyType,
+  ResponseBody extends DefaultBodyType,
+>(
+  method: string,
+  baseUrl: string,
+  pathPattern: string,
+  pathTemplate: PathTemplate,
+  resolver: HttpResponseResolver<Params, RequestBody, ResponseBody>,
+): HttpHandler {
+  return new PathTemplateHttpHandler(method, baseUrl, pathPattern, pathTemplate, resolver);
 }
 
 function rawPathParameter(
   context: ProjectionContext,
   parameterName: string,
 ): string | typeof MISSING {
-  const requestUrl = new URL(context.request.url);
-  const baseUrl = new URL(context.baseUrl, requestUrl);
-  let pattern = escapeRegex(baseUrl.pathname.replace(/\/$/u, ""));
+  return context.pathParameters === undefined
+    ? MISSING
+    : ownValue(context.pathParameters, parameterName);
+}
+
+/**
+ * The base URL the way MSW resolves the start of the handler's pattern.
+ * MSW resolves a relative pattern against the resolution base it was given, else against the document location, else leaves it relative.
+ * A relative pattern then matches no absolute request URL unless it starts with a wildcard, which the template check does not reproduce, so the request URL serves as the last resort only to keep the result a URL.
+ * The trailing `/` makes the base resolve as the start of the whole pattern: resolved alone, `v1` would replace the last segment of the resolution base and `""` would keep its whole path, where MSW puts `""` followed by `/items/*` at the root.
+ */
+function resolvedBaseUrl(
+  baseUrl: string,
+  resolutionBase: string | undefined,
+  requestUrl: string,
+): URL {
+  const origin =
+    resolutionBase !== undefined && resolutionBase !== "" ? resolutionBase : documentLocation();
+  return new URL(`${baseUrl}/`, origin ?? requestUrl);
+}
+
+function documentLocation(): string | undefined {
+  const location: unknown = Reflect.get(globalThis, "location");
+  return typeof location === "object" &&
+    location !== null &&
+    "href" in location &&
+    typeof location.href === "string"
+    ? location.href
+    : undefined;
+}
+
+type TemplatePattern = {
+  /** The regular-expression source for the path after the base. */
+  readonly source: string;
+  /** The parameter names in capture-group order. */
+  readonly names: readonly string[];
+};
+
+type CompiledTemplatePattern = {
+  readonly basePathname: string;
+  readonly pattern: RegExp;
+};
+
+/** The part of the template's pattern that does not depend on the base URL, built once per handler. */
+function templatePattern(pathTemplate: PathTemplate): TemplatePattern {
+  let source = "";
   const names: string[] = [];
-  for (const segment of context.pathTemplate) {
-    pattern += "/";
+  for (const segment of pathTemplate) {
+    source += "/";
     for (const part of segment) {
       if ("literal" in part) {
-        pattern += escapeRegex(part.literal);
+        source += literalPattern(part.literal);
       } else {
-        pattern += "([^/]*)";
+        source += "([^/]*)";
         names.push(part.parameter);
       }
     }
   }
-  if (context.pathTemplate.length === 0 && pattern === "") {
-    pattern = "/";
+  return { source, names };
+}
+
+/** The template's raw parameter values by name when the request path is exactly the base path followed by the template. */
+function matchPathTemplate(
+  requestUrl: string,
+  pattern: RegExp,
+  names: readonly string[],
+): Record<string, string | undefined> | null {
+  const match = pattern.exec(new URL(requestUrl).pathname);
+  return match === null
+    ? null
+    : Object.fromEntries(names.map((name, index) => [name, match[index + 1]]));
+}
+
+// The WHATWG path percent-encode set — everything outside printable ASCII, plus space and these marks — and the backslash, which a special URL would otherwise turn into a separator.
+const PATH_PERCENT_ENCODED = /[^!-~]|["#<>?\\^`{}]/u;
+
+/**
+ * A path literal as the URL parser puts it on the wire: a client sends the literal raw and the parser percent-encodes `a b` to `a%20b`, so the raw literal never matches the request pathname.
+ * Hex digits match in either case, as percent-encoding leaves them.
+ */
+function literalPattern(literal: string): string {
+  let pattern = "";
+  for (const character of literal) {
+    pattern += PATH_PERCENT_ENCODED.test(character)
+      ? encodeURIComponent(character).replace(
+          /[A-F]/gu,
+          (digit) => `[${digit}${digit.toLowerCase()}]`,
+        )
+      : escapeRegex(character);
   }
-  const match = new RegExp(`^${pattern}/?$`, "u").exec(requestUrl.pathname);
-  if (match === null) {
-    throw new TypeError("request URL does not match the operation path template");
-  }
-  for (const [index, value] of match.slice(1).entries()) {
-    if (names[index] === parameterName) {
-      return value;
-    }
-  }
-  return MISSING;
+  return pattern;
 }
 
 function escapeRegex(value: string): string {

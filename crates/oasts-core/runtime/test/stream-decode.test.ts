@@ -537,21 +537,21 @@ describe("streaming response branches", () => {
   });
 });
 
+function rejectingBody(): ReadableStream<Uint8Array> {
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(ENCODER.encode('data: {"seq":1}\n\n'));
+    },
+    pull(controller) {
+      controller.error(new Error("upstream broke"));
+    },
+  });
+}
+
 describe("a read rejected while the signal is aborted is cancellation, not a failure", () => {
   // The host decides whether a cancel racing an in-flight read resolves it as done or rejects it.
   // Both spellings must surface the caller's own abort reason: a `StreamFailure` here would tell a
   // caller their stream broke when in fact they stopped it.
-  function rejectingBody(): ReadableStream<Uint8Array> {
-    return new ReadableStream<Uint8Array>({
-      start(controller) {
-        controller.enqueue(ENCODER.encode('data: {"seq":1}\n\n'));
-      },
-      pull(controller) {
-        controller.error(new Error("upstream broke"));
-      },
-    });
-  }
-
   test("the event stream rejects with the abort reason", async () => {
     const controller = new AbortController();
     const events = decodeSseStream(rejectingBody(), controller.signal, null);
@@ -582,34 +582,34 @@ describe("a read rejected while the signal is aborted is cancellation, not a fai
   });
 });
 
+async function dispatch(
+  body: NonNullable<OperationDescriptor["body"]>,
+  input: Readonly<Record<string, unknown>>,
+): Promise<Request> {
+  let sent: Request | undefined;
+  await execute(
+    createTransport({
+      fetch: async (request: Request) => {
+        sent = request;
+        return new Response(null, { status: 204 });
+      },
+    }),
+    operation({
+      method: "POST",
+      body,
+      accept: null,
+      responses: [responsePlan({ match: "204", status: 204, bodyless: true, media: [] })],
+    }),
+    input,
+  );
+  assert.ok(sent !== undefined);
+  return sent;
+}
+
 describe("a streaming request body carries the duplex fetch requires", () => {
   // Fetch will not construct a Request with a stream body unless `duplex: "half"` is set, so the
   // encoder ships it alongside the body rather than leaving a caller to know that. These assert on
   // the constructed Request because that is the only place the pairing is observable.
-  async function dispatch(
-    body: NonNullable<OperationDescriptor["body"]>,
-    input: Readonly<Record<string, unknown>>,
-  ): Promise<Request> {
-    let sent: Request | undefined;
-    await execute(
-      createTransport({
-        fetch: async (request: Request) => {
-          sent = request;
-          return new Response(null, { status: 204 });
-        },
-      }),
-      operation({
-        method: "POST",
-        body,
-        accept: null,
-        responses: [responsePlan({ match: "204", status: 204, bodyless: true, media: [] })],
-      }),
-      input,
-    );
-    assert.ok(sent !== undefined);
-    return sent;
-  }
-
   test("a top-level stream body reaches fetch as the caller's own stream", async () => {
     const body = new ReadableStream<Uint8Array>({
       start(controller) {
@@ -653,27 +653,30 @@ describe("a streaming request body carries the duplex fetch requires", () => {
   });
 });
 
-describe("teardown after a failure does not replace the failure", () => {
-  function brokenBody(): ReadableStream<Uint8Array> {
-    return new ReadableStream<Uint8Array>({
-      start(controller) {
-        controller.enqueue(ENCODER.encode('data: {"seq":1}\n\n'));
-      },
-      pull(controller) {
-        controller.error(new Error("socket died"));
-      },
-    });
-  }
+function brokenBody(): ReadableStream<Uint8Array> {
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(ENCODER.encode('data: {"seq":1}\n\n'));
+    },
+    pull(controller) {
+      controller.error(new Error("socket died"));
+    },
+  });
+}
 
+describe("teardown after a failure does not replace the failure", () => {
   test("breaking out of a raw stream that already failed does not rethrow the bare cause", async () => {
     // Cancelling an errored stream rejects with its stored error; the ordinary `break` teardown
-    // must not surface that instead of the envelope the reader was already given.
+    // must surface neither the bare upstream cause nor a failure the consumer never read. The
+    // macrotask before the break lets the upstream failure land first, so the outcome does not
+    // depend on how many microtasks the host spends between handing over a chunk and pulling again.
     const stream = readRawStream(brokenBody(), new AbortController().signal);
     const seen: number[] = [];
     const outcome = await rejectionOf(
       (async () => {
         for await (const chunk of stream) {
           seen.push(chunk.byteLength);
+          await new Promise((resolve) => setImmediate(resolve));
           break;
         }
       })(),

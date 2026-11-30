@@ -1086,7 +1086,7 @@ mod tests {
 
     #[test]
     fn generate_warns_when_the_installed_msw_is_out_of_range() {
-        let temp = project_with_installed_package(r#"{"types":true,"msw":true}"#, "msw", "3.0.0");
+        let temp = project_with_installed_package(r#"{"types":true,"msw":true}"#, "msw", "2.15.0");
         let (code, _, stderr) = invoke(
             &["oasts", "generate", "--config", "oasts.json"],
             temp.path(),
@@ -1094,7 +1094,7 @@ mod tests {
 
         assert_eq!(code, 0, "{stderr}");
         assert!(stderr.contains("OASTS0242"), "{stderr}");
-        assert!(stderr.contains("^2.8.0"), "{stderr}");
+        assert!(stderr.contains("^3.0.0"), "{stderr}");
     }
 
     fn workspace_fixture() -> tempfile::TempDir {

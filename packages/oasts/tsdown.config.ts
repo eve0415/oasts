@@ -7,7 +7,7 @@ import { defineConfig } from "tsdown";
 // runtime-dynamic. dts stays off for the cli entry because the root tsconfig
 // does not include src/.
 //
-// fixedExtension defaults to true for platform: "node" (tsdown 0.22.9),
+// fixedExtension defaults to true for platform: "node" (tsdown 0.22.9-0.23.7),
 // which emits .mjs/.d.mts regardless of package.json's "type": "module".
 // Disabled here so output matches plain .js/.d.ts -- package.json already
 // pins "type": "module", so .js is unambiguously ESM.

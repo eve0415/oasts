@@ -37,6 +37,10 @@ let getReportMockHandler: ExportedFunction;
 let createPetMockHandler: ExportedFunction;
 let uploadMultipartMockHandler: ExportedFunction;
 let getEmptyMatrixHandler: ExportedFunction;
+let getOddLiteralHandler: ExportedFunction;
+let getLiteralOnlyHandler: ExportedFunction;
+let getUserCommentsHandler: ExportedFunction;
+let getRepoIssuesHandler: ExportedFunction;
 let getLatestEventHandler: ExportedFunction;
 let getLatestEvent: ExportedFunction;
 let createTransformTransport: ExportedFunction;
@@ -103,11 +107,27 @@ before(async () => {
     await load("uploadmultipartmock"),
     "uploadMultipartMockHandler",
   );
+  const loadEmptyPath = async (base: string): Promise<unknown> =>
+    import(pathToFileURL(path.join(generatedRoot, `empty-path/msw/handlers/${base}.ts`)).href);
   getEmptyMatrixHandler = requiredFunction(
-    await import(
-      pathToFileURL(path.join(generatedRoot, "empty-path/msw/handlers/getemptymatrix.ts")).href
-    ),
+    await loadEmptyPath("getemptymatrix"),
     "getEmptyMatrixHandler",
+  );
+  getOddLiteralHandler = requiredFunction(
+    await loadEmptyPath("getoddliteral"),
+    "getOddLiteralHandler",
+  );
+  getLiteralOnlyHandler = requiredFunction(
+    await loadEmptyPath("getliteralonly"),
+    "getLiteralOnlyHandler",
+  );
+  getUserCommentsHandler = requiredFunction(
+    await loadEmptyPath("getusercomments"),
+    "getUserCommentsHandler",
+  );
+  getRepoIssuesHandler = requiredFunction(
+    await loadEmptyPath("getrepoissues"),
+    "getRepoIssuesHandler",
   );
   getLatestEventHandler = requiredFunction(
     await import(
@@ -126,7 +146,7 @@ before(async () => {
     "createTransport",
   );
 
-  server.listen({ onUnhandledRequest: "bypass" });
+  server.listen({ onUnhandledFrame: "bypass" });
 });
 
 after(() => {
@@ -423,6 +443,61 @@ test("an empty exploded matrix path matches and projects the empty collection", 
   assert.equal(response.status, 204);
 });
 
+test("a literal with matcher syntax, a space and non-ASCII matches as written", async () => {
+  use(
+    getOddLiteralHandler((input: unknown) => {
+      const params = requiredRecord(requiredRecord(input, "resolver input")["params"], "params");
+      assert.equal(params["id"], "x");
+      const respond = requiredFunction(input, "respond");
+      return respond({ match: 204, status: 204 });
+    }),
+  );
+
+  // The URL parser sends the space and the é percent-encoded; `:`, `*` and `[` go raw.
+  const matched = await fetch(`${BASE}/odd/a:b*c[ éx`);
+  assert.equal(matched.status, 204);
+});
+
+test("a literal-only path matches its literal and nothing the matcher syntax would admit", async () => {
+  // No parameter, so no template re-check: MSW's pattern alone decides.
+  use(
+    getLiteralOnlyHandler((input: unknown) => {
+      const respond = requiredFunction(input, "respond");
+      return respond({ match: 204, status: 204 });
+    }),
+  );
+
+  const matched = await fetch(`${BASE}/literal/a:b*c[ é`);
+  assert.equal(matched.status, 204);
+
+  // Read as a parameter and a wildcard, `:b` and `*` would admit this.
+  const decoy = await fetch(`${BASE}/literal/aQRc[ é`);
+  assert.equal(decoy.status, 599);
+});
+
+test("a parameter in a segment that is not the last one matches", async () => {
+  use(
+    getUserCommentsHandler((input: unknown) => {
+      const params = requiredRecord(requiredRecord(input, "resolver input")["params"], "params");
+      const respond = requiredFunction(input, "respond");
+      return params["id"] === "1" ? respond({ match: 204, status: 204 }) : undefined;
+    }),
+    getRepoIssuesHandler((input: unknown) => {
+      const params = requiredRecord(requiredRecord(input, "resolver input")["params"], "params");
+      const respond = requiredFunction(input, "respond");
+      return params["owner"] === "o" && params["repo"] === "r"
+        ? respond({ match: 204, status: 204 })
+        : undefined;
+    }),
+  );
+
+  assert.equal((await fetch(`${BASE}/users/1.json/comments`)).status, 204);
+  assert.equal((await fetch(`${BASE}/repos/o-r/issues`)).status, 204);
+  // The template still decides: a missing suffix or a deeper path falls through.
+  assert.equal((await fetch(`${BASE}/users/1.json`)).status, 599);
+  assert.equal((await fetch(`${BASE}/users/a/b.json/comments`)).status, 599);
+});
+
 test("origin is enforced: the same path on another host is not intercepted", async () => {
   use(
     getPetMockHandler((input: unknown) => {
@@ -463,6 +538,75 @@ test("returning nothing falls through to the next handler", async () => {
 
   const response = await fetch(`${BASE}/pets/7`);
   assert.equal(response.status, 599);
+});
+
+const recordPathname =
+  (pathnames: string[]) =>
+  ({ request }: { readonly request: Request }): void => {
+    pathnames.push(new URL(request.url).pathname);
+  };
+
+// A near miss must reach MSW's unhandled-request strategy, as it did when the pattern itself was exact.
+// No catch-all is registered here, and the server runs the strict strategy, so nothing reaches the network.
+test("a request no operation's exact template admits is unhandled, not passed through", async () => {
+  const unhandled: string[] = [];
+  const matched: string[] = [];
+  const recordUnhandled = recordPathname(unhandled);
+  const recordMatched = recordPathname(matched);
+  let resolverCalls = 0;
+  const resolver = (input: unknown): unknown => {
+    resolverCalls += 1;
+    return requiredFunction(input, "respond")({ match: 204, status: 204 });
+  };
+  server.close();
+  server.listen({ onUnhandledFrame: "error" });
+  server.events.on("request:unhandled", recordUnhandled);
+  server.events.on("request:match", recordMatched);
+  const originalConsoleError = console.error;
+  console.error = () => undefined;
+  try {
+    // With arguments, `resetHandlers` would replace the server's initial handlers for every later test.
+    server.resetHandlers();
+    server.use(asHandler(getPetMockHandler(resolver)), asHandler(getUserCommentsHandler(resolver)));
+    for (const nearMiss of ["/pets/1/photos", "/users/a/b.json/comments"]) {
+      await assert.rejects(fetch(`${BASE}${nearMiss}`), TypeError);
+    }
+    assert.equal((await fetch(`${BASE}/pets/1`)).status, 204);
+  } finally {
+    console.error = originalConsoleError;
+    server.events.removeListener("request:unhandled", recordUnhandled);
+    server.events.removeListener("request:match", recordMatched);
+    server.resetHandlers();
+    server.close();
+    server.listen({ onUnhandledFrame: "bypass" });
+  }
+
+  // The server's initial handler set is still empty, so no later test inherits these handlers.
+  assert.deepEqual(server.listHandlers(), []);
+  assert.deepEqual(unhandled, ["/v1/pets/1/photos", "/v1/users/a/b.json/comments"]);
+  assert.deepEqual(matched, ["/v1/pets/1"]);
+  assert.equal(resolverCalls, 1);
+});
+
+test("a by-id handler registered first leaves the list path to the list handler", async () => {
+  let byIdCalls = 0;
+  use(
+    getPetMockHandler((input: unknown) => {
+      byIdCalls += 1;
+      const respond = requiredFunction(input, "respond");
+      return respond({ match: 204, status: 204 });
+    }),
+    http.get(`${BASE}/pets`, () => HttpResponse.text("list")),
+  );
+
+  const list = await fetch(`${BASE}/pets`);
+  assert.equal(list.status, 200);
+  assert.equal(await list.text(), "list");
+  assert.equal(byIdCalls, 0);
+
+  const byId = await fetch(`${BASE}/pets/7`);
+  assert.equal(byId.status, 204);
+  assert.equal(byIdCalls, 1);
 });
 
 test("passthrough survives the wrapper", async () => {

@@ -11,13 +11,13 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
-clap = { version = "=4.6.6", features = ["derive"] }
+clap = { version = "=4.6.10", features = ["derive"] }
 mimalloc = "=0.1.52"
-notify = "=8.2.0"
+notify = "=9.0.0"
 oasts-core = { path = "../oasts-core" }
 oasts-fetch = { path = "../oasts-fetch" }
 
 [dev-dependencies]
-serde_json = { version = "=1.0.151", features = ["arbitrary_precision", "preserve_order"] }
-sha2 = "=0.11.0"
+serde_json = { version = "=1.0.154", features = ["arbitrary_precision", "preserve_order"] }
+sha2 = "=0.11.2"
 tempfile = "=3.27.0"

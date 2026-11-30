@@ -562,10 +562,10 @@ fn classify(code: &str) -> Outcome {
         | "OASTS6102"   // zod: an unknown leaf
         => Outcome::Unsupported,
 
-        // No arm for the msw projection refusals (OASTS6201-1510): each is scoped to the operation
-        // that earned it and carries warning severity, so it never reaches an outcome. They are
-        // still work owed — a parameter whose wire form has no unique inverse gets no handler —
-        // but the document generates, and a category here would never be read.
+        // No arm for the msw operation warnings (OASTS6202-6207): each is scoped to the operation that earned it and carries warning severity, so it never reaches an outcome.
+        // OASTS6202 (an HTTP method MSW has no factory for) and OASTS6203-6206 (projection and streaming refusals) each cost the operation its handler.
+        // OASTS6207, a form body with no declared properties, still emits the handler.
+        // The refusals are still work owed, but the document generates, and a category here would never be read.
         _ => Outcome::GeneratorDefect,
     }
 }

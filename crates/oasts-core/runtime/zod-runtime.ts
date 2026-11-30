@@ -6,12 +6,12 @@
 // friends: the zod artifact and the generated-validators artifact must return identical verdicts on
 // the shared capability matrix, and zod's natives differ from this compiler's frozen
 // contract on several rows. Two of the rows below hold across the whole supported range and two are
-// version dependent, so the list is measured at both ends of it — zod 4.4.3 and 4.5.4:
+// version dependent, so the list is measured on every minor the range spans — zod 4.4.3, 4.5.4 and 4.6.7:
 //
-//   - `.multipleOf(0.1)` accepts 0.3 on both, comparing against a relative epsilon. The contract is exact over IEEE-754, so 0.3 is not a multiple of 0.1.
-//   - `.int()` rejects 1e300 and 2**53 as out of range on both. The contract's integer domain is any finite number for which `Number.isInteger` holds.
-//   - `.min()`/`.max()` on strings count UTF-16 code units through 4.4, so a single astral code point measures 2, and count code points from 4.5. The contract counts code points, which 4.5 now agrees with.
-//   - `z.iso.datetime()` rejects a numeric offset by default and rejects lowercase `t`/`z` on both, and accepts a value with no seconds through 4.4 while rejecting one from 4.5. The contract is RFC 3339 with a required offset.
+//   - `.multipleOf(0.1)` accepts 0.3 on all three, comparing against a relative epsilon. The contract is exact over IEEE-754, so 0.3 is not a multiple of 0.1.
+//   - `.int()` rejects 1e300 and 2**53 as out of range on all three. The contract's integer domain is any finite number for which `Number.isInteger` holds.
+//   - `.min()`/`.max()` on strings count UTF-16 code units through 4.4, so a single astral code point measures 2, and count code points from 4.5. The contract counts code points, which 4.5 and later agree with.
+//   - `z.iso.datetime()` rejects a numeric offset by default and rejects lowercase `t`/`z` on all three, and accepts a value with no seconds through 4.4 while rejecting one from 4.5. The contract is RFC 3339 with a required offset.
 //
 // The two version-dependent rows are why those predicates stay spelled out rather than deferring to
 // zod once it agrees: the peer range is `^4.4.0`, so a consumer may be on either side of the change
@@ -20,7 +20,9 @@
 // So every semantically load-bearing predicate is spelled here, mirroring `validators-runtime.ts`
 // exactly. Zod's own checks are used only where the semantics coincide with the contract: the
 // number domain (`z.number()` already rejects NaN and both infinities), numeric bounds, and array
-// element counts.
+// element counts. The array bounds agree on the verdict but not always on the issues: from 4.6.6 an
+// array over its `.max()` reports only the size issue and skips its elements' checks, where 4.4 and
+// 4.5 report both.
 //
 // The predicate block below is duplicated from `validators-runtime.ts` rather than imported,
 // because the two artifacts are independently consumable and neither may require the

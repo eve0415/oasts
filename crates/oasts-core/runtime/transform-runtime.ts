@@ -103,8 +103,7 @@ export function guarded<T>(
  * simpler form would do and which fails outright under `exactOptionalPropertyTypes`.
  */
 export function omit<T extends object, K extends keyof T>(value: T, key: K): Omit<T, K> {
-  const { [key]: removed, ...rest } = value;
-  void removed;
+  const { [key]: _removed, ...rest } = value;
   return rest;
 }
 

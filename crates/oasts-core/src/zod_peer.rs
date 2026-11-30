@@ -18,7 +18,7 @@ use std::path::Path;
 
 use crate::diag::{Diagnostic, Severity};
 use crate::inputs::InputRecorder;
-use crate::peer::{installed_version, major_minor};
+use crate::peer::{in_caret_range, installed_version, major_minor};
 
 const CODE_ZOD_PEER: &str = "OASTS0241";
 
@@ -44,8 +44,11 @@ pub fn diagnose(output: &Path, inputs: &mut InputRecorder) -> Option<Diagnostic>
     // watching every `node_modules` above the output tree to catch an install appearing would
     // cost far more than the warning it could refresh.
     let installed = installed_version(output, "zod", inputs)?;
-    let (major, minor) = major_minor(&installed.version)?;
-    if major == SUPPORTED_MAJOR && minor >= MINIMUM_MINOR {
+    if in_caret_range(
+        major_minor(&installed.version)?,
+        SUPPORTED_MAJOR,
+        MINIMUM_MINOR,
+    ) {
         return None;
     }
     let mut diagnostic = Diagnostic::config(
