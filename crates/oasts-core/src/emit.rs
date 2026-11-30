@@ -1291,7 +1291,7 @@ impl<'model, 'input> Emitter<'model, 'input> {
         });
     }
 
-    /// Whether every payload `schema` admits carries `property`: an object declaring it required, a conjunction any of whose constituents does, or a union all of whose branches do.
+    /// Whether no payload `schema` admits is an object lacking `property`: an object declaring it required, a conjunction any of whose constituents does, a union all of whose branches do, or a schema admitting no object at all.
     fn property_required<'a>(
         &'a self,
         schema: &'a SchemaNode,
@@ -1329,13 +1329,24 @@ impl<'model, 'input> Emitter<'model, 'input> {
                         self.property_required(branch, property, &mut visited.clone())
                     })
             }
-            SchemaNode::Never { .. } => true,
-            SchemaNode::Primitive { .. }
-            | SchemaNode::Finite { .. }
+            SchemaNode::Finite {
+                enum_values,
+                const_value,
+                ..
+            } => enum_values
+                .iter()
+                .flatten()
+                .chain(const_value)
+                .all(|value| {
+                    value
+                        .as_object()
+                        .is_none_or(|object| object.contains_key(property))
+                }),
+            SchemaNode::Never { .. }
+            | SchemaNode::Primitive { .. }
             | SchemaNode::Array { .. }
-            | SchemaNode::Tuple { .. }
-            | SchemaNode::Any { .. }
-            | SchemaNode::Unknown { .. } => false,
+            | SchemaNode::Tuple { .. } => true,
+            SchemaNode::Any { .. } | SchemaNode::Unknown { .. } => false,
         }
     }
 
@@ -11228,6 +11239,59 @@ mod tests {
             "properties": { "petType": { "type": "string" } }
         });
         assert!(!defaults_required(document));
+    }
+
+    #[test]
+    fn a_branch_admitting_no_object_without_the_property_needs_no_default_mapping() {
+        let union_with = |version: &str, third: Value| {
+            let mut document = pet_union_document(
+                version,
+                json!(null),
+                json!({ "propertyName": "petType" }),
+                json!({}),
+            );
+            document["components"]["schemas"]["Pet"]["oneOf"][2] = third;
+            compile(document, json!({})).1
+        };
+        let unprovable = [(
+            CODE_DISCRIMINATOR,
+            Severity::Warning,
+            Some("/components/schemas/Pet/discriminator"),
+        )];
+        for version in ["3.1.1", "3.2.0"] {
+            for third in [
+                json!({ "type": "null" }),
+                json!({ "type": "string" }),
+                json!({ "type": "array", "items": { "type": "string" } }),
+                json!({ "type": "array", "prefixItems": [{ "type": "string" }], "items": false }),
+                json!({ "enum": ["cat", 1, null] }),
+                json!({ "const": { "petType": "bird" } }),
+                json!({ "oneOf": [{ "type": "null" }, { "$ref": "#/components/schemas/Cat" }] }),
+            ] {
+                assert_eq!(
+                    diagnostic_locations(&union_with(version, third.clone())),
+                    unprovable,
+                    "{version} {third}"
+                );
+            }
+        }
+        let default_required = [(
+            CODE_DISCRIMINATOR_DEFAULT_REQUIRED,
+            Severity::Error,
+            Some("/components/schemas/Pet/discriminator"),
+        )];
+        // A branch that may be an object lacking the property still needs a defaultMapping.
+        for third in [
+            json!({}),
+            json!({ "enum": [{ "name": "Rex" }] }),
+            json!({ "oneOf": [{ "type": "null" }, { "$ref": "#/components/schemas/OtherPet" }] }),
+        ] {
+            assert_eq!(
+                diagnostic_locations(&union_with("3.2.0", third.clone())),
+                default_required,
+                "{third}"
+            );
+        }
     }
 
     #[test]
