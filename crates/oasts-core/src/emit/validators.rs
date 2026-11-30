@@ -4352,8 +4352,6 @@ mod tests {
     use crate::parse::parse;
     use crate::semantic::analyze;
 
-    /// Compiles an OpenAPI document with the validators artifact enabled, returning the emitted
-    /// files and the sorted diagnostics. Mirrors the pipeline stages so the reject walk runs.
     #[test]
     fn request_descriptor_index_keys_an_additional_method_as_an_own_property() {
         let (files, diagnostics) = compile(json!({
@@ -4401,6 +4399,8 @@ mod tests {
         );
     }
 
+    /// Compiles an OpenAPI document with the validators artifact enabled, returning the emitted
+    /// files and the sorted diagnostics. Mirrors the pipeline stages so the reject walk runs.
     fn compile(document: Value) -> (Vec<GeneratedFile>, Vec<Diagnostic>) {
         compile_with_config(
             document,
