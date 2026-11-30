@@ -6957,4 +6957,56 @@ mod tests {
             Some("Hook_2")
         );
     }
+
+    #[test]
+    fn callback_override_suggestions_compose_with_the_spelled_out_method() {
+        let callback = |name: &str| Callback {
+            name: name.to_owned(),
+            expressions: vec![CallbackExpression {
+                expression: "{$request.body#/url}".to_owned(),
+                operations: ["X-PURGE", "X_PURGE"]
+                    .iter()
+                    .map(|method| {
+                        additional_operation(method, Vec::new(), &format!("/cb/{name}/{method}"))
+                    })
+                    .collect(),
+                source: source(&format!("/cb/{name}")),
+            }],
+            source: source(&format!("/cb/{name}")),
+        };
+        let mut parent = operation(Vec::new());
+        parent.operation_id = Some("subscribe".to_owned());
+        parent.source = source("/paths/~1subscribe/post");
+        parent.callbacks = vec![
+            callback("delivery-status"),
+            callback("deliveryStatus"),
+            callback("seeded"),
+        ];
+        let mut sink = DiagnosticSink::new();
+        let _analyzed = analyze_with_options(
+            Ir {
+                operations: vec![parent],
+                ..Ir::default()
+            },
+            &callback_overrides(&[("seeded", "DeliveryStatus_1")]),
+            &TypesConfig::default(),
+            &mut sink,
+        );
+        let collision = sink
+            .as_slice()
+            .iter()
+            .find(|diagnostic| diagnostic.code == CODE_WEBHOOK_NAME)
+            .expect("callback collision diagnostic");
+        // `DeliveryStatus_1` is not offered: composed with the spelled-out methods it gives the stems `seeded` already holds.
+        assert_eq!(
+            collision
+                .naming_override_suggestions
+                .as_deref()
+                .into_iter()
+                .flatten()
+                .find(|suggestion| suggestion.source_name == "delivery-status")
+                .map(|suggestion| suggestion.identifier.as_str()),
+            Some("DeliveryStatus_2")
+        );
+    }
 }
