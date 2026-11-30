@@ -90,17 +90,15 @@ impl SegmentKind {
         if runs.is_empty() {
             return None;
         }
-        let parameters = runs
-            .iter()
-            .filter(|part| matches!(part, SegmentPart::Param(_)))
-            .count();
-        if parameters == 0 {
-            let mut text = String::new();
-            for run in &runs {
-                if let SegmentPart::Literal(literal) = run {
-                    text.push_str(literal);
-                }
+        let mut text = String::new();
+        let mut parameters = 0_usize;
+        for run in &runs {
+            match run {
+                SegmentPart::Literal(literal) => text.push_str(literal),
+                SegmentPart::Param(_) => parameters += 1,
             }
+        }
+        if parameters == 0 {
             return Some(Self::Literal(text));
         }
         if let [SegmentPart::Param(name)] = runs.as_slice() {
@@ -950,36 +948,46 @@ impl KeyFactory {
              // one — `keys.pets.byPetId.all` keeps meaning \"everything under this pet\" either way.\n",
         );
         output.push_str("export const keys = ");
-        output.push_str(&self.render_nested(&self.root, &Vec::new(), 0));
+        // The root is planned unconfigured, and every unconfigured node is bound.
+        let root_binding = self
+            .bindings
+            .get(&Vec::new())
+            .expect("the root path node always has a binding");
+        output.push_str(&self.render_nested(&self.root, &Vec::new(), root_binding, 0));
         output.push_str(";\n");
         output
     }
 
-    fn render_nested(&self, node: &PathNode, address: &[String], depth: usize) -> String {
+    /// Renders one bound node; an unbound child is skipped by its parent, never rendered.
+    fn render_nested(
+        &self,
+        node: &PathNode,
+        address: &[String],
+        binding: &KeyBinding,
+        depth: usize,
+    ) -> String {
         let indent = "  ".repeat(depth + 1);
         let closing = "  ".repeat(depth);
         let mut output = String::from("{\n");
-        if let Some(binding) = self.bindings.get(address) {
-            output.push_str(&format!(
-                "{indent}{COMPOSED_SELF_MEMBER}: {},\n",
-                binding.name
-            ));
-        }
+        output.push_str(&format!(
+            "{indent}{COMPOSED_SELF_MEMBER}: {},\n",
+            binding.name
+        ));
         for (raw, child) in &node.children {
             let mut child_address = address.to_vec();
             child_address.push(raw.clone());
-            let Some(binding) = self.bindings.get(&child_address) else {
+            let Some(child_binding) = self.bindings.get(&child_address) else {
                 continue;
             };
             // A child binding is created only after its derived member is appended.
-            let member = binding
+            let member = child_binding
                 .members
                 .last()
                 .expect("a child node's binding always carries at least one member");
             output.push_str(&format!(
                 "{indent}{}: {},\n",
                 render_literal_key(member),
-                self.render_nested(child, &child_address, depth + 1)
+                self.render_nested(child, &child_address, child_binding, depth + 1)
             ));
         }
         output.push_str(&closing);

@@ -750,10 +750,9 @@ impl<'a, 'input> SchemaRenderer<'a, 'input> {
                 members.push(format!("{}:{property}", render_value_key(name)));
             }
         }
+        // The parser fills `extra_required` only with names `properties` does not declare.
         for name in extra_required {
-            if !properties.iter().any(|(property, _, _)| property == name) {
-                members.push(format!("{}:z.unknown()", render_value_key(name)));
-            }
+            members.push(format!("{}:z.unknown()", render_value_key(name)));
         }
 
         let pattern_properties = &meta.validation_applicators().pattern_properties;
@@ -2147,17 +2146,16 @@ fn assemble_file(
     output.push_str("import * as z from \"");
     output.push_str(specifier(model.config.zod.flavor));
     output.push_str("\";\n");
-    if !runtime_values.is_empty() {
-        output.push_str(&format!(
-            "import {{ {} }} from {};\n",
-            runtime_values
-                .iter()
-                .copied()
-                .collect::<Vec<_>>()
-                .join(", "),
-            render_ts_string(&format!("../runtime{extension}"))
-        ));
-    }
+    // Every caller seeds `runtime_values` with `type Issue` and `collect`.
+    output.push_str(&format!(
+        "import {{ {} }} from {};\n",
+        runtime_values
+            .iter()
+            .copied()
+            .collect::<Vec<_>>()
+            .join(", "),
+        render_ts_string(&format!("../runtime{extension}"))
+    ));
     render_sibling_imports(&mut output, imports, sibling_prefix, &extension);
     for (file_base, specifiers) in reexports {
         output.push_str(&format!(
@@ -3477,6 +3475,18 @@ mod tests {
                 "else": { "properties": { "no": { "type": "string" } } },
                 "unevaluatedProperties": false
             },
+            "ThenOnlyScope": {
+                "type": "object",
+                "if": { "required": ["kind"] },
+                "then": { "properties": { "yes": { "type": "string" } } },
+                "unevaluatedProperties": false
+            },
+            "ElseOnlyScope": {
+                "type": "object",
+                "if": { "required": ["kind"] },
+                "else": { "properties": { "no": { "type": "string" } } },
+                "unevaluatedProperties": false
+            },
             "PrimitiveScope": { "type": "string", "unevaluatedProperties": false }
             ,
             "CycleA": { "$ref": "#/components/schemas/CycleB" },
@@ -3495,6 +3505,18 @@ mod tests {
         assert!(conditional.contains("conditional:{condition:"));
         assert!(conditional.contains("whenTrue:{declared:[\"yes\"]}"));
         assert!(conditional.contains("whenFalse:{declared:[\"no\"]}"));
+        let then_only = component(&files, "thenonlyscope");
+        assert!(
+            then_only.contains("whenTrue:{declared:[\"yes\"]}}},false)"),
+            "{then_only}"
+        );
+        assert!(!then_only.contains("whenFalse"), "{then_only}");
+        let else_only = component(&files, "elseonlyscope");
+        assert!(
+            else_only.contains(",whenFalse:{declared:[\"no\"]}}},false)"),
+            "{else_only}"
+        );
+        assert!(!else_only.contains("whenTrue"), "{else_only}");
         assert!(component(&files, "primitivescope").contains("unevaluatedProperties({},false)"));
         assert!(component(&files, "cyclescope").contains("unevaluatedProperties({},false)"));
 
@@ -3539,6 +3561,17 @@ mod tests {
                 "contains": { "type": "string" },
                 "unevaluatedItems": false
             },
+            "OpenTupleScope": {
+                "type": "array",
+                "prefixItems": [{ "type": "string" }],
+                "unevaluatedItems": false
+            },
+            "EmptyPrefixScope": {
+                "type": "array",
+                "prefixItems": [],
+                "items": { "type": "string" },
+                "unevaluatedItems": false
+            },
             "GuardedNumber": {
                 "type": "number",
                 "contains": { "type": "string" }
@@ -3566,6 +3599,16 @@ mod tests {
         assert!(
             component(&files, "typelesscontains")
                 .contains("unevaluatedItems({contains:[z.string()]},false)")
+        );
+        let open_tuple = component(&files, "opentuplescope");
+        assert!(
+            open_tuple.contains("unevaluatedItems({prefixCount:1},false)"),
+            "{open_tuple}"
+        );
+        let empty_prefix = component(&files, "emptyprefixscope");
+        assert!(
+            empty_prefix.contains("unevaluatedItems({itemsCovers:true},false)"),
+            "{empty_prefix}"
         );
         assert!(component(&files, "guardednumber").contains("z.intersection(z.number(),z.union([z.array(z.unknown()).check(contains(z.string(),1,undefined,false))"));
     }

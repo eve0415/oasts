@@ -1043,8 +1043,7 @@ fn normalize_typecheck_file(file: &str, workspace_root: &Path, workdir: &Path) -
     };
     let normalized = std::fs::canonicalize(&candidate).unwrap_or(candidate);
     normalized
-        .strip_prefix(workdir)
-        .unwrap_or(&normalized)
+        .trim_prefix(workdir)
         .to_string_lossy()
         .replace('\\', "/")
 }

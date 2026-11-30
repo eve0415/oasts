@@ -524,9 +524,10 @@ mod tests {
 
     fn write(dir: &Path, name: &str, body: &str) -> PathBuf {
         let path = dir.join(name);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).expect("parent directory");
-        }
+        let parent = path
+            .parent()
+            .expect("joined fixture paths always have a parent");
+        fs::create_dir_all(parent).expect("parent directory");
         fs::write(&path, body).expect("write tsconfig");
         path
     }

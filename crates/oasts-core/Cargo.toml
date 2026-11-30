@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description.workspace = true
 keywords.workspace = true
 categories.workspace = true
@@ -13,7 +12,6 @@ categories.workspace = true
 [dependencies]
 foldhash = "=0.2.0"
 fluent-uri = "=0.4.1"
-itoa = "=1.0.19"
 serde = { version = "=1.0.229", features = ["derive"] }
 ryu = "=1.0.23"
 serde_json = { version = "=1.0.154", features = ["arbitrary_precision", "preserve_order"] }
@@ -34,9 +32,15 @@ divan = "=0.1.21"
 syn = { version = "=3.0.10", features = ["full", "visit"] }
 tempfile = "=3.27.0"
 
+[target.'cfg(unix)'.dev-dependencies]
+libc = "=0.2.191"
+
 [[bench]]
 name = "stages"
 harness = false
 
 [features]
 json-schema = ["dep:schemars"]
+
+[lints]
+workspace = true

@@ -1,5 +1,7 @@
 //! OpenAPI document loading and reference resolution.
 
+use core::fmt::NumBuffer;
+
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -2251,7 +2253,7 @@ fn parse_yaml(raw: &[u8], source_id: &str) -> Result<Value, Diagnostic> {
             None,
         )
     })?;
-    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let source = source.trim_prefix('\u{feff}');
     parse_yaml_document_value(source).map_err(|error| {
         input_error(
             CODE_DOCUMENT_PARSE,
@@ -2825,13 +2827,11 @@ fn push_pointer_token(pointer: &mut String, token: &str) {
 }
 
 fn push_pointer_index(pointer: &mut String, index: usize) {
-    let mut buffer = itoa::Buffer::new();
-    push_pointer_token(pointer, buffer.format(index));
+    push_pointer_token(pointer, index.format_into(&mut NumBuffer::new()));
 }
 
 pub(crate) fn append_pointer_index(pointer: &str, index: usize) -> String {
-    let mut buffer = itoa::Buffer::new();
-    append_pointer(pointer, buffer.format(index))
+    append_pointer(pointer, index.format_into(&mut NumBuffer::new()))
 }
 
 fn array_child_context(context: WalkContext) -> WalkContext {
@@ -3062,6 +3062,24 @@ mod tests {
                 "{raw}"
             );
         }
+
+        // Parsing folds a `localhost` file host to an empty one, but setting it does not, so this
+        // is the only way the explicit `localhost` host reaches the conversion.
+        let mut localhost = Url::parse("file:///workspace/openapi.yaml").expect("parsable URL");
+        localhost
+            .set_host(Some("localhost"))
+            .expect("a file URL accepts a host");
+        assert_eq!(localhost.host(), Some(url::Host::Domain("localhost")));
+        assert_eq!(
+            portable_file_path_from_url(&localhost).ok_or(()),
+            localhost.to_file_path(),
+            "{localhost}"
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            portable_file_path_from_url(&localhost),
+            Some(PathBuf::from("/workspace/openapi.yaml"))
+        );
     }
 
     use super::*;

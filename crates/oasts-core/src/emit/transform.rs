@@ -943,9 +943,10 @@ fn transform_module_imports() -> BTreeMap<String, BTreeSet<String>> {
             TransformKind::DatePlainDate,
             TransformKind::IntegerBigInt,
         ] {
-            if let Some(codec) = direction.codec(kind) {
-                kernel.insert(codec.to_owned());
-            }
+            let codec = direction
+                .codec(kind)
+                .expect("decode and encode have a codec for every transform kind");
+            kernel.insert(codec.to_owned());
         }
     }
     kernel.insert("losslessInt64".to_owned());
@@ -4614,6 +4615,43 @@ mod pair_tests {
     }
 
     #[test]
+    fn a_non_converting_signature_typed_the_same_as_a_converting_one_is_not_refused() {
+        // `CON` cannot become a file, so it gets no type and `$ref`s to it render as `unknown`, yet
+        // it still converts. A pattern that is `unknown` too gives the shared keys one type and is
+        // let through; a `string` pattern disagrees with it and is refused.
+        for (pattern, refused) in [(json!({}), false), (json!({ "type": "string" }), true)] {
+            let (_files, diagnostics, _has_errors) = compile_document(
+                notice_document(json!({
+                    "CON": { "type": "string", "format": "date-time" },
+                    "Notice": {
+                        "type": "object",
+                        "patternProperties": { "^x-": pattern },
+                        "additionalProperties": { "$ref": "#/components/schemas/CON" }
+                    }
+                })),
+                date_mode,
+            );
+
+            assert!(
+                diagnostics.iter().any(|d| d.code == "OASTS4001"),
+                "{diagnostics:#?}"
+            );
+            let messages = unconvertible_messages(&diagnostics);
+            if refused {
+                assert_eq!(messages.len(), 1, "{diagnostics:#?}");
+                assert!(
+                    messages[0].contains(
+                        "pattern property '^x-' types the keys it shares with the index signature as 'string' while that one types them as 'unknown'"
+                    ),
+                    "{messages:?}"
+                );
+            } else {
+                assert!(messages.is_empty(), "{diagnostics:#?}");
+            }
+        }
+    }
+
+    #[test]
     fn a_property_one_branch_declares_is_checked_against_another_branchs_index_signature() {
         // An intersection types a key by every member covering it, so a `string` property under
         // another branch's `[key: string]: Date` is the same contradiction as one inside a single
@@ -4740,6 +4778,53 @@ mod pair_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_whole_value_branch_reaching_one_schema_twice_walks_on_to_a_later_optional_property() {
+        // `Reminder` is reached directly and again through `Late`'s `allOf`. Its own `at` is
+        // required, so neither visit names it, and the walk goes on to the optional `due` that `Late`
+        // adds beside it.
+        let (_files, diagnostics, has_errors) = compile_document(
+            notice_document(json!({
+                "Reminder": {
+                    "type": "object",
+                    "required": ["at"],
+                    "properties": { "at": { "type": "string", "format": "date-time" } }
+                },
+                "Late": {
+                    "allOf": [
+                        { "$ref": "#/components/schemas/Reminder" },
+                        {
+                            "type": "object",
+                            "properties": { "due": { "type": "string", "format": "date-time" } }
+                        }
+                    ]
+                },
+                "Either": {
+                    "anyOf": [
+                        { "$ref": "#/components/schemas/Reminder" },
+                        { "$ref": "#/components/schemas/Late" }
+                    ]
+                },
+                "Notice": {
+                    "allOf": [
+                        { "$ref": "#/components/schemas/Either" },
+                        { "type": "object", "properties": { "id": { "type": "string" } } }
+                    ]
+                }
+            })),
+            date_mode,
+        );
+
+        assert!(has_errors, "{diagnostics:#?}");
+        let messages = unconvertible_messages(&diagnostics);
+        assert_eq!(messages.len(), 1, "{diagnostics:#?}");
+        assert!(
+            messages[0]
+                .starts_with("this branch converts as a whole value and declares 'due' optional"),
+            "{messages:?}"
+        );
     }
 
     #[test]

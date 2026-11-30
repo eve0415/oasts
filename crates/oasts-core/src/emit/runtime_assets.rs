@@ -156,7 +156,7 @@ fn parse_asset<'asset>(file_name: &str, source: &'asset str) -> ParsedAsset<'ass
     for line in source.split_inclusive('\n') {
         let line_start = offset;
         offset += line.len();
-        let text = line.strip_suffix('\n').unwrap_or(line);
+        let text = line.trim_suffix('\n');
         if text.starts_with("//#region") {
             let id = parse_region_id(file_name, text);
             assert!(
@@ -638,7 +638,7 @@ mod tests {
         source
             .split_inclusive('\n')
             .filter(|line| {
-                let line = line.strip_suffix('\n').unwrap_or(line);
+                let line = line.trim_suffix('\n');
                 !line.starts_with("//#region") && line != "//#endregion"
             })
             .collect()

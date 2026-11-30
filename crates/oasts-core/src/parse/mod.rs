@@ -3940,8 +3940,7 @@ fn external_schema_name(json_pointer: &str, document_stem: &str) -> String {
     }
 
     let segments = json_pointer
-        .strip_prefix('/')
-        .unwrap_or(json_pointer)
+        .trim_prefix('/')
         .split('/')
         .map(|segment| segment.replace("~1", "/").replace("~0", "~"))
         .collect::<Vec<_>>();
@@ -4009,8 +4008,7 @@ fn parse_path_template(path: &str) -> Vec<Segment> {
     if path == "/" {
         return Vec::new();
     }
-    path.strip_prefix('/')
-        .unwrap_or(path)
+    path.trim_prefix('/')
         .split('/')
         .map(|segment| {
             let mut parts = Vec::new();
@@ -4256,7 +4254,7 @@ fn collect_dependent_required(object: &Map<String, Value>) -> Vec<(String, Vec<S
 
 fn pattern_property_type_key(pattern: &str) -> Option<PatternPropertyKey> {
     let anchored_start = pattern.starts_with('^');
-    let without_start = pattern.strip_prefix('^').unwrap_or(pattern);
+    let without_start = pattern.trim_prefix('^');
     let anchored_end = without_start.ends_with('$') && !without_start.ends_with("\\$");
     // ECMAScript `$` also matches immediately before a final line terminator, so neither `foo$`
     // nor `^foo$` denotes a plain TypeScript suffix/exact key space. Keep those patterns on the
@@ -5182,6 +5180,7 @@ mod tests {
             json!({}),
             json!({ "type": "unknown" }),
             json!({ "type": [1] }),
+            json!({ "type": ["string", "unknown"] }),
             json!({ "type": true }),
         ] {
             assert_eq!(
@@ -5314,6 +5313,12 @@ mod tests {
                     "not": {},
                     "allOf": [{ "$ref": "#/components/schemas/Named" }],
                     "oneOf": [{ "type": "object" }, { "type": "object" }]
+                },
+                "BesideUnevaluated": {
+                    "propertyNames": { "pattern": "^x-" },
+                    "unevaluatedProperties": false,
+                    "allOf": [{ "$ref": "#/components/schemas/Named" }],
+                    "oneOf": [{ "type": "object" }, { "type": "object" }]
                 }
             }),
         );
@@ -5334,6 +5339,16 @@ mod tests {
         assert!(matches!(
             schema_named(&ir, "NegatesEverything"),
             SchemaNode::Never { .. }
+        ));
+        // The wrapper already holds the `unevaluated*` half of the split, and the narrowing
+        // applicators join it rather than replacing it.
+        let beside_unevaluated = schema_named(&ir, "BesideUnevaluated")
+            .meta()
+            .validation_applicators();
+        assert!(beside_unevaluated.property_names.is_some());
+        assert!(matches!(
+            beside_unevaluated.unevaluated_properties.as_deref(),
+            Some(SchemaNode::Never { .. })
         ));
     }
 
@@ -6476,6 +6491,48 @@ mod tests {
                 "/UnevaluatedPropertiesTarget",
                 "/UnevaluatedItemsTarget"
             ]
+        );
+    }
+
+    #[test]
+    fn schema_ref_collection_follows_only_the_conditional_branches_present() {
+        let reference = |pointer: &str| {
+            Box::new(SchemaNode::Ref {
+                target: SchemaRef {
+                    source_id: "external.json".to_owned(),
+                    json_pointer: pointer.to_owned(),
+                },
+                meta: SchemaMeta::default(),
+            })
+        };
+        let conditional = |then_schema, else_schema| SchemaNode::Any {
+            meta: SchemaMeta {
+                validation_applicators: Some(Box::new(ValidationApplicators {
+                    conditional: Some(Box::new(ConditionalApplicator {
+                        condition: reference("/IfTarget"),
+                        then_schema,
+                        else_schema,
+                    })),
+                    ..ValidationApplicators::default()
+                })),
+                ..SchemaMeta::default()
+            },
+        };
+        let pointers = |schema: &SchemaNode| {
+            let mut refs = Vec::new();
+            collect_schema_refs(schema, &mut refs);
+            refs.into_iter()
+                .map(|(target, _)| target.json_pointer)
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            pointers(&conditional(Some(reference("/ThenTarget")), None)),
+            ["/IfTarget", "/ThenTarget"]
+        );
+        assert_eq!(
+            pointers(&conditional(None, Some(reference("/ElseTarget")))),
+            ["/IfTarget", "/ElseTarget"]
         );
     }
 

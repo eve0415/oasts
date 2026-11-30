@@ -5544,7 +5544,7 @@ const TEMPORAL_REFERENCE_LINE: &str =
 /// off here too — otherwise one file keeps a directive every other file dropped.
 pub(super) fn strip_temporal_reference(asset: &str, consumer_provides_temporal: bool) -> &str {
     if consumer_provides_temporal {
-        asset.strip_prefix(TEMPORAL_REFERENCE_LINE).unwrap_or(asset)
+        asset.trim_prefix(TEMPORAL_REFERENCE_LINE)
     } else {
         asset
     }
@@ -5704,7 +5704,7 @@ mod tests {
                     .and_then(|(_, tail)| tail.split_once('}'))
                     .map_or("", |(names, _)| names);
                 for clause in names.split(',') {
-                    let clause = clause.trim().strip_prefix("type ").unwrap_or(clause.trim());
+                    let clause = clause.trim().trim_prefix("type ");
                     let name = clause.rsplit(" as ").next().unwrap_or(clause).trim();
                     if !name.is_empty() {
                         bound.insert(name);
@@ -5712,10 +5712,9 @@ mod tests {
                 }
                 continue;
             }
-            let declaration = line.strip_prefix("export ").unwrap_or(line);
+            let declaration = line.trim_prefix("export ");
             let declaration = declaration
-                .strip_prefix("declare ")
-                .unwrap_or(declaration)
+                .trim_prefix("declare ")
                 .strip_prefix("async ")
                 .unwrap_or(declaration);
             for keyword in [
@@ -5939,9 +5938,15 @@ mod tests {
             "input": { "path": "./openapi.json" },
             "output": "./generated"
         });
-        if let (Some(config), Some(patch)) = (config.as_object_mut(), config_patch.as_object()) {
-            config.extend(patch.clone());
-        }
+        config
+            .as_object_mut()
+            .expect("config is a JSON object")
+            .extend(
+                config_patch
+                    .as_object()
+                    .expect("config patch is a JSON object")
+                    .clone(),
+            );
         fs::write(
             &config_path,
             serde_json::to_vec_pretty(&config).expect("config JSON"),
@@ -5989,12 +5994,16 @@ mod tests {
     }
 
     fn primitive(ty: PrimitiveType, pointer: &str) -> SchemaNode {
+        primitive_with_meta(ty, meta(pointer))
+    }
+
+    fn primitive_with_meta(ty: PrimitiveType, meta: SchemaMeta) -> SchemaNode {
         SchemaNode::Primitive {
             ty,
             format: None,
             enum_values: None,
             const_value: None,
-            meta: meta(pointer),
+            meta,
         }
     }
 
@@ -6030,9 +6039,15 @@ mod tests {
             "input": { "path": "./openapi.json" },
             "output": "./generated"
         });
-        if let (Some(config), Some(patch)) = (config.as_object_mut(), config_patch.as_object()) {
-            config.extend(patch.clone());
-        }
+        config
+            .as_object_mut()
+            .expect("config is a JSON object")
+            .extend(
+                config_patch
+                    .as_object()
+                    .expect("config patch is a JSON object")
+                    .clone(),
+            );
         fs::write(
             &config_path,
             serde_json::to_vec(&config).expect("config JSON"),
@@ -6136,6 +6151,15 @@ mod tests {
             file_base_name("pet_URL", FileCase::Camel),
             Ok("petURL".to_owned())
         );
+        // A token with no ASCII letter has nothing to recase and passes through unchanged.
+        assert_eq!(
+            file_base_name("pet-404-error", FileCase::Pascal),
+            Ok("Pet404Error".to_owned())
+        );
+        assert_eq!(
+            file_base_name("404-pet", FileCase::Camel),
+            Ok("404Pet".to_owned())
+        );
         assert_eq!(
             file_base_name("λ", FileCase::Kebab),
             Err(FileNameError::UnsafeCharacter('λ'))
@@ -6230,10 +6254,13 @@ mod tests {
             "\\@tag\n```\n*\\/\n```"
         );
 
-        let mut nullable = primitive(PrimitiveType::String, "/nullable");
-        if let SchemaNode::Primitive { meta, .. } = &mut nullable {
-            meta.nullable = true;
-        }
+        let nullable = primitive_with_meta(
+            PrimitiveType::String,
+            SchemaMeta {
+                nullable: true,
+                ..meta("/nullable")
+            },
+        );
         assert_eq!(
             parenthesize_array_item("string | null".to_owned(), &nullable),
             "(string | null)"
@@ -6647,10 +6674,13 @@ mod tests {
         let model = EmissionModel::new(&analyzed, &config, "digest".to_owned(), &mut registrar);
         let emitter = Emitter::new(&model);
 
-        let mut nullable_string = primitive(PrimitiveType::String, "/nullable");
-        if let SchemaNode::Primitive { meta, .. } = &mut nullable_string {
-            meta.nullable = true;
-        }
+        let nullable_string = primitive_with_meta(
+            PrimitiveType::String,
+            SchemaMeta {
+                nullable: true,
+                ..meta("/nullable")
+            },
+        );
         let enum_string = SchemaNode::Primitive {
             ty: PrimitiveType::String,
             format: None,
@@ -7388,14 +7418,26 @@ mod tests {
 
     #[test]
     fn operation_readonly_optional_unknown_media_and_example_docs_are_covered() {
-        let mut request_schema = primitive(PrimitiveType::String, "/request/schema");
-        if let SchemaNode::Primitive { meta, .. } = &mut request_schema {
-            meta.docs.examples.push(json!({ "request": true }));
-        }
-        let mut response_schema = primitive(PrimitiveType::String, "/response/schema");
-        if let SchemaNode::Primitive { meta, .. } = &mut response_schema {
-            meta.docs.examples.push(json!(["response"]));
-        }
+        let request_schema = primitive_with_meta(
+            PrimitiveType::String,
+            SchemaMeta {
+                docs: SchemaDocs {
+                    examples: vec![json!({ "request": true })],
+                    ..SchemaDocs::default()
+                },
+                ..meta("/request/schema")
+            },
+        );
+        let response_schema = primitive_with_meta(
+            PrimitiveType::String,
+            SchemaMeta {
+                docs: SchemaDocs {
+                    examples: vec![json!(["response"])],
+                    ..SchemaDocs::default()
+                },
+                ..meta("/response/schema")
+            },
+        );
         let rich = Operation {
             method: "post".to_owned(),
             path_template: Vec::new(),
@@ -10659,21 +10701,20 @@ mod tests {
     /// `200 application/json: string` payload, wired through a `get /items` operation whose
     /// generated stem is `ListItems`.
     fn headered_document(header_count: usize) -> Value {
-        let mut headers = serde_json::Map::new();
-        headers.insert(
-            "X-Rate-Limit".to_owned(),
-            json!({ "deprecated": true, "schema": { "type": "integer" } }),
-        );
-        headers.insert(
-            "X-Request-Id".to_owned(),
-            json!({ "required": true, "schema": { "type": "string" } }),
-        );
-        while headers.len() > header_count {
-            let key = headers.keys().next_back().cloned();
-            if let Some(key) = key {
-                headers.shift_remove(&key);
-            }
-        }
+        let headers: serde_json::Map<String, Value> = [
+            (
+                "X-Rate-Limit",
+                json!({ "deprecated": true, "schema": { "type": "integer" } }),
+            ),
+            (
+                "X-Request-Id",
+                json!({ "required": true, "schema": { "type": "string" } }),
+            ),
+        ]
+        .into_iter()
+        .take(header_count)
+        .map(|(name, header)| (name.to_owned(), header))
+        .collect();
         json!({
             "openapi": "3.1.0",
             "info": { "title": "test", "version": "1" },
@@ -12071,6 +12112,152 @@ mod tests {
             !files
                 .iter()
                 .any(|file| file.relative_path.starts_with("types/callbacks/"))
+        );
+    }
+
+    #[test]
+    fn callback_index_lists_only_the_filed_callbacks_of_a_parent() {
+        // `AUX` file-bases to a Windows reserved device, so that callback gets no file while its
+        // sibling does: the index still renders the parent, listing only the filed callback.
+        let document = json!({
+            "openapi": "3.1.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": {
+                "/subscribe": {
+                    "post": {
+                        "operationId": "subscribe",
+                        "responses": { "202": { "description": "accepted" } },
+                        "callbacks": {
+                            "onAux": {
+                                "{$request.body#/auxUrl}": {
+                                    "post": {
+                                        "operationId": "AUX",
+                                        "responses": { "204": { "description": "acked" } }
+                                    }
+                                }
+                            },
+                            "onData": {
+                                "{$request.body#/url}": {
+                                    "post": {
+                                        "operationId": "deliverData",
+                                        "responses": { "200": { "description": "ok" } }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let (files, diagnostics) = compile(document, json!({}));
+        assert_eq!(
+            diagnostics
+                .iter()
+                .map(|diagnostic| diagnostic.code)
+                .collect::<Vec<_>>(),
+            [CODE_FILE_NAME]
+        );
+        let index = find_file(&files, "types/callbacks/index.ts");
+        assert_eq!(
+            generated_body(index),
+            concat!(
+                "import type { SubscribeOnDataPostRequest, SubscribeOnDataPostResponse } from \"./deliverdata.js\";\n",
+                "\n",
+                "export type SubscribeCallbacks = {\n",
+                "  onData: {\n",
+                "    \"{$request.body#/url}\": {\n",
+                "      post: { request: SubscribeOnDataPostRequest; response: SubscribeOnDataPostResponse };\n",
+                "    };\n",
+                "  };\n",
+                "};\n"
+            )
+        );
+    }
+
+    #[test]
+    fn parameter_description_is_dropped_when_summary_and_description_are_both_off() {
+        let document = json!({
+            "openapi": "3.1.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": {
+                "/pets": {
+                    "get": {
+                        "operationId": "listPets",
+                        "parameters": [{
+                            "name": "limit",
+                            "in": "query",
+                            "description": "Page size limit.",
+                            "deprecated": true,
+                            "schema": { "type": "integer" }
+                        }],
+                        "responses": { "204": { "description": "none" } }
+                    }
+                }
+            }
+        });
+        let (described, diagnostics) = compile(document.clone(), json!({}));
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let described = find_file(&described, "types/operations/listpets.ts");
+        assert!(described.content.contains("Page size limit."));
+
+        let (files, diagnostics) = compile(
+            document,
+            json!({ "documentation": { "summary": false, "description": false } }),
+        );
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let operation = find_file(&files, "types/operations/listpets.ts");
+        assert!(!operation.content.contains("Page size limit."));
+        assert!(
+            operation
+                .content
+                .contains("@deprecated This parameter is deprecated.")
+        );
+    }
+
+    #[test]
+    fn a_nested_object_literal_member_documents_no_default() {
+        // Only an interface member carries `@defaultValue`; a member of an inline object literal
+        // keeps its description but not its default.
+        let (files, diagnostics) = compile(
+            openapi(json!({
+                "Outer": {
+                    "type": "object",
+                    "properties": {
+                        "mode": { "type": "string", "default": "on" },
+                        "inner": {
+                            "type": "object",
+                            "properties": {
+                                "level": {
+                                    "type": "string",
+                                    "description": "Nested level.",
+                                    "default": "low"
+                                }
+                            }
+                        }
+                    }
+                }
+            })),
+            json!({}),
+        );
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let outer = find_file(&files, "types/components/outer.ts");
+        assert_eq!(
+            generated_body(outer),
+            concat!(
+                "// Source: workspace/openapi.json#/components/schemas/Outer\n",
+                "export interface Outer {\n",
+                "  /**\n",
+                "   * @defaultValue \"on\"\n",
+                "   */\n",
+                "  mode?: string;\n",
+                "  inner?: {\n",
+                "    /**\n",
+                "     * Nested level.\n",
+                "     */\n",
+                "    level?: string;\n",
+                "  };\n",
+                "}\n"
+            )
         );
     }
 }

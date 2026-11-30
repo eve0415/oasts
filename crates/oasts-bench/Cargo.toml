@@ -8,7 +8,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "Corpus fetch, conformance, and benchmark harness for the oasts generator."
 keywords.workspace = true
 categories.workspace = true
@@ -43,3 +42,6 @@ required-features = ["cpu-profile"]
 name = "oasts-heap-profile"
 path = "src/bin/heap_profile.rs"
 required-features = ["heap-profile"]
+
+[lints]
+workspace = true

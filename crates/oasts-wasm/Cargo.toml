@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description.workspace = true
 keywords.workspace = true
 categories.workspace = true
@@ -16,3 +15,6 @@ crate-type = ["cdylib"]
 [dependencies]
 oasts-core = { path = "../oasts-core" }
 serde_json = { version = "=1.0.154", features = ["arbitrary_precision", "preserve_order"] }
+
+[lints]
+workspace = true

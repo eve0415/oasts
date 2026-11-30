@@ -1116,9 +1116,10 @@ paths:
         let temp = tempfile::tempdir().expect("tempdir");
         for (relative, contents) in files {
             let path = temp.path().join(relative);
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent).expect("create parent");
-            }
+            let parent = path
+                .parent()
+                .expect("joined fixture paths always have a parent");
+            fs::create_dir_all(parent).expect("create parent");
             fs::write(&path, contents).expect("write spec file");
         }
         let mut raw = json!({

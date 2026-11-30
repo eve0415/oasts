@@ -5,13 +5,15 @@ members = ["crates/oasts-core", "crates/oasts", "crates/oasts-fetch", "crates/oa
 [workspace.package]
 version = "0.0.6"
 edition = "2024"
-rust-version = "1.98"
+rust-version = "1.100"
 license = "MIT"
 repository = "https://github.com/eve0415/oasts"
-homepage = "https://github.com/eve0415/oasts"
 description = "OpenAPI-to-TypeScript compiler with fully typed errors, compile-time auth checks, and a zero-dependency fetch client — plus first-party Zod, TanStack Query, and MSW artifacts."
 keywords = ["openapi", "typescript", "codegen", "compiler"]
 categories = ["command-line-utilities", "development-tools"]
+
+[workspace.lints.cargo]
+unused_dependencies = "deny"
 
 [profile.release]
 codegen-units = 1

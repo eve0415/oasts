@@ -2053,19 +2053,22 @@ fn check_output_overlap(specs: &[ResolvedSpec], source_path: &Path) -> Result<()
             } else {
                 (spec, earlier)
             };
-            // The inner loop only runs past the first spec, and only a workspace has a second.
-            if let (Some(name), Some(host_name)) = (offender.name.as_deref(), host.name.as_deref())
-            {
-                diagnostics.push(config_error(
-                    CODE_OUTPUT_OVERLAP,
-                    format!(
-                        "spec '{name}' writes into the tree spec '{host_name}' owns; every spec \
-                         needs an output root of its own"
-                    ),
-                    Some(source_path),
-                    Some(&format!("/specs/{name}/output")),
-                ));
-            }
+            // The inner loop only runs past the first spec, only a workspace has a second, and
+            // `workspace_targets` names every spec it declares.
+            let name = offender
+                .name
+                .as_deref()
+                .expect("a workspace names every spec");
+            let host_name = host.name.as_deref().expect("a workspace names every spec");
+            diagnostics.push(config_error(
+                CODE_OUTPUT_OVERLAP,
+                format!(
+                    "spec '{name}' writes into the tree spec '{host_name}' owns; every spec \
+                     needs an output root of its own"
+                ),
+                Some(source_path),
+                Some(&format!("/specs/{name}/output")),
+            ));
         }
     }
     if diagnostics.is_empty() {
@@ -3637,7 +3640,10 @@ specs:
         diagnostics
     }
 
-    fn assert_discovery_code(result: Result<PathBuf, Diagnostic>, code: &'static str) {
+    fn assert_discovery_code<T: std::fmt::Debug>(
+        result: Result<T, Diagnostic>,
+        code: &'static str,
+    ) {
         let diagnostic = result.expect_err("discovery should fail");
         assert_eq!(diagnostic.code, code);
         assert_eq!(diagnostic.category, Category::Config);
@@ -3897,17 +3903,11 @@ specs:
         );
 
         let empty = TestDirectory::new();
-        assert_discovery_code(
-            discover_candidate(empty.path(), None).map(|candidate| candidate.path),
-            CODE_DISCOVERY,
-        );
+        assert_discovery_code(discover_candidate(empty.path(), None), CODE_DISCOVERY);
         let ambiguous = TestDirectory::new();
         ambiguous.write("oasts.yaml", valid_yaml());
         ambiguous.write("oasts.json", "{}");
-        assert_discovery_code(
-            discover_candidate(ambiguous.path(), None).map(|candidate| candidate.path),
-            CODE_DISCOVERY,
-        );
+        assert_discovery_code(discover_candidate(ambiguous.path(), None), CODE_DISCOVERY);
     }
 
     #[test]
