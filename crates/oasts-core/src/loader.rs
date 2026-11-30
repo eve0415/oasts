@@ -3272,7 +3272,7 @@ fn child_context(
                 WalkContext::Schema
             } else if name == "schemas" && pointer == "/components" {
                 WalkContext::SchemaMap
-            } else if matches!(name, "example" | "value") {
+            } else if matches!(name, "example" | "value" | "dataValue") {
                 WalkContext::Skip
             } else {
                 WalkContext::NonSchema
@@ -7673,5 +7673,22 @@ mod tests {
                 .expect("the root is known"),
             DynamicResolution::NonSchemaRoot
         );
+    }
+
+    /// An Example Object's `dataValue` is data, so a `$ref` inside it is never followed.
+    #[test]
+    fn a_data_value_is_never_walked_for_references() {
+        let directory = TempDir::new().expect("tempdir should be created");
+        write(
+            directory.path(),
+            "workspace/entry.yaml",
+            "openapi: 3.2.0\ncomponents:\n  examples:\n    Literal:\n      dataValue:\n        $ref: missing.yaml\n",
+        );
+        let config = resolved_config(directory.path(), "");
+
+        let graph = load_ok(&config);
+
+        assert_eq!(graph.documents().len(), 1);
+        assert_eq!(graph.edges(), []);
     }
 }
