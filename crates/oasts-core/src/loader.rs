@@ -20,6 +20,8 @@ use url::Url;
 use crate::config::{INTEGRITY_PREFIX, ResolvedConfig, without_credentials};
 use crate::diag::{Diagnostic, DiagnosticSink, Severity};
 use crate::inputs::InputRecorder;
+use crate::ir::OasVersion;
+use crate::parse::{detect_version, unsupported_version, version_mismatch};
 use crate::source::{
     DocumentSource, FetchPolicy, FetchStep, FetcherHandle, RemoteFetcher, SourceHandle, is_rooted,
 };
@@ -186,6 +188,9 @@ pub struct Document {
     /// Digest of the source bytes, taken at load; the bytes themselves are not
     /// retained — everything downstream needs only the parsed value and this hash.
     pub sha256: [u8; 32],
+    /// The OpenAPI line the root declares. `None` when the root is not an OpenAPI Object, and for
+    /// an entry document whose `openapi` field is unsupported, which the parser reports.
+    pub oas_version: Option<OasVersion>,
 }
 
 /// Location of a resolved node in the document graph.
@@ -1123,6 +1128,7 @@ impl<'a> GraphBuilder<'a> {
         if let Some(warning) = warning {
             self.warnings.push(warning);
         }
+        let oas_version = self.declared_version(&value, &source_id)?;
         let sha256 = Sha256::digest(raw).into();
         let id = DocId(self.documents.len());
         if contains_anchor {
@@ -1145,9 +1151,39 @@ impl<'a> GraphBuilder<'a> {
             source_id,
             value,
             sha256,
+            oas_version,
         }));
         self.total_bytes = next_total;
         Ok(id)
+    }
+
+    /// Reads the OpenAPI line of a document about to be admitted.
+    ///
+    /// The entry document is admitted first, so an empty graph means `value` is the entry, whose
+    /// unsupported version the parser reports. Any later OpenAPI document must declare a supported
+    /// line too, and one declaring a different line from the entry is read under the entry's.
+    fn declared_version(
+        &mut self,
+        value: &Value,
+        source_id: &str,
+    ) -> Result<Option<OasVersion>, Diagnostic> {
+        let Some(field) = value.get("openapi") else {
+            return Ok(None);
+        };
+        let declared = field.as_str().and_then(detect_version);
+        let Some(entry) = self.documents.first() else {
+            return Ok(declared);
+        };
+        let Some(declared) = declared else {
+            return Err(unsupported_version(field, source_id));
+        };
+        if let Some(entry_version) = entry.oas_version
+            && entry_version != declared
+        {
+            self.warnings
+                .push(version_mismatch(source_id, declared, entry_version));
+        }
+        Ok(Some(declared))
     }
 
     fn walk_node(
@@ -1386,7 +1422,11 @@ impl<'a> GraphBuilder<'a> {
                         diagnostic = diagnostic.with_source(source_id);
                     }
                     // load_document diagnostics identify the failing file, never a position inside the
-                    // referencing document — the $ref location is always ours to stamp.
+                    // referencing document, so a missing location is the $ref's to stamp. One that
+                    // already has a pointer names a field of the failing file, such as its `openapi`.
+                    if diagnostic.json_pointer.is_some() {
+                        return diagnostic;
+                    }
                     diagnostic.with_json_pointer(&reference_pointer)
                 })?;
             pointer_or_anchor(
@@ -3373,6 +3413,160 @@ mod tests {
         assert_eq!(pet.value["$ref"], "nested.yaml#/Friend");
     }
 
+    /// Writes an entry declaring `entry` whose one schema is taken from `other.yaml`, written as
+    /// `other`.
+    fn referencing_graph(directory: &Path, entry: &str, other: &str) -> ResolvedConfig {
+        write(
+            directory,
+            "workspace/entry.yaml",
+            &format!(
+                "openapi: {entry}\ncomponents:\n  schemas:\n    Pet:\n      $ref: ./other.yaml#/components/schemas/Pet\n"
+            ),
+        );
+        write(directory, "workspace/other.yaml", other);
+        resolved_config(directory, "")
+    }
+
+    #[test]
+    fn records_the_line_every_openapi_document_declares() {
+        let directory = TempDir::new().expect("tempdir should be created");
+        let config = referencing_graph(
+            directory.path(),
+            "3.2.1",
+            "openapi: 3.2.0\ncomponents:\n  schemas:\n    Pet: { type: string }\n",
+        );
+        let graph = load_ok(&config);
+        let versions = graph
+            .documents()
+            .iter()
+            .map(|document| (document.source_id.as_str(), document.oas_version))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            versions,
+            [
+                ("workspace/entry.yaml", Some(OasVersion::V3_2)),
+                ("workspace/other.yaml", Some(OasVersion::V3_2)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_document_without_an_openapi_root_declares_no_line() {
+        let directory = TempDir::new().expect("tempdir should be created");
+        let config = referencing_graph(
+            directory.path(),
+            "3.1.0",
+            "components:\n  schemas:\n    Pet: { type: string }\n",
+        );
+        let graph = load_ok(&config);
+        let versions = graph
+            .documents()
+            .iter()
+            .map(|document| document.oas_version)
+            .collect::<Vec<_>>();
+        assert_eq!(versions, [Some(OasVersion::V3_1), None]);
+    }
+
+    #[test]
+    fn warns_when_a_referenced_document_declares_another_line() {
+        for (entry, other, message) in [
+            (
+                "3.1.0",
+                "3.0.3",
+                "document declares OpenAPI 3.0 but the entry document declares OpenAPI 3.1; it is interpreted under OpenAPI 3.1",
+            ),
+            (
+                "3.2.0",
+                "3.1.1",
+                "document declares OpenAPI 3.1 but the entry document declares OpenAPI 3.2; it is interpreted under OpenAPI 3.2",
+            ),
+        ] {
+            let directory = TempDir::new().expect("tempdir should be created");
+            let config = referencing_graph(
+                directory.path(),
+                entry,
+                &format!(
+                    "openapi: {other}\ncomponents:\n  schemas:\n    Pet: {{ type: string }}\n"
+                ),
+            );
+            let mut sink = DiagnosticSink::new();
+            load_graph(&config, &mut InputRecorder::off(), &mut sink).expect("graph should load");
+            let reported = sink
+                .as_slice()
+                .iter()
+                .map(|diagnostic| {
+                    (
+                        diagnostic.code,
+                        diagnostic.severity,
+                        diagnostic.category,
+                        diagnostic.message.as_str(),
+                        diagnostic.source_id.as_deref(),
+                        diagnostic.json_pointer.as_deref(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                reported,
+                [(
+                    "OASTS2107",
+                    Severity::Warning,
+                    Category::Input,
+                    message,
+                    Some("workspace/other.yaml"),
+                    Some("/openapi"),
+                )]
+            );
+        }
+    }
+
+    #[test]
+    fn a_referenced_document_under_an_unsupported_entry_is_not_compared() {
+        let directory = TempDir::new().expect("tempdir should be created");
+        let config = referencing_graph(
+            directory.path(),
+            "3.3.0",
+            "openapi: 3.1.0\ncomponents:\n  schemas:\n    Pet: { type: string }\n",
+        );
+        let graph = load_ok(&config);
+        let versions = graph
+            .documents()
+            .iter()
+            .map(|document| document.oas_version)
+            .collect::<Vec<_>>();
+        assert_eq!(versions, [None, Some(OasVersion::V3_1)]);
+    }
+
+    #[test]
+    fn rejects_a_referenced_document_with_an_unsupported_line() {
+        for (declared, message) in [
+            (
+                "'3.3.0'",
+                "unsupported OpenAPI version '3.3.0'; expected 3.0.x, 3.1.x or 3.2.x",
+            ),
+            (
+                "3.1",
+                "unsupported OpenAPI version 3.1; expected 3.0.x, 3.1.x or 3.2.x",
+            ),
+        ] {
+            let directory = TempDir::new().expect("tempdir should be created");
+            let config = referencing_graph(
+                directory.path(),
+                "3.1.0",
+                &format!(
+                    "openapi: {declared}\ncomponents:\n  schemas:\n    Pet: {{ type: string }}\n"
+                ),
+            );
+            let diagnostic = assert_load_code(&config, "OASTS2101");
+            assert_eq!(diagnostic.severity, Severity::Error);
+            assert_eq!(diagnostic.message, message);
+            assert_eq!(
+                diagnostic.source_id.as_deref(),
+                Some("workspace/other.yaml")
+            );
+            assert_eq!(diagnostic.json_pointer.as_deref(), Some("/openapi"));
+        }
+    }
+
     #[test]
     fn graph_resolve_reuses_the_loaded_document_for_fragment_only_references() {
         let directory = TempDir::new().expect("tempdir should be created");
@@ -5144,6 +5338,7 @@ mod tests {
             source_id: "workspace/relative.yaml".to_owned(),
             value: json!({}),
             sha256: [0; 32],
+            oas_version: None,
         };
         let graph = DocumentGraph {
             source: SourceHandle::Fs,
