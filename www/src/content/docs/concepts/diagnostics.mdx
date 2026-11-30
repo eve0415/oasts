@@ -176,7 +176,7 @@ The severity column below is the authority. Read that, not the artifact name.
 | `OASTS6206` | msw | warning | A streaming body has no buffered value to project in either direction |
 | `OASTS6207` | msw | warning | A form body whose schema declares no properties — the handler is emitted projecting no body fields |
 | `OASTS6208` | msw | warning | An `additionalOperations` key that differs from another of its path item only by case (`LOCK` and `lock`): MSW matches methods case-insensitively, so none of them gets a handler |
-| `OASTS6301` | tanstack | warning | An operation that gets no descriptor: a read with an empty success branch, a `QUERY` whose body can carry a multipart upload (a `Blob` or `File`), or a stream, which is excluded on the mutation side too |
+| `OASTS6301` | tanstack | warning | An operation that gets no descriptor: a read with an empty success branch, a `QUERY` whose body can carry a multipart upload (a `Blob` or `File`), or a stream or a method Fetch forbids sending (`TRACE`, `CONNECT`, `TRACK`), which are excluded on the mutation side too |
 | `OASTS6302` | tanstack | error | Two declared paths produce the same query key; a path segment or path parameter has no usable name; or a `naming.overrides.pathSegments` name cannot be honored — see below |
 | `OASTS6303` | tanstack | warning | A `naming.overrides.pathSegments` entry matched no path segment |
 | `OASTS6304` | tanstack | warning | A derived key name was already taken, so it was emitted with a numeric suffix |

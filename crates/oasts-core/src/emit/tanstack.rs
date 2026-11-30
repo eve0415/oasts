@@ -30,8 +30,7 @@ use crate::ir::{
 };
 use crate::semantic::{TargetCase, normalize_identifier, normalize_interior_identifier};
 
-/// A read operation carries no payload on at least one success branch, so it emits no query
-/// descriptor: a query function may not resolve `undefined`.
+/// An operation emits no descriptor, or a read no query descriptor, because the descriptor could not work: a read with a bodyless success branch (a query function may not resolve `undefined`), a stream, a method Fetch forbids sending, or a `QUERY` body a key cannot tell apart.
 const CODE_INELIGIBLE_QUERY: &str = "OASTS6301";
 
 /// Names the emitted modules import unconditionally: `ParamValue` in `keys.ts`, the rest in every
@@ -1306,6 +1305,18 @@ fn emit_operation(
     let stem = uppercase_first(allocated_name);
     let encodes = request_transform_binding(model, plan);
 
+    // Fetch refuses to send the method, so every call fails before a request exists and a descriptor on either side could only reject.
+    if crate::fetch_method::is_forbidden(&operation.method) {
+        emission.diagnostics.push(warning_diagnostic(
+            CODE_INELIGIBLE_QUERY,
+            format!(
+                "operation '{allocated_name}' emits no descriptor: Fetch forbids sending HTTP method '{}', so every call fails before a request is made",
+                operation.wire_method()
+            ),
+            &operation.source,
+        ));
+        return;
+    }
     // A streaming operation is excluded on both sides, not just the query side: a stream handle is
     // consumable exactly once, so caching one under a query key hands every later cache reader an
     // already-drained iterable, and a mutation descriptor would resolve one into the same trap.
@@ -2856,6 +2867,59 @@ paths:
                 "operation 'formQuery' emits no query descriptor: its QUERY request body can carry a multipart upload, a Blob or File that a query key hashes as an empty object and so cannot tell apart"
             )]
         );
+    }
+
+    #[test]
+    fn a_method_fetch_forbids_gets_no_descriptor_on_either_side() {
+        const FORBIDDEN: &str = r#"
+openapi: 3.2.0
+info: { title: Forbidden, version: 1.0.0 }
+paths:
+  /locks:
+    get:
+      operationId: getLocks
+      responses: { "200": { description: ok, content: { application/json: { schema: { type: string } } } } }
+    trace:
+      operationId: traceLocks
+      responses: { "200": { description: ok, content: { application/json: { schema: { type: string } } } } }
+    additionalOperations:
+      CONNECT:
+        operationId: connectLocks
+        responses: { "204": { description: ok } }
+      Track:
+        operationId: trackLocks
+        responses: { "204": { description: ok } }
+      LOCK:
+        operationId: lockLocks
+        responses: { "204": { description: ok } }
+"#;
+        let (files, diagnostics) = emit(FORBIDDEN, TANSTACK_CONFIG);
+        assert_eq!(
+            diagnostics
+                .iter()
+                .map(|diagnostic| (diagnostic.code, diagnostic.message.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    CODE_INELIGIBLE_QUERY,
+                    "operation 'connectLocks' emits no descriptor: Fetch forbids sending HTTP method 'CONNECT', so every call fails before a request is made"
+                ),
+                (
+                    CODE_INELIGIBLE_QUERY,
+                    "operation 'traceLocks' emits no descriptor: Fetch forbids sending HTTP method 'TRACE', so every call fails before a request is made"
+                ),
+                (
+                    CODE_INELIGIBLE_QUERY,
+                    "operation 'trackLocks' emits no descriptor: Fetch forbids sending HTTP method 'Track', so every call fails before a request is made"
+                ),
+            ]
+        );
+        let mut operations = files
+            .iter()
+            .filter_map(|file| file.relative_path.strip_prefix("tanstack/operations/"))
+            .collect::<Vec<_>>();
+        operations.sort_unstable();
+        assert_eq!(operations, ["getlocks.ts", "locklocks.ts"]);
     }
 
     #[test]

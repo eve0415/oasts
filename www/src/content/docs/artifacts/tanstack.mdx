@@ -91,15 +91,17 @@ It is a structural derivation from the path template, never a claim about what y
 ## What does not get a descriptor
 
 A read gets one only when **every** documented success response carries a buffered body.
-Four things disqualify an operation, and each emits an `OASTS6301` warning naming it rather than a descriptor that fails at runtime:
+Five things disqualify an operation, and each emits an `OASTS6301` warning naming it rather than a descriptor that fails at runtime:
 
 - **A success branch with no payload.** A `HEAD`, a 204-only `GET`, and a `GET` returning 200 *or* 204 all fail this — the last one is the easy one to miss, because it only resolves `undefined` on the days the server picks the 204, and TanStack rejects a `queryFn` that resolves `undefined`.
 - **No documented success response at all.** There is nothing for a query function to resolve.
 - **[Streaming](/guides/streaming), in either direction.** A stream is consumable once: a response stream cannot be handed to two cache readers, and a request stream cannot survive a retry.
+- **A method Fetch forbids sending.** `TRACE`, `CONNECT` and `TRACK`, in any capitalization, whether a fixed `trace` field or an `additionalOperations` key: every call returns a `request-encode` failure before a request is made, so a descriptor could only reject.
 - **A `QUERY` body that can carry a multipart upload.** The client takes an upload field as a `Blob` or `File`, and TanStack hashes a key with `JSON.stringify`, which writes either as `{}`, so two bodies differing only in the upload would share one cache entry. A binary body is a `Uint8Array`, which hashes byte by byte, so it is keyed like any other body.
 
 The first two are read-only concerns — a 204 `DELETE` still gets a mutation descriptor, because mutations may resolve `undefined`.
-Streaming is not: a streaming operation gets no descriptor on either side.
+So is the `QUERY` body rule: it blocks only the query descriptor, so a `POST` with the same multipart body still gets its mutation descriptor, whose key never holds the body, while the `QUERY` itself gets none, since it is never a mutation.
+Streaming and a forbidden method are not: such an operation gets no descriptor on either side.
 
 Infinite queries are not generated either.
 OpenAPI has no pagination vocabulary, so any such support would be a guess about your API that fails silently at runtime; write `infiniteQueryOptions` by hand over the same call.
