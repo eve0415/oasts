@@ -1160,8 +1160,10 @@ impl<'a> GraphBuilder<'a> {
     /// Reads the OpenAPI line of a document about to be admitted.
     ///
     /// The entry document is admitted first, so an empty graph means `value` is the entry, whose
-    /// unsupported version the parser reports. Any later OpenAPI document must declare a supported
-    /// line too, and one declaring a different line from the entry is read under the entry's.
+    /// unsupported version the parser reports. Under a supported entry, any later OpenAPI document
+    /// must declare a supported line too, and one declaring a different line is read under the
+    /// entry's. Under an unsupported entry nothing is checked, so the entry's own error is the one
+    /// the compile stops on.
     fn declared_version(
         &mut self,
         value: &Value,
@@ -1171,15 +1173,13 @@ impl<'a> GraphBuilder<'a> {
             return Ok(None);
         };
         let declared = field.as_str().and_then(detect_version);
-        let Some(entry) = self.documents.first() else {
+        let Some(entry_version) = self.documents.first().and_then(|entry| entry.oas_version) else {
             return Ok(declared);
         };
         let Some(declared) = declared else {
             return Err(unsupported_version(field, source_id));
         };
-        if let Some(entry_version) = entry.oas_version
-            && entry_version != declared
-        {
+        if entry_version != declared {
             self.warnings
                 .push(version_mismatch(source_id, declared, entry_version));
         }
@@ -3521,19 +3521,36 @@ mod tests {
 
     #[test]
     fn a_referenced_document_under_an_unsupported_entry_is_not_compared() {
-        let directory = TempDir::new().expect("tempdir should be created");
-        let config = referencing_graph(
-            directory.path(),
-            "3.3.0",
-            "openapi: 3.1.0\ncomponents:\n  schemas:\n    Pet: { type: string }\n",
-        );
-        let graph = load_ok(&config);
-        let versions = graph
-            .documents()
-            .iter()
-            .map(|document| document.oas_version)
-            .collect::<Vec<_>>();
-        assert_eq!(versions, [None, Some(OasVersion::V3_1)]);
+        for (other, expected) in [("3.1.0", Some(OasVersion::V3_1)), ("3.3.0", None)] {
+            let directory = TempDir::new().expect("tempdir should be created");
+            let config = referencing_graph(
+                directory.path(),
+                "3.3.0",
+                &format!(
+                    "openapi: {other}\ncomponents:\n  schemas:\n    Pet: {{ type: string }}\n"
+                ),
+            );
+            let graph = load_ok(&config);
+            let versions = graph
+                .documents()
+                .iter()
+                .map(|document| document.oas_version)
+                .collect::<Vec<_>>();
+            assert_eq!(versions, [None, expected], "{other}");
+            // The entry's own version is the error the compile reports.
+            let mut sink = DiagnosticSink::new();
+            assert!(crate::parse::parse(&graph, &mut sink).is_none());
+            let reported = sink
+                .as_slice()
+                .iter()
+                .map(|diagnostic| (diagnostic.code, diagnostic.source_id.as_deref()))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                reported,
+                [("OASTS2101", Some("workspace/entry.yaml"))],
+                "{other}"
+            );
+        }
     }
 
     #[test]
