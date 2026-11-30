@@ -383,6 +383,14 @@ fn emit_operation(
                 TypeAxis::Application,
                 &mut component_imports,
             );
+            if request_transforms && querystring_transforms(model, querystring) {
+                collect_querystring_imports(
+                    &renderer,
+                    querystring,
+                    TypeAxis::Wire,
+                    &mut component_imports,
+                );
+            }
         }
         if let Some(body) = &plan.body_plan {
             collect_body_imports(
@@ -1123,6 +1131,10 @@ pub(super) fn request_transform_binding(model: &EmissionModel<'_>, plan: &Operat
     plan.param_plans
         .iter()
         .any(|parameter| parameter_transforms(model, parameter))
+        || plan
+            .querystring_plan
+            .as_ref()
+            .is_some_and(|querystring| querystring_transforms(model, querystring))
         || request_body_transforms(model, plan.body_plan.as_ref())
 }
 

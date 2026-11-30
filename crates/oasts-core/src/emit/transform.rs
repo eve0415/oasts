@@ -27,13 +27,12 @@ use serde_json::Value;
 
 use crate::client_model::{
     BodyPlan, ClientModel, DecoderClass, FormFieldPlan, MultipartResponsePayload, OperationPlan,
-    PayloadDisposition, PayloadKind, ResponseMediaPlan,
+    PayloadDisposition, PayloadKind, QuerystringEncoding, QuerystringPlan, ResponseMediaPlan,
 };
 use crate::diag::Diagnostic;
 use crate::ir::{
-    AdditionalProperties, Discriminator, Operation, ParamLocation, PatternProperty,
-    PatternPropertyKey, PrimitiveType, PropMeta, SchemaMeta, SchemaNode, SchemaRef, SourceRef,
-    TupleRest,
+    AdditionalProperties, Discriminator, Operation, PatternProperty, PatternPropertyKey,
+    PrimitiveType, PropMeta, SchemaMeta, SchemaNode, SchemaRef, SourceRef, TupleRest,
 };
 use crate::transform::{JsonKinds, KindBranch, TransformFacts, TransformKind, UnionDispatch};
 
@@ -42,10 +41,10 @@ use super::model::{EmissionModel, Registrar};
 use super::paths::{TRANSFORM_SUBDIR, relative_import};
 use super::runtime_assets::rewrite_relative_ts_imports;
 use super::{
-    CODE_TRANSFORM_UNION, CODE_UNCONVERTIBLE_TRANSFORM, Emitter, GeneratedFile, SchemaChildMode,
-    TypeAxis, TypePosition, import_extension, property_in_position, render_literal_key,
-    render_property_key, render_ts_string, render_ts_value, source_diagnostic, tag_key,
-    uppercase_first,
+    CODE_TRANSFORM_UNION, CODE_UNCONVERTIBLE_TRANSFORM, Emitter, GeneratedFile, ParameterGroup,
+    SchemaChildMode, TypeAxis, TypePosition, import_extension, property_in_position,
+    render_literal_key, render_property_key, render_ts_string, render_ts_value, source_diagnostic,
+    tag_key, uppercase_first,
 };
 
 /// Emitted as `client/transform/runtime.ts`; the generated-transform call ABI is fixed to it.
@@ -1663,12 +1662,20 @@ fn operation_input_schema(
     plan: &OperationPlan,
 ) -> SchemaNode {
     let mut properties = Vec::new();
-    for (location, group_name) in [
-        (ParamLocation::Path, "path"),
-        (ParamLocation::Query, "query"),
-        (ParamLocation::Header, "header"),
-        (ParamLocation::Cookie, "cookie"),
-    ] {
+    for group in super::PARAMETER_GROUPS {
+        let group_name = super::parameter_group_name(group);
+        let ParameterGroup::Location(location) = group else {
+            if let Some(querystring) = plan.querystring_plan.as_ref().filter(|querystring| {
+                super::client::querystring_transforms(emitter.model, querystring)
+            }) {
+                properties.push((
+                    group_name.to_owned(),
+                    querystring_schema(emitter, querystring),
+                    operation_property(querystring.required),
+                ));
+            }
+            continue;
+        };
         let parameters = plan
             .param_plans
             .iter()
@@ -1731,6 +1738,19 @@ fn operation_input_schema(
     object_schema(properties, operation.source.clone())
 }
 
+/// The querystring value's rendered client shape: a form-urlencoded value is its planned fields, as
+/// a urlencoded body's is, and any other is its schema.
+fn querystring_schema(emitter: &Emitter<'_, '_>, plan: &QuerystringPlan) -> SchemaNode {
+    match &plan.encoding {
+        QuerystringEncoding::FormUrlencoded { fields } => {
+            form_fields_schema(emitter, fields, plan.source.clone())
+        }
+        QuerystringEncoding::Json
+        | QuerystringEncoding::Text
+        | QuerystringEncoding::CallerSerialized => plan.schema.clone(),
+    }
+}
+
 /// Schema roots whose request codec converts date leaves for a non-JSON serializer. Integer leaves
 /// below these roots remain bigint primitives: raw-JSON values belong only at JSON boundaries.
 fn non_json_request_roots(emitter: &Emitter<'_, '_>, plan: &OperationPlan) -> Vec<SourceRef> {
@@ -1743,10 +1763,35 @@ fn non_json_request_roots(emitter: &Emitter<'_, '_>, plan: &OperationPlan) -> Ve
         })
         .map(|parameter| parameter.schema.meta().source.clone())
         .collect::<Vec<_>>();
+    // A form querystring's fields keep their integer leaves as a form body's do. A JSON value
+    // converts them, and a text value is a string with none.
+    if let Some(QuerystringEncoding::FormUrlencoded { fields }) = plan
+        .querystring_plan
+        .as_ref()
+        .map(|querystring| &querystring.encoding)
+    {
+        collect_non_json_field_roots(emitter, fields, &mut roots);
+    }
     if let Some(body) = &plan.body_plan {
         collect_non_json_body_roots(emitter, body, &mut roots);
     }
     roots
+}
+
+fn collect_non_json_field_roots(
+    emitter: &Emitter<'_, '_>,
+    fields: &[FormFieldPlan],
+    roots: &mut Vec<SourceRef>,
+) {
+    roots.extend(
+        fields
+            .iter()
+            .filter(|field| {
+                super::client::form_field_transforms(emitter.model, field)
+                    && !super::client::form_field_encodes_int64(field)
+            })
+            .map(|field| field.schema.meta().source.clone()),
+    );
 }
 
 fn collect_non_json_body_roots(
@@ -1756,15 +1801,7 @@ fn collect_non_json_body_roots(
 ) {
     match plan {
         BodyPlan::FormUrlencoded { fields, .. } | BodyPlan::Multipart { fields, .. } => {
-            roots.extend(
-                fields
-                    .iter()
-                    .filter(|field| {
-                        super::client::form_field_transforms(emitter.model, field)
-                            && !super::client::form_field_encodes_int64(field)
-                    })
-                    .map(|field| field.schema.meta().source.clone()),
-            );
+            collect_non_json_field_roots(emitter, fields, roots);
         }
         BodyPlan::ContentTypeDiscriminated { arms, .. } => {
             for arm in arms {
@@ -1798,21 +1835,7 @@ fn request_body_schema(
             fields,
             source: body_source,
             ..
-        } => object_schema(
-            fields
-                .iter()
-                .filter(|field| super::client::form_field_transforms(emitter.model, field))
-                .map(|field| {
-                    let rendered = form_field_render_schema(emitter.model, field);
-                    (
-                        field.name.clone(),
-                        form_field_schema(field, rendered),
-                        operation_property(field.required),
-                    )
-                })
-                .collect(),
-            body_source.clone(),
-        ),
+        } => form_fields_schema(emitter, fields, body_source.clone()),
         BodyPlan::Json { .. }
         | BodyPlan::TopLevelText { .. }
         | BodyPlan::TopLevelBinary { .. }
@@ -1857,6 +1880,29 @@ fn request_body_schema(
             meta: operation_schema_meta(source),
         },
     }
+}
+
+/// The converting form fields' rendered client shape, shared by a form body and a form querystring.
+fn form_fields_schema(
+    emitter: &Emitter<'_, '_>,
+    fields: &[FormFieldPlan],
+    source: SourceRef,
+) -> SchemaNode {
+    object_schema(
+        fields
+            .iter()
+            .filter(|field| super::client::form_field_transforms(emitter.model, field))
+            .map(|field| {
+                let rendered = form_field_render_schema(emitter.model, field);
+                (
+                    field.name.clone(),
+                    form_field_schema(field, rendered),
+                    operation_property(field.required),
+                )
+            })
+            .collect(),
+        source,
+    )
 }
 
 /// One form field's actual input shape. Content-selected values wrap their schema payload under
@@ -7884,6 +7930,155 @@ mod operation_pair_tests {
         );
         assert!(!has_errors, "{diagnostics:#?}");
         assert!(operation_module(&files, "readlabel").is_none());
+    }
+
+    #[test]
+    fn a_querystring_reaching_a_transform_converts_before_it_is_sent() {
+        let window = json!({
+            "type": "object",
+            "properties": {
+                "since": { "type": "string", "format": "date-time" },
+                "count": { "type": "integer", "format": "int64" }
+            }
+        });
+        let operation = |id: &str, media: Value| {
+            json!({
+                "get": {
+                    "operationId": id,
+                    "parameters": [
+                        { "name": "window", "in": "querystring", "required": true, "content": media }
+                    ],
+                    "responses": { "204": { "description": "ok" } }
+                }
+            })
+        };
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": {
+                "/form": operation(
+                    "formWindow",
+                    json!({ "application/x-www-form-urlencoded": { "schema": window } })
+                ),
+                "/json": operation("jsonWindow", json!({ "application/json": { "schema": window } })),
+                "/text": operation(
+                    "textSince",
+                    json!({ "text/plain": { "schema": { "type": "string", "format": "date-time" } } })
+                ),
+                "/raw": operation("rawWindow", json!({ "application/jsonpath": { "schema": window } })),
+                "/mixed": {
+                    "get": {
+                        "operationId": "mixedWindow",
+                        "parameters": [
+                            {
+                                "name": "since",
+                                "in": "header",
+                                "schema": { "type": "string", "format": "date-time" }
+                            },
+                            {
+                                "name": "label",
+                                "in": "querystring",
+                                "content": { "text/plain": { "schema": { "type": "string" } } }
+                            }
+                        ],
+                        "responses": { "204": { "description": "ok" } }
+                    }
+                }
+            }
+        });
+        let (files, diagnostics, has_errors) = compile_document(document, date_and_bigint_mode);
+        assert!(!has_errors, "{diagnostics:#?}");
+        let encoder = |base: &str| {
+            let content = operation_module(&files, base).expect("operation codec");
+            let start = content
+                .find("export function encode")
+                .expect("input encoder");
+            let end = start + content[start..].find("\n}\n").expect("encoder end");
+            content[start..end + 3].to_owned()
+        };
+        assert_eq!(
+            encoder("formwindow"),
+            "export function encodeFormWindowInput(value: FormWindowInput, path: ApplicationPath = []): FormWindowInputWire {\n  return guarded(() => ({\n    ...value,\n    querystring: {\n      ...omit(value.querystring, \"since\"),\n      ...(value.querystring.since === undefined ? {} : { since: encodeDateTimeDate(value.querystring.since, P0, pushPath(pushPath(path, \"querystring\"), \"since\")) }),\n    },\n  }), \"request\", P1);\n}\n"
+        );
+        assert_eq!(
+            encoder("jsonwindow"),
+            "export function encodeJsonWindowInput(value: JsonWindowInput, path: ApplicationPath = []): JsonWindowInputWire {\n  return guarded(() => ({\n    ...value,\n    querystring: {\n      ...omit(omit(value.querystring, \"since\"), \"count\"),\n      ...(value.querystring.since === undefined ? {} : { since: encodeDateTimeDate(value.querystring.since, P0, pushPath(pushPath(path, \"querystring\"), \"since\")) }),\n      ...(value.querystring.count === undefined ? {} : { count: encodeInt64(value.querystring.count, P1, pushPath(pushPath(path, \"querystring\"), \"count\")) }),\n    },\n  }), \"request\", P2);\n}\n"
+        );
+        assert_eq!(
+            encoder("textsince"),
+            "export function encodeTextSinceInput(value: TextSinceInput, path: ApplicationPath = []): TextSinceInputWire {\n  return guarded(() => ({\n    ...value,\n    querystring: encodeDateTimeDate(value.querystring, P0, pushPath(path, \"querystring\")),\n  }), \"request\", P1);\n}\n"
+        );
+        let form = client_operation(&files, "formwindow");
+        assert!(
+            form.contains("export type FormWindowInputWire = {\n  querystring: {\n    since?: string;\n    count?: bigint;\n  };\n};"),
+            "{form}"
+        );
+        assert!(
+            form.contains("    wire = encodeFormWindowInput(input);\n"),
+            "{form}"
+        );
+        let json = client_operation(&files, "jsonwindow");
+        assert!(
+            json.contains("export type JsonWindowInputWire = {\n  querystring: {\n    since?: string;\n    count?: number | bigint | { readonly rawJSON: string };\n  };\n};"),
+            "{json}"
+        );
+        let text = client_operation(&files, "textsince");
+        assert!(
+            text.contains("export type TextSinceInput = {\n  querystring: Date;\n};\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("export type TextSinceInputWire = {\n  querystring: string;\n};\n"),
+            "{text}"
+        );
+        // A querystring that converts nothing keeps its one form beside a header that converts.
+        let mixed = client_operation(&files, "mixedwindow");
+        assert!(
+            mixed.contains("export type MixedWindowInputWire = {\n  querystring?: string;\n  header?: {\n    since?: string;\n  };\n};"),
+            "{mixed}"
+        );
+        // The caller's pre-serialized string has no application form to convert.
+        assert_eq!(operation_module(&files, "rawwindow"), None);
+        assert!(
+            !client_operation(&files, "rawwindow").contains("InputWire"),
+            "{}",
+            client_operation(&files, "rawwindow")
+        );
+    }
+
+    #[test]
+    fn a_querystring_converts_its_int64_leaves_only_where_it_is_json() {
+        let counter = json!({
+            "type": "object",
+            "properties": { "count": { "type": "integer", "format": "int64" } }
+        });
+        let operation = |id: &str, media: &str| {
+            json!({
+                "get": {
+                    "operationId": id,
+                    "parameters": [{
+                        "name": "counter",
+                        "in": "querystring",
+                        "content": { media: { "schema": counter } }
+                    }],
+                    "responses": { "204": { "description": "ok" } }
+                }
+            })
+        };
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": {
+                "/json": operation("jsonCounter", "application/json"),
+                "/form": operation("formCounter", "application/x-www-form-urlencoded")
+            }
+        });
+        let (files, diagnostics, has_errors) = compile_document(document, bigint_mode);
+        assert!(!has_errors, "{diagnostics:#?}");
+        let json = operation_module(&files, "jsoncounter").expect("JSON querystring codec");
+        assert!(json.contains("encodeInt64"), "{json}");
+        // A form field is sent through its text serializer, which takes the bigint itself.
+        assert_eq!(operation_module(&files, "formcounter"), None);
     }
 }
 
