@@ -1287,7 +1287,7 @@ impl<'model, 'input> Emitter<'model, 'input> {
         });
     }
 
-    /// Whether no payload `schema` admits is an object lacking `property`: an object declaring it required, a conjunction any of whose constituents does, a union all of whose branches do, or a schema admitting no object at all.
+    /// Whether no payload `schema` admits is an object lacking `property`: an object declaring it required, a conjunction any of whose constituents does, a union all of whose branches do, a primitive or `false` schema, or an `enum`/`const` whose object values all carry it.
     fn property_required<'a>(
         &'a self,
         schema: &'a SchemaNode,
@@ -1341,11 +1341,12 @@ impl<'model, 'input> Emitter<'model, 'input> {
                                 .is_none_or(|object| object.contains_key(property))
                         })
             }
-            SchemaNode::Never { .. }
-            | SchemaNode::Primitive { .. }
-            | SchemaNode::Array { .. }
-            | SchemaNode::Tuple { .. } => true,
-            SchemaNode::Any { .. } | SchemaNode::Unknown { .. } => false,
+            SchemaNode::Never { .. } | SchemaNode::Primitive { .. } => true,
+            // An array node also stands for `items` or `prefixItems` without a declared `type`, which admits any object.
+            SchemaNode::Array { .. }
+            | SchemaNode::Tuple { .. }
+            | SchemaNode::Any { .. }
+            | SchemaNode::Unknown { .. } => false,
         }
     }
 
@@ -11261,8 +11262,6 @@ mod tests {
             for third in [
                 json!({ "type": "null" }),
                 json!({ "type": "string" }),
-                json!({ "type": "array", "items": { "type": "string" } }),
-                json!({ "type": "array", "prefixItems": [{ "type": "string" }], "items": false }),
                 json!({ "enum": ["cat", 1, null] }),
                 json!({ "const": { "petType": "bird" } }),
                 json!({ "oneOf": [{ "type": "null" }, { "$ref": "#/components/schemas/Cat" }] }),
@@ -11286,6 +11285,9 @@ mod tests {
             // A non-array `enum` records no value, so the schema constrains nothing.
             json!({ "enum": "cat" }),
             json!({ "oneOf": [{ "type": "null" }, { "$ref": "#/components/schemas/OtherPet" }] }),
+            // `items` and `prefixItems` without a `type` lower to an array node, yet JSON Schema lets them admit any object.
+            json!({ "items": { "type": "string" } }),
+            json!({ "prefixItems": [{ "type": "string" }] }),
         ] {
             assert_eq!(
                 diagnostic_locations(&union_with("3.2.0", third.clone())),
