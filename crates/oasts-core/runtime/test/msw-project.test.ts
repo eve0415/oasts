@@ -175,6 +175,17 @@ function expectDecodeError(project: () => unknown): void {
   assert.throws(project, OastsHandlerError);
 }
 
+// Checks a decode failure that refuses a name-value pair sent more than once, naming what the pair is.
+function repeated(location: string, name: string): (error: unknown) => true {
+  return (error) => {
+    assert.ok(error instanceof OastsHandlerError);
+    assert.equal(error.code, "parameter-decode");
+    assert.ok(error.cause instanceof TypeError);
+    assert.equal(error.cause.message, `${location} ${name} occurs more than once`);
+    return true;
+  };
+}
+
 describe("MSW parameter projection round trips", () => {
   test("all path helpers invert the real serializers", () => {
     const object = { R: 100, G: 200 };
@@ -1647,13 +1658,6 @@ describe("MSW style: cookie projection", () => {
   });
 
   test("a repeated primitive is refused as a cookie, not as a query parameter", () => {
-    const repeated = (location: string, name: string) => (error: unknown) => {
-      assert.ok(error instanceof OastsHandlerError);
-      assert.equal(error.code, "parameter-decode");
-      assert.ok(error.cause instanceof TypeError);
-      assert.equal(error.cause.message, `${location} ${name} occurs more than once`);
-      return true;
-    };
     assert.throws(
       () => projectCookie(cookieHeaderContext("theme=dark; theme=light"), "theme", STRING_SHAPE),
       repeated("cookie", "theme"),
