@@ -71,7 +71,7 @@ impl DecimalParts {
                     let parsed = exponent.parse::<i32>().unwrap_or(0);
                     (mantissa, parsed)
                 });
-        let decimal_index = mantissa.find('.').map_or(mantissa.len(), |index| index);
+        let decimal_index = mantissa.find('.').unwrap_or(mantissa.len());
         let digits = mantissa
             .chars()
             .filter(|character| *character != '.')

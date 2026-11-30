@@ -413,11 +413,11 @@ fn emit_operation(
             // An event pair is declared here whether or not the branch renders its arms inline —
             // a stream is one payload on both surfaces, so a branch can name its status-wide alias
             // and still declare the event pair its codec converts between.
-            for entry_index in 0..response.media.len() {
+            for (entry_index, entry) in response.media.iter().enumerate() {
                 if event_pair_alias(conversions.get(index), entry_index).is_some() {
                     for axis in [TypeAxis::Application, TypeAxis::Wire] {
                         renderer.collect_operation_imports(
-                            &response.media[entry_index].schema,
+                            &entry.schema,
                             TypePosition::Response,
                             axis,
                             &mut component_imports,
@@ -3216,22 +3216,23 @@ fn render_call_args(
     }
     let widened_tuple = auth_options_tuple(auth_plan, full_rec);
     let mut out = String::new();
-    let widened_branch;
-    let required_terminal;
-    if auth_plan.iter().all(|alternative| alternative.len() == 1) {
-        // Single-member alternatives make the missing record identical to the full record, so one
-        // S-independent `Req` tuple serves both the widened branch and every satisfied fall-through.
-        out.push_str(&format!("type Req = {widened_tuple};\n"));
-        widened_branch = "Req".to_owned();
-        required_terminal = "Req".to_owned();
-    } else {
-        // A multi-member alternative makes the missing record depend on `S`, so it is factored into
-        // a parameterized `Missing<S>`; the widened branch stays the concrete full record.
-        let missing = auth_record_union(auth_plan, missing_rec);
-        out.push_str(&format!("type Missing<S extends string> = {missing};\n"));
-        widened_branch = widened_tuple;
-        required_terminal = "[options: CallOptions & { auth: Missing<S> }]".to_owned();
-    }
+    let (widened_branch, required_terminal) =
+        if auth_plan.iter().all(|alternative| alternative.len() == 1) {
+            // Single-member alternatives make the missing record identical to the full record, so
+            // one S-independent `Req` tuple serves both the widened branch and every satisfied
+            // fall-through.
+            out.push_str(&format!("type Req = {widened_tuple};\n"));
+            ("Req".to_owned(), "Req".to_owned())
+        } else {
+            // A multi-member alternative makes the missing record depend on `S`, so it is factored
+            // into a parameterized `Missing<S>`; the widened branch stays the concrete full record.
+            let missing = auth_record_union(auth_plan, missing_rec);
+            out.push_str(&format!("type Missing<S extends string> = {missing};\n"));
+            (
+                widened_tuple,
+                "[options: CallOptions & { auth: Missing<S> }]".to_owned(),
+            )
+        };
     let chain = call_args_chain(auth_plan, 0, &required_terminal);
     out.push_str(&format!(
         "export type {stem}CallArgs<S extends string> = [string] extends [S] ? {widened_branch} : {chain};\n"

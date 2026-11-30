@@ -1698,15 +1698,13 @@ pub fn resolve_config(
     let watch = raw.watch.take().unwrap_or_default();
     validate_watch(&watch, source_path, &mut sink);
 
-    for (present, pointer, name) in [(raw.ci.is_some(), "/ci", "ci")] {
-        if present {
-            sink.push(config_error(
-                CODE_BLOCK_UNSUPPORTED,
-                format!("{name} config is not supported in this build"),
-                Some(source_path),
-                Some(pointer),
-            ));
-        }
+    if raw.ci.is_some() {
+        sink.push(config_error(
+            CODE_BLOCK_UNSUPPORTED,
+            "ci config is not supported in this build",
+            Some(source_path),
+            Some("/ci"),
+        ));
     }
 
     let specs = raw.specs.take();
