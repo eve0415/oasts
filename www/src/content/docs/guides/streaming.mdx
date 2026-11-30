@@ -124,6 +124,14 @@ An SSE **request** body is also a `ReadableStream<Uint8Array>`, so frame your ev
 await publishTicks(transport, { body: encodeSseEvents(ticks) });
 ```
 
+## JSON text sequences
+
+An OpenAPI 3.2 `application/json-seq` body, or one of any `+json-seq` type, is read as an RFC 7464 JSON text sequence: each item starts with the record separator (RS, `0x1E`) and ends at the next one.
+A run of record separators carries no empty items between them.
+A record whose value is a number, `true`, `false` or `null` with no whitespace after it is dropped, because RFC 7464 section 2.4 requires a parser to treat it as possibly truncated: `RS 123 RS` might have been `1234` cut short.
+The runtime's encoders write a line feed after every value, so a sequence they produce never meets that rule.
+A record that is not JSON, or anything other than whitespace before the first record separator, fails the stream with a `SequenceStreamFailure`.
+
 ## What the other artifacts do with streams
 
 - **[Validation](/artifacts/validation)** — SSE events are validated individually, as wire values. Raw streams are not validated.
