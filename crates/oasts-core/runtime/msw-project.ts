@@ -1025,7 +1025,7 @@ export type PathTemplate = readonly (readonly PathTemplatePart[])[];
 export type ProjectionContext = {
   readonly request: Request;
   /** The raw path parameter values the operation's handler matched, by wire name. */
-  readonly pathParameters?: Readonly<Record<string, string | undefined>>;
+  readonly pathParameters?: Readonly<Record<string, string>>;
   readonly cookies?: Readonly<Record<string, string>>;
 };
 
@@ -1131,20 +1131,16 @@ function projectWireValue(context: ProjectionContext, descriptor: ParameterDescr
 }
 
 function cookieValue(context: ProjectionContext, name: string): string | typeof MISSING {
-  const cookies = context.cookies;
-  if (cookies === undefined) {
-    return MISSING;
-  }
-  // An own-entry scan rather than a keyed read. It keeps an inherited member (`toString`,
-  // `constructor`) from being read as a cookie the way `Object.hasOwn` did, and unlike a keyed read
-  // it needs no arm for a present-but-undefined value — a state a string-valued record cannot hold,
-  // and so a branch no request could ever take.
-  for (const [key, value] of Object.entries(cookies)) {
-    if (key === name) {
-      return value;
-    }
-  }
-  return MISSING;
+  return context.cookies === undefined ? MISSING : ownValue(context.cookies, name);
+}
+
+/**
+ * The record's own value for the key, so an inherited member such as `toString` or `constructor` is not read as one.
+ * A key the record lacks reads `undefined` and fails the first test, which is why no request reaches a separate arm for a present-but-undefined value, a state a string-valued record cannot hold.
+ */
+function ownValue(record: Readonly<Record<string, string>>, key: string): string | typeof MISSING {
+  const value = record[key];
+  return value !== undefined && Object.hasOwn(record, key) ? value : MISSING;
 }
 
 /**
@@ -1240,12 +1236,9 @@ function rawPathParameter(
   context: ProjectionContext,
   parameterName: string,
 ): string | typeof MISSING {
-  for (const [name, value] of Object.entries(context.pathParameters ?? {})) {
-    if (name === parameterName) {
-      return value ?? MISSING;
-    }
-  }
-  return MISSING;
+  return context.pathParameters === undefined
+    ? MISSING
+    : ownValue(context.pathParameters, parameterName);
 }
 
 /**
