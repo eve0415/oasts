@@ -132,7 +132,7 @@ Its one `content` entry decides how the value is written:
 - **JSON** (`application/json` or any `+json`) — the JSON text, percent-encoded, is the query string, with no `name=` before it.
 - **`text/plain` over a string schema** — your string is sent as written, except that the characters a URL query cannot hold, and `'`, which a URL encodes in an `http` or `https` query, are percent-encoded. A percent-encoded triple you include, such as `%41`, passes through unchanged, so a receiver that percent-decodes the query string, as the MSW handlers do, reads `x=%41` as `x=A`.
   A query string cannot carry a JSON `null`, so when the schema also admits `null` the input is typed as the schema without it, and `null` is refused with `outcome: "request-encode"`; the string `"null"` is sent as the text `null`.
-  A `text/plain` schema that admits no string at all is the next case.
+  A `text/plain` schema that admits anything besides a string and `null` is the next case.
 - **Any other media type** — your input is the string you have already serialized, percent-encoded as one component, with an `OASTS5006` warning.
 
 With request validation on, a form querystring is checked as one value, unless it has a field you pass as `{ body, contentType }`: then it is checked field by field, as a urlencoded body is, with that field checked on its `body`.

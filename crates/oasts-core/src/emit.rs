@@ -3948,7 +3948,7 @@ impl Emitter<'_, '_> {
         output.push_str(";\n");
     }
 
-    /// A typed querystring's value: its schema, without `null` where the value is text (`querystring_excludes_null`). Every artifact that types the value renders it here. The wire form of a text value that converts keeps the null, because the codec that produces it is the schema's.
+    /// A typed querystring's value: its schema, without `null` where the value is text (`querystring_excludes_null`). The types, client and MSW artifacts render the value here; the validators and Zod artifacts render the declared schema, null included. The wire form of a text value that converts keeps the null, because the codec that produces it is the schema's.
     pub(super) fn render_querystring_value(
         &self,
         querystring: &QuerystringParam,
