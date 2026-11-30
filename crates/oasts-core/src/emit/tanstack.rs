@@ -23,7 +23,9 @@ use super::{
     write_source_metadata,
 };
 use crate::client_model::{BodyPlan, ClientModel, DecoderClass, OperationPlan, PayloadDisposition};
-use crate::ir::{MethodKind, Operation, ParamLocation, Segment, SegmentPart, SourceRef};
+use crate::ir::{
+    MethodKind, Operation, ParamLocation, QUERY_METHOD, Segment, SegmentPart, SourceRef,
+};
 use crate::semantic::{TargetCase, normalize_identifier, normalize_interior_identifier};
 
 /// A read operation carries no payload on at least one success branch, so it emits no query
@@ -1030,12 +1032,10 @@ fn is_read(operation: &Operation) -> bool {
         && matches!(operation.method.as_str(), "get" | "head" | QUERY_METHOD)
 }
 
-/// The fixed `query` method, whose keys carry [`QUERY_KEY_MARKER`].
-const QUERY_METHOD: &str = "query";
-
 /// The key element a `QUERY` descriptor appends to its path key, so it never shares a cache entry with a `GET` on the same path. An array holding only a string is a shape no path segment produces — a literal is a bare string, a parameter a single-key object, and a mixed segment an array that always holds a parameter element — and the input object is never an array, so the marker cannot coincide with any element a `GET` key carries at the same depth. It sits before the input object, so invalidating the path key by prefix still reaches every `QUERY` entry.
 const QUERY_KEY_MARKER: &str = "[\"QUERY\"]";
 
+/// Whether an operation is the fixed `query` method, whose keys carry [`QUERY_KEY_MARKER`].
 fn is_query_method(operation: &Operation) -> bool {
     operation.method_kind == MethodKind::Fixed && operation.method == QUERY_METHOD
 }

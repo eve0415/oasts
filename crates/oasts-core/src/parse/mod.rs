@@ -11,7 +11,7 @@ use crate::ir::{
     EnumExtensionData, ExclusiveBound, FiniteConstraint, Ir, Link, LinkTarget, MediaType,
     MethodKind, NamedSchema, NamedSecurityScheme, NumericConstraints, OAuthFlow, OAuthFlows,
     OasVersion, ObjectConstraints, Operation, Param, ParamLocation, ParamStyle, PatternProperty,
-    PatternPropertyKey, PrimitiveType, PropMeta, RemovedDeclarations, ResponseEntry,
+    PatternPropertyKey, PrimitiveType, PropMeta, QUERY_METHOD, RemovedDeclarations, ResponseEntry,
     ResponseHeader, ResponseStatus, SchemaDocs, SchemaMeta, SchemaNode, SchemaRef, SecKind,
     SecurityRequirement, Segment, SegmentPart, ServerEntry, ServerVariable, SourceRef,
     StringConstraints, TupleRest, ValidationApplicators, Webhook, box_if_populated,
@@ -78,8 +78,6 @@ const CODE_SECURITY_FLOWS_SHAPE: &str = "OASTS5406";
 const METHODS: [&str; 8] = [
     "get", "put", "post", "delete", "options", "head", "patch", "trace",
 ];
-/// The fixed method field OpenAPI 3.2 adds beside `METHODS` (RFC 10008).
-const QUERY_METHOD: &str = "query";
 /// Methods Fetch refuses to send (Fetch §2.2.1 "forbidden method"), beyond `TRACE`, which a fixed field already names.
 const FETCH_FORBIDDEN_METHODS: [&str; 2] = ["connect", "track"];
 

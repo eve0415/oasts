@@ -161,6 +161,9 @@ pub struct NamedSchema {
     pub source: SourceRef,
 }
 
+/// The fixed method field OpenAPI 3.2 adds beside the earlier ones (RFC 10008), as `Operation::method` spells it.
+pub const QUERY_METHOD: &str = "query";
+
 /// Where an operation's HTTP method came from, which decides how its `method` string is spelled.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum MethodKind {
