@@ -1758,6 +1758,9 @@ describe("MSW querystring projection", () => {
       projectQuerystring(searchRequest("?div%20%3E%20p+q"), TEXT_QUERYSTRING),
       "div > p+q",
     );
+    // A percent-encoded triple the client passes through is decoded here like any other.
+    assert.equal(textQuerystring("x=%41"), "x=%41");
+    assert.equal(projectQuerystring(searchRequest("?x=%41"), TEXT_QUERYSTRING), "x=A");
     expectQuerystringError(() =>
       projectQuerystring(searchRequest("?b"), {
         ...TEXT_QUERYSTRING,
