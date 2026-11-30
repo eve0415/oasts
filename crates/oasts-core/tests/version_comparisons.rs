@@ -3,7 +3,7 @@
 //! A rule 3.1 introduced holds for every later line too, so it is written `>= OasVersion::V3_1`.
 //! An equality test, or a pattern naming `V3_1` that leaves out `V3_2`, silently sends a 3.2
 //! document down the 3.0 branch, and line coverage cannot notice, because that branch still runs.
-//! An exhaustive `match` is the exception: it has to name `V3_2` somewhere to compile.
+//! A `match` counts as one pattern across its arms, so an exhaustive one naming both is allowed.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -12,8 +12,8 @@ use syn::parse::ParseStream;
 use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
 use syn::{
-    Attribute, BinOp, Expr, ExprBinary, ExprLet, ExprMatch, Ident, ImplItemFn, Item, Local, Macro,
-    Pat, PatGuard, PatIdent, Token,
+    Attribute, BinOp, Expr, ExprBinary, ExprLet, ExprMatch, ExprMethodCall, Ident, ImplItemFn,
+    Item, Local, Macro, Pat, PatGuard, PatIdent, Token,
 };
 
 mod common;
@@ -104,6 +104,33 @@ fn every_spelling_of_an_exact_v3_1_test_is_found() {
             "#[cfg(test)] mod checks { fn f() { matches!(v, V3_1); } }",
             0,
         ),
+        (
+            "impl Probe { #[cfg(test)] fn f() { matches!(v, V3_1); } }",
+            0,
+        ),
+        ("fn f() { v == &OasVersion::V3_1; }", 1),
+        ("fn f() { v == (OasVersion::V3_1); }", 1),
+        ("fn f() { version == Some(OasVersion::V3_1); }", 1),
+        ("fn f() { v.eq(&OasVersion::V3_1); }", 1),
+        ("fn f() { assert_eq!(v, OasVersion::V3_1); }", 1),
+        ("fn f() { debug_assert_ne!(OasVersion::V3_1, v); }", 1),
+        ("fn f() { std::matches!(v, OasVersion::V3_1); }", 1),
+        (
+            "fn f() { matches!(o, Some(v) if v == OasVersion::V3_1); }",
+            1,
+        ),
+        (
+            "fn f() { tracing::debug!(target: \"x\", \"{}\", v == OasVersion::V3_1); }",
+            1,
+        ),
+        (
+            "fn f() { match o { Some(V3_1) => 1, Some(_) | None => 0 }; }",
+            1,
+        ),
+        (
+            "fn f() { match (v, f) { (V3_1, _) => 1, (_, _) => 0 }; }",
+            1,
+        ),
     ] {
         assert_eq!(exact_v3_1_tests(source).len(), found, "{source}");
     }
@@ -163,6 +190,18 @@ impl<'ast> Visit<'ast> for ExactV31Finder {
         visit::visit_expr_binary(self, node);
     }
 
+    fn visit_expr_method_call(&mut self, node: &'ast ExprMethodCall) {
+        if matches!(node.method.to_string().as_str(), "eq" | "ne")
+            && (names_v3_1(&node.receiver) || node.args.iter().any(names_v3_1))
+        {
+            self.found.push(format!(
+                "a `.{}` comparison with OasVersion::V3_1",
+                node.method
+            ));
+        }
+        visit::visit_expr_method_call(self, node);
+    }
+
     fn visit_expr_let(&mut self, node: &'ast ExprLet) {
         self.check_pattern(&node.pat, "an `if let` or `while let` pattern");
         visit::visit_expr_let(self, node);
@@ -180,29 +219,33 @@ impl<'ast> Visit<'ast> for ExactV31Finder {
     }
 
     fn visit_expr_match(&mut self, node: &'ast ExprMatch) {
-        // A catch-all arm is what lets a match name `V3_1` without `V3_2` and still compile,
-        // sending 3.2 wherever the catch-all goes.
-        let catch_all = node.arms.iter().any(|arm| match &arm.pat {
-            Pat::Wild(_) => true,
-            Pat::Ident(binding) => binding.subpat.is_none() && !is_line(&binding.ident),
-            _ => false,
-        });
+        // A match that names `V3_1` and compiles without naming `V3_2` sends 3.2 to an arm written
+        // for something else, whatever that arm's pattern looks like.
         let named = node
             .arms
             .iter()
             .map(|arm| Variants::in_pattern(&arm.pat))
             .fold(Variants::default(), Variants::union);
-        if catch_all && named.v3_1 && !named.v3_2 {
+        if named.v3_1 && !named.v3_2 {
             self.found
-                .push("a `match` arm naming OasVersion::V3_1 beside a catch-all arm".to_owned());
+                .push("a `match` naming OasVersion::V3_1 without V3_2".to_owned());
         }
         visit::visit_expr_match(self, node);
     }
 
     fn visit_macro(&mut self, node: &'ast Macro) {
-        if node.path.is_ident("matches") {
-            if let Ok(pattern) = node.parse_body_with(matches_pattern) {
+        let name = node
+            .path
+            .segments
+            .last()
+            .map(|segment| segment.ident.to_string())
+            .unwrap_or_default();
+        if name == "matches" {
+            if let Ok((pattern, guard)) = node.parse_body_with(matches_pattern) {
                 self.check_pattern(&pattern, "a `matches!` pattern");
+                if let Some(guard) = guard {
+                    self.visit_expr(&guard);
+                }
             }
             return;
         }
@@ -210,6 +253,14 @@ impl<'ast> Visit<'ast> for ExactV31Finder {
         // `matches!` nested in another macro. Anything else is read as text.
         if let Ok(arguments) = node.parse_body_with(Punctuated::<Expr, Token![,]>::parse_terminated)
         {
+            let asserts_equality = matches!(
+                name.as_str(),
+                "assert_eq" | "assert_ne" | "debug_assert_eq" | "debug_assert_ne"
+            );
+            if asserts_equality && arguments.iter().take(2).any(names_v3_1) {
+                self.found
+                    .push(format!("an `{name}!` comparison with OasVersion::V3_1"));
+            }
             for argument in &arguments {
                 self.visit_expr(argument);
             }
@@ -229,16 +280,18 @@ impl<'ast> Visit<'ast> for ExactV31Finder {
     }
 }
 
-/// The pattern of a `matches!(expression, pattern)` invocation, past its scrutinee.
-fn matches_pattern(input: ParseStream) -> syn::Result<Pat> {
+/// The pattern and guard of a `matches!(expression, pattern if guard)` invocation.
+fn matches_pattern(input: ParseStream) -> syn::Result<(Pat, Option<Expr>)> {
     input.parse::<Expr>()?;
     input.parse::<Token![,]>()?;
     let pattern = Pat::parse_multi_with_leading_vert(input)?;
-    if input.parse::<Option<Token![if]>>()?.is_some() {
-        input.parse::<Expr>()?;
-    }
+    let guard = if input.parse::<Option<Token![if]>>()?.is_some() {
+        Some(input.parse::<Expr>()?)
+    } else {
+        None
+    };
     input.parse::<Option<Token![,]>>()?;
-    Ok(pattern)
+    Ok((pattern, guard))
 }
 
 /// Which of the lines from 3.1 on a pattern names, however the path is spelled.
@@ -288,11 +341,6 @@ impl<'ast> Visit<'ast> for Variants {
     }
 }
 
-/// Whether a bare identifier in a pattern is a glob-imported OpenAPI line rather than a binding.
-fn is_line(ident: &Ident) -> bool {
-    ident.to_string().starts_with("V3_")
-}
-
 /// Whether the path spelled at the start of `tokens`, past any `&` or `(`, ends in `V3_1`.
 fn path_after_ends_in_v3_1(tokens: &[&str]) -> bool {
     let mut path = tokens
@@ -311,7 +359,7 @@ fn path_after_ends_in_v3_1(tokens: &[&str]) -> bool {
 }
 
 /// Whether `expression` names the 3.1 variant, however the path is spelled (`Self::V3_1`, a
-/// glob-imported `V3_1`), parenthesized or borrowed.
+/// glob-imported `V3_1`), parenthesized, borrowed or wrapped.
 fn names_v3_1(expression: &Expr) -> bool {
     match expression {
         Expr::Path(path) => path
@@ -321,6 +369,8 @@ fn names_v3_1(expression: &Expr) -> bool {
             .is_some_and(|segment| segment.ident == "V3_1"),
         Expr::Paren(inner) => names_v3_1(&inner.expr),
         Expr::Reference(inner) => names_v3_1(&inner.expr),
+        // A variant wrapped in a constructor, such as `Some(OasVersion::V3_1)`.
+        Expr::Call(call) => call.args.iter().any(names_v3_1),
         _ => false,
     }
 }
