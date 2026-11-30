@@ -36,6 +36,8 @@ const ENCODER = new TextEncoder();
 // The placeholder a resolver variable holds until the promise executor that assigns it has run.
 const NOT_YET_ASSIGNED = (): void => {};
 
+const IGNORE_REJECTION = (): void => {};
+
 function framerFor(framing: SequenceFraming): SequenceFramer {
   return framing === "json-lines" ? createJsonLinesFramer() : createJsonSeqFramer();
 }
@@ -598,6 +600,40 @@ describe("iterableBody", () => {
     assert.equal(returns, 1);
     // An unhandled rejection would fail the run once it surfaces.
     await new Promise((resolve) => setImmediate(resolve));
+  });
+
+  test("a synchronous source's promised items are awaited before they are framed", async () => {
+    const serialized = await iterableBody(
+      "application/jsonl",
+      encodeJsonLines,
+    )([Promise.resolve({ a: 1 }), { b: 2 }]);
+    assert.ok(serialized.body instanceof ReadableStream);
+    assert.equal(await readAll(serialized.body), '{"a":1}\n{"b":2}\n');
+  });
+
+  test("a synchronous source's rejected item errors the body and closes the source", async () => {
+    const refusal = new Error("no item");
+    let returns = 0;
+    const rejected = Promise.reject(refusal);
+    // Handled here, so the rejection is observed only through the body.
+    rejected.catch(IGNORE_REJECTION);
+    let nexts = 0;
+    const source: Iterable<unknown> = {
+      [Symbol.iterator]: () => ({
+        next: () => {
+          nexts += 1;
+          return nexts === 1 ? { done: false, value: rejected } : { done: true, value: undefined };
+        },
+        return: () => {
+          returns += 1;
+          return { done: true, value: undefined };
+        },
+      }),
+    };
+    const serialized = await iterableBody("application/jsonl", encodeJsonLines)(source);
+    assert.ok(serialized.body instanceof ReadableStream);
+    await assert.rejects(readAll(serialized.body), refusal);
+    assert.equal(returns, 1);
   });
 
   test("an item that arrives after release is dropped", async () => {

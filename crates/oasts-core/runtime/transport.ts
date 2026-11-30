@@ -1571,6 +1571,7 @@ type ClosableItems = {
 // Once fetch holds the body stream nothing else can cancel it, and fetch can reject without cancelling it, so the source is closed here rather than through the stream.
 // Both kinds of iterator are taken now, the synchronous one included, so a source closed before its first item is still told.
 function closableItems(input: AsyncIterable<unknown> | Iterable<unknown>): ClosableItems {
+  const fromSync = !(Symbol.asyncIterator in input);
   const source: AsyncIterator<unknown> | Iterator<unknown> =
     Symbol.asyncIterator in input ? input[Symbol.asyncIterator]() : input[Symbol.iterator]();
   let open = true;
@@ -1592,7 +1593,16 @@ function closableItems(input: AsyncIterable<unknown> | Iterable<unknown>): Closa
         open = false;
         return { done: true, value: undefined };
       }
-      return step;
+      if (!fromSync) {
+        return step;
+      }
+      // A synchronous source is read the way `for await` reads one: each value is awaited, and a value that rejects closes the source.
+      try {
+        return { done: false, value: await step.value };
+      } catch (cause) {
+        await close().catch(IGNORE_SOURCE_CLOSE_FAILURE);
+        throw cause;
+      }
     },
     async return(reason?: unknown) {
       await close(reason);
