@@ -495,6 +495,7 @@ impl DocumentGraph {
             .document(base_doc)
             .map(|document| document.source_id.as_str());
         let target_url = resolve_identity_uri(&base, reference, source_id, Some(json_pointer))?;
+        let target_url = self.rebased_by_location(&target_url);
         let Some(fragment) = target_url.fragment() else {
             return Ok(DynamicResolution::Plain);
         };
@@ -567,6 +568,25 @@ impl DocumentGraph {
             return Ok(DynamicResolution::Plain);
         }
         Ok(self.pin_or_defer(self.identifiers.recursive_anchors.len(), &root))
+    }
+
+    /// `url` moved onto the `$self` of the document it locates by where that document was read from, so an anchor in it is looked up under the URI the document keys it by.
+    fn rebased_by_location<'url>(&self, url: &'url Url) -> Cow<'url, Url> {
+        if registered_resource(&self.identifiers, url).is_some() {
+            return Cow::Borrowed(url);
+        }
+        let located = match url.scheme() {
+            "file" => file_path_from_url(url).and_then(|path| self.path_to_id.get(&path).copied()),
+            _ => {
+                let mut document = url.clone();
+                document.set_fragment(None);
+                self.uri_to_id.get(document.as_str()).copied()
+            }
+        };
+        match located {
+            Some(id) => rebased_on_self(&self.documents[id.0], url),
+            None => Cow::Borrowed(url),
+        }
     }
 
     /// The base URI in force at a schema node.
@@ -7827,6 +7847,38 @@ mod tests {
         assert_eq!(
             edge_targets(&graph),
             [("header.yaml#/Header".to_owned(), 1, "/Header".to_owned())]
+        );
+    }
+
+    /// A `$dynamicRef` reaching a `$self` document by where it was read from finds the dynamic anchor that document keys by its `$self`.
+    #[test]
+    fn a_dynamic_ref_by_retrieval_uri_finds_the_anchor_under_self() {
+        let directory = TempDir::new().expect("tempdir should be created");
+        write(
+            directory.path(),
+            "workspace/entry.yaml",
+            "openapi: 3.2.0\ncomponents:\n  schemas:\n    Load:\n      $ref: other.yaml#/components/schemas/Tree\n    ByLocation:\n      $dynamicRef: other.yaml#node\n",
+        );
+        write(
+            directory.path(),
+            "workspace/other.yaml",
+            "openapi: 3.2.0\n$self: v1/other\ncomponents:\n  schemas:\n    Tree:\n      $dynamicAnchor: node\n      type: object\n",
+        );
+        let config = resolved_config(directory.path(), "");
+        let graph = load_ok(&config);
+
+        assert_eq!(
+            graph
+                .resolve_dynamic_ref(
+                    graph.entry().id,
+                    "/components/schemas/ByLocation",
+                    "other.yaml#node"
+                )
+                .expect("the anchor is known"),
+            DynamicResolution::Pinned(NodeLocation {
+                doc_id: DocId(1),
+                json_pointer: "/components/schemas/Tree".to_owned(),
+            })
         );
     }
 }
