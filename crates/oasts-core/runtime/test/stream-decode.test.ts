@@ -667,13 +667,16 @@ function brokenBody(): ReadableStream<Uint8Array> {
 describe("teardown after a failure does not replace the failure", () => {
   test("breaking out of a raw stream that already failed does not rethrow the bare cause", async () => {
     // Cancelling an errored stream rejects with its stored error; the ordinary `break` teardown
-    // must not surface that instead of the envelope the reader was already given.
+    // must surface neither the bare upstream cause nor a failure the consumer never read. The
+    // macrotask before the break lets the upstream failure land first, so the outcome does not
+    // depend on how many microtasks the host spends between handing over a chunk and pulling again.
     const stream = readRawStream(brokenBody(), new AbortController().signal);
     const seen: number[] = [];
     const outcome = await rejectionOf(
       (async () => {
         for await (const chunk of stream) {
           seen.push(chunk.byteLength);
+          await new Promise((resolve) => setImmediate(resolve));
           break;
         }
       })(),
