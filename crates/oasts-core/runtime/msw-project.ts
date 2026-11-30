@@ -256,9 +256,9 @@ export async function projectRequestBody(
   request: Request,
   descriptor: RequestBodyDescriptor,
 ): Promise<unknown> {
-  // msw 3 hands a request sent without a body to the resolver as a present, zero-byte stream where msw 2 handed it `null`, and keeps any Content-Type the request named.
-  // A request with no body and one with an empty body therefore look the same.
-  // A zero-byte body counts as absent when nothing names its media type, when the named media type is not one the operation declares, or when the selected media cannot represent an empty value.
+  // msw 3 hands a request sent without a body to the resolver as a present, zero-byte stream where msw 2 handed `fetch` without a body a `null` one, and keeps any Content-Type the request named.
+  // A request with no body and one with an empty body therefore look the same, so a zero-byte body is read as the bodiless request msw 2 reported as absent.
+  // It counts as absent when nothing names its media type, when the named media type is not one the operation declares, or when the selected media cannot represent an empty value.
   // msw 2 checked for a missing body before it read the Content-Type, so an absent required body reports `body-missing` rather than a content-type mismatch.
   const content = await requestBodyContent(request);
   const contentType = request.headers.get("content-type");

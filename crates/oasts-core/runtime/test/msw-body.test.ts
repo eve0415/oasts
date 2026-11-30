@@ -497,7 +497,7 @@ describe("MSW request body projection round trips", () => {
     );
   });
 
-  // msw 2 handed such a request a `null` body and never read its Content-Type.
+  // msw 3 delivers a bodiless `fetch` naming a Content-Type this way, which msw 2 handed a `null` body without reading its Content-Type.
   test("a zero-byte body naming an undeclared media type is absent", async () => {
     const optional = bodyRequest("application/json", "");
     assert.equal(
