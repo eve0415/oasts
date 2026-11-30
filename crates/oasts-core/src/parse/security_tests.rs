@@ -16,6 +16,11 @@ use crate::source::FetcherHandle;
 
 /// Writes `documents` (the first is the entry) and a types-and-client config into a fresh directory.
 fn workspace(documents: &[(&str, Value)]) -> TempDir {
+    workspace_with_limits(documents, json!({}))
+}
+
+/// [`workspace`] with the given config `limits`.
+fn workspace_with_limits(documents: &[(&str, Value)], limits: Value) -> TempDir {
     let temp = TempDir::new().expect("temp directory");
     let config = json!({
         "schemaVersion": 1,
@@ -23,7 +28,8 @@ fn workspace(documents: &[(&str, Value)]) -> TempDir {
         "output": "generated",
         "artifacts": { "types": true, "client": true },
         "client": { "authEnforcement": "types" },
-        "validation": { "engine": "off", "unchecked": "allow" }
+        "validation": { "engine": "off", "unchecked": "allow" },
+        "limits": limits
     });
     std::fs::write(
         temp.path().join("oasts.json"),
@@ -1144,6 +1150,46 @@ fn a_reference_object_under_components_of_a_non_openapi_document_is_not_a_scheme
             &[]
         )])]
     );
+}
+
+#[test]
+fn a_uri_key_counts_toward_max_ref_depth_like_a_reference() {
+    let entry = document(
+        "3.2.0",
+        json!({}),
+        json!({ "/deep": { "$ref": "./paths.json#/item" } }),
+    );
+    let paths = json!({ "item": { "get": {
+        "operationId": "deep",
+        "security": [{ "./schemes.json#/key": [] }],
+        "responses": { "204": { "description": "ok" } }
+    } } });
+    let schemes = json!({ "key": header_key("X-Key") });
+    let documents = [
+        ("openapi.json", entry),
+        ("paths.json", paths),
+        ("schemes.json", schemes),
+    ];
+
+    let shallow = workspace_with_limits(&documents, json!({ "maxRefDepth": 1 }));
+    let (loaded, sink) = graph(&shallow);
+    assert!(loaded.is_none());
+    let [diagnostic] = sink.as_slice() else {
+        panic!("{:?}", sink.as_slice());
+    };
+    assert_eq!(diagnostic.code, "OASTS2014");
+    assert!(
+        diagnostic
+            .source_id
+            .as_deref()
+            .is_some_and(|source| source.ends_with("schemes.json")),
+        "{diagnostic:?}"
+    );
+
+    let deep_enough = workspace_with_limits(&documents, json!({ "maxRefDepth": 2 }));
+    let (loaded, sink) = graph(&deep_enough);
+    assert!(sink.as_slice().is_empty(), "{:?}", sink.as_slice());
+    assert_eq!(loaded.expect("graph").documents().len(), 3);
 }
 
 #[test]

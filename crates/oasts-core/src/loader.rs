@@ -1706,6 +1706,16 @@ impl<'a> GraphBuilder<'a> {
         if !names_scheme {
             return Ok(());
         }
+        // The key is followed like a `$ref` written at its position, so it counts toward the same depth limit.
+        let next_depth = ref_depth.saturating_add(1);
+        if next_depth > self.config.limits.max_ref_depth {
+            return Err(limit_error(
+                CODE_MAX_REF_DEPTH,
+                "maxRefDepth",
+                self.config.limits.max_ref_depth,
+                &target_document.source_id,
+            ));
+        }
         let target = NodeLocation {
             doc_id: target_id,
             json_pointer,
@@ -1715,7 +1725,7 @@ impl<'a> GraphBuilder<'a> {
             target,
             WalkContext::NonSchema,
             target_base,
-            ref_depth.saturating_add(1),
+            next_depth,
             state,
         )
     }
