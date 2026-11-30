@@ -110,7 +110,18 @@ pub(crate) fn resolve_dispatch(
             {
                 (Some(index), None)
             }
-            open => (None, open),
+            // The default branch is named as the cause only when it is the one branch that keeps
+            // the dispatch from narrowing.
+            open => (
+                None,
+                open.filter(|&index| {
+                    emitter.discriminator_branches_fix_a_literal(
+                        branches,
+                        &discriminator.property_name,
+                        Some(index),
+                    )
+                }),
+            ),
         };
         open_default = open;
         // The dangling-mapping warning belongs to the validation pass, which reports it once; here a
@@ -3861,6 +3872,23 @@ mod tests {
             flagged[0]
                 .message
                 .starts_with("the discriminator's defaultMapping branch 2 does not fix its tag property to a literal"),
+            "{}",
+            flagged[0].message
+        );
+        // With a tagged branch as open as the default, the default is not singled out.
+        let mut document = default_notice_document(
+            json!({ "type": "string" }),
+            json!({ "type": "string", "format": "date-time" }),
+        );
+        document["components"]["schemas"]["Scheduled"]["properties"]["kind"] =
+            json!({ "type": "string" });
+        let (_files, diagnostics, _has_errors) = compile_document(document, |config| {
+            config.types.date_time = DateTimeRepresentation::Date;
+        });
+        let flagged = refusals(&diagnostics);
+        assert_eq!(flagged.len(), 1, "{diagnostics:#?}");
+        assert!(
+            !flagged[0].message.contains("defaultMapping"),
             "{}",
             flagged[0].message
         );
