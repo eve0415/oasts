@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "Generates JSON Schema and TypeScript types from the oasts config model."
 keywords.workspace = true
 categories.workspace = true

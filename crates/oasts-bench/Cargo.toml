@@ -8,7 +8,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "Corpus fetch, conformance, and benchmark harness for the oasts generator."
 keywords.workspace = true
 categories.workspace = true
