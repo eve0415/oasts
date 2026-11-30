@@ -614,31 +614,20 @@ fn emit_operation(
     output.push_str("import { respondWith, type NoPayloadGuard } from ");
     output.push_str(&render_ts_string(&format!("../runtime{extension}")));
     output.push_str(";\n");
-    let mut project_imports = Vec::new();
-    if has_path_parameters {
-        project_imports.push("pathTemplateHandler");
-    }
-    if has_projected_parameters {
-        project_imports.push("projectParameter");
-    }
-    if projected_body.is_some() {
-        project_imports.push("projectRequestBody");
-    }
-    if has_projected_parameters {
-        project_imports.push("type Projected");
-    }
-    if has_path_parameters {
-        project_imports.push("type PathTemplate");
-    }
-    if has_projected_parameters {
-        project_imports.push("type ProjectionContext");
-    }
-    if projected_body.is_some() {
-        project_imports.push("type RequestBodyDescriptor");
-    }
-    if has_response_body {
-        project_imports.push("type SendableBody");
-    }
+    let has_projected_body = projected_body.is_some();
+    let project_imports: Vec<&str> = [
+        (has_path_parameters, "pathTemplateHandler"),
+        (has_projected_parameters, "projectParameter"),
+        (has_projected_body, "projectRequestBody"),
+        (has_projected_parameters, "type Projected"),
+        (has_path_parameters, "type PathTemplate"),
+        (has_projected_parameters, "type ProjectionContext"),
+        (has_projected_body, "type RequestBodyDescriptor"),
+        (has_response_body, "type SendableBody"),
+    ]
+    .into_iter()
+    .filter_map(|(imported, name)| imported.then_some(name))
+    .collect();
     if !project_imports.is_empty() {
         output.push_str("import { ");
         output.push_str(&project_imports.join(", "));
