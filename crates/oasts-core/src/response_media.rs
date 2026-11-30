@@ -127,19 +127,17 @@ pub(crate) fn media_carries_json_value(media: &MediaType) -> bool {
     is_json(&media.essence) && media_stream_kind(media).is_none()
 }
 
-/// Whether this entry declares a schema a validator can be built from. Two shapes qualify: a JSON
-/// value the client holds whole, and a stream of items, whose schema describes each event's decoded
-/// `data` or each sequence item and so is checked once per item rather than once per body. A raw
-/// stream has no schema position at all, which is what the unchecked-data policy reports.
+/// Whether this entry declares a schema a validator can be built from.
+/// Two shapes qualify: a JSON value the client holds whole, and a stream of items, whose schema describes each event's decoded `data` or each sequence item and so is checked once per item rather than once per body.
+/// A raw stream has no schema position at all, which is what the unchecked-data policy reports.
 pub(crate) fn media_has_validatable_schema(media: &MediaType) -> bool {
     media_carries_json_value(media)
         || media_stream_kind(media).is_some_and(StreamKind::checks_items)
 }
 
 /// An OpenAPI 3.2 sequential media type is decided by the framing the parser derived from its essence.
-/// Before 3.2, `text/event-stream` is SSE whether or not it carries the mark, and the mark makes
-/// anything else an opaque byte stream. Refusal is not this function's job — the callers that can
-/// refuse a media class do so before asking.
+/// Before 3.2, `text/event-stream` is SSE whether or not it carries the mark, and the mark makes anything else an opaque byte stream.
+/// Refusal is not this function's job — the callers that can refuse a media class do so before asking.
 pub(crate) fn media_stream_kind(media: &MediaType) -> Option<StreamKind> {
     match &media.sequence {
         Some(Sequence::JsonLines) => Some(StreamKind::Sequence(SequenceKind::JsonLines)),

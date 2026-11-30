@@ -14,8 +14,7 @@ components:
       properties:
         seq:
           type: integer
-        # Converted under a date/time representation: each item's own codec applies it as the
-        # runtime yields the item, so every stream renders its application form.
+        # Converted under a date/time representation: each item's own codec applies it as the runtime yields the item, so every stream renders its application form.
         at:
           type: string
           format: date-time
@@ -103,8 +102,7 @@ paths:
             application/json-seq:
               itemSchema:
                 $ref: '#/components/schemas/Notice'
-  # Server-sent events whose `data` is JSON: the decoded data is a Tick, and each framed event is
-  # first checked against the event schema, whose `event` must be `tick`.
+  # Server-sent events whose `data` is JSON: the decoded data is a Tick, and each framed event is first checked against the event schema, whose `event` must be `tick`.
   /ticks:
     get:
       operationId: watchTicks
@@ -138,8 +136,7 @@ paths:
             text/event-stream:
               itemSchema:
                 $ref: '#/components/schemas/TickEvent'
-  # Server-sent events described by an array `schema` alone: each event is the object its `items`
-  # describe, and `data` stays the field text.
+  # Server-sent events described by an array `schema` alone: each event is the object its `items` describe, and `data` stays the field text.
   /messages:
     get:
       operationId: watchMessages
@@ -192,8 +189,7 @@ paths:
           content:
             application/jsonl:
               $ref: '#/components/mediaTypes/TickLines'
-  # An event-stream request body whose `data` is JSON: the caller hands over events, which are framed
-  # after dispatch.
+  # An event-stream request body whose `data` is JSON: the caller hands over events, which are framed as the body is read.
   /ticks/publish:
     post:
       operationId: publishTicks

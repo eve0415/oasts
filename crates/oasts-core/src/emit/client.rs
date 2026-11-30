@@ -4380,9 +4380,8 @@ fn response_decodes_multipart(response: &ResponsePlan) -> bool {
         && response.media.iter().any(|media| media.multipart.is_some())
 }
 
-/// Whether a branch actually creates a stream handle of a family the predicate admits. A statically
-/// bodyless branch never does, however its media is declared — the type says `undefined` because
-/// that is what the runtime delivers — so it must not drag the streaming regions in either.
+/// Whether a branch actually creates a stream handle of a family the predicate admits.
+/// A statically bodyless branch never does, however its media is declared — the type says `undefined` because that is what the runtime delivers — so it must not drag the streaming regions in either.
 fn response_streams(response: &ResponsePlan, family: fn(StreamKind) -> bool) -> bool {
     matches!(response.payload, PayloadDisposition::Payload)
         && response

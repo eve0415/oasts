@@ -3633,10 +3633,8 @@ impl Emitter<'_, '_> {
         }
         for response in &operation.responses {
             for media_type in &response.media_types {
-                // An item stream renders its schema too — as an event's decoded `data`, or as each
-                // item — so it names the same components a JSON entry would. A raw stream renders as
-                // bytes and names nothing, which is why this asks for the family rather than for "is
-                // it streaming".
+                // An item stream renders its schema too — as an event's decoded `data`, or as each item — so it names the same components a JSON entry would.
+                // A raw stream renders as bytes and names nothing, which is why this asks for the family rather than for "is it streaming".
                 let sse = media_stream_kind(media_type).is_some_and(StreamKind::checks_items);
                 if !sse && !media_carries_json_value(media_type) {
                     continue;
@@ -4194,13 +4192,11 @@ impl Emitter<'_, '_> {
         axis: TypeAxis,
         indent: usize,
     ) -> String {
-        // The two directions deliberately disagree, and this is the one place that says so. A
-        // response stream is the thing the client hands back, so SSE arrives as typed events. An
-        // OpenAPI 3.0/3.1 request stream is bytes in both families, because framing typed events
-        // would put every framing, transform and validation failure after the request was already
-        // dispatched, where the result model has no arm to report it in; the frame encoder is a
-        // separate export the caller composes instead.
-        // An OpenAPI 3.2 sequential request body takes that tradeoff the other way: it accepts the items themselves, framed lazily after dispatch with no per-item transform or validation, so they are typed on the wire surface, and a framing failure surfaces as fetch's own rejection, which the result reports as the `network` outcome. A byte stream is still accepted as items the caller already framed.
+        // The two directions deliberately disagree, and this is the one place that says so.
+        // A response stream is the thing the client hands back, so SSE arrives as typed events.
+        // An OpenAPI 3.0/3.1 request stream is bytes in both families, because framing typed events would put every framing, transform and validation failure after the request was already dispatched, where the result model has no arm to report it in; the frame encoder is a separate export the caller composes instead.
+        // An OpenAPI 3.2 sequential request body takes that tradeoff the other way: it accepts the items themselves, framed only as fetch reads the body, with no per-item transform or validation, so they are typed on the wire surface, and a framing failure surfaces as fetch's own rejection, which the result reports as the `network` outcome.
+        // A byte stream is still accepted as items the caller already framed.
         match (stream, position) {
             (Some(StreamKind::Sse | StreamKind::Raw), TypePosition::Request) => {
                 return "ReadableStream<Uint8Array>".to_owned();

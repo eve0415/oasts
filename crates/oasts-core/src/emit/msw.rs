@@ -2649,9 +2649,8 @@ fn response_payload_kind(
     match classify_response_media(media, projector) {
         ResponseMediaKind::Json => "json",
         ResponseMediaKind::Text => "text",
-        // Both OpenAPI 3.0/3.1 streaming families reach the wire the same way here: the resolver
-        // returns bytes it has already framed. The client side is where SSE and raw diverge,
-        // because that is the side that has to decode them.
+        // Both OpenAPI 3.0/3.1 streaming families reach the wire the same way here: the resolver returns bytes it has already framed.
+        // The client side is where SSE and raw diverge, because that is the side that has to decode them.
         ResponseMediaKind::Streaming(StreamKind::Sse | StreamKind::Raw) => "stream",
         // An OpenAPI 3.2 sequential body is framed by the kernel from the items the resolver returns, so the kernel is told which framing to write.
         ResponseMediaKind::Streaming(StreamKind::Sequence(kind)) => match kind {
