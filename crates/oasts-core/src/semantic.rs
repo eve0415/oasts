@@ -6708,6 +6708,24 @@ mod tests {
         }
     }
 
+    /// A callback with one expression whose operations are additional ones with these methods.
+    fn callback_with_methods(name: &str, methods: &[&str]) -> Callback {
+        Callback {
+            name: name.to_owned(),
+            expressions: vec![CallbackExpression {
+                expression: "{$request.body#/url}".to_owned(),
+                operations: methods
+                    .iter()
+                    .map(|method| {
+                        additional_operation(method, Vec::new(), &format!("/cb/{name}/{method}"))
+                    })
+                    .collect(),
+                source: source(&format!("/cb/{name}")),
+            }],
+            source: source(&format!("/cb/{name}")),
+        }
+    }
+
     fn webhook_stems_for(
         webhooks: Vec<Webhook>,
         naming: &NamingConfig,
@@ -6882,20 +6900,10 @@ mod tests {
         let mut parent = operation(Vec::new());
         parent.operation_id = Some("subscribe".to_owned());
         parent.source = source("/paths/~1subscribe/post");
-        parent.callbacks.push(Callback {
-            name: "onEvent".to_owned(),
-            expressions: vec![CallbackExpression {
-                expression: "{$request.body#/url}".to_owned(),
-                operations: ["A-", "A_", "method-41-2d"]
-                    .iter()
-                    .map(|method| {
-                        additional_operation(method, Vec::new(), &format!("/cb/{method}"))
-                    })
-                    .collect(),
-                source: source("/cb"),
-            }],
-            source: source("/cb"),
-        });
+        parent.callbacks.push(callback_with_methods(
+            "onEvent",
+            &["A-", "A_", "method-41-2d"],
+        ));
         let mut sink = DiagnosticSink::new();
         let analyzed = analyze_with_options(
             Ir {
@@ -6958,20 +6966,7 @@ mod tests {
 
     #[test]
     fn callback_override_suggestions_compose_with_the_spelled_out_method() {
-        let callback = |name: &str| Callback {
-            name: name.to_owned(),
-            expressions: vec![CallbackExpression {
-                expression: "{$request.body#/url}".to_owned(),
-                operations: ["X-PURGE", "X_PURGE"]
-                    .iter()
-                    .map(|method| {
-                        additional_operation(method, Vec::new(), &format!("/cb/{name}/{method}"))
-                    })
-                    .collect(),
-                source: source(&format!("/cb/{name}")),
-            }],
-            source: source(&format!("/cb/{name}")),
-        };
+        let callback = |name: &str| callback_with_methods(name, &["X-PURGE", "X_PURGE"]);
         let mut parent = operation(Vec::new());
         parent.operation_id = Some("subscribe".to_owned());
         parent.source = source("/paths/~1subscribe/post");
