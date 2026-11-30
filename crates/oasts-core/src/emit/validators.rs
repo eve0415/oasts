@@ -4306,8 +4306,19 @@ fn render_validator(export_name: &str, declared_type: &str, body: &str) -> Strin
     let mut output = String::new();
     let evaluation_parameters = evaluation_parameters(body);
     let value_parameter = value_parameter(body, VALUE_UNKNOWN);
+    // A schema admitting every value leaves the body empty, and `noUnusedParameters` reports the plain spelling of a parameter it never reads.
+    let path_prefix = if reads_identifier(body, "path") {
+        ""
+    } else {
+        "_"
+    };
+    let issues_prefix = if reads_identifier(body, "issues") {
+        ""
+    } else {
+        "_"
+    };
     output.push_str(&format!(
-        "export function validate{export_name}({value_parameter}, path: readonly (string | number)[], issues: Issue[], {evaluation_parameters}): void {{\n"
+        "export function validate{export_name}({value_parameter}, {path_prefix}path: readonly (string | number)[], {issues_prefix}issues: Issue[], {evaluation_parameters}): void {{\n"
     ));
     output.push_str(body);
     output.push_str("}\n\n");
@@ -9347,5 +9358,25 @@ mod tests {
             "{meta}"
         );
         assert!(!meta.contains("MetaRequest"), "{meta}");
+    }
+
+    #[test]
+    fn a_validator_admitting_every_value_prefixes_every_parameter_it_never_reads() {
+        let (files, diagnostics) = compile(json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": { "/feed": { "get": {
+                "operationId": "watchFeed",
+                "responses": { "200": { "description": "streamed", "content": {
+                    "application/jsonl": {}
+                } } }
+            } } }
+        }));
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let operation = operation_validators(&files, "watchfeed");
+        assert!(
+            operation.contains("export function validateWatchFeedResponse200(_value: unknown, _path: readonly (string | number)[], _issues: Issue[], _evaluatedProperty?: (key: string) => void, _evaluatedItem?: (index: number) => void): void {\n}\n"),
+            "{operation}"
+        );
     }
 }
