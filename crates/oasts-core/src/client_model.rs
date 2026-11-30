@@ -3297,15 +3297,16 @@ mod tests {
         );
     }
 
+    /// Per field, the request's default part media and the response's decoded payload.
+    type PartMediaByField = (
+        Vec<(String, Vec<String>)>,
+        Vec<(String, MultipartResponsePayload)>,
+    );
+
     /// For a multipart request and response that both carry `matrix` (an array of integer arrays)
     /// and `flat` (an integer array), the request's default part media per field and the
     /// response's decoded payload per part.
-    fn nested_array_part_media(
-        version: &str,
-    ) -> (
-        Vec<(String, Vec<String>)>,
-        Vec<(String, MultipartResponsePayload)>,
-    ) {
+    fn nested_array_part_media(version: &str) -> PartMediaByField {
         let schema = json!({
             "type": "object",
             "properties": {
@@ -3409,7 +3410,8 @@ mod tests {
                 json!({ "authEnforcement": "types", "baseUrl": { "source": "runtime" } }),
             );
             let mut sink = DiagnosticSink::new();
-            build_client_model(&analyzed, &config, &mut sink);
+            let model = build_client_model(&analyzed, &config, &mut sink);
+            assert_eq!(model.operations.len(), 1);
             sink.as_slice()
                 .iter()
                 .map(|diagnostic| diagnostic.code)
