@@ -44,10 +44,10 @@ use crate::config::{
 use crate::diag::{Diagnostic, DiagnosticSink, Severity};
 use crate::inputs::InputRecorder;
 use crate::ir::{
-    AdditionalProperties, Body, Discriminator, ExampleValue, Ir, MediaType, Operation, Param,
-    ParamLocation, PatternProperty, PatternPropertyKey, PrimitiveType, PropMeta, QuerystringParam,
-    ResponseEntry, ResponseHeader, ResponseStatus, SchemaDocs, SchemaNode, SchemaRef, SourceRef,
-    TupleRest, finite_parts, mapping_schema_ref,
+    AdditionalProperties, Body, Discriminator, ExampleValue, Ir, MappingTarget, MediaType,
+    Operation, Param, ParamLocation, PatternProperty, PatternPropertyKey, PrimitiveType, PropMeta,
+    QuerystringParam, ResponseEntry, ResponseHeader, ResponseStatus, SchemaDocs, SchemaNode,
+    SchemaRef, SourceRef, TupleRest, finite_parts,
 };
 use crate::media::{is_json, is_xml};
 use crate::num::{first_number_outside_binary64, render_number_value};
@@ -1498,7 +1498,7 @@ impl<'model, 'input> Emitter<'model, 'input> {
             ));
         }
         let default = self.default_branch(branches, discriminator);
-        if let Some(target) = discriminator.default_mapping.as_deref()
+        if let Some(MappingTarget { value: target, .. }) = &discriminator.default_mapping
             && default.is_none()
         {
             diagnostics.push(warning_diagnostic(
@@ -1519,7 +1519,11 @@ impl<'model, 'input> Emitter<'model, 'input> {
                 .any(|branch| !self.property_required(branch, property, &mut HashSet::new()))
         {
             // A dangling defaultMapping satisfies the requirement no better than an absent one, and the narrowing analysis below would only restate either case as a warning.
-            let message = match discriminator.default_mapping.as_deref() {
+            let message = match discriminator
+                .default_mapping
+                .as_ref()
+                .map(|target| target.value.as_str())
+            {
                 None => format!(
                     "discriminator property '{property}' is optional in at least one branch but the discriminator has no defaultMapping; OpenAPI 3.2 requires one naming the schema a payload without it selects"
                 ),
@@ -1720,9 +1724,9 @@ impl<'model, 'input> Emitter<'model, 'input> {
         let mut resolved: Vec<(&'a str, usize)> = Vec::new();
         let mut dangling: Vec<&'a str> = Vec::new();
         for (tag, target) in &discriminator.mapping {
-            match self.resolve_mapping_target(discriminator, target) {
+            match self.resolve_mapping_target(target) {
                 Some(index) => resolved.push((tag.as_str(), index)),
-                None => dangling.push(target.as_str()),
+                None => dangling.push(target.value.as_str()),
             }
         }
         (resolved, dangling)
@@ -1822,26 +1826,14 @@ impl<'model, 'input> Emitter<'model, 'input> {
         Ok(proven)
     }
 
-    /// The index of the branch OpenAPI 3.2 `defaultMapping` selects, resolved the way a `mapping` value is: a component the branch `$ref`s, or, as a URI reference may also name, the inline branch itself. `None` without a `defaultMapping`, or when it names no branch of this union.
+    /// The index of the branch OpenAPI 3.2 `defaultMapping` selects: a component the branch `$ref`s, or, as a URI reference may also name, the inline branch itself. `None` without a `defaultMapping`, or when it names no branch of this union.
     pub(super) fn default_branch(
         &self,
         branches: &[SchemaNode],
         discriminator: &Discriminator,
     ) -> Option<usize> {
-        let target = discriminator.default_mapping.as_deref()?;
-        let named =
-            self.branch_named_by(branches, &mapping_schema_ref(&discriminator.source, target));
-        // A value no component key could spell, such as `./other-pet.yaml`, is a relative URI reference to a whole document, as OpenAPI 3.2 requires `./` to force.
-        let component_key = target
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'));
-        if named.is_some() || component_key || target.contains('#') {
-            return named;
-        }
-        self.branch_named_by(
-            branches,
-            &mapping_schema_ref(&discriminator.source, &format!("{target}#")),
-        )
+        let target = discriminator.default_mapping.as_ref()?.schema.as_ref()?;
+        self.branch_named_by(branches, target)
     }
 
     fn branch_named_by(&self, branches: &[SchemaNode], reference: &SchemaRef) -> Option<usize> {
@@ -1868,14 +1860,9 @@ impl<'model, 'input> Emitter<'model, 'input> {
             .map(|target| target.index)
     }
 
-    /// Resolves a discriminator `mapping` value to an allocated component index. A bare name is a
-    /// component in the discriminator's own document; a `#/...` fragment is a local pointer there;
-    /// a `file#/...` value resolves the file relative to that document. `None` means the value
-    /// designates no allocated schema (a dangling mapping target).
-    fn resolve_mapping_target(&self, discriminator: &Discriminator, target: &str) -> Option<usize> {
-        // One resolution rule, shared with the reachability walk that decides whether a mapping
-        // target survives pruning — the two must never disagree about what a mapping value names.
-        let reference = mapping_schema_ref(&discriminator.source, target);
+    /// The allocated component index a discriminator `mapping` value names, read from the schema the parser resolved it to, which the reachability walk deciding whether the target survives pruning reads too. `None` means the value designates no allocated schema (a dangling mapping target).
+    fn resolve_mapping_target(&self, target: &MappingTarget) -> Option<usize> {
+        let reference = target.schema.as_ref()?;
         self.model
             .schema_target(&reference.source_id, &reference.json_pointer)
             .map(|target| target.index)
@@ -6577,7 +6564,23 @@ mod tests {
     }
 
     fn compile(document: Value, config_patch: Value) -> (Vec<GeneratedFile>, Vec<Diagnostic>) {
+        compile_beside(document, &[], config_patch)
+    }
+
+    /// Compiles `document` as `openapi.json` with each of `siblings` written beside it under its relative path.
+    fn compile_beside(
+        document: Value,
+        siblings: &[(&str, Value)],
+        config_patch: Value,
+    ) -> (Vec<GeneratedFile>, Vec<Diagnostic>) {
         let temp = TempDir::new().expect("temp directory");
+        for (path, sibling) in siblings {
+            fs::write(
+                temp.path().join(path),
+                serde_json::to_vec_pretty(sibling).expect("sibling JSON"),
+            )
+            .expect("write sibling");
+        }
         let input = temp.path().join("openapi.json");
         let config_path = temp.path().join("oasts.json");
         fs::write(
@@ -10590,6 +10593,121 @@ mod tests {
         );
     }
 
+    /// A `Pet` union over the `Dog` and `Cat` of `shared.json`, reached through `branch_prefix`, whose discriminator maps `doggo` and `kitty` to the values given.
+    fn shared_pet_union(
+        self_uri: Option<&str>,
+        branch_prefix: &str,
+        dog: &str,
+        cat: &str,
+    ) -> Value {
+        let mut document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "e", "version": "1" },
+            "paths": {},
+            "components": { "schemas": { "Pet": {
+                "oneOf": [
+                    { "$ref": format!("{branch_prefix}shared.json#/components/schemas/Dog") },
+                    { "$ref": format!("{branch_prefix}shared.json#/components/schemas/Cat") }
+                ],
+                "discriminator": {
+                    "propertyName": "kind",
+                    "mapping": { "doggo": dog, "kitty": cat }
+                }
+            } } }
+        });
+        if let Some(self_uri) = self_uri {
+            document["$self"] = json!(self_uri);
+        }
+        document
+    }
+
+    fn shared_pets(self_uri: Option<&str>) -> Value {
+        let pet = |property: &str| {
+            json!({
+                "type": "object",
+                "required": ["kind", property],
+                "properties": { "kind": { "type": "string" }, property: { "type": "boolean" } }
+            })
+        };
+        let mut document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "s", "version": "1" },
+            "components": { "schemas": { "Dog": pet("bark"), "Cat": pet("purr") } }
+        });
+        if let Some(self_uri) = self_uri {
+            document["$self"] = json!(self_uri);
+        }
+        document
+    }
+
+    fn mapped_pet_diagnostics(diagnostics: &[Diagnostic]) -> Vec<(&str, &str)> {
+        discriminator_diagnostics(diagnostics)
+            .iter()
+            .map(|diagnostic| (diagnostic.code, diagnostic.message.as_str()))
+            .collect()
+    }
+
+    /// What a `Pet` union reports when both mapping values resolve: the tags come from the mapping, which no branch type declares.
+    const MAPPED_PET_TAGS: [(&str, &str); 1] = [(
+        CODE_DISCRIMINATOR_NARROWING,
+        "discriminator property 'kind' uses mapping literals that the structural branch types do not declare, so the emitted union cannot narrow on those tags",
+    )];
+
+    #[test]
+    fn a_mapping_value_resolves_against_the_self_of_its_document() {
+        // Without `$self` the values are relative to the entry's own location.
+        let (_files, diagnostics) = compile_beside(
+            shared_pet_union(
+                None,
+                "",
+                "shared.json#/components/schemas/Dog",
+                "shared.json#/components/schemas/Cat",
+            ),
+            &[("shared.json", shared_pets(None))],
+            json!({}),
+        );
+        assert_eq!(mapped_pet_diagnostics(&diagnostics), MAPPED_PET_TAGS);
+        // `$self: api/openapi` moves the base one directory down, so `../shared.json` names the document the `$ref` beside it does.
+        let (_files, diagnostics) = compile_beside(
+            shared_pet_union(
+                Some("api/openapi"),
+                "../",
+                "../shared.json#/components/schemas/Dog",
+                "../shared.json#/components/schemas/Cat",
+            ),
+            &[("shared.json", shared_pets(None))],
+            json!({}),
+        );
+        assert_eq!(mapped_pet_diagnostics(&diagnostics), MAPPED_PET_TAGS);
+    }
+
+    #[test]
+    fn a_mapping_value_may_name_a_document_by_its_self() {
+        for (self_uri, dog, cat) in [
+            (
+                "lib/shared",
+                "lib/shared#/components/schemas/Dog",
+                "lib/shared#/components/schemas/Cat",
+            ),
+            (
+                "https://example.com/shared",
+                "https://example.com/shared#/components/schemas/Dog",
+                "https://example.com/shared#/components/schemas/Cat",
+            ),
+        ] {
+            let (_files, diagnostics) = compile_beside(
+                shared_pet_union(None, "", dog, cat),
+                &[("shared.json", shared_pets(Some(self_uri)))],
+                json!({}),
+            );
+            assert_eq!(
+                mapped_pet_diagnostics(&diagnostics),
+                MAPPED_PET_TAGS,
+                "{self_uri}"
+            );
+        }
+    }
+
     /// Every mapping entry dangling still emits the same structural union, with one warning per dead
     /// entry and one narrowing warning after proof falls back to referenced component names.
     #[test]
@@ -10769,17 +10887,6 @@ mod tests {
             schema_file(&files, "choice")
                 .content
                 .contains("export type Choice = Dead | Live;")
-        );
-    }
-
-    #[test]
-    fn discriminator_join_relative_source_normalizes_segments() {
-        assert_eq!(
-            crate::ir::join_relative_source(
-                "workspace/nested/openapi.json",
-                "./sibling/../shared.json"
-            ),
-            "workspace/nested/shared.json"
         );
     }
 

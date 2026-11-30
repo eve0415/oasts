@@ -11,14 +11,14 @@ use crate::ir::{
     AdditionalMethod, AdditionalProperties, ArrayConstraints, Body, Callback, CallbackExpression,
     ConditionalApplicator, ContainsApplicator, Discriminator, EncodingHeader, EncodingObject,
     EnumExtensionData, ExampleValue, ExclusiveBound, FIXED_METHODS, FiniteConstraint, FixedMethod,
-    Ir, Link, LinkTarget, MediaType, MethodKind, NamedSchema, NamedSecurityScheme,
+    Ir, Link, LinkTarget, MappingTarget, MediaType, MethodKind, NamedSchema, NamedSecurityScheme,
     NumericConstraints, OAuthFlow, OAuthFlows, OasVersion, ObjectConstraints, Operation, Param,
     ParamLocation, ParamStyle, PatternProperty, PatternPropertyKey, PrimitiveType, PropMeta,
     QUERY_METHOD, QuerystringParam, RemovedDeclarations, ResponseEntry, ResponseHeader,
     ResponseStatus, SchemaDocs, SchemaMeta, SchemaNode, SchemaRef, SecKind, SecurityRequirement,
     Segment, SegmentPart, Sequence, ServerEntry, ServerVariable, SourceRef, SseData,
     StringConstraints, TupleRest, ValidationApplicators, Webhook, box_if_populated,
-    is_root_component_pointer, mapping_schema_ref,
+    is_root_component_pointer,
 };
 use crate::loader::{
     DocId, DocumentGraph, DynamicResolution, SECURITY_SCHEME_TYPES, append_pointer,
@@ -4128,7 +4128,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
         if let Some(entries) = object.get("mapping").and_then(Value::as_object) {
             for (key, value) in entries {
                 match value.as_str() {
-                    Some(value) => mapping.push((key.clone(), value.to_owned())),
+                    Some(value) => mapping.push((key.clone(), self.mapping_target(&parent, value))),
                     // Dropped either way; the discriminator never shapes the union. Diagnosing it
                     // keeps a malformed value from being quieter than a dangling one (OASTS4204).
                     None => self.sink.push(self.warning_diagnostic(
@@ -4152,7 +4152,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 ));
                 None
             }
-            Some(Value::String(target)) => Some(target.clone()),
+            Some(Value::String(target)) => Some(self.mapping_target(&parent, target)),
             Some(_) => {
                 self.sink.push(self.warning_diagnostic(
                     CODE_MAPPING_VALUE_SHAPE,
@@ -4179,6 +4179,39 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             parent_requires,
             source: self.source(parent.doc_id, &pointer),
         })
+    }
+
+    /// Resolves a discriminator `mapping` or `defaultMapping` value written in the schema `parent`.
+    ///
+    /// A value that is a valid component name names a schema under the declaring document's `components/schemas`, as OpenAPI 3.2 §4.25.3 recommends for one that could also be read as a relative URI reference.
+    /// Any other value is a URI reference, resolved exactly as a `$ref` written beside the discriminator would be: against the base in force there, which a `$self` or an enclosing `$id` sets, and through the same registry of claimed URIs.
+    fn mapping_target(&self, parent: &NodeView<'graph>, value: &str) -> MappingTarget {
+        let component = append_pointer("/components/schemas", value);
+        let component_key = !value.is_empty()
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'));
+        // A key outside the component-name pattern still names a component the document declares under it.
+        let schema = if component_key
+            || (!value.contains('#') && self.graph.node_at(parent.doc_id, &component).is_some())
+        {
+            Some(SchemaRef {
+                source_id: self.source_id(parent.doc_id).to_owned(),
+                json_pointer: component,
+            })
+        } else {
+            self.graph
+                .resolve_from(parent.doc_id, &parent.pointer, value)
+                .ok()
+                .map(|target| SchemaRef {
+                    source_id: self.source_id(target.doc_id).to_owned(),
+                    json_pointer: target.json_pointer,
+                })
+        };
+        MappingTarget {
+            value: value.to_owned(),
+            schema,
+        }
     }
 
     fn parse_typed_schema(
@@ -5272,11 +5305,9 @@ pub(crate) fn collect_schema_refs(schema: &SchemaNode, out: &mut Vec<(SchemaRef,
                     .iter()
                     .map(|(_, target)| target)
                     .chain(&discriminator.default_mapping)
+                    .filter_map(|target| target.schema.clone())
                 {
-                    out.push((
-                        mapping_schema_ref(&discriminator.source, target),
-                        RefOrigin::DiscriminatorMapping,
-                    ));
+                    out.push((target, RefOrigin::DiscriminatorMapping));
                 }
             }
         }
@@ -12071,8 +12102,12 @@ mod tests {
             })
             .expect("the oneOf carries a discriminator");
         assert_eq!(
-            discriminator.mapping,
-            vec![("cat".to_owned(), "Cat".to_owned())]
+            discriminator
+                .mapping
+                .iter()
+                .map(|(tag, target)| (tag.as_str(), target.value.as_str()))
+                .collect::<Vec<_>>(),
+            [("cat", "Cat")]
         );
     }
 
@@ -12964,7 +12999,10 @@ mod tests {
                 })
                 .expect("the oneOf carries a discriminator");
             (
-                discriminator.default_mapping.clone(),
+                discriminator
+                    .default_mapping
+                    .as_ref()
+                    .map(|target| target.value.clone()),
                 codes_at(
                     &sink,
                     "/components/schemas/Pet/discriminator/defaultMapping",
