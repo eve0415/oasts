@@ -4270,8 +4270,11 @@ fn select_request_media(media_types: &[crate::ir::MediaType]) -> Option<&crate::
         .or_else(|| media_types.first())
 }
 
-fn media_is_unknown(name: &str) -> bool {
-    !is_json(name) && !name.starts_with("text/")
+/// Whether the types artifact renders this entry's payload as `unknown`. An OpenAPI 3.2 sequential entry renders its items whatever the essence.
+fn media_is_unknown(media: &crate::ir::MediaType) -> bool {
+    !matches!(media_stream_kind(media), Some(StreamKind::Sequence(_)))
+        && !is_json(&media.essence)
+        && !media.essence.starts_with("text/")
 }
 
 pub(super) fn response_status_type_suffix(status: &ResponseStatus) -> String {
@@ -4844,7 +4847,7 @@ fn write_operation_tsdoc(
         let mut media_notes = Vec::new();
         if let Some(body) = &operation.request_body
             && let Some(media_type) = select_request_media(&body.media_types)
-            && media_is_unknown(&media_type.essence)
+            && media_is_unknown(media_type)
         {
             media_notes.push(format!(
                 "- request body {}: represented as unknown in the types artifact.",
@@ -4853,7 +4856,7 @@ fn write_operation_tsdoc(
         }
         for response in &operation.responses {
             for media_type in &response.media_types {
-                if media_is_unknown(&media_type.essence) {
+                if media_is_unknown(media_type) {
                     media_notes.push(format!(
                         "- response {} {}: represented as unknown in the types artifact.",
                         response_status_label(&response.status),
@@ -13553,6 +13556,36 @@ mod tests {
         assert!(
             publish.contains("AsyncIterable<SseEvent<SseEventBody>>"),
             "{publish}"
+        );
+    }
+
+    #[test]
+    fn a_sequential_media_is_not_documented_as_unknown() {
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "test", "version": "1" },
+            "paths": { "/feed": { "post": {
+                "operationId": "syncFeed",
+                "requestBody": { "required": true, "content": {
+                    "application/jsonl": { "itemSchema": { "type": "string" } }
+                } },
+                "responses": { "200": { "description": "streamed", "content": {
+                    "application/json-seq": { "itemSchema": { "type": "string" } },
+                    "application/octet-stream": {}
+                } } }
+            } } }
+        });
+        let (files, diagnostics) = compile(document, json!({}));
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        let feed = &files
+            .iter()
+            .find(|file| file.relative_path == "types/operations/syncfeed.ts")
+            .expect("types operation file")
+            .content;
+        // Only the opaque entry is documented as unknown, because only it renders so.
+        assert!(
+            feed.contains(" * Media type constraints\n * \n * - response 200 application/octet-stream: represented as unknown in the types artifact.\n"),
+            "{feed}"
         );
     }
 }
