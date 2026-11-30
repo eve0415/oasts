@@ -312,16 +312,18 @@ function absentRequestBody(descriptor: RequestBodyDescriptor): undefined {
 }
 
 /**
- * Whether the request carries no body, an empty one, or at least one byte. The answer comes from
- * the first non-empty chunk of a clone, so the original stays unread and the rest of the body is
- * never buffered. A consumed body cannot be cloned and an unreadable one cannot be measured; both
- * count as bytes, and decoding the original then reports the failure.
+ * Whether the request carries no body, an empty one, or at least one byte.
+ * The answer comes from the first non-empty chunk of a clone, so the original stays unread and the rest of the body is never buffered.
+ * A consumed or locked body cannot be cloned and an unreadable one cannot be measured.
+ * All three count as bytes, and decoding the original then reports the failure.
  */
 async function requestBodyContent(request: Request): Promise<"none" | "empty" | "bytes"> {
-  if (request.bodyUsed) {
+  let stream: ReadableStream<Uint8Array> | null;
+  try {
+    stream = request.clone().body;
+  } catch {
     return "bytes";
   }
-  const stream = request.clone().body;
   if (stream === null) {
     return "none";
   }
@@ -333,8 +335,8 @@ async function requestBodyContent(request: Request): Promise<"none" | "empty" | 
     // An errored stream rejects `cancel` too, and there is nothing left to release.
     return "bytes";
   }
-  // Drops the clone's queue so the rest of the body is not buffered twice. Not awaited: a cancelled
-  // clone settles only once the original is cancelled too, which reading it never does.
+  // Drops the clone's queue so the rest of the body is not buffered twice.
+  // Not awaited, because a cancelled clone settles only once the original is cancelled too, which reading it never does.
   void reader.cancel();
   return content;
 }

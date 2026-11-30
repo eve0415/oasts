@@ -670,6 +670,15 @@ describe("MSW malformed request bodies", () => {
     await expectBlocked("body-decode", () => projectRequestBody(consumed, BINARY_DESCRIPTOR));
   });
 
+  test("a body locked by another reader is a body-decode error", async () => {
+    const locked = bodyRequest("text/plain", "x");
+    const stream = locked.body;
+    assert.ok(stream !== null);
+    stream.getReader();
+    assert.equal(locked.bodyUsed, false);
+    await expectBlocked("body-decode", () => projectRequestBody(locked, TEXT_DESCRIPTOR), ["body"]);
+  });
+
   test("missing, non-concrete and unmatched media are content-type mismatches", async () => {
     await expectBlocked("content-type-mismatch", () =>
       projectRequestBody(bodyRequest(null, byteBody(Uint8Array.of(1))), JSON_DESCRIPTOR),
