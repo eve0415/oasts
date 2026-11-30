@@ -27,7 +27,7 @@ const CODE_VERSION: &str = "OASTS2101";
 const CODE_SHAPE: &str = "OASTS2102";
 const CODE_RESPONSE_STATUS: &str = "OASTS2103";
 const CODE_OPERATION_REF: &str = "OASTS2104";
-/// An `additionalOperations` key no request can be sent with, or one OpenAPI 3.2 forbids there.
+/// An `additionalOperations` key OpenAPI 3.2 forbids: one that is not an HTTP method token, or one naming a fixed method.
 const CODE_ADDITIONAL_METHOD: &str = "OASTS2109";
 /// A status range written in lowercase. OpenAPI specifies the uppercase wildcard, but real
 /// documents ship `4xx`, so it is canonicalized and reported rather than rejected.
@@ -78,8 +78,6 @@ const CODE_SECURITY_FLOWS_SHAPE: &str = "OASTS5406";
 const METHODS: [&str; 8] = [
     "get", "put", "post", "delete", "options", "head", "patch", "trace",
 ];
-/// Methods Fetch refuses to send (Fetch §2.2.1 "forbidden method"), beyond `TRACE`, which a fixed field already names.
-const FETCH_FORBIDDEN_METHODS: [&str; 2] = ["connect", "track"];
 
 /// What a path item hands every operation it declares.
 #[derive(Clone, Copy)]
@@ -89,8 +87,8 @@ struct PathItemContext<'context> {
     servers: &'context [ServerEntry],
 }
 
-/// Why an `additionalOperations` key cannot name an operation, or `None` when it can. `siblings` are the map's keys equal to this one ignoring ASCII case, itself included.
-fn additional_method_rejection(key: &str, siblings: &[&str]) -> Option<String> {
+/// Why OpenAPI 3.2 forbids an `additionalOperations` key, or `None` when it names an operation.
+fn additional_method_rejection(key: &str) -> Option<String> {
     if key.is_empty() || !key.bytes().all(crate::media::is_tchar) {
         return Some("is not an HTTP method token (RFC 9110 §9.1)".to_owned());
     }
@@ -98,23 +96,6 @@ fn additional_method_rejection(key: &str, siblings: &[&str]) -> Option<String> {
     if METHODS.contains(&folded.as_str()) || folded == QUERY_METHOD {
         return Some(format!(
             "names the method of the path item's fixed '{folded}' field, which OpenAPI 3.2 forbids here"
-        ));
-    }
-    if FETCH_FORBIDDEN_METHODS.contains(&folded.as_str()) {
-        return Some(
-            "is a method Fetch forbids, so no generated client could send the request".to_owned(),
-        );
-    }
-    if siblings.len() > 1 {
-        let mut spellings = siblings.to_vec();
-        spellings.sort_unstable();
-        return Some(format!(
-            "differs only by case from another key ({}), and MSW matches methods case-insensitively, so no mock could tell the two apart",
-            spellings
-                .iter()
-                .map(|spelling| format!("'{spelling}'"))
-                .collect::<Vec<_>>()
-                .join(", ")
         ));
     }
     None
@@ -840,7 +821,8 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
         false
     }
 
-    /// Reads an OpenAPI 3.2 `additionalOperations` map. Each key is the method exactly as the request sends it, so a key is refused when no request could carry it: one that is not an RFC 9110 method token, one naming a method a fixed field already defines (which 3.2 forbids), one Fetch refuses to send, or one that differs from a sibling only by case — MSW matches methods case-insensitively and the two would derive the same operation name. Case-only siblings are all refused, so which one survives never depends on key order.
+    /// Reads an OpenAPI 3.2 `additionalOperations` map. Each key is the method exactly as the request sends it, so a key is refused only where OpenAPI 3.2 forbids it: one that is not an RFC 9110 method token, or one naming a method a fixed field already defines.
+    /// A key Fetch refuses to send (`CONNECT`, `TRACK`) is an operation like the fixed `trace`, and so is a key that differs from a sibling only by case; the artifacts that cannot serve one say so themselves.
     fn parse_additional_operations(
         &mut self,
         node: &NodeView<'graph>,
@@ -855,19 +837,9 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             );
             return;
         };
-        let mut by_folded_case = HashMap::<String, Vec<&str>>::new();
-        for key in map.keys() {
-            by_folded_case
-                .entry(key.to_ascii_lowercase())
-                .or_default()
-                .push(key);
-        }
         for (key, value) in map {
             let pointer = append_pointer(&node.pointer, key);
-            let siblings = by_folded_case
-                .get(&key.to_ascii_lowercase())
-                .map_or(&[][..], Vec::as_slice);
-            if let Some(reason) = additional_method_rejection(key, siblings) {
+            if let Some(reason) = additional_method_rejection(key) {
                 self.sink.push(self.input_diagnostic(
                     CODE_ADDITIONAL_METHOD,
                     node.doc_id,
@@ -11922,7 +11894,7 @@ mod tests {
     }
 
     #[test]
-    fn additional_operation_keys_no_request_can_carry_are_refused() {
+    fn additional_operation_keys_openapi_forbids_are_refused() {
         let operation = json!({ "responses": { "200": { "description": "ok" } } });
         let (_temp, ir, sink) = parse_value(&method_document(
             "3.2.1",
@@ -11980,29 +11952,9 @@ mod tests {
                 "additionalOperations key 'QUERY' names the method of the path item's fixed 'query' field, which OpenAPI 3.2 forbids here"
             )]
         );
-        for key in ["connect", "Track"] {
-            assert_eq!(
-                messages(key),
-                [(
-                    CODE_ADDITIONAL_METHOD,
-                    format!(
-                        "additionalOperations key '{key}' is a method Fetch forbids, so no generated client could send the request"
-                    )
-                    .as_str()
-                )]
-            );
-        }
-        for key in ["move", "MOVE"] {
-            assert_eq!(
-                messages(key),
-                [(
-                    CODE_ADDITIONAL_METHOD,
-                    format!(
-                        "additionalOperations key '{key}' differs only by case from another key ('MOVE', 'move'), and MSW matches methods case-insensitively, so no mock could tell the two apart"
-                    )
-                    .as_str()
-                )]
-            );
+        // Fetch refuses to send `CONNECT` and `TRACK`, and `move` and `MOVE` differ only by case, but OpenAPI 3.2 allows all four, so each is an operation.
+        for key in ["connect", "Track", "move", "MOVE"] {
+            assert_eq!(messages(key), [], "{key}");
         }
         assert_eq!(
             codes_at(&sink, &format!("{base}/BROKEN")),
@@ -12018,13 +11970,41 @@ mod tests {
                 .filter(|diagnostic| diagnostic.code == CODE_ADDITIONAL_METHOD)
                 .all(|diagnostic| diagnostic.severity == Severity::Error)
         );
+        let case_variant = || {
+            MethodKind::Additional(AdditionalMethod::CaseVariant(vec![
+                "MOVE".to_owned(),
+                "move".to_owned(),
+            ]))
+        };
         assert_eq!(
             operation_methods(&ir.operations),
-            [(
-                "LOCK",
-                MethodKind::Additional(AdditionalMethod::Plain),
-                "/paths/~1items/additionalOperations/LOCK"
-            )]
+            [
+                (
+                    "connect",
+                    MethodKind::Additional(AdditionalMethod::Plain),
+                    "/paths/~1items/additionalOperations/connect"
+                ),
+                (
+                    "Track",
+                    MethodKind::Additional(AdditionalMethod::Plain),
+                    "/paths/~1items/additionalOperations/Track"
+                ),
+                (
+                    "move",
+                    case_variant(),
+                    "/paths/~1items/additionalOperations/move"
+                ),
+                (
+                    "MOVE",
+                    case_variant(),
+                    "/paths/~1items/additionalOperations/MOVE"
+                ),
+                (
+                    "LOCK",
+                    MethodKind::Additional(AdditionalMethod::Plain),
+                    "/paths/~1items/additionalOperations/LOCK"
+                ),
+            ]
         );
     }
 
@@ -12040,6 +12020,8 @@ mod tests {
                         "GET-": { "responses": responses },
                         "X-PURGE": { "responses": responses },
                         "X_PURGE": { "responses": responses },
+                        "lock": { "responses": responses },
+                        "Lock": { "responses": responses },
                         "m.copy": { "responses": responses }
                     }
                 },
@@ -12067,6 +12049,8 @@ mod tests {
         let additional = |method: &str, classification: AdditionalMethod| {
             (method.to_owned(), MethodKind::Additional(classification))
         };
+        let lock_group =
+            || AdditionalMethod::CaseVariant(vec!["Lock".to_owned(), "lock".to_owned()]);
         assert_eq!(
             kinds(&ir.operations),
             [
@@ -12074,6 +12058,8 @@ mod tests {
                 additional("GET-", AdditionalMethod::SpelledOut),
                 additional("X-PURGE", AdditionalMethod::SpelledOut),
                 additional("X_PURGE", AdditionalMethod::SpelledOut),
+                additional("lock", lock_group()),
+                additional("Lock", lock_group()),
                 additional("m.copy", AdditionalMethod::Plain),
                 additional("X-PURGE", AdditionalMethod::Plain),
             ]

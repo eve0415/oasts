@@ -41,8 +41,9 @@ use crate::client_model::{
 use crate::composition::{finite_values, json_equal};
 use crate::diag::Diagnostic;
 use crate::ir::{
-    AdditionalProperties, MethodKind, Operation, Param, ParamLocation, ParamStyle, PrimitiveType,
-    ResponseStatus, SchemaNode, Segment, SegmentPart, ServerEntry, SourceRef,
+    AdditionalMethod, AdditionalProperties, MethodKind, Operation, Param, ParamLocation,
+    ParamStyle, PrimitiveType, ResponseStatus, SchemaNode, Segment, SegmentPart, ServerEntry,
+    SourceRef,
 };
 use crate::loader::HEX_DIGITS;
 use crate::response_media::{
@@ -55,8 +56,14 @@ use rayon::prelude::*;
 const MSW_RUNTIME_TS: &str = include_str!("../../runtime/msw-runtime.ts");
 const MSW_PROJECT_TS: &str = include_str!("../../runtime/msw-project.ts");
 
-/// An operation uses `TRACE`, which Fetch forbids sending, so the artifact emits no handler for it.
+/// An operation uses a method Fetch forbids sending (`TRACE`, `CONNECT` or `TRACK`), so the artifact emits no handler for it.
 const CODE_UNMATCHABLE_METHOD: &str = "OASTS6202";
+
+/// An `additionalOperations` key differs from a sibling only by case (`LOCK` and `lock`), and MSW matches methods case-insensitively, so the artifact emits a handler for none of them.
+const CODE_CASE_VARIANT_METHOD: &str = "OASTS6208";
+
+/// The methods Fetch refuses to send (Fetch §2.2.1 "forbidden method"), lowercase; it compares them ignoring case.
+const FETCH_FORBIDDEN_METHODS: [&str; 3] = ["connect", "trace", "track"];
 
 /// A parameter's declared wire form cannot be inverted into its generated TypeScript type.
 const CODE_PARAMETER_PROJECTION: &str = "OASTS6203";
@@ -503,16 +510,35 @@ fn emit_operation(
     file_base: &str,
     projector: &PrimitiveDomainProjector<'_>,
 ) {
-    let Some(method) = msw_method(operation) else {
-        emission.diagnostics.push(warning_diagnostic(
-            CODE_UNMATCHABLE_METHOD,
-            format!(
-                "HTTP method '{}' gets no MSW handler: Fetch forbids sending it, so no fetch request can reach one",
-                operation.wire_method()
-            ),
-            &operation.source,
-        ));
-        return;
+    let method = match msw_method(operation) {
+        Ok(method) => method,
+        Err(UnmockableMethod::FetchForbidden) => {
+            emission.diagnostics.push(warning_diagnostic(
+                CODE_UNMATCHABLE_METHOD,
+                format!(
+                    "HTTP method '{}' gets no MSW handler: Fetch forbids sending it, so no fetch request can reach one",
+                    operation.wire_method()
+                ),
+                &operation.source,
+            ));
+            return;
+        }
+        Err(UnmockableMethod::CaseVariant(group)) => {
+            emission.diagnostics.push(warning_diagnostic(
+                CODE_CASE_VARIANT_METHOD,
+                format!(
+                    "HTTP method '{}' gets no MSW handler: its methods {} differ only by case, and MSW matches methods case-insensitively, so no handler could tell them apart",
+                    operation.wire_method(),
+                    group
+                        .iter()
+                        .map(|spelling| format!("'{spelling}'"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                &operation.source,
+            ));
+            return;
+        }
     };
     let pattern = path_pattern(&operation.path_template);
     let projected_parameters = match plan_projected_parameters(model, operation, projector) {
@@ -2348,12 +2374,29 @@ struct MswMethod {
     literal: String,
 }
 
-/// The matcher for an operation's method, or `None` for `TRACE`, which Fetch forbids sending.
-fn msw_method(operation: &Operation) -> Option<MswMethod> {
-    let factory = match operation.method_kind {
-        MethodKind::Additional(_) => None,
+/// Why no generated handler can match an operation's method.
+enum UnmockableMethod<'ir> {
+    /// Fetch forbids sending the method, so no fetch request can reach a handler.
+    FetchForbidden,
+    /// The method shares its path item with keys that differ from it only by case, every spelling listed.
+    CaseVariant(&'ir [String]),
+}
+
+/// The matcher for an operation's method, or why there can be none.
+/// A Fetch-forbidden method is reported as such even within a case-only group, since no spelling of it could be sent.
+fn msw_method(operation: &Operation) -> Result<MswMethod, UnmockableMethod<'_>> {
+    if FETCH_FORBIDDEN_METHODS
+        .iter()
+        .any(|forbidden| operation.method.eq_ignore_ascii_case(forbidden))
+    {
+        return Err(UnmockableMethod::FetchForbidden);
+    }
+    let factory = match &operation.method_kind {
+        MethodKind::Additional(AdditionalMethod::CaseVariant(group)) => {
+            return Err(UnmockableMethod::CaseVariant(group));
+        }
+        MethodKind::Additional(AdditionalMethod::Plain | AdditionalMethod::SpelledOut) => None,
         MethodKind::Fixed => match operation.method.as_str() {
-            "trace" => return None,
             "delete" => Some("delete"),
             "get" => Some("get"),
             "head" => Some("head"),
@@ -2364,7 +2407,7 @@ fn msw_method(operation: &Operation) -> Option<MswMethod> {
             _ => None,
         },
     };
-    Some(MswMethod {
+    Ok(MswMethod {
         factory,
         literal: render_ts_string(&operation.wire_method()),
     })
@@ -4863,6 +4906,76 @@ paths:
                 .all(|file| file.relative_path != "msw/handlers/tracecall.ts")
         );
         generated(&files, "msw/handlers/getcall.ts");
+    }
+
+    #[test]
+    fn fetch_forbidden_and_case_only_methods_get_no_handler_and_a_warning_each() {
+        let document = r#"
+openapi: 3.2.0
+info: { title: Unmockable, version: 1.0.0 }
+servers: [{ url: https://api.example.test }]
+paths:
+  /calls:
+    get: { operationId: getCall, responses: { "204": { description: ok } } }
+    additionalOperations:
+      CONNECT: { operationId: connectCall, responses: { "204": { description: ok } } }
+      Track: { operationId: trackCall, responses: { "204": { description: ok } } }
+      LOCK: { operationId: lockUpper, responses: { "204": { description: ok } } }
+      lock: { operationId: lockLower, responses: { "204": { description: ok } } }
+      connect: { operationId: connectLower, responses: { "204": { description: ok } } }
+      UNLOCK: { operationId: unlockCall, responses: { "204": { description: ok } } }
+"#;
+        let (files, diagnostics) = generate_with_diagnostics(document, MSW_CONFIG);
+        // `CONNECT` and `connect` differ only by case too, but no spelling of a method Fetch forbids could be sent, so that is what each reports.
+        let base = "/paths/~1calls/additionalOperations";
+        assert_eq!(
+            diagnostics
+                .iter()
+                .map(|diagnostic| (
+                    diagnostic.code,
+                    diagnostic.severity,
+                    diagnostic.json_pointer.as_deref().unwrap_or_default(),
+                    diagnostic.message.as_str()
+                ))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    "OASTS6202",
+                    Severity::Warning,
+                    format!("{base}/CONNECT").as_str(),
+                    "HTTP method 'CONNECT' gets no MSW handler: Fetch forbids sending it, so no fetch request can reach one"
+                ),
+                (
+                    "OASTS6202",
+                    Severity::Warning,
+                    format!("{base}/Track").as_str(),
+                    "HTTP method 'Track' gets no MSW handler: Fetch forbids sending it, so no fetch request can reach one"
+                ),
+                (
+                    "OASTS6202",
+                    Severity::Warning,
+                    format!("{base}/connect").as_str(),
+                    "HTTP method 'connect' gets no MSW handler: Fetch forbids sending it, so no fetch request can reach one"
+                ),
+                (
+                    "OASTS6208",
+                    Severity::Warning,
+                    format!("{base}/LOCK").as_str(),
+                    "HTTP method 'LOCK' gets no MSW handler: its methods 'LOCK', 'lock' differ only by case, and MSW matches methods case-insensitively, so no handler could tell them apart"
+                ),
+                (
+                    "OASTS6208",
+                    Severity::Warning,
+                    format!("{base}/lock").as_str(),
+                    "HTTP method 'lock' gets no MSW handler: its methods 'LOCK', 'lock' differ only by case, and MSW matches methods case-insensitively, so no handler could tell them apart"
+                ),
+            ]
+        );
+        let handlers = files
+            .iter()
+            .filter_map(|file| file.relative_path.strip_prefix("msw/handlers/"))
+            .collect::<Vec<_>>();
+        assert_eq!(handlers, ["getcall.ts", "unlockcall.ts"]);
     }
 
     #[test]

@@ -1297,7 +1297,9 @@ mod tests {
                     "get": { "responses": responses },
                     "additionalOperations": {
                         "X-PURGE": { "responses": responses },
-                        "X_PURGE": { "responses": responses }
+                        "X_PURGE": { "responses": responses },
+                        "LOCK": { "responses": responses },
+                        "lock": { "responses": responses }
                     }
                 }
             }
@@ -1331,12 +1333,20 @@ mod tests {
                 "getItems",
                 "method582D5055524745Items",
                 "method585F5055524745Items",
+                "method4C4F434BItems",
+                "method6C6F636BItems",
             ]
         );
         // The survivors keep the names they get beside the excluded keys, although no surviving sibling still shares their fragment.
         assert_eq!(
-            names(Some(json!({ "methods": { "exclude": ["X_PURGE"] } }))),
-            ["getItems", "method582D5055524745Items"]
+            names(Some(
+                json!({ "methods": { "exclude": ["X_PURGE", "/^lock$/"] } })
+            )),
+            [
+                "getItems",
+                "method582D5055524745Items",
+                "method4C4F434BItems"
+            ]
         );
     }
 
