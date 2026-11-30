@@ -287,6 +287,9 @@ export type PublishTicksRequest = {
 await uploadTicks(transport, { body: ticks });
 ```
 
+An event whose `data` stays text is typed by its item schema joined with `{ data: string; event?: string; id?: string; retry?: number }`, the fields the encoder frames, so an event without a string `data` does not type-check even where the item schema leaves `data` optional.
+An MSW resolver returning such events as a response's items takes the same type.
+
 A `ReadableStream` is sent untouched, and stays yours to cancel.
 An iterable is read only as the body is read, which is `fetch` sending it unless a middleware reads it first: no item is taken before then, so a generator has not started when the request middleware runs.
 An item that cannot be framed therefore errors the body `fetch` is already sending, and the result is the `network` outcome.
