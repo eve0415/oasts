@@ -2503,7 +2503,9 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
 
     /// The one form of an Example Object the documentation shows: `dataValue`, then `serializedValue`, then `value`.
     ///
-    /// OpenAPI 3.2 §4.19.1 forbids `value` beside either newer field and `serializedValue` beside `externalValue`; both are reported, and the newer field is the one read. Before 3.2 neither newer field exists, so only `value` is read.
+    /// The first of them present and usable is the one shown: a `serializedValue` that is not a string is reported and passed over.
+    /// OpenAPI 3.2 §4.19.1 forbids `value` beside either newer field and `serializedValue` beside `externalValue`; each such pair is reported, naming the field shown and the fields ignored.
+    /// Before 3.2 neither newer field exists, so only `value` is read.
     fn example_value(&mut self, example: &NodeView<'graph>) -> Option<ExampleValue> {
         let object = example.value.as_object()?;
         let data = object.get("dataValue");
@@ -2520,22 +2522,6 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             }
             return object.get("value").cloned().map(ExampleValue::Data);
         }
-        if (data.is_some() || serialized.is_some()) && object.contains_key("value") {
-            self.sink.push(self.warning_diagnostic(
-                CODE_EXAMPLE_FIELDS,
-                example.doc_id,
-                &append_pointer(&example.pointer, "value"),
-                "an Example Object with 'dataValue' or 'serializedValue' may not also carry 'value', which is ignored",
-            ));
-        }
-        if serialized.is_some() && object.contains_key("externalValue") {
-            self.sink.push(self.warning_diagnostic(
-                CODE_EXAMPLE_FIELDS,
-                example.doc_id,
-                &append_pointer(&example.pointer, "externalValue"),
-                "an Example Object with 'serializedValue' may not also carry 'externalValue'",
-            ));
-        }
         let serialized = serialized.and_then(|serialized| {
             let text = serialized.as_str();
             if text.is_none() {
@@ -2548,13 +2534,50 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             }
             text
         });
+        let value = object.get("value");
+        let shown = if data.is_some() {
+            Some("dataValue")
+        } else if serialized.is_some() {
+            Some("serializedValue")
+        } else {
+            value.map(|_| "value")
+        };
+        let newer = ["dataValue", "serializedValue"]
+            .into_iter()
+            .find(|field| object.contains_key(*field));
+        let forbidden = [
+            newer
+                .filter(|_| value.is_some())
+                .map(|newer| (newer, "value")),
+            Some(("serializedValue", "externalValue"))
+                .filter(|_| object.contains_key("serializedValue"))
+                .filter(|_| object.contains_key("externalValue")),
+        ];
+        for (first, second) in forbidden.into_iter().flatten() {
+            let outcome = match shown {
+                Some(field) if field == first => {
+                    format!("'{first}' is shown and '{second}' is ignored")
+                }
+                Some(field) if field == second => {
+                    format!("'{second}' is shown and '{first}' is ignored")
+                }
+                Some(field) => format!("'{field}' is shown and both are ignored"),
+                None => "neither is shown".to_owned(),
+            };
+            self.sink.push(self.warning_diagnostic(
+                CODE_EXAMPLE_FIELDS,
+                example.doc_id,
+                &append_pointer(&example.pointer, second),
+                format!("an Example Object may not carry both '{first}' and '{second}'; {outcome}"),
+            ));
+        }
         if let Some(data) = data {
             return Some(ExampleValue::Data(data.clone()));
         }
         if let Some(serialized) = serialized {
             return Some(ExampleValue::Serialized(serialized.to_owned()));
         }
-        object.get("value").cloned().map(ExampleValue::Data)
+        value.cloned().map(ExampleValue::Data)
     }
 
     fn parse_media_schema(
@@ -14976,6 +14999,15 @@ mod tests {
                             "externalValue": "https://example.com/6"
                         },
                         "notString": { "serializedValue": 7, "value": { "id": 7 } },
+                        "allButValue": {
+                            "dataValue": { "id": 12 },
+                            "serializedValue": "id=12",
+                            "externalValue": "https://example.com/12"
+                        },
+                        "notStringExternal": {
+                            "serializedValue": 13,
+                            "externalValue": "https://example.com/13"
+                        },
                         "external": { "externalValue": "https://example.com/8" },
                         "scalar": 9
                     }
@@ -15023,21 +15055,70 @@ mod tests {
                 ("serializedAndValue", &serialized("id=5")),
                 ("serializedAndExternal", &serialized("id=6")),
                 ("notString", &data(json!({ "id": 7 }))),
+                ("allButValue", &data(json!({ "id": 12 }))),
             ]
         );
         let at = |path: &str| format!("{EXAMPLES_AT}/{path}");
-        let expected = [
-            at("dataAndValue/value"),
-            at("notString/serializedValue"),
-            at("notString/value"),
-            at("serializedAndExternal/externalValue"),
-            at("serializedAndValue/value"),
+        let mut expected = [
+            (
+                at("allButValue/externalValue"),
+                "an Example Object may not carry both 'serializedValue' and 'externalValue'; 'dataValue' is shown and both are ignored",
+            ),
+            (
+                at("dataAndValue/value"),
+                "an Example Object may not carry both 'dataValue' and 'value'; 'dataValue' is shown and 'value' is ignored",
+            ),
+            // A `serializedValue` that is not a string is passed over, so the `value` beside it is what the documentation shows.
+            (
+                at("notString/serializedValue"),
+                "Example Object 'serializedValue' must be a string and is ignored",
+            ),
+            (
+                at("notString/value"),
+                "an Example Object may not carry both 'serializedValue' and 'value'; 'value' is shown and 'serializedValue' is ignored",
+            ),
+            (
+                at("notStringExternal/externalValue"),
+                "an Example Object may not carry both 'serializedValue' and 'externalValue'; neither is shown",
+            ),
+            (
+                at("notStringExternal/serializedValue"),
+                "Example Object 'serializedValue' must be a string and is ignored",
+            ),
+            (
+                at("serializedAndExternal/externalValue"),
+                "an Example Object may not carry both 'serializedValue' and 'externalValue'; 'serializedValue' is shown and 'externalValue' is ignored",
+            ),
+            (
+                at("serializedAndValue/value"),
+                "an Example Object may not carry both 'serializedValue' and 'value'; 'serializedValue' is shown and 'value' is ignored",
+            ),
         ];
+        expected.sort_unstable();
+        let mut reported = sink
+            .as_slice()
+            .iter()
+            .map(|diagnostic| {
+                assert_eq!(
+                    (diagnostic.code, diagnostic.severity),
+                    (CODE_EXAMPLE_FIELDS, Severity::Warning)
+                );
+                (
+                    diagnostic
+                        .json_pointer
+                        .as_deref()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    diagnostic.message.as_str(),
+                )
+            })
+            .collect::<Vec<_>>();
+        reported.sort_unstable();
         assert_eq!(
-            sorted_sites(&sink),
+            reported,
             expected
                 .iter()
-                .map(|pointer| (CODE_EXAMPLE_FIELDS, Severity::Warning, pointer.as_str()))
+                .map(|(pointer, message)| (pointer.clone(), *message))
                 .collect::<Vec<_>>()
         );
     }
@@ -15062,6 +15143,9 @@ mod tests {
             let at = |path: &str| format!("{EXAMPLES_AT}/{path}");
             let mut expected = vec![
                 "/components/examples/Shared/dataValue".to_owned(),
+                at("allButValue/dataValue"),
+                at("allButValue/serializedValue"),
+                at("notStringExternal/serializedValue"),
                 at("both/dataValue"),
                 at("both/serializedValue"),
                 at("data/dataValue"),
