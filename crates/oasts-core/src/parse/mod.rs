@@ -113,7 +113,7 @@ fn additional_method_rejection(key: &str, siblings: &[&str]) -> Option<String> {
         let mut spellings = siblings.to_vec();
         spellings.sort_unstable();
         return Some(format!(
-            "differs only by case from another key ({}); HTTP mocks match methods case-insensitively and the operations would derive the same name",
+            "differs only by case from another key ({}), and MSW matches methods case-insensitively, so no mock could tell the two apart",
             spellings
                 .iter()
                 .map(|spelling| format!("'{spelling}'"))
@@ -878,7 +878,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                     CODE_ADDITIONAL_METHOD,
                     node.doc_id,
                     &pointer,
-                    format!("additionalOperations key '{key}' {reason}; the operation is ignored"),
+                    format!("additionalOperations key '{key}' {reason}"),
                 ));
                 continue;
             }
@@ -11962,28 +11962,28 @@ mod tests {
             messages(""),
             [(
                 CODE_ADDITIONAL_METHOD,
-                "additionalOperations key '' is not an HTTP method token (RFC 9110 §9.1); the operation is ignored"
+                "additionalOperations key '' is not an HTTP method token (RFC 9110 §9.1)"
             )]
         );
         assert_eq!(
             messages("BAD KEY"),
             [(
                 CODE_ADDITIONAL_METHOD,
-                "additionalOperations key 'BAD KEY' is not an HTTP method token (RFC 9110 §9.1); the operation is ignored"
+                "additionalOperations key 'BAD KEY' is not an HTTP method token (RFC 9110 §9.1)"
             )]
         );
         assert_eq!(
             messages("Post"),
             [(
                 CODE_ADDITIONAL_METHOD,
-                "additionalOperations key 'Post' names the method of the path item's fixed 'post' field, which OpenAPI 3.2 forbids here; the operation is ignored"
+                "additionalOperations key 'Post' names the method of the path item's fixed 'post' field, which OpenAPI 3.2 forbids here"
             )]
         );
         assert_eq!(
             messages("QUERY"),
             [(
                 CODE_ADDITIONAL_METHOD,
-                "additionalOperations key 'QUERY' names the method of the path item's fixed 'query' field, which OpenAPI 3.2 forbids here; the operation is ignored"
+                "additionalOperations key 'QUERY' names the method of the path item's fixed 'query' field, which OpenAPI 3.2 forbids here"
             )]
         );
         for key in ["connect", "Track"] {
@@ -11992,7 +11992,7 @@ mod tests {
                 [(
                     CODE_ADDITIONAL_METHOD,
                     format!(
-                        "additionalOperations key '{key}' is a method Fetch forbids, so no generated client could send the request; the operation is ignored"
+                        "additionalOperations key '{key}' is a method Fetch forbids, so no generated client could send the request"
                     )
                     .as_str()
                 )]
@@ -12004,7 +12004,7 @@ mod tests {
                 [(
                     CODE_ADDITIONAL_METHOD,
                     format!(
-                        "additionalOperations key '{key}' differs only by case from another key ('MOVE', 'move'); HTTP mocks match methods case-insensitively and the operations would derive the same name; the operation is ignored"
+                        "additionalOperations key '{key}' differs only by case from another key ('MOVE', 'move'), and MSW matches methods case-insensitively, so no mock could tell the two apart"
                     )
                     .as_str()
                 )]
