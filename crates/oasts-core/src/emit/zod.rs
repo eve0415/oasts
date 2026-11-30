@@ -23,10 +23,11 @@ use super::descriptor_index::{
     DescriptorTarget, Reject, SiblingImports, collect_operation_rejects, collect_rejects,
     embedded_asset, emit_callbacks_index, emit_webhooks_index, render_sibling_imports,
 };
+use super::form_field_positions;
 use super::model::{EmissionModel, Registrar};
 use super::validators::{
     CODE_MEDIA_TAG_COLLISION, identical_component_delegate, operation_parameter_validator_names,
-    querystring_validator_position, validator_wire_type_name,
+    querystring_form_fields, querystring_validator_position, validator_wire_type_name,
 };
 use super::{
     Emission, Emitter, EmitterFactory, GeneratedFile, ObjectKeyMode, OperationModule, TypeAxis,
@@ -1862,8 +1863,20 @@ fn emit_operation_file(
     {
         positions.push((export_type, &parameter.schema, TypePosition::Request));
     }
+    // Held across `positions` for the reason `body_plan` is.
+    let querystring_fields = querystring_form_fields(operation, projector);
     if let Some((export_type, schema)) = querystring_validator_position(model, operation, &stem) {
+        let fields = querystring_fields
+            .as_deref()
+            .zip(operation.querystring.as_ref())
+            .map(|(fields, querystring)| {
+                form_field_positions(fields, &export_type, querystring.required)
+            })
+            .unwrap_or_default();
         positions.push((export_type, schema, TypePosition::Request));
+        for position in fields {
+            positions.push((position.name, position.schema, TypePosition::Request));
+        }
     }
     if let Some(body) = &operation.request_body {
         for position in request_body_validator_positions(body, body_plan.as_ref(), &stem) {

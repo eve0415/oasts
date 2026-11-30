@@ -5745,7 +5745,8 @@ pub(super) fn request_body_validator_positions<'a>(
 
 /// One position per form field that carries a schema value. A binary upload renders `Blob | File`,
 /// so it has no schema value to check and contributes nothing.
-fn form_field_positions<'a>(
+/// A form-urlencoded querystring's fields take the same positions under the querystring's validator name, because the client input wraps them the same way.
+pub(super) fn form_field_positions<'a>(
     fields: &'a [FormFieldPlan],
     base: &str,
     body_required: bool,

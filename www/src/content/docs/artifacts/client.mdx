@@ -133,6 +133,8 @@ Its one `content` entry decides how the value is written:
 - **`text/plain` over a string schema** — your string is sent as written, except that the characters a URL query cannot hold are percent-encoded. A percent-encoded triple you include, such as `%41`, passes through unchanged, so a receiver that percent-decodes the query string, as the MSW handlers do, reads `x=%41` as `x=A`.
 - **Any other media type** — your input is the string you have already serialized, percent-encoded as one component, with an `OASTS5006` warning.
 
+With request validation on, a form querystring is checked field by field, as a urlencoded body is, so a field you pass as `{ body, contentType }` is checked on its `body`.
+
 A query API key is appended after the query string as `&name=value`.
 For a form querystring a field with the key's name is refused (`OASTS5003`); for any other media type the appended pair stops the query string being that media type, which `OASTS5009` warns about.
 

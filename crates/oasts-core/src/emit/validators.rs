@@ -39,6 +39,7 @@ use super::descriptor_index::{
     DescriptorTarget, Reject, SiblingImports, collect_operation_rejects, collect_rejects,
     embedded_asset, emit_callbacks_index, emit_webhooks_index, render_sibling_imports,
 };
+use super::form_field_positions;
 use super::model::{EmissionModel, Registrar};
 use super::reads_identifier;
 use super::{
@@ -48,7 +49,10 @@ use super::{
     request_body_validator_positions, response_media_names, response_status_type_suffix,
     source_diagnostic, uppercase_first, warning_diagnostic,
 };
-use crate::client_model::{PrimitiveDomainProjector, build_body_plan};
+use crate::client_model::{
+    FormFieldPlan, PrimitiveDomainProjector, QuerystringMediaClass, build_body_plan,
+    classify_querystring_media, form_fields,
+};
 use crate::response_media::media_has_validatable_schema;
 
 /// Emitted verbatim as `validators/runtime.ts`; the generated-validator call ABI is fixed to it.
@@ -3987,8 +3991,20 @@ fn emit_operation_file(
     {
         positions.push((export_type, &parameter.schema, TypePosition::Request));
     }
+    // Held across `positions` for the reason `body_plan` is.
+    let querystring_fields = querystring_form_fields(operation, projector);
     if let Some((export_type, schema)) = querystring_validator_position(model, operation, &stem) {
+        let fields = querystring_fields
+            .as_deref()
+            .zip(operation.querystring.as_ref())
+            .map(|(fields, querystring)| {
+                form_field_positions(fields, &export_type, querystring.required)
+            })
+            .unwrap_or_default();
         positions.push((export_type, schema, TypePosition::Request));
+        for position in fields {
+            positions.push((position.name, position.schema, TypePosition::Request));
+        }
     }
     if let Some(body) = &operation.request_body {
         for position in request_body_validator_positions(body, body_plan.as_ref(), &stem) {
@@ -4215,6 +4231,17 @@ pub(super) fn querystring_validator_position<'operation>(
         operation_querystring_validator_name(operation, stem)?,
         &querystring.media.schema,
     ))
+}
+
+/// The fields of `operation`'s querystring when its media type is form-urlencoded, planned as the client plans them.
+/// The client input wraps a field whose `encoding` admits several content types as `{ body, contentType }`, so the client checks each field's own value under `{querystring validator}{Field}`, while the whole-value validator stays for a receiver that holds the decoded querystring.
+pub(super) fn querystring_form_fields(
+    operation: &Operation,
+    projector: &PrimitiveDomainProjector<'_>,
+) -> Option<Vec<FormFieldPlan>> {
+    let media = &operation.querystring.as_ref()?.media;
+    (classify_querystring_media(media, projector) == QuerystringMediaClass::FormUrlencoded)
+        .then(|| form_fields(media, false, projector))
 }
 
 /// Every parameter's validator name in declared order, then the querystring's, from one namespace.

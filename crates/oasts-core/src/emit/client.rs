@@ -1329,13 +1329,40 @@ fn request_validation_checks(
     // Called exactly where the validator artifacts export one, which is only for a typed value.
     if let Some((type_name, _)) = querystring_validator_position(model, operation, stem) {
         let group = super::parameter_group_name(ParameterGroup::Querystring);
-        checks.push(RequestCheck {
-            access: input_member(InputMember::Querystring, root),
-            validator: format!("validate{type_name}"),
-            base_path: format!("[{}]", render_ts_string(group)),
-            guarded: true,
-            content_type: None,
-        });
+        match plan.querystring_plan.as_ref() {
+            // The input wraps a field the way a urlencoded body does, so each field is checked on its own value.
+            Some(QuerystringPlan {
+                required,
+                encoding: QuerystringEncoding::FormUrlencoded { fields },
+                ..
+            }) => {
+                for position in super::form_field_positions(fields, &type_name, *required) {
+                    let (repeated_wrapper, optional_repeated_wrapper) =
+                        wrapper_repetition(model, fields, &position.access);
+                    checks.push(RequestCheck {
+                        access: body_member_access(
+                            &position.access,
+                            InputMember::Querystring,
+                            root,
+                            *required,
+                            repeated_wrapper,
+                            optional_repeated_wrapper,
+                        ),
+                        base_path: body_member_path(&position.access, group, repeated_wrapper),
+                        validator: format!("validate{}", position.name),
+                        guarded: position.guarded,
+                        content_type: None,
+                    });
+                }
+            }
+            _ => checks.push(RequestCheck {
+                access: input_member(InputMember::Querystring, root),
+                validator: format!("validate{type_name}"),
+                base_path: format!("[{}]", render_ts_string(group)),
+                guarded: true,
+                content_type: None,
+            }),
+        }
     }
     // A required body is always sent, so it is validated unconditionally; an optional body — or any
     // member reached through one — is skipped when absent, matching the parameter presence rule.
@@ -1344,23 +1371,12 @@ fn request_validation_checks(
     if let Some(body) = &operation.request_body {
         for position in request_body_validator_positions(body, plan.body_plan.as_ref(), stem) {
             let access = position.access;
-            let (repeated_wrapper, optional_repeated_wrapper) =
-                match (&access, plan.body_plan.as_ref()) {
-                    (
-                        RequestBodyAccess::Field { key, wrapped: true },
-                        Some(
-                            BodyPlan::FormUrlencoded { fields, .. }
-                            | BodyPlan::Multipart { fields, .. },
-                        ),
-                    ) => fields
-                        .iter()
-                        .find(|field| field.name == key.as_str())
-                        .map_or((false, false), |field| {
-                            let repeated = form_field_render_schema(model, field).repeated;
-                            (repeated, repeated && !field.required)
-                        }),
-                    _ => (false, false),
-                };
+            let (repeated_wrapper, optional_repeated_wrapper) = match plan.body_plan.as_ref() {
+                Some(
+                    BodyPlan::FormUrlencoded { fields, .. } | BodyPlan::Multipart { fields, .. },
+                ) => wrapper_repetition(model, fields, &access),
+                _ => (false, false),
+            };
             let content_type = match &access {
                 RequestBodyAccess::Arm { media } => {
                     let chain = if body.required { "." } else { "?." };
@@ -1375,12 +1391,13 @@ fn request_validation_checks(
             checks.push(RequestCheck {
                 access: body_member_access(
                     &access,
+                    InputMember::Body,
                     root,
                     body.required,
                     repeated_wrapper,
                     optional_repeated_wrapper,
                 ),
-                base_path: body_member_path(&access, repeated_wrapper),
+                base_path: body_member_path(&access, "body", repeated_wrapper),
                 validator: format!("validate{}", position.name),
                 guarded: position.guarded,
                 content_type,
@@ -1397,12 +1414,13 @@ fn request_validation_checks(
 /// absent hop short-circuits to `undefined` and the call is skipped rather than throwing.
 fn body_member_access(
     access: &RequestBodyAccess,
+    member: InputMember<'_>,
     root: &str,
     body_required: bool,
     repeated_wrapper: bool,
     optional_repeated_wrapper: bool,
 ) -> String {
-    let base = input_member(InputMember::Body, root);
+    let base = input_member(member, root);
     let chain = if body_required { "." } else { "?." };
     match access {
         RequestBodyAccess::Whole => base,
@@ -1432,19 +1450,38 @@ fn body_member_access(
     }
 }
 
-/// The issue path for one request-body validator position, mirroring the accessor hop for hop.
-fn body_member_path(access: &RequestBodyAccess, repeated_wrapper: bool) -> String {
+/// Whether a wrapped form field repeats its wrapper, and whether that repetition is optional, so the accessor unwraps each item's `.body`.
+fn wrapper_repetition(
+    model: &EmissionModel<'_>,
+    fields: &[FormFieldPlan],
+    access: &RequestBodyAccess,
+) -> (bool, bool) {
+    let RequestBodyAccess::Field { key, wrapped: true } = access else {
+        return (false, false);
+    };
+    fields
+        .iter()
+        .find(|field| field.name == key.as_str())
+        .map_or((false, false), |field| {
+            let repeated = form_field_render_schema(model, field).repeated;
+            (repeated, repeated && !field.required)
+        })
+}
+
+/// The issue path for one request-body or querystring validator position, rooted at its input `group` and mirroring the accessor hop for hop.
+fn body_member_path(access: &RequestBodyAccess, group: &str, repeated_wrapper: bool) -> String {
+    let group = render_ts_string(group);
     match access {
-        RequestBodyAccess::Whole => "[\"body\"]".to_owned(),
+        RequestBodyAccess::Whole => format!("[{group}]"),
         RequestBodyAccess::Field { key, wrapped } => {
             let key = render_ts_string(key);
             if *wrapped && !repeated_wrapper {
-                format!("[\"body\", {key}, \"body\"]")
+                format!("[{group}, {key}, \"body\"]")
             } else {
-                format!("[\"body\", {key}]")
+                format!("[{group}, {key}]")
             }
         }
-        RequestBodyAccess::Arm { .. } => "[\"body\", \"body\"]".to_owned(),
+        RequestBodyAccess::Arm { .. } => format!("[{group}, \"body\"]"),
     }
 }
 
@@ -9904,7 +9941,7 @@ mod tests {
             "{form}"
         );
         assert!(
-            form.contains("  if (input.querystring !== undefined) {\n    validateFormSearchQuerystring(input.querystring, [\"querystring\"], requestIssues);\n  }\n"),
+            form.contains("  validateFormSearchQuerystringTerm(input.querystring.term, [\"querystring\", \"term\"], requestIssues);\n  if (input.querystring.tags !== undefined) {\n    validateFormSearchQuerystringTags(input.querystring.tags, [\"querystring\", \"tags\"], requestIssues);\n  }\n  if (requestIssues.length > 0) {\n"),
             "{form}"
         );
 
