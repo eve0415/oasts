@@ -37,7 +37,8 @@ use crate::semantic::{TargetCase, normalize_identifier};
 
 use super::descriptor_index::{
     DescriptorTarget, Reject, SiblingImports, collect_operation_rejects, collect_rejects,
-    embedded_asset, emit_callbacks_index, emit_webhooks_index, render_sibling_imports,
+    distinct_rejects, embedded_asset, emit_callbacks_index, emit_webhooks_index,
+    render_sibling_imports,
 };
 use super::form_field_positions;
 use super::model::{EmissionModel, Registrar};
@@ -189,6 +190,7 @@ pub(crate) fn emit_validators_from_model(
     // fail the run. Every component and every operation position is emitted, so walking the
     // component schemas and operation schemas (into their children, never through `$ref` — the
     // target is itself a walked component) covers exactly the reachable set once.
+    // A Media Type or Response Object shared by reference is copied into each operation that names it, so `distinct_rejects` drops the repeats.
     let mut rejects = Vec::new();
     let target = DescriptorTarget {
         dir: model.dirs.validators,
@@ -221,7 +223,7 @@ pub(crate) fn emit_validators_from_model(
             collect_operation_rejects(&emitter, operation, false, reject_diagnostic, &mut rejects);
         }
     }
-    registrar.sink.extend(rejects);
+    registrar.sink.extend(distinct_rejects(rejects));
 
     // Validators is the terminal emitter, so renaming component targets that collide with the
     // injected kernel identifiers here is safe — no later emitter reads the allocation.
@@ -9290,6 +9292,53 @@ mod tests {
             operation
                 .contains("export function validateWatchTicksResponse200Envelope(value: unknown,"),
             "{operation}"
+        );
+    }
+
+    /// Two operations naming the same Media Type Object and the same Response Object, each holding a schema no check can be emitted for.
+    fn shared_unsupported_document() -> Value {
+        let operation = |operation_id: &str| {
+            json!({
+                "operationId": operation_id,
+                "responses": {
+                    "200": { "description": "ok", "content": {
+                        "application/jsonl": { "$ref": "#/components/mediaTypes/Feed" }
+                    } },
+                    "201": { "$ref": "#/components/responses/Shared" }
+                }
+            })
+        };
+        json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": {
+                "/a": { "get": operation("getA") },
+                "/b": { "get": operation("getB") }
+            },
+            "components": {
+                "mediaTypes": { "Feed": { "itemSchema": { "type": "mystery" } } },
+                "responses": { "Shared": { "description": "ok", "content": {
+                    "application/json": { "schema": { "type": "mystery" } }
+                } } }
+            }
+        })
+    }
+
+    #[test]
+    fn a_schema_shared_by_reference_is_rejected_once() {
+        let (_files, diagnostics) = compile(shared_unsupported_document());
+        let unknown = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == "OASTS6003")
+            .filter_map(|diagnostic| diagnostic.json_pointer.as_deref())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            unknown,
+            [
+                "/components/mediaTypes/Feed/itemSchema",
+                "/components/responses/Shared/content/application~1json/schema"
+            ],
+            "{diagnostics:#?}"
         );
     }
 

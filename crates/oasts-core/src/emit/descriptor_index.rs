@@ -82,6 +82,21 @@ pub(super) fn collect_rejects(
     });
 }
 
+/// The rejects with each repeated report dropped. A node shared by reference, such as a Media Type Object or a Response Object several operations name, is a copy in each operation it reaches, so walking every operation reports the same node once per copy.
+pub(super) fn distinct_rejects(rejects: Vec<Diagnostic>) -> impl Iterator<Item = Diagnostic> {
+    let first = {
+        let mut seen = HashSet::with_capacity(rejects.len());
+        rejects
+            .iter()
+            .map(|diagnostic| seen.insert(diagnostic.identity()))
+            .collect::<Vec<_>>()
+    };
+    rejects
+        .into_iter()
+        .zip(first)
+        .filter_map(|(diagnostic, first)| first.then_some(diagnostic))
+}
+
 pub(super) fn collect_operation_rejects(
     emitter: &Emitter<'_, '_>,
     operation: &Operation,

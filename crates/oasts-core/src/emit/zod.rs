@@ -21,7 +21,8 @@ use crate::response_media::{media_has_validatable_schema, sse_envelope};
 
 use super::descriptor_index::{
     DescriptorTarget, Reject, SiblingImports, collect_operation_rejects, collect_rejects,
-    embedded_asset, emit_callbacks_index, emit_webhooks_index, render_sibling_imports,
+    distinct_rejects, embedded_asset, emit_callbacks_index, emit_webhooks_index,
+    render_sibling_imports,
 };
 use super::form_field_positions;
 use super::model::{EmissionModel, Registrar};
@@ -145,7 +146,7 @@ pub(crate) fn emit_zod_from_model(
             collect_operation_rejects(&emitter, operation, false, reject_diagnostic, &mut rejects);
         }
     }
-    registrar.sink.extend(rejects);
+    registrar.sink.extend(distinct_rejects(rejects));
     model.reserve_names(ZOD_RESERVED_NAMES);
     // Every rename this artifact performs is done. From here the allocation is frozen, so the model
     // is reborrowed shared for the whole emission — which is what lets one emitter factory span the
@@ -4071,6 +4072,48 @@ mod tests {
             diagnostic.json_pointer.as_deref()
                 == Some("/paths/~1thing/get/responses/200/headers/X-Bad/schema")
         }));
+    }
+
+    #[test]
+    fn a_schema_shared_by_reference_is_rejected_once() {
+        let operation = |operation_id: &str| {
+            json!({
+                "operationId": operation_id,
+                "responses": {
+                    "200": { "description": "ok", "content": {
+                        "application/jsonl": { "$ref": "#/components/mediaTypes/Feed" }
+                    } },
+                    "201": { "$ref": "#/components/responses/Shared" }
+                }
+            })
+        };
+        let (_, diagnostics) = compile(json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": {
+                "/a": { "get": operation("getA") },
+                "/b": { "get": operation("getB") }
+            },
+            "components": {
+                "mediaTypes": { "Feed": { "itemSchema": { "type": "mystery" } } },
+                "responses": { "Shared": { "description": "ok", "content": {
+                    "application/json": { "schema": { "type": "mystery" } }
+                } } }
+            }
+        }));
+        let unknown = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == CODE_UNKNOWN_LEAF)
+            .filter_map(|diagnostic| diagnostic.json_pointer.as_deref())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            unknown,
+            [
+                "/components/mediaTypes/Feed/itemSchema",
+                "/components/responses/Shared/content/application~1json/schema"
+            ],
+            "{diagnostics:#?}"
+        );
     }
 
     #[test]
