@@ -357,6 +357,9 @@ fn emit_paths(
     if names_sse_event {
         reserved.insert(SSE_EVENT_BINDING);
     }
+    if operations.iter().any(super::operation_streams) {
+        reserved.extend(super::STREAM_GLOBALS);
+    }
     reserved.extend(super::representation_globals(&model.config.types));
     let (aliases, diagnostics) =
         assign_import_aliases(&declared, &reserved, &component_imports, &source);
@@ -630,6 +633,9 @@ fn emit_operation(
         reserved.extend(["Record", "requestBody"]);
         if responses_name_sse_event(operation, projector) {
             reserved.insert(SSE_EVENT_BINDING);
+        }
+        if super::operation_streams(operation) {
+            reserved.extend(super::STREAM_GLOBALS);
         }
         reserved.extend(super::representation_globals(&model.config.types));
         reserved.extend(super::querystring_globals(model, operation));

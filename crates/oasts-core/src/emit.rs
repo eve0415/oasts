@@ -700,6 +700,24 @@ fn merge_emission(
     files.extend(emission.files);
 }
 
+/// The TypeScript globals a streaming payload type names: bytes are `ReadableStream<Uint8Array>`, a stream of items is `AsyncIterable<Item>`, and an OpenAPI 3.2 sequential body also takes `Iterable<Item>`.
+/// A module rendering a stream reserves all three, so a component of the same name is aliased away from the global instead of shadowing it.
+pub(super) const STREAM_GLOBALS: [&str; 3] = ["AsyncIterable", "Iterable", "ReadableStream"];
+
+/// Whether any request-body or response media of this operation is a stream, so a module rendering its payload types names [`STREAM_GLOBALS`].
+pub(super) fn operation_streams(operation: &Operation) -> bool {
+    let streams =
+        |media: &[MediaType]| media.iter().any(|media| media_stream_kind(media).is_some());
+    operation
+        .request_body
+        .as_ref()
+        .is_some_and(|body| streams(&body.media_types))
+        || operation
+            .responses
+            .iter()
+            .any(|response| streams(&response.media_types))
+}
+
 /// Whether this operation's rendered types name `SseEvent`: a response event stream whose item renders as an event, or an OpenAPI 3.2 event-stream request body, whose items are events the caller hands over. An OpenAPI 3.0/3.1 streaming request body renders as bytes and names nothing.
 fn operation_names_sse_event(operation: &Operation) -> bool {
     let response = operation.responses.iter().any(|response| {
@@ -3672,6 +3690,9 @@ impl Emitter<'_, '_> {
             if operation_names_sse_event(operation) {
                 reserved.insert("SseEvent");
             }
+            if operation_streams(operation) {
+                reserved.extend(STREAM_GLOBALS);
+            }
             assign_import_aliases(&declared, &reserved, &imports, &operation.source)
         };
         self.set_import_aliases(aliases);
@@ -6087,6 +6108,7 @@ mod tests {
         "Pick",
         "Promise",
         "PromiseLike",
+        "ReadableStream",
         "Readonly",
         "ReadonlyArray",
         "ReadonlyMap",
@@ -6261,9 +6283,36 @@ mod tests {
                     }
                 }),
             );
+            // An OpenAPI 3.2 JSON Lines body and response of the bare component, whose payload types name `ReadableStream`, `AsyncIterable` and `Iterable` beside it: `AsyncIterable<Iterable>` is the shape that breaks when the import is not aliased.
+            paths.insert(
+                format!("/stream/{}", name.to_lowercase()),
+                json!({
+                    "post": {
+                        "operationId": format!("stream{name}"),
+                        "parameters": [{
+                            "name": "mode",
+                            "in": "query",
+                            "required": true,
+                            "schema": { "$ref": format!("#/components/schemas/{name}") }
+                        }],
+                        "requestBody": {
+                            "required": true,
+                            "content": { "application/jsonl": {
+                                "itemSchema": { "$ref": format!("#/components/schemas/{name}") }
+                            } }
+                        },
+                        "responses": { "200": {
+                            "description": "ok",
+                            "content": { "application/jsonl": {
+                                "itemSchema": { "$ref": format!("#/components/schemas/{name}") }
+                            } }
+                        } }
+                    }
+                }),
+            );
         }
         json!({
-            "openapi": "3.1.0",
+            "openapi": "3.2.0",
             "info": { "title": "builtin names", "version": "1" },
             "servers": [{ "url": "https://api.example.test" }],
             "paths": Value::Object(paths),
@@ -6330,12 +6379,23 @@ mod tests {
     /// that names every global generic, so a regression fails here rather than on a user's corpus.
     #[test]
     fn no_builtin_generics_in_schema_bearing_modules() {
-        let (files, diagnostics) = compile_all_artifacts(builtin_named_document(), |config| {
+        let (mut files, diagnostics) = compile_all_artifacts(builtin_named_document(), |config| {
             config.types.date_time = crate::config::DateTimeRepresentation::Date;
         });
         // Asserted as "no diagnostics at all" rather than "no errors": a predicate over an empty
         // list never runs its closure, and the coverage gate reads that as a dead line.
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        // The MSW artifact refuses a body whose application type converts, so its modules are compiled apart, on the string representation, where every handler is emitted.
+        let (msw_files, msw_diagnostics) =
+            compile_all_artifacts(builtin_named_document(), |config| {
+                config.artifacts.msw.enabled = true;
+            });
+        assert!(msw_diagnostics.is_empty(), "{msw_diagnostics:?}");
+        files.extend(
+            msw_files
+                .into_iter()
+                .filter(|file| file.relative_path.starts_with("msw/")),
+        );
 
         // One report line per module that names a global generic at all, listing the ones it also
         // binds. Built for every such module rather than only for offenders, so the reporting path
