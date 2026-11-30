@@ -1458,16 +1458,20 @@ impl<'model, 'input> Emitter<'model, 'input> {
                 .iter()
                 .any(|branch| !self.property_required(branch, property, &mut HashSet::new()))
         {
-            // A declared defaultMapping that names no branch is already reported above, and the narrowing analysis below would only restate either case as a warning.
-            if discriminator.default_mapping.is_none() {
-                diagnostics.push(source_diagnostic(
-                    CODE_DISCRIMINATOR_DEFAULT_REQUIRED,
-                    format!(
-                        "discriminator property '{property}' is optional in at least one branch, so OpenAPI 3.2 requires a defaultMapping naming the schema a payload without it selects"
-                    ),
-                    &discriminator.source,
-                ));
-            }
+            // A dangling defaultMapping satisfies the requirement no better than an absent one, and the narrowing analysis below would only restate either case as a warning.
+            let message = match discriminator.default_mapping.as_deref() {
+                None => format!(
+                    "discriminator property '{property}' is optional in at least one branch but the discriminator has no defaultMapping; OpenAPI 3.2 requires one naming the schema a payload without it selects"
+                ),
+                Some(target) => format!(
+                    "discriminator property '{property}' is optional in at least one branch but defaultMapping '{target}' names no branch of this union; OpenAPI 3.2 requires it to name the schema a payload without it selects"
+                ),
+            };
+            diagnostics.push(source_diagnostic(
+                CODE_DISCRIMINATOR_DEFAULT_REQUIRED,
+                message,
+                &discriminator.source,
+            ));
             return;
         }
         match self.prove_discriminator_tags(branches, discriminator, &mapping_targets) {
@@ -11065,6 +11069,21 @@ mod tests {
         );
     }
 
+    fn diagnostic_locations(
+        diagnostics: &[Diagnostic],
+    ) -> Vec<(&'static str, Severity, Option<&str>)> {
+        diagnostics
+            .iter()
+            .map(|diagnostic| {
+                (
+                    diagnostic.code,
+                    diagnostic.severity,
+                    diagnostic.json_pointer.as_deref(),
+                )
+            })
+            .collect()
+    }
+
     #[test]
     fn a_3_2_optional_discriminator_without_default_mapping_is_an_error() {
         let discriminator = json!({ "propertyName": "petType", "mapping": pet_mapping() });
@@ -11073,8 +11092,16 @@ mod tests {
             json!({}),
         );
         assert_eq!(
-            diagnostic_codes(&diagnostics),
-            [(CODE_DISCRIMINATOR_DEFAULT_REQUIRED, Severity::Error)]
+            diagnostic_locations(&diagnostics),
+            [(
+                CODE_DISCRIMINATOR_DEFAULT_REQUIRED,
+                Severity::Error,
+                Some("/components/schemas/Pet/discriminator")
+            )]
+        );
+        assert!(
+            diagnostics[0].message.contains("has no defaultMapping"),
+            "{diagnostics:#?}"
         );
         // A `required` beside the discriminator makes the property required for every branch.
         let (_files, diagnostics) = compile(
@@ -11092,7 +11119,7 @@ mod tests {
                 .all(|diagnostic| diagnostic.code != CODE_DISCRIMINATOR_DEFAULT_REQUIRED),
             "{diagnostics:#?}"
         );
-        // A `defaultMapping` naming no branch is reported as dangling, not as missing.
+        // A `defaultMapping` naming no branch selects nothing, so the requirement still stands beside the dangling-target warning.
         let (_files, diagnostics) = compile(
             pet_union_document(
                 "3.2.0",
@@ -11103,8 +11130,25 @@ mod tests {
             json!({}),
         );
         assert_eq!(
-            diagnostic_codes(&diagnostics),
-            [(CODE_MAPPING_TARGET, Severity::Warning)]
+            diagnostic_locations(&diagnostics),
+            [
+                (
+                    CODE_MAPPING_TARGET,
+                    Severity::Warning,
+                    Some("/components/schemas/Pet/discriminator")
+                ),
+                (
+                    CODE_DISCRIMINATOR_DEFAULT_REQUIRED,
+                    Severity::Error,
+                    Some("/components/schemas/Pet/discriminator")
+                )
+            ]
+        );
+        assert!(
+            diagnostics[1]
+                .message
+                .contains("defaultMapping 'Ghost' names no branch of this union"),
+            "{diagnostics:#?}"
         );
         // OpenAPI 3.1 keeps its narrowing warning.
         let (_files, diagnostics) = compile(
@@ -11168,6 +11212,44 @@ mod tests {
             "properties": { "petType": { "type": "string" } }
         });
         assert!(!defaults_required(document));
+    }
+
+    #[test]
+    fn a_dangling_default_mapping_on_a_required_discriminator_is_only_a_warning() {
+        let mut document = pet_union_document(
+            "3.2.0",
+            json!(null),
+            json!({ "propertyName": "petType", "mapping": pet_mapping(), "defaultMapping": "Ghost" }),
+            json!({}),
+        );
+        document["components"]["schemas"]["OtherPet"]["required"] = json!(["petType", "name"]);
+        let (files, diagnostics) = compile(document, json!({}));
+        // `OtherPet` requires `petType` but fixes no literal for it, so the narrowing analysis still runs and warns.
+        assert_eq!(
+            diagnostic_locations(&diagnostics),
+            [
+                (
+                    CODE_MAPPING_TARGET,
+                    Severity::Warning,
+                    Some("/components/schemas/Pet/discriminator")
+                ),
+                (
+                    CODE_DISCRIMINATOR_NARROWING,
+                    Severity::Warning,
+                    Some("/components/schemas/Pet/discriminator")
+                )
+            ]
+        );
+        assert!(
+            diagnostics[0]
+                .message
+                .contains("defaultMapping 'Ghost' names no branch of this union"),
+            "{diagnostics:#?}"
+        );
+        assert_eq!(
+            pet_declaration(&files),
+            "export type Pet = Cat | Dog | OtherPet;"
+        );
     }
 
     #[test]
