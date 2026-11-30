@@ -1296,7 +1296,7 @@ fn response_transform_diagnostics(
     let mut diagnostics = Vec::new();
     for response in &operation.responses {
         for media in &response.media_types {
-            // Every payload the kernel writes with `JSON.stringify`, one value or one item at a time, which throws on a `bigint`.
+            // Every payload the kernel writes from a typed value: with `JSON.stringify`, which throws on a `bigint`, or as a text event, whose `retry` must be a number.
             if !matches!(
                 response_payload_kind(media, projector),
                 "json" | "json-lines" | "json-seq" | "sse-json" | "sse-text"

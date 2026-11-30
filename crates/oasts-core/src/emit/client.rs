@@ -86,9 +86,9 @@ pub(crate) fn emit_client_from_model(
             if body_sends_event_stream(body) {
                 helper_ids.insert(SSE_ENCODE_REGION.to_owned());
             }
-            helper_ids.extend(
-                body_stream_items(body).map(|items| sequence_encoder(items.kind).0.to_owned()),
-            );
+            for_each_stream_items(body, &mut |items| {
+                helper_ids.insert(sequence_encoder(items.kind).0.to_owned());
+            });
         }
         let relative_path = format!("{}/operations/{file_base}.ts", model.dirs.client);
         registrar.register_path(&relative_path, &operation.source);
@@ -394,7 +394,11 @@ fn emit_operation(
                     .is_some_and(|kind| kind.names_sse_event(false))
             })
     }) || plan.body_plan.as_ref().is_some_and(|body| {
-        body_stream_items(body).any(|items| StreamKind::Sequence(items.kind).names_sse_event(true))
+        let mut names = false;
+        for_each_stream_items(body, &mut |items| {
+            names |= StreamKind::Sequence(items.kind).names_sse_event(true);
+        });
+        names
     });
     let mut component_imports = BTreeMap::<String, BTreeSet<String>>::new();
     let documentation = model.config.documentation.clone();
@@ -504,13 +508,15 @@ fn emit_operation(
             let mut globals = super::representation_globals(&model.config.types);
             globals.extend(super::querystring_globals(model, operation));
             let extended;
-            let reserved = if globals.is_empty() {
+            // A module writing `SseEvent` imports it from the runtime, so a component of that name is aliased away from it.
+            let reserved = if globals.is_empty() && !uses_sse_event {
                 client_module_bindings()
             } else {
                 extended = client_module_bindings()
                     .iter()
                     .copied()
                     .chain(globals)
+                    .chain(uses_sse_event.then_some("SseEvent"))
                     .collect::<BTreeSet<&str>>();
                 &extended
             };
@@ -711,7 +717,9 @@ fn emit_operation(
         helper_names.insert(RAW_STREAM_READER);
     }
     if let Some(body) = &plan.body_plan {
-        helper_names.extend(body_stream_items(body).map(|items| sequence_encoder(items.kind).1));
+        for_each_stream_items(body, &mut |items| {
+            helper_names.insert(sequence_encoder(items.kind).1);
+        });
     }
     if !helper_names.is_empty() {
         output.push_str("import { ");
@@ -2400,22 +2408,24 @@ fn collect_body_imports(
     }
 }
 
-/// The items of every OpenAPI 3.2 sequential arm of a body, a discriminated body's arms included.
-fn body_stream_items(plan: &BodyPlan) -> Box<dyn Iterator<Item = &StreamItems> + '_> {
+/// Visits the items of every OpenAPI 3.2 sequential arm of a body, a discriminated body's arms included.
+fn for_each_stream_items<'plan>(plan: &'plan BodyPlan, visit: &mut impl FnMut(&'plan StreamItems)) {
     match plan {
         BodyPlan::TopLevelStream {
             items: Some(items), ..
         }
-        | BodyPlan::Sequence { items, .. } => Box::new(std::iter::once(items)),
+        | BodyPlan::Sequence { items, .. } => visit(items),
         BodyPlan::ContentTypeDiscriminated { arms, .. } => {
-            Box::new(arms.iter().flat_map(|arm| body_stream_items(&arm.plan)))
+            for arm in arms {
+                for_each_stream_items(&arm.plan, visit);
+            }
         }
         BodyPlan::Json { .. }
         | BodyPlan::TopLevelText { .. }
         | BodyPlan::TopLevelBinary { .. }
         | BodyPlan::TopLevelStream { items: None, .. }
         | BodyPlan::FormUrlencoded { .. }
-        | BodyPlan::Multipart { .. } => Box::new(std::iter::empty()),
+        | BodyPlan::Multipart { .. } => {}
     }
 }
 
@@ -10582,6 +10592,65 @@ mod tests {
         assert!(
             !serialize.contains("export function encodeJsonLines("),
             "{serialize}"
+        );
+    }
+
+    #[test]
+    fn a_component_named_like_the_event_type_is_aliased_where_the_client_names_that_type() {
+        let mut document = sequential_document();
+        document["components"]["schemas"]["SseEvent"] = json!({ "type": "object" });
+        document["paths"]["/publish"]["post"]["requestBody"]["content"]["text/event-stream"]["itemSchema"]
+            ["properties"]["data"]["contentSchema"] =
+            json!({ "$ref": "#/components/schemas/SseEvent" });
+        let (files, diagnostics) = emit_all_client_files(&document);
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let publish = operation_file(&files, "publishticks");
+        assert!(
+            publish.contains(
+                "import type { SseEvent as SseEventBody } from \"../../types/components/sseevent.js\";"
+            ),
+            "{publish}"
+        );
+        assert!(
+            publish.contains("  body: ReadableStream<Uint8Array> | AsyncIterable<SseEvent<SseEventBody>> | Iterable<SseEvent<SseEventBody>>;\n"),
+            "{publish}"
+        );
+    }
+
+    #[test]
+    fn a_discriminated_body_frames_its_sequential_arm_with_the_encoder_it_imports() {
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": { "/mixed": { "post": {
+                "operationId": "sendMixed",
+                "requestBody": { "required": true, "content": {
+                    "application/json": { "schema": { "type": "string" } },
+                    "application/jsonl": { "itemSchema": { "type": "string" } }
+                } },
+                "responses": { "204": { "description": "accepted" } }
+            } } }
+        });
+        let (files, diagnostics) = emit_all_client_files(&document);
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let mixed = operation_file(&files, "sendmixed");
+        assert!(
+            mixed.contains(
+                "[\"application/jsonl\", iterableBody(\"application/jsonl\", encodeJsonLines)],"
+            ),
+            "{mixed}"
+        );
+        assert!(
+            mixed.contains("import { encodeJsonLines } from \"../../runtime/serialize.js\";"),
+            "{mixed}"
+        );
+        assert!(
+            mixed.contains("{ contentType: \"application/jsonl\"; body: ReadableStream<Uint8Array> | AsyncIterable<string> | Iterable<string> }"),
+            "{mixed}"
+        );
+        assert!(
+            runtime_file(&files, "serialize.ts").contains("export function encodeJsonLines("),
+            "the arm's encoder region is selected"
         );
     }
 }

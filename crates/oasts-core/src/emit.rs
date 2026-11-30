@@ -3666,9 +3666,13 @@ impl Emitter<'_, '_> {
                     declared.insert(format!("{response_name}Headers"));
                 }
             }
-            let mut globals = representation_globals(&self.model.config.types);
-            globals.extend(querystring_globals(self.model, operation));
-            assign_import_aliases(&declared, &globals, &imports, &operation.source)
+            // A module naming `SseEvent` imports it from `../stream`, so a component of that name is aliased away from it.
+            let mut reserved = representation_globals(&self.model.config.types);
+            reserved.extend(querystring_globals(self.model, operation));
+            if operation_names_sse_event(operation) {
+                reserved.insert("SseEvent");
+            }
+            assign_import_aliases(&declared, &reserved, &imports, &operation.source)
         };
         self.set_import_aliases(aliases);
         self.deferred_diagnostics
@@ -13512,6 +13516,42 @@ mod tests {
         );
         assert!(
             publish.contains("import type { SseEvent } from \"../stream.js\";"),
+            "{publish}"
+        );
+    }
+
+    #[test]
+    fn a_component_named_like_the_event_type_is_aliased_where_the_types_name_that_type() {
+        let event = json!({ "itemSchema": { "type": "object", "properties": { "data": {
+            "type": "string",
+            "contentMediaType": "application/json",
+            "contentSchema": { "$ref": "#/components/schemas/SseEvent" }
+        } } } });
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "test", "version": "1" },
+            "components": { "schemas": { "SseEvent": { "type": "object" } } },
+            "paths": { "/publish": { "post": {
+                "operationId": "publishTicks",
+                "requestBody": { "required": true, "content": { "text/event-stream": event } },
+                "responses": { "204": { "description": "accepted" } }
+            } } }
+        });
+        let (files, diagnostics) = compile(document, json!({}));
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        let publish = &files
+            .iter()
+            .find(|file| file.relative_path == "types/operations/publishticks.ts")
+            .expect("types operation file")
+            .content;
+        assert!(
+            publish.contains(
+                "import type { SseEvent as SseEventBody } from \"../components/sseevent.js\";"
+            ),
+            "{publish}"
+        );
+        assert!(
+            publish.contains("AsyncIterable<SseEvent<SseEventBody>>"),
             "{publish}"
         );
     }
