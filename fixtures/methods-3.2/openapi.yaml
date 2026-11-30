@@ -1,0 +1,148 @@
+openapi: 3.2.1
+info:
+  title: OpenAPI 3.2 HTTP methods
+  version: 1.0.0
+  description: >-
+    A QUERY beside a GET on the same path, a templated QUERY, additionalOperations keys in three
+    spellings, a webhook and a callback declared with QUERY or a custom method, and a link whose
+    operationRef points into additionalOperations.
+servers:
+  - url: https://methods.example.test/v1
+components:
+  schemas:
+    Item:
+      type: object
+      required:
+        - id
+        - name
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+    Filter:
+      type: object
+      required:
+        - term
+      properties:
+        term:
+          type: string
+        limit:
+          type: integer
+paths:
+  /items:
+    get:
+      operationId: listItems
+      responses:
+        '200':
+          description: every item
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Item'
+    query:
+      operationId: searchItems
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Filter'
+      responses:
+        '200':
+          description: the items the filter selects
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Item'
+    additionalOperations:
+      COPY:
+        operationId: copyItems
+        parameters:
+          - name: Destination
+            in: header
+            required: true
+            schema:
+              type: string
+        responses:
+          '201':
+            description: the copy
+            content:
+              application/json:
+                schema:
+                  $ref: '#/components/schemas/Item'
+            links:
+              PurgeCopy:
+                operationRef: '#/paths/~1items~1{itemId}/additionalOperations/purge'
+                parameters:
+                  itemId: $response.body#/id
+        callbacks:
+          onCopied:
+            '{$request.header.Destination}':
+              query:
+                requestBody:
+                  required: true
+                  content:
+                    application/json:
+                      schema:
+                        $ref: '#/components/schemas/Item'
+                responses:
+                  '204':
+                    description: acknowledged
+  /items/{itemId}:
+    parameters:
+      - name: itemId
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      operationId: getItem
+      responses:
+        '200':
+          description: the item
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Item'
+    query:
+      operationId: queryItem
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Filter'
+      responses:
+        '200':
+          description: the item, if the filter selects it
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Item'
+    additionalOperations:
+      purge:
+        responses:
+          '204':
+            description: purged
+      X-PURGE:
+        responses:
+          '204':
+            description: purged everywhere
+webhooks:
+  itemChanged:
+    additionalOperations:
+      NOTIFY:
+        requestBody:
+          required: true
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Item'
+        responses:
+          '204':
+            description: acknowledged

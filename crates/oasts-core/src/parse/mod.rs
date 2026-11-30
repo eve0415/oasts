@@ -7460,7 +7460,13 @@ mod tests {
 
     #[test]
     fn official_fixtures_parse_without_input_errors() {
-        for name in ["petstore-3.0", "tictactoe-3.1", "petstore-3.2", "rules-3.2"] {
+        for name in [
+            "petstore-3.0",
+            "tictactoe-3.1",
+            "petstore-3.2",
+            "rules-3.2",
+            "methods-3.2",
+        ] {
             let (_config, graph) = load_fixture(name);
             let mut sink = DiagnosticSink::new();
             let ir = parse(&graph, &mut sink).expect("supported fixture");
