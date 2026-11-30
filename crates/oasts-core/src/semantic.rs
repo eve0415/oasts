@@ -6564,8 +6564,7 @@ mod tests {
             )]
         );
 
-        // An override never consults `operationId`, so even the `!` operation that one named
-        // composes the override with its method's spelled-out fragment.
+        // An override never consults `operationId`, so even the `!` operation that one named composes the override with its method's spelled-out fragment.
         let mut sink = DiagnosticSink::new();
         let overridden = analyze_with_options(
             ir_clone,
@@ -6621,8 +6620,7 @@ mod tests {
             .iter()
             .find(|diagnostic| diagnostic.code == CODE_WEBHOOK_NAME)
             .expect("webhook collision diagnostic");
-        // `Hook_1` is not offered for `alpha`: composed with `alpha`'s method it is `Hook_1XPurge`,
-        // the stem `seeded` already holds.
+        // `Hook_1` is not offered for `alpha`: composed with `alpha`'s method it is `Hook_1XPurge`, the stem `seeded` already holds.
         assert_eq!(
             collision.naming_override_suggestions.as_deref(),
             Some(&vec![

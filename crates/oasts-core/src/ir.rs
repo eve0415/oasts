@@ -167,8 +167,7 @@ pub enum MethodKind {
     /// One of the Path Item Object's fixed method fields; `method` is that field name, lowercase.
     #[default]
     Fixed,
-    /// An OpenAPI 3.2 `additionalOperations` entry; `method` is its key exactly as written, which
-    /// is the spelling the request is sent with.
+    /// An OpenAPI 3.2 `additionalOperations` entry; `method` is its key exactly as written, which is the spelling the request is sent with.
     Additional,
 }
 
@@ -207,8 +206,7 @@ pub struct Operation {
 }
 
 impl Operation {
-    /// The method as a request sends it: a fixed method uppercased, an additional one verbatim,
-    /// since its key already carries the capitalization the document wants on the wire.
+    /// The method as a request sends it: a fixed method uppercased, an additional one verbatim, since its key already carries the capitalization the document wants on the wire.
     #[must_use]
     pub fn wire_method(&self) -> String {
         match self.method_kind {

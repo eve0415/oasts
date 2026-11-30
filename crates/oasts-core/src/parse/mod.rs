@@ -80,8 +80,7 @@ const METHODS: [&str; 8] = [
 ];
 /// The fixed method field OpenAPI 3.2 adds beside `METHODS` (RFC 10008).
 const QUERY_METHOD: &str = "query";
-/// Methods Fetch refuses to send (Fetch §2.2.1 "forbidden method"), beyond `TRACE`, which a fixed
-/// field already names.
+/// Methods Fetch refuses to send (Fetch §2.2.1 "forbidden method"), beyond `TRACE`, which a fixed field already names.
 const FETCH_FORBIDDEN_METHODS: [&str; 2] = ["connect", "track"];
 
 /// What a path item hands every operation it declares.
@@ -92,8 +91,7 @@ struct PathItemContext<'context> {
     servers: &'context [ServerEntry],
 }
 
-/// Why an `additionalOperations` key cannot name an operation, or `None` when it can. `siblings`
-/// are the map's keys equal to this one ignoring ASCII case, itself included.
+/// Why an `additionalOperations` key cannot name an operation, or `None` when it can. `siblings` are the map's keys equal to this one ignoring ASCII case, itself included.
 fn additional_method_rejection(key: &str, siblings: &[&str]) -> Option<String> {
     if key.is_empty() || !key.bytes().all(crate::media::is_tchar) {
         return Some("is not an HTTP method token (RFC 9110 §9.1)".to_owned());
@@ -841,12 +839,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
         operations
     }
 
-    /// Reads an OpenAPI 3.2 `additionalOperations` map. Each key is the method exactly as the
-    /// request sends it, so a key is refused when no request could carry it: one that is not an
-    /// RFC 9110 method token, one naming a method a fixed field already defines (which 3.2 forbids),
-    /// one Fetch refuses to send, or one that differs from a sibling only by case — MSW matches
-    /// methods case-insensitively and the two would derive the same operation name. Case-only
-    /// siblings are all refused, so which one survives never depends on key order.
+    /// Reads an OpenAPI 3.2 `additionalOperations` map. Each key is the method exactly as the request sends it, so a key is refused when no request could carry it: one that is not an RFC 9110 method token, one naming a method a fixed field already defines (which 3.2 forbids), one Fetch refuses to send, or one that differs from a sibling only by case — MSW matches methods case-insensitively and the two would derive the same operation name. Case-only siblings are all refused, so which one survives never depends on key order.
     fn parse_additional_operations(
         &mut self,
         node: &NodeView<'graph>,

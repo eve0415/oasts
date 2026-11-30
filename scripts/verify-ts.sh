@@ -562,8 +562,7 @@ generate_and_verify streaming-3.1 oasts-transform-validated.yaml "$work/streamin
 generate_and_verify streaming-3.1 oasts-msw.yaml "$work/streaming-msw" msw "streaming-3.1" link
 generate_and_verify petstore-3.2 oasts-msw.yaml "$work/petstore-3.2-msw" msw "petstore-3.2 (msw)" link
 generate_and_verify rules-3.2 oasts-msw.yaml "$work/rules-3.2-msw" msw "rules-3.2 (msw)" link
-# QUERY and additionalOperations handlers match through MSW's HttpHandler with a method string
-# rather than an `http` factory, which is the one path the rows above never take.
+# QUERY and additionalOperations handlers match through MSW's HttpHandler with a method string rather than an `http` factory, which is the one path the rows above never take.
 generate_and_verify methods-3.2 oasts-msw.yaml "$work/methods-msw" msw "methods-3.2" link
 
 # The tanstack artifact. Descriptors import no TanStack package, so unlike the msw and zod rows this
@@ -584,11 +583,9 @@ generate_and_verify tanstack-showcase-3.1 oasts-tanstack-date.yaml "$work/tansta
 pnpm exec tsc --strict --noEmit --skipLibCheck false --target es2022 --module esnext \
   --moduleResolution bundler "$work/tanstack-showcase/compile-assert/cases.ts"
 echo "compile-assert matrix ok: tanstack-showcase-3.1"
-# QUERY is the one read whose input travels in the body, so its key is the only one that appends a
-# method element; custom methods stay mutations.
+# QUERY is the one read whose input travels in the body, so its key is the only one that appends a method element; custom methods stay mutations.
 generate_and_verify methods-3.2 oasts-tanstack.yaml "$work/methods-tanstack" tanstack "methods-3.2"
-# The methods compile-assert reads the client, msw and tanstack trees together, so all three are
-# generated beside it in the msw row's directory, which already carries the node_modules link.
+# The methods compile-assert reads the client, msw and tanstack trees together, so all three are generated beside it in the msw row's directory, which already carries the node_modules link.
 (cd "$work/methods-msw" && "$OLDPWD/$bin" generate --config oasts.yaml \
   && "$OLDPWD/$bin" generate --config oasts-tanstack.yaml)
 pnpm exec tsc --strict --noEmit --skipLibCheck false --target es2022 --module esnext \

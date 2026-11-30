@@ -430,10 +430,7 @@ try {
 NODE
 echo "ok: runtime consumption (Vite-built ESM bundle, no node:module resolution hook)"
 
-# A QUERY request end to end through consumed output: the generated client sends it with its body,
-# and the generated MSW handler — which matches through MSW's HttpHandler with a method string,
-# since `http` has no QUERY factory — answers it under `setupServer`. `msw` stays external so the
-# handler and `setupServer` resolve one copy, the runtime workspace's install linked beside the tree.
+# A QUERY request end to end through consumed output: the generated client sends it with its body, and the generated MSW handler — which matches through MSW's HttpHandler with a method string, since `http` has no QUERY factory — answers it under `setupServer`. `msw` stays external so the handler and `setupServer` resolve one copy, the runtime workspace's install linked beside the tree.
 generate_fixture methods-js .js fixtures/methods-3.2 oasts-msw.yaml
 methods_fixture="$work/methods-js"
 ln -s "$runtime_root/node_modules" "$methods_fixture/node_modules"

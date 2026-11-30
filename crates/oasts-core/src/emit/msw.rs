@@ -2316,12 +2316,9 @@ fn default_base_url(operation: &Operation, root_servers: &[ServerEntry]) -> Opti
 
 /// How a generated handler matches an operation's HTTP method.
 struct MswMethod {
-    /// The `http` factory for the method, which is its lowercase name. `None` for a method `http`
-    /// has no factory for — `QUERY` and every `additionalOperations` key — which the handler
-    /// matches by passing the method string to MSW's `HttpHandler` instead.
+    /// The `http` factory for the method, which is its lowercase name. `None` for a method `http` has no factory for — `QUERY` and every `additionalOperations` key — which the handler matches by passing the method string to MSW's `HttpHandler` instead.
     factory: Option<&'static str>,
-    /// The method as the request carries it, as a TypeScript string literal. MSW compares it
-    /// case-insensitively.
+    /// The method as the request carries it, as a TypeScript string literal. MSW compares it case-insensitively.
     literal: String,
 }
 

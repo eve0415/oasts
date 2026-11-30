@@ -931,10 +931,7 @@ test("a custom method Node can parse is sent and intercepted with its declared s
   assert.deepEqual(seen, ["COPY"]);
 });
 
-// Under `setupServer` MSW reads each request back through Node's HTTP parser, which knows only the
-// uppercase methods in `http.METHODS`, so `purge` and `X-PURGE` never reach a handler there. The
-// generated client and handlers are joined through MSW's own `getResponse` instead, which is how a
-// browser's service worker hands a request to the same handlers.
+// Under `setupServer` MSW reads each request back through Node's HTTP parser, which knows only the uppercase methods in `http.METHODS`, so `purge` and `X-PURGE` never reach a handler there. The generated client and handlers are joined through MSW's own `getResponse` instead, which is how a browser's service worker hands a request to the same handlers.
 test("lowercase and hyphenated custom methods reach their handlers with the spelling they are sent in", async () => {
   const seen: string[] = [];
   const handlers = [

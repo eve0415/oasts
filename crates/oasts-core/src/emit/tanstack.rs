@@ -1024,9 +1024,7 @@ fn address_of(path_template: &[Segment]) -> Vec<String> {
         .collect()
 }
 
-/// Whether an operation is a read, i.e. whether it is a candidate for a query descriptor. `QUERY`
-/// is one: RFC 10008 defines it as safe and idempotent, a read whose input travels in the body. A
-/// custom `additionalOperations` method promises neither, so it stays a mutation.
+/// Whether an operation is a read, i.e. whether it is a candidate for a query descriptor. `QUERY` is one: RFC 10008 defines it as safe and idempotent, a read whose input travels in the body. A custom `additionalOperations` method promises neither, so it stays a mutation.
 fn is_read(operation: &Operation) -> bool {
     operation.method_kind == MethodKind::Fixed
         && matches!(operation.method.as_str(), "get" | "head" | QUERY_METHOD)
@@ -1035,21 +1033,14 @@ fn is_read(operation: &Operation) -> bool {
 /// The fixed `query` method, whose keys carry [`QUERY_KEY_MARKER`].
 const QUERY_METHOD: &str = "query";
 
-/// The key element a `QUERY` descriptor appends to its path key, so it never shares a cache entry
-/// with a `GET` on the same path. An array holding only a string is a shape no path segment
-/// produces — a literal is a bare string, a parameter a single-key object, and a mixed segment an
-/// array that always holds a parameter element — and the input object is never an array, so the
-/// marker cannot coincide with any element a `GET` key carries at the same depth. It sits before
-/// the input object, so invalidating the path key by prefix still reaches every `QUERY` entry.
+/// The key element a `QUERY` descriptor appends to its path key, so it never shares a cache entry with a `GET` on the same path. An array holding only a string is a shape no path segment produces — a literal is a bare string, a parameter a single-key object, and a mixed segment an array that always holds a parameter element — and the input object is never an array, so the marker cannot coincide with any element a `GET` key carries at the same depth. It sits before the input object, so invalidating the path key by prefix still reaches every `QUERY` entry.
 const QUERY_KEY_MARKER: &str = "[\"QUERY\"]";
 
 fn is_query_method(operation: &Operation) -> bool {
     operation.method_kind == MethodKind::Fixed && operation.method == QUERY_METHOD
 }
 
-/// Whether every arm of a request body tells two bodies apart once hashed into a key. TanStack
-/// hashes a key with `JSON.stringify`, which writes a `Blob`, a `File` or a `FormData` as `{}`, so
-/// two different binary or multipart bodies would share one cache entry.
+/// Whether every arm of a request body tells two bodies apart once hashed into a key. TanStack hashes a key with `JSON.stringify`, which writes a `Blob`, a `File` or a `FormData` as `{}`, so two different binary or multipart bodies would share one cache entry.
 fn body_is_keyable(plan: &BodyPlan) -> bool {
     match plan {
         BodyPlan::ContentTypeDiscriminated { arms, .. } => {
@@ -1151,12 +1142,7 @@ fn is_query_eligible(plan: &OperationPlan) -> Result<(), &'static str> {
 
 /// The non-path input sections an operation declares, in canonical order.
 ///
-/// A request body is included when one is declared. Only reads reach this. A `QUERY` body is the
-/// query itself, so it is what tells two of its calls apart. Fetch forbids a body on `GET` or
-/// `HEAD`, so such a call always fails at request construction and the body can never actually vary
-/// a response; it is keyed anyway, because leaving it out would make two descriptor calls that
-/// differ only in their body produce the same key, which is a claim about cache identity that is
-/// wrong on its own terms, whatever the transport later does with the request.
+/// A request body is included when one is declared. Only reads reach this. A `QUERY` body is the query itself, so it is what tells two of its calls apart. Fetch forbids a body on `GET` or `HEAD`, so such a call always fails at request construction and the body can never actually vary a response; it is keyed anyway, because leaving it out would make two descriptor calls that differ only in their body produce the same key, which is a claim about cache identity that is wrong on its own terms, whatever the transport later does with the request.
 fn input_sections(operation: &Operation) -> Vec<&'static str> {
     let mut sections = Vec::new();
     for (location, name) in [
@@ -1328,8 +1314,7 @@ fn emit_operation(
         return;
     }
     let body = if is_read(operation) {
-        // Only a `QUERY` body reaches the server, so only there does an unkeyable body make two
-        // different requests share one cache entry.
+        // Only a `QUERY` body reaches the server, so only there does an unkeyable body make two different requests share one cache entry.
         let unkeyable_body = is_query_method(operation)
             && plan
                 .body_plan

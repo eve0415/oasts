@@ -376,9 +376,7 @@ impl UnmatchedPatterns {
         Self { matched }
     }
 
-    /// Records everything one operation matches, across all four axes, with the matchers selection
-    /// itself uses — so a methods pattern that selects an operation regardless of case is never
-    /// also reported as matching nothing.
+    /// Records everything one operation matches, across all four axes, with the matchers selection itself uses — so a methods pattern that selects an operation regardless of case is never also reported as matching nothing.
     fn record_operation(&mut self, filters: &Filters, operation: &Operation) {
         self.record_operation_with(
             filters,
@@ -388,8 +386,7 @@ impl UnmatchedPatterns {
         );
     }
 
-    /// As `record_operation`, with the matchers supplied: one for the methods axis, one for the
-    /// rest.
+    /// As `record_operation`, with the matchers supplied: one for the methods axis, one for the rest.
     fn record_operation_with(
         &mut self,
         filters: &Filters,

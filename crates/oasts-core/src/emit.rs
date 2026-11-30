@@ -1115,8 +1115,7 @@ impl<'model, 'input> Emitter<'model, 'input> {
         if readonly {
             body.push_str("readonly ");
         }
-        // A fixed method is a bare lowercase key; an `additionalOperations` key is any method
-        // token, so `X-PURGE` has to be quoted.
+        // A fixed method is a bare lowercase key; an `additionalOperations` key is any method token, so `X-PURGE` has to be quoted.
         body.push_str(&render_property_key(method));
         body.push_str(": { ");
         if readonly {
