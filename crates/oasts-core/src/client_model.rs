@@ -1725,9 +1725,15 @@ fn plan_parameters(
                 ));
             }
             if plan.resolved.style == ParamStyle::DeepObject && parameter.explode == Some(false) {
+                // OAS 3.2 §4.12.2.2 settles what earlier versions left undefined: for deepObject,
+                // `explode` has no effect.
                 sink.push(source_diagnostic(
                     CODE_DEEP_OBJECT_FALSE_EXPLODE,
-                    "explode: false with deepObject is undefined in OAS; treating as deepObject",
+                    if version >= OasVersion::V3_2 {
+                        "explode: false has no effect with deepObject; treating as deepObject"
+                    } else {
+                        "explode: false with deepObject is undefined in OAS; treating as deepObject"
+                    },
                     &parameter.source,
                     Severity::Warning,
                 ));
@@ -7080,6 +7086,39 @@ mod tests {
         assert!(codes("3.2.0", json!(true)).is_empty());
         assert!(codes("3.2.0", Value::Null).is_empty());
         assert!(codes("3.1.1", json!(false)).is_empty());
+    }
+
+    #[test]
+    fn deep_object_false_explode_wording_follows_the_version() {
+        let parameters = json!([
+            { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } },
+            {
+                "name": "filter",
+                "in": "query",
+                "style": "deepObject",
+                "explode": false,
+                "schema": { "type": "object", "properties": { "a": { "type": "string" } } }
+            }
+        ]);
+        let message = |version: &str| {
+            let (_model, sink) = parameter_model(version, parameters.clone());
+            let messages = sink
+                .as_slice()
+                .iter()
+                .filter(|diagnostic| diagnostic.code == CODE_DEEP_OBJECT_FALSE_EXPLODE)
+                .map(|diagnostic| diagnostic.message.clone())
+                .collect::<Vec<_>>();
+            assert_eq!(messages.len(), 1, "{version}: {:#?}", sink.as_slice());
+            messages[0].clone()
+        };
+        assert_eq!(
+            message("3.2.0"),
+            "explode: false has no effect with deepObject; treating as deepObject"
+        );
+        assert_eq!(
+            message("3.1.1"),
+            "explode: false with deepObject is undefined in OAS; treating as deepObject"
+        );
     }
 
     fn content_param_model(
