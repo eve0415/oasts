@@ -1194,7 +1194,7 @@ fn field_plan(
     projector: &PrimitiveDomainProjector<'_>,
 ) -> FormFieldPlan {
     let style_applicable = encoding.is_some_and(|encoding| {
-        (!multipart || media.oas_version == OasVersion::V3_1)
+        (!multipart || media.oas_version >= OasVersion::V3_1)
             && (encoding.style.is_some()
                 || encoding.explode.is_some()
                 || encoding.allow_reserved_explicit)
@@ -1389,7 +1389,7 @@ fn default_part_media_impl(
         SchemaNode::Primitive {
             ty: PrimitiveType::String,
             ..
-        } if version == OasVersion::V3_1 && encoding.is_some() => {
+        } if version >= OasVersion::V3_1 && encoding.is_some() => {
             ("application/octet-stream", false)
         }
         SchemaNode::Primitive {
@@ -1406,13 +1406,13 @@ fn default_part_media_impl(
             default_part_media_impl(items, version, items_encoding, projector, visited)
         }
         SchemaNode::Array { .. } => ("text/plain", false),
-        SchemaNode::Any { .. } | SchemaNode::Finite { .. } if version == OasVersion::V3_1 => {
+        SchemaNode::Any { .. } | SchemaNode::Finite { .. } if version >= OasVersion::V3_1 => {
             // Mirror the `Primitive{String}` arm above: a schemaless 3.1 field carrying
             // `contentEncoding` transmits the already-encoded string on the wire (OAS 3.1.1), so it
             // is not a binary upload. Without the annotation the schemaless default stays binary.
             ("application/octet-stream", encoding.is_none())
         }
-        SchemaNode::AllOf { branches, .. } if version == OasVersion::V3_1 && encoding.is_some() => {
+        SchemaNode::AllOf { branches, .. } if version >= OasVersion::V3_1 && encoding.is_some() => {
             // A lowered conjunction (`SchemaMeta::split_for_conjunction`) scatters the original
             // schema's shape and its `contentEncoding` across sibling branches. Classify through
             // them with the reunited `encoding` so a `{$ref, contentEncoding}` part matches the
@@ -2212,7 +2212,7 @@ fn diagnose_form_media(
             ));
         }
         let style_applicable = encoding.is_some_and(|encoding| {
-            (!multipart || media.oas_version == OasVersion::V3_1)
+            (!multipart || media.oas_version >= OasVersion::V3_1)
                 && (encoding.style.is_some()
                     || encoding.explode.is_some()
                     || encoding.allow_reserved_explicit)

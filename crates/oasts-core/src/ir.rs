@@ -126,7 +126,9 @@ pub struct RemovedDeclarations {
     pub callbacks: Vec<String>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// A supported OpenAPI minor line. Ordered oldest first, so a rule one line introduces and every
+/// later line keeps is written `version >= OasVersion::V3_1`.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum OasVersion {
     V3_0,
     V3_1,

@@ -173,9 +173,9 @@ impl ParsedFinite {
             // hand the object and tuple paths a finite constraint carrying no values, which
             // asserts a restriction the document did not make in a dialect that cannot express it.
             declared: object.contains_key("enum")
-                || (version == OasVersion::V3_1 && object.contains_key("const")),
+                || (version >= OasVersion::V3_1 && object.contains_key("const")),
             enum_values: object.get("enum").and_then(Value::as_array).cloned(),
-            const_value: (version == OasVersion::V3_1)
+            const_value: (version >= OasVersion::V3_1)
                 .then(|| object.get("const").cloned())
                 .flatten(),
         }
@@ -1758,7 +1758,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 if raw_enum_empty {
                     let enum_pointer = append_pointer(&pointer, "enum");
                     let message = format!("server variable '{name}' declares an empty enum");
-                    if self.version == OasVersion::V3_1 {
+                    if self.version >= OasVersion::V3_1 {
                         self.sink.push(self.input_diagnostic(
                             CODE_SERVER_VAR_ENUM_EMPTY,
                             node.doc_id,
@@ -1779,7 +1779,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                     let message = format!(
                         "server variable '{name}' default '{default}' is not one of its enum values"
                     );
-                    if self.version == OasVersion::V3_1 {
+                    if self.version >= OasVersion::V3_1 {
                         self.sink.push(self.input_diagnostic(
                             CODE_SERVER_VAR_DEFAULT,
                             node.doc_id,
@@ -2081,7 +2081,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
     fn parse_schema_dispatch(&mut self, node: NodeView<'graph>) -> SchemaNode {
         if let Some(boolean) = node.value.as_bool() {
             let meta = self.schema_meta(&node, None);
-            if self.version == OasVersion::V3_1 {
+            if self.version >= OasVersion::V3_1 {
                 return if boolean {
                     SchemaNode::Any { meta }
                 } else {
@@ -2102,7 +2102,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             );
         };
         let mut meta = self.schema_meta(&node, Some(object));
-        if self.version == OasVersion::V3_1
+        if self.version >= OasVersion::V3_1
             && meta.validation_applicators().property_names.is_some()
         {
             self.sink.push(self.warning_diagnostic(
@@ -2232,7 +2232,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 };
             }
         }
-        if self.version == OasVersion::V3_1 {
+        if self.version >= OasVersion::V3_1 {
             for keyword in [
                 "contains",
                 "minContains",
@@ -2292,7 +2292,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
         // A dynamic reference is an applicator, exactly like `$ref`, so it counts as one piece of
         // the conjunction below. Under 3.0 it is not a keyword at all and falls through to the
         // unsupported path instead.
-        let dynamic = if self.version == OasVersion::V3_1 {
+        let dynamic = if self.version >= OasVersion::V3_1 {
             DYNAMIC_REF_KEYWORDS
                 .iter()
                 .find_map(|keyword| object.get(*keyword).map(|value| (*keyword, value)))
@@ -2408,7 +2408,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 meta,
             };
         }
-        if self.version == OasVersion::V3_1 && object.contains_key("prefixItems") {
+        if self.version >= OasVersion::V3_1 && object.contains_key("prefixItems") {
             return self.parse_tuple(node, object, meta);
         }
         self.parse_typed_schema(node, object, meta)
@@ -2477,7 +2477,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             });
         }
         if has_typed {
-            let typed = if self.version == OasVersion::V3_1 && object.contains_key("prefixItems") {
+            let typed = if self.version >= OasVersion::V3_1 && object.contains_key("prefixItems") {
                 self.parse_tuple(node, object, typed_meta)
             } else {
                 self.parse_typed_schema(node, object, typed_meta)
@@ -2751,7 +2751,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
         object: &'graph Map<String, Value>,
         mut meta: SchemaMeta,
     ) -> SchemaNode {
-        if self.version == OasVersion::V3_1
+        if self.version >= OasVersion::V3_1
             && let Some(types) = object.get("type").and_then(Value::as_array)
         {
             let mut names = Vec::new();
@@ -2867,7 +2867,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
         let finite = ParsedFinite::from_object(object, self.version);
         if object.contains_key("properties")
             || object.contains_key("additionalProperties")
-            || (self.version == OasVersion::V3_1 && object.contains_key("dependentRequired"))
+            || (self.version >= OasVersion::V3_1 && object.contains_key("dependentRequired"))
         {
             return self.parse_object(node, object, finite, meta);
         }
@@ -2980,7 +2980,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             "number" => self.parse_primitive(object, PrimitiveType::Number, finite, meta),
             "integer" => self.parse_primitive(object, PrimitiveType::Integer, finite, meta),
             "boolean" => self.parse_primitive(object, PrimitiveType::Boolean, finite, meta),
-            "null" if self.version == OasVersion::V3_1 => {
+            "null" if self.version >= OasVersion::V3_1 => {
                 self.parse_primitive(object, PrimitiveType::Null, finite, meta)
             }
             "object" => self.parse_object(node, object, finite, meta),
@@ -3115,7 +3115,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 })))
             }
         };
-        let dependent_required = if self.version == OasVersion::V3_1 {
+        let dependent_required = if self.version >= OasVersion::V3_1 {
             collect_dependent_required(object)
         } else {
             Vec::new()
@@ -3194,7 +3194,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 unsatisfiable: false,
             }
         };
-        if self.version == OasVersion::V3_1
+        if self.version >= OasVersion::V3_1
             && object
                 .get("type")
                 .and_then(Value::as_array)
@@ -3302,7 +3302,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 .get("writeOnly")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
-            content_encoding: (self.version == OasVersion::V3_1)
+            content_encoding: (self.version >= OasVersion::V3_1)
                 .then(|| string_field(object, "contentEncoding"))
                 .flatten(),
             docs: SchemaDocs {
@@ -3350,7 +3350,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             ValidationApplicators::default()
         } else {
             let mut pattern_properties = Vec::new();
-            if self.version == OasVersion::V3_1
+            if self.version >= OasVersion::V3_1
                 && let Some(value) = object.get("patternProperties")
             {
                 let pointer = append_pointer(&node.pointer, "patternProperties");
@@ -3388,7 +3388,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                     self.shape_error(node.doc_id, &pointer, "patternProperties must be an object");
                 }
             }
-            let min_contains = if self.version == OasVersion::V3_1 {
+            let min_contains = if self.version >= OasVersion::V3_1 {
                 object.get("minContains").and_then(|value| {
                     value.as_u64().or_else(|| {
                         self.shape_error(
@@ -3402,7 +3402,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             } else {
                 None
             };
-            let max_contains = if self.version == OasVersion::V3_1 {
+            let max_contains = if self.version >= OasVersion::V3_1 {
                 object.get("maxContains").and_then(|value| {
                     value.as_u64().or_else(|| {
                         self.shape_error(
@@ -3416,7 +3416,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             } else {
                 None
             };
-            let contains = (self.version == OasVersion::V3_1)
+            let contains = (self.version >= OasVersion::V3_1)
                 .then(|| object.get("contains"))
                 .flatten()
                 .map(|value| {
@@ -3431,7 +3431,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                     })
                 });
             let mut dependent_schemas = Vec::new();
-            if self.version == OasVersion::V3_1
+            if self.version >= OasVersion::V3_1
                 && let Some(value) = object.get("dependentSchemas")
             {
                 let pointer = append_pointer(&node.pointer, "dependentSchemas");
@@ -3453,7 +3453,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                     self.shape_error(node.doc_id, &pointer, "dependentSchemas must be an object");
                 }
             }
-            let conditional = (self.version == OasVersion::V3_1)
+            let conditional = (self.version >= OasVersion::V3_1)
                 .then(|| object.get("if"))
                 .flatten()
                 .map(|value| {
@@ -3487,7 +3487,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                         value,
                     }))
                 }),
-                property_names: (self.version == OasVersion::V3_1)
+                property_names: (self.version >= OasVersion::V3_1)
                     .then(|| object.get("propertyNames"))
                     .flatten()
                     .map(|value| {
@@ -3501,7 +3501,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 contains,
                 dependent_schemas,
                 conditional,
-                unevaluated_properties: (self.version == OasVersion::V3_1)
+                unevaluated_properties: (self.version >= OasVersion::V3_1)
                     .then(|| object.get("unevaluatedProperties"))
                     .flatten()
                     .map(|value| {
@@ -3511,7 +3511,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                             value,
                         }))
                     }),
-                unevaluated_items: (self.version == OasVersion::V3_1)
+                unevaluated_items: (self.version >= OasVersion::V3_1)
                     .then(|| object.get("unevaluatedItems"))
                     .flatten()
                     .map(|value| {
@@ -4455,7 +4455,7 @@ fn has_typed_or_constraint_content(object: &Map<String, Value>, version: OasVers
         "contentEncoding",
     ];
     BOTH_VERSIONS.iter().any(|key| object.contains_key(*key))
-        || (version == OasVersion::V3_1 && V3_1_ONLY.iter().any(|key| object.contains_key(*key)))
+        || (version >= OasVersion::V3_1 && V3_1_ONLY.iter().any(|key| object.contains_key(*key)))
 }
 
 /// Whether the lowered node carries a `not` that admits every instance, and so admits nothing
