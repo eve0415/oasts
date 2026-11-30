@@ -546,3 +546,127 @@ try {
 }
 NODE
 echo "ok: querystring and style: cookie round trip (generated client to generated MSW handler under setupServer)"
+
+# OpenAPI 3.2 sequential media end to end through consumed output: a JSON Lines and an RFC 7464 JSON text sequence response, each framed by the generated MSW handler from the items its resolver returns and decoded by the generated client, and a JSON Lines request body framed by the client and decoded by the handler.
+# A transport `fetch` wrapper keeps a copy of each body, so the bytes on the wire are compared literally as well as the decoded items.
+generate_fixture streaming-js .js fixtures/streaming-3.2 oasts-msw.yaml
+streaming_fixture="$work/streaming-js"
+ln -s "$runtime_root/node_modules" "$streaming_fixture/node_modules"
+printf '%s\n' \
+  'export { watchFeed } from "./generated-msw/client/operations/watchfeed.js";' \
+  'export { watchNotices } from "./generated-msw/client/operations/watchnotices.js";' \
+  'export { uploadTicks } from "./generated-msw/client/operations/uploadticks.js";' \
+  'export { createTransport } from "./generated-msw/runtime/transport.js";' \
+  'export { watchFeedHandler } from "./generated-msw/msw/handlers/watchfeed.js";' \
+  'export { watchNoticesHandler } from "./generated-msw/msw/handlers/watchnotices.js";' \
+  'export { uploadTicksHandler } from "./generated-msw/msw/handlers/uploadticks.js";' \
+  'export { setupServer } from "msw/node";' \
+  >"$streaming_fixture/streaming-entry.ts"
+streaming_bundle="$streaming_fixture/streaming-bundle.mjs"
+if ! "$esbuild_bin" "$streaming_fixture/streaming-entry.ts" --bundle --format=esm --platform=node \
+  --target=es2022 --packages=external --outfile="$streaming_bundle" >"$work/esbuild-streaming.log" 2>&1; then
+  cat "$work/esbuild-streaming.log" >&2
+  exit 1
+fi
+node --input-type=module - "$streaming_bundle" <<'NODE'
+import assert from "node:assert/strict";
+import { pathToFileURL } from "node:url";
+
+const bundle = await import(pathToFileURL(process.argv[2]).href);
+const baseUrl = "https://stream.example.test";
+const received = [];
+const server = bundle.setupServer(
+  bundle.watchFeedHandler(
+    ({ respond }) =>
+      respond({
+        match: 200,
+        status: 200,
+        contentType: "application/jsonl",
+        body: (function* () {
+          yield { seq: 1, at: "2026-01-01T00:00:00Z" };
+          yield { seq: 2, at: "2026-01-01T00:00:01Z" };
+          yield { seq: 3, at: "2026-01-01T00:00:02Z" };
+        })(),
+      }),
+    { baseUrl },
+  ),
+  bundle.watchNoticesHandler(
+    ({ respond }) =>
+      respond({
+        match: 200,
+        status: 200,
+        contentType: "application/json-seq",
+        body: (async function* () {
+          yield { reason: "maintenance" };
+          yield { reason: "upgrade" };
+        })(),
+      }),
+    { baseUrl },
+  ),
+  bundle.uploadTicksHandler(
+    async ({ body, respond }) => {
+      for await (const item of body) {
+        received.push(item);
+      }
+      return respond({ match: 204, status: 204 });
+    },
+    { baseUrl },
+  ),
+);
+server.listen({ onUnhandledFrame: "error" });
+const wire = [];
+const transport = bundle.createTransport({
+  baseUrl,
+  fetch: async (request) => {
+    const sent = request.body === null ? null : request.clone().text();
+    const response = await globalThis.fetch(request);
+    wire.push({ sent: await sent, response: response.clone() });
+    return response;
+  },
+});
+const collect = async (items) => {
+  const seen = [];
+  for await (const item of items) {
+    seen.push(item);
+  }
+  return seen;
+};
+try {
+  const feed = await bundle.watchFeed(transport, {});
+  assert.equal(feed.ok, true, JSON.stringify(feed));
+  assert.equal(feed.status, 200);
+  assert.deepEqual(await collect(feed.data), [
+    { seq: 1, at: "2026-01-01T00:00:00Z" },
+    { seq: 2, at: "2026-01-01T00:00:01Z" },
+    { seq: 3, at: "2026-01-01T00:00:02Z" },
+  ]);
+  assert.equal(
+    await wire[0].response.text(),
+    '{"seq":1,"at":"2026-01-01T00:00:00Z"}\n{"seq":2,"at":"2026-01-01T00:00:01Z"}\n{"seq":3,"at":"2026-01-01T00:00:02Z"}\n',
+  );
+
+  const notices = await bundle.watchNotices(transport, {});
+  assert.equal(notices.ok, true, JSON.stringify(notices));
+  assert.equal(notices.status, 200);
+  assert.deepEqual(await collect(notices.data), [{ reason: "maintenance" }, { reason: "upgrade" }]);
+  assert.equal(await wire[1].response.text(), '\u001e{"reason":"maintenance"}\n\u001e{"reason":"upgrade"}\n');
+
+  const upload = await bundle.uploadTicks(transport, {
+    body: [
+      { seq: 7, at: "2026-02-01T00:00:00Z" },
+      { seq: 8, at: "2026-02-01T00:00:01Z" },
+    ],
+  });
+  assert.equal(upload.ok, true, JSON.stringify(upload));
+  assert.equal(upload.status, 204);
+  assert.deepEqual(received, [
+    { seq: 7, at: "2026-02-01T00:00:00Z" },
+    { seq: 8, at: "2026-02-01T00:00:01Z" },
+  ]);
+  assert.equal(wire[2].sent, '{"seq":7,"at":"2026-02-01T00:00:00Z"}\n{"seq":8,"at":"2026-02-01T00:00:01Z"}\n');
+  assert.equal(wire.length, 3);
+} finally {
+  server.close();
+}
+NODE
+echo "ok: JSON Lines and JSON text sequence round trip (generated client to generated MSW handler under setupServer)"
