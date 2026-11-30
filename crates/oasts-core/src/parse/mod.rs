@@ -1773,8 +1773,8 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
         server_pointer: &str,
         url: &str,
     ) {
-        let mut seen: Vec<&str> = Vec::new();
-        let mut reported: Vec<&str> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut reported: HashSet<&str> = HashSet::new();
         let mut rest = url;
         while let Some(open) = rest.find('{') {
             let after_open = &rest[open + 1..];
@@ -1784,20 +1784,15 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             let name = &after_open[..close];
             if name.is_empty() {
                 // `{}` names no variable; the template grammar rejects it on its own.
-            } else if seen.contains(&name) {
-                if !reported.contains(&name) {
-                    reported.push(name);
-                    self.sink.push(self.input_diagnostic(
-                        CODE_SERVER_VAR_REPEATED,
-                        doc_id,
-                        &append_pointer(server_pointer, "url"),
-                        format!(
-                            "server URL '{url}' names variable '{name}' more than once; OpenAPI 3.2 allows each variable once per URL template"
-                        ),
-                    ));
-                }
-            } else {
-                seen.push(name);
+            } else if !seen.insert(name) && reported.insert(name) {
+                self.sink.push(self.input_diagnostic(
+                    CODE_SERVER_VAR_REPEATED,
+                    doc_id,
+                    &append_pointer(server_pointer, "url"),
+                    format!(
+                        "server URL '{url}' names variable '{name}' more than once; OpenAPI 3.2 allows each variable once per URL template"
+                    ),
+                ));
             }
             rest = &after_open[close + 1..];
         }
