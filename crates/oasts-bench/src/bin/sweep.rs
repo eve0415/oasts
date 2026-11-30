@@ -563,7 +563,7 @@ fn classify(code: &str) -> Outcome {
         => Outcome::Unsupported,
 
         // No arm for the msw operation warnings (OASTS6202-6207): each is scoped to the operation that earned it and carries warning severity, so it never reaches an outcome.
-        // OASTS6202 (an HTTP method MSW has no factory for) and OASTS6203-6206 (projection and streaming refusals) each cost the operation its handler.
+        // OASTS6202 (a TRACE operation, which Fetch forbids sending) and OASTS6203-6206 (projection and streaming refusals) each cost the operation its handler.
         // OASTS6207, a form body with no declared properties, still emits the handler.
         // The refusals are still work owed, but the document generates, and a category here would never be read.
         _ => Outcome::GeneratorDefect,
