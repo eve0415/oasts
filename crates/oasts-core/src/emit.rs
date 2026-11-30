@@ -535,7 +535,7 @@ pub(super) enum TypeAxis {
 }
 
 /// The discriminators, by source, whose property an `allOf` sibling of their union requires.
-struct ConjoinedRequirements(HashSet<(String, String)>);
+struct ConjoinedRequirements(HashSet<SourceRef>);
 
 impl ConjoinedRequirements {
     fn new() -> Self {
@@ -543,16 +543,14 @@ impl ConjoinedRequirements {
     }
 
     fn insert(&mut self, source: &SourceRef) {
-        self.0
-            .insert((source.source_id.clone(), source.json_pointer.clone()));
+        if !self.0.contains(source) {
+            self.0.insert(source.clone());
+        }
     }
 
     fn contains(&self, source: &SourceRef) -> bool {
-        // A lookup that allocates only in the rare document that has a conjoined discriminator.
-        !self.0.is_empty()
-            && self
-                .0
-                .contains(&(source.source_id.clone(), source.json_pointer.clone()))
+        // Most documents conjoin no discriminator, so skip hashing the source.
+        !self.0.is_empty() && self.0.contains(source)
     }
 }
 
