@@ -6080,7 +6080,7 @@ mod tests {
                             "200": {
                                 "description": "ok",
                                 "content": {
-                                    "application/json": { "$ref": "#/components/schemas/Manifest" },
+                                    "application/json": { "schema": { "$ref": "#/components/schemas/Manifest" } },
                                     "multipart/form-data": {
                                         "schema": {
                                             "type": "object",
