@@ -1785,7 +1785,9 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 break;
             };
             let name = &after_open[..close];
-            if seen.contains(&name) {
+            if name.is_empty() {
+                // `{}` names no variable; the template grammar rejects it on its own.
+            } else if seen.contains(&name) {
                 if !reported.contains(&name) {
                     reported.push(name);
                     self.sink.push(self.input_diagnostic(
@@ -11598,6 +11600,7 @@ mod tests {
         );
         assert!(codes("3.2.0", "https://{region}.example.test/{zone}").is_empty());
         assert!(codes("3.2.0", "https://{region}.example.test/{").is_empty());
+        assert!(codes("3.2.0", "https://{}.example.test/{}").is_empty());
         assert!(codes("3.1.1", repeated).is_empty());
     }
 
