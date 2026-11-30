@@ -44,6 +44,7 @@ use crate::ir::{
     AdditionalProperties, Operation, Param, ParamLocation, ParamStyle, PrimitiveType,
     ResponseStatus, SchemaNode, Segment, SegmentPart, ServerEntry, SourceRef,
 };
+use crate::loader::HEX_DIGITS;
 use crate::response_media::{
     ResponseMediaKind, classify_response_media, diagnose_operation_response_media,
 };
@@ -159,7 +160,9 @@ fn path_pattern(path_template: &[Segment]) -> String {
                         {
                             let mut utf8 = [0u8; 4];
                             for byte in character.encode_utf8(&mut utf8).bytes() {
-                                pattern.push_str(&format!("%{byte:02X}"));
+                                pattern.push('%');
+                                pattern.push(char::from(HEX_DIGITS[usize::from(byte >> 4)]));
+                                pattern.push(char::from(HEX_DIGITS[usize::from(byte & 0x0f)]));
                             }
                         } else if character.is_ascii_punctuation()
                             && !UNRESERVED_PUNCTUATION.contains(&character)
@@ -741,11 +744,11 @@ fn emit_operation(
         output.push_str("  return pathTemplateHandler<Record<string, string>, never, ");
         output.push_str(&response_body_name);
         output.push_str(">(");
-        output.push_str(&render_ts_string(&method.to_ascii_uppercase()));
+        output.push_str(method.literal);
         output.push_str(", resolvedBaseUrl, pathPattern, pathTemplate, ");
     } else {
         output.push_str("  return http.");
-        output.push_str(method);
+        output.push_str(method.factory);
         output.push_str("<never, never, ");
         output.push_str(&response_body_name);
         output.push_str(">(`${resolvedBaseUrl}${pathPattern}`, ");
@@ -2302,17 +2305,26 @@ fn default_base_url(operation: &Operation, root_servers: &[ServerEntry]) -> Opti
         .then_some(resolved)
 }
 
-fn msw_method(method: &str) -> Option<&'static str> {
-    match method.to_ascii_lowercase().as_str() {
-        "delete" => Some("delete"),
-        "get" => Some("get"),
-        "head" => Some("head"),
-        "options" => Some("options"),
-        "patch" => Some("patch"),
-        "post" => Some("post"),
-        "put" => Some("put"),
-        _ => None,
-    }
+/// An HTTP method MSW has an `http` handler factory for.
+struct MswMethod {
+    /// The factory's name, which is the lowercase method.
+    factory: &'static str,
+    /// The uppercase method as a TypeScript string literal.
+    literal: &'static str,
+}
+
+fn msw_method(method: &str) -> Option<MswMethod> {
+    let (factory, literal) = match method.to_ascii_lowercase().as_str() {
+        "delete" => ("delete", "\"DELETE\""),
+        "get" => ("get", "\"GET\""),
+        "head" => ("head", "\"HEAD\""),
+        "options" => ("options", "\"OPTIONS\""),
+        "patch" => ("patch", "\"PATCH\""),
+        "post" => ("post", "\"POST\""),
+        "put" => ("put", "\"PUT\""),
+        _ => return None,
+    };
+    Some(MswMethod { factory, literal })
 }
 
 fn embedded_assets(model: &EmissionModel<'_>, registrar: &mut Registrar<'_>) -> Vec<GeneratedFile> {
