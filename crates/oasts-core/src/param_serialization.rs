@@ -73,6 +73,34 @@ impl HelperId {
         Self::CookieForm,
     ];
 
+    /// The `serialize.ts` helper region that defines this serializer, which is also the name the
+    /// MSW kernel looks the serializer's inverse up by.
+    #[must_use]
+    pub(crate) fn region_id(self) -> &'static str {
+        match self {
+            HelperId::PathSimple => "path-simple",
+            HelperId::PathSimpleExplode => "path-simple-explode",
+            HelperId::PathLabel => "path-label",
+            HelperId::PathLabelExplode => "path-label-explode",
+            HelperId::PathMatrix => "path-matrix",
+            HelperId::PathMatrixExplode => "path-matrix-explode",
+            HelperId::QueryForm => "query-form",
+            HelperId::QueryFormExplode => "query-form-explode",
+            HelperId::QuerySpaceDelimited => "query-space-delimited",
+            HelperId::QuerySpaceDelimitedObject => "query-space-delimited-object",
+            HelperId::QueryPipeDelimited => "query-pipe-delimited",
+            HelperId::QueryPipeDelimitedObject => "query-pipe-delimited-object",
+            HelperId::QueryDeepObject => "query-deep-object",
+            HelperId::QueryDeepObjectExtended => "query-deep-object-extended",
+            HelperId::HeaderSimple => "header-simple",
+            HelperId::HeaderSimpleExplode => "header-simple-explode",
+            HelperId::ContentJsonPath => "content-json-path",
+            HelperId::ContentJsonQuery => "content-json-query",
+            HelperId::ContentJsonHeader => "content-json-header",
+            HelperId::CookieForm => "cookie-form",
+        }
+    }
+
     /// Whether this helper is a content-sourced JSON serializer, which the runtime feeds the raw
     /// typed value (not a pre-validated `ParamValue`) so its descriptor entry carries `content: true`.
     #[must_use]

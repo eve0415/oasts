@@ -34,7 +34,7 @@ use super::{
     write_source_metadata,
 };
 use crate::client_model::{
-    BodyPlan, FieldSerializationPlan, FormFieldPlan, FormPropertiesError, HelperId, ParameterPlan,
+    BodyPlan, FieldSerializationPlan, FormFieldPlan, FormPropertiesError, ParameterPlan,
     PartMediaPlan, PayloadKind, PrimitiveDomainProjector, body_plan_for_media, build_body_plan,
     collect_form_properties, parameter_plan,
 };
@@ -2029,9 +2029,9 @@ fn write_projected_groups(
             output.push_str(",\n          name: ");
             output.push_str(&render_ts_string(&parameter.name));
             output.push_str(",\n          helper: ");
-            output.push_str(&render_ts_string(parameter_helper_name(
-                projected.plan.resolved.helper,
-            )));
+            output.push_str(&render_ts_string(
+                projected.plan.resolved.helper.region_id(),
+            ));
             output.push_str(",\n          required: ");
             output.push_str(if parameter.required { "true" } else { "false" });
             // Query parameters that permit reserved delimiters are rejected before a handler is
@@ -2059,31 +2059,6 @@ fn parameter_location_name(location: ParamLocation) -> &'static str {
         ParamLocation::Query => "query",
         ParamLocation::Header => "header",
         ParamLocation::Cookie => "cookie",
-    }
-}
-
-fn parameter_helper_name(helper: HelperId) -> &'static str {
-    match helper {
-        HelperId::PathSimple => "path-simple",
-        HelperId::PathSimpleExplode => "path-simple-explode",
-        HelperId::PathLabel => "path-label",
-        HelperId::PathLabelExplode => "path-label-explode",
-        HelperId::PathMatrix => "path-matrix",
-        HelperId::PathMatrixExplode => "path-matrix-explode",
-        HelperId::QueryForm => "query-form",
-        HelperId::QueryFormExplode => "query-form-explode",
-        HelperId::QuerySpaceDelimited => "query-space-delimited",
-        HelperId::QuerySpaceDelimitedObject => "query-space-delimited-object",
-        HelperId::QueryPipeDelimited => "query-pipe-delimited",
-        HelperId::QueryPipeDelimitedObject => "query-pipe-delimited-object",
-        HelperId::QueryDeepObject => "query-deep-object",
-        HelperId::QueryDeepObjectExtended => "query-deep-object-extended",
-        HelperId::HeaderSimple => "header-simple",
-        HelperId::HeaderSimpleExplode => "header-simple-explode",
-        HelperId::ContentJsonPath => "content-json-path",
-        HelperId::ContentJsonQuery => "content-json-query",
-        HelperId::ContentJsonHeader => "content-json-header",
-        HelperId::CookieForm => "cookie-form",
     }
 }
 
@@ -2364,6 +2339,7 @@ fn embedded_assets(model: &EmissionModel<'_>, registrar: &mut Registrar<'_>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client_model::HelperId;
     use crate::config::{
         DateTimeRepresentation, IntegerRepresentation, ResolvedConfig, load_single,
     };
@@ -3525,7 +3501,7 @@ paths:
 
     #[test]
     fn every_serialization_helper_has_a_projection_name() {
-        let names = HelperId::ALL.map(parameter_helper_name);
+        let names = HelperId::ALL.map(HelperId::region_id);
         assert_eq!(names.len(), 20);
         assert_eq!(names.into_iter().collect::<BTreeSet<_>>().len(), 20);
         assert_eq!(parameter_location_name(ParamLocation::Cookie), "cookie");
