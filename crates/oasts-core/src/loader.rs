@@ -3508,7 +3508,7 @@ mod tests {
             assert_eq!(
                 reported,
                 [(
-                    "OASTS2107",
+                    "OASTS2108",
                     Severity::Warning,
                     Category::Input,
                     message,

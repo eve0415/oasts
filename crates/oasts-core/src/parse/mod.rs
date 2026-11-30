@@ -34,7 +34,7 @@ const CODE_RESPONSE_STATUS_CASE: &str = "OASTS2105";
 const CODE_RESPONSE_STATUS_DUPLICATE: &str = "OASTS2106";
 /// A referenced OpenAPI document declaring a different minor line from the entry document. One
 /// compile reads every document under one line, so it is interpreted under the entry's.
-const CODE_VERSION_MISMATCH: &str = "OASTS2107";
+const CODE_VERSION_MISMATCH: &str = "OASTS2108";
 const CODE_MEDIA_TYPE: &str = "OASTS2111";
 const CODE_DUPLICATE_MEDIA_TYPE: &str = "OASTS2112";
 const CODE_RESERVED_HEADER_PARAMETER: &str = "OASTS2113";
