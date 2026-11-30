@@ -2075,13 +2075,17 @@ fn write_projected_groups(
     operation: &Operation,
     projected: &[ProjectedParameter],
 ) {
-    let query_parameter_names = operation
-        .parameters
-        .iter()
-        .filter(|parameter| parameter.location == ParamLocation::Query)
-        .map(|parameter| render_ts_string(&parameter.name))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let parameter_names = |location: ParamLocation| {
+        operation
+            .parameters
+            .iter()
+            .filter(|parameter| parameter.location == location)
+            .map(|parameter| render_ts_string(&parameter.name))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let query_parameter_names = parameter_names(ParamLocation::Query);
+    let cookie_parameter_names = parameter_names(ParamLocation::Cookie);
     for (location, group_name) in [
         (ParamLocation::Path, "params"),
         (ParamLocation::Query, "query"),
@@ -2132,7 +2136,14 @@ fn write_projected_groups(
             output.push_str(&render_ts_string(&parameter.name));
             output.push_str("],\n          queryParameterNames: [");
             output.push_str(&query_parameter_names);
-            output.push_str("],\n        }),\n");
+            output.push_str("],\n");
+            // An exploded `style: cookie` object with additional properties claims every cookie that no other cookie parameter of the operation names.
+            if projected.plan.resolved.helper == HelperId::CookieStyle {
+                output.push_str("          cookieParameterNames: [");
+                output.push_str(&cookie_parameter_names);
+                output.push_str("],\n");
+            }
+            output.push_str("        }),\n");
         }
         output.push_str("      },\n");
     }
@@ -2736,6 +2747,50 @@ validation:
             files
                 .iter()
                 .any(|file| file.relative_path.starts_with("msw/handlers/"))
+        );
+    }
+
+    #[test]
+    fn only_a_cookie_style_descriptor_names_the_operation_cookie_parameters() {
+        const COOKIES: &str = r#"
+openapi: 3.2.0
+info:
+  title: cookies
+  version: 1.0.0
+paths:
+  /preferences:
+    get:
+      operationId: getPreferences
+      parameters:
+        - name: theme
+          in: cookie
+          style: cookie
+          schema:
+            type: string
+        - name: session
+          in: cookie
+          schema:
+            type: string
+      responses:
+        '204':
+          description: ok
+"#;
+        let files = generate(COOKIES, MSW_CONFIG);
+        let handler = generated(&files, "msw/handlers/getpreferences.ts");
+        assert!(
+            handler.contains("helper: \"cookie-style\",\n          required: false,\n          allowReserved: false,\n          shape: { kind: \"string\" },\n          sourcePointer: { logicalSourceId: \"workspace/openapi.yaml\", jsonPointer: \"/paths/~1preferences/get/parameters/0\" },\n          applicationPath: [\"theme\"],\n          queryParameterNames: [],\n          cookieParameterNames: [\"theme\", \"session\"],\n        }),\n"),
+            "{handler}"
+        );
+        assert!(
+            handler.contains(
+                "applicationPath: [\"session\"],\n          queryParameterNames: [],\n        }),\n"
+            ),
+            "{handler}"
+        );
+        assert_eq!(
+            handler.matches("cookieParameterNames").count(),
+            1,
+            "{handler}"
         );
     }
 

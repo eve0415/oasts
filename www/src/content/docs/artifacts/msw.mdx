@@ -44,6 +44,8 @@ Not as the raw strings MSW hands a hand-written handler.
 A path parameter documented as an integer is a `number`; an array query parameter is an array, whichever `style`/`explode` the document declares.
 That is the same serialization matrix the [client](/artifacts/client) encodes with, run backwards.
 
+A `style: cookie` parameter is read from the raw `Cookie` header, so an exploded array keeps every value its repeated name carries, and its values arrive without percent-decoding, as the style sends them.
+
 ## No mock data
 
 oasts emits none.

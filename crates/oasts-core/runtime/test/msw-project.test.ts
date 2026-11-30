@@ -19,6 +19,7 @@ import {
   serializeContentJsonPath,
   serializeContentJsonQuery,
   serializeCookieForm,
+  serializeCookieStyle,
   serializeHeaderSimple,
   serializeHeaderSimpleExplode,
   serializePathLabel,
@@ -104,6 +105,14 @@ function cookieContext(serialized: string): ProjectionContext {
   return {
     request: new Request("https://api.test/v1/items/value"),
     cookies: { [serialized.slice(0, equals)]: serialized.slice(equals + 1) },
+  };
+}
+
+// A request carrying a raw `Cookie` header beside an empty parsed record, so only the header can supply a value.
+function cookieHeaderContext(header: string): ProjectionContext {
+  return {
+    request: new Request("https://api.test/v1/preferences", { headers: { cookie: header } }),
+    cookies: {},
   };
 }
 
@@ -1482,5 +1491,123 @@ describe("MSW handlers for methods without an http factory", () => {
       "purged",
     );
     assert.equal(await responseText(purge, new Request(`${BASE}/cache`, { method: "COPY" })), null);
+  });
+});
+
+describe("MSW style: cookie projection", () => {
+  const RGB_PROPERTIES = {
+    R: { required: true, shape: INTEGER_SHAPE },
+    G: { required: true, shape: INTEGER_SHAPE },
+    B: { required: true, shape: INTEGER_SHAPE },
+  } as const;
+  const CLOSED_RGB_SHAPE = {
+    kind: "object",
+    properties: RGB_PROPERTIES,
+    additional: false,
+  } as const;
+  const OPEN_RGB_SHAPE = { kind: "object", properties: RGB_PROPERTIES, additional: true } as const;
+  const COOKIE_PARAMETER_NAMES = ["theme", "color", "rgb"] as const;
+
+  function projectCookie<const S extends ParameterShape>(
+    context: ProjectionContext,
+    name: string,
+    shape: S,
+    // `null` leaves the names out of the descriptor.
+    cookieParameterNames: readonly string[] | null = COOKIE_PARAMETER_NAMES,
+  ): ProjectedValue<S> | undefined {
+    return projectParameter(context, {
+      location: "cookie",
+      name,
+      helper: "cookie-style",
+      required: false,
+      shape,
+      sourcePointer: SOURCE_POINTER,
+      applicationPath: [name],
+      queryParameterNames: [],
+      ...(cookieParameterNames === null ? {} : { cookieParameterNames }),
+    });
+  }
+
+  test("an exploded array reads every pair that repeats its name, in order", () => {
+    assert.equal(
+      serializeCookieStyle("color", ["blue", "black", "brown"], false),
+      "color=blue; color=black; color=brown",
+    );
+    assert.deepEqual(
+      projectCookie(
+        cookieHeaderContext("color=blue; color=black; color=brown"),
+        "color",
+        STRING_ARRAY_SHAPE,
+      ),
+      ["blue", "black", "brown"],
+    );
+    assert.equal(
+      projectCookie(cookieHeaderContext("theme=dark"), "color", STRING_ARRAY_SHAPE),
+      undefined,
+    );
+  });
+
+  test("an exploded object claims its declared properties and a closed one ignores other cookies", () => {
+    assert.equal(
+      serializeCookieStyle("rgb", { R: 100, G: 200, B: 150 }, false),
+      "R=100; G=200; B=150",
+    );
+    assert.deepEqual(
+      projectCookie(cookieHeaderContext("R=100; G=200; B=150; session=x"), "rgb", CLOSED_RGB_SHAPE),
+      { R: 100, G: 200, B: 150 },
+    );
+    assert.equal(
+      projectCookie(cookieHeaderContext("session=x"), "rgb", CLOSED_RGB_SHAPE),
+      undefined,
+    );
+  });
+
+  test("an object with additional properties leaves the other cookie parameters to their owners", () => {
+    const context = cookieHeaderContext("theme=dark; R=100; G=200; color=red; B=150; session=x");
+    assert.deepEqual(projectCookie(context, "rgb", OPEN_RGB_SHAPE), {
+      R: 100,
+      G: 200,
+      B: 150,
+      session: "x",
+    });
+    assert.deepEqual(projectCookie(context, "rgb", OPEN_RGB_SHAPE, null), {
+      theme: "dark",
+      R: 100,
+      G: 200,
+      color: "red",
+      B: 150,
+      session: "x",
+    });
+    assert.deepEqual(
+      projectCookie(cookieHeaderContext("orphan; R=1; G=2; B=3"), "rgb", OPEN_RGB_SHAPE, []),
+      { "": "orphan", R: 1, G: 2, B: 3 },
+    );
+  });
+
+  test("a primitive is the one pair with its name, kept as sent", () => {
+    assert.equal(
+      projectCookie(
+        cookieHeaderContext("session=x; greeting=Hello%2C%20world!"),
+        "greeting",
+        STRING_SHAPE,
+      ),
+      "Hello%2C%20world!",
+    );
+    assert.equal(
+      projectCookie(cookieHeaderContext("theme=dark"), "greeting", STRING_SHAPE),
+      undefined,
+    );
+    expectDecodeError(() =>
+      projectCookie(cookieHeaderContext("theme=dark; theme=light"), "theme", STRING_SHAPE),
+    );
+  });
+
+  test("without a Cookie header the parsed cookie record is read instead", () => {
+    const noHeader = { request: new Request("https://api.test/v1/preferences") };
+    assert.equal(
+      projectCookie({ ...noHeader, cookies: { theme: "dark" } }, "theme", STRING_SHAPE),
+      "dark",
+    );
+    assert.equal(projectCookie(noHeader, "theme", STRING_SHAPE), undefined);
   });
 });
