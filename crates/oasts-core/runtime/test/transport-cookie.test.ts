@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { afterEach, describe, test } from "node:test";
 
-import { serializeQueryForm } from "../serialize.ts";
+import { serializeCookieStyle, serializeQueryForm } from "../serialize.ts";
 import { isRequestPhaseFailure, requestFailure } from "./result-narrowing.ts";
 import {
   createTransport,
@@ -80,6 +80,13 @@ function cookieParam(name: string, required: boolean): ParamPlan {
 
 const sid = cookieParam("sid", true);
 const theme = cookieParam("theme", false);
+const color: ParamPlan = {
+  name: "color",
+  location: "cookie",
+  required: false,
+  serialize: serializeCookieStyle,
+  allowReserved: false,
+};
 
 // A minimal document.cookie jar. Reading returns the whole "a=1; b=2" string; assigning parses off
 // the trailing attributes (path, etc.) and stores only the name=value pair, exactly as the browser
@@ -185,6 +192,110 @@ describe("cookie parameter dispatch", () => {
     assert.equal(captured.headers.get("content-type"), "application/json");
     assert.equal(await captured.text(), JSON.stringify(payload));
     assert.ok(!isRequestPhaseFailure(result));
+  });
+
+  test("layer 1: a style: cookie fragment joins the Cookie header as its own pairs", async () => {
+    const seen: (string | null)[] = [];
+    const transport = createTransport({
+      fetch: async (request) => {
+        seen.push(request.headers.get("cookie"));
+        return new Response(null, { status: 204 });
+      },
+    });
+
+    await execute(transport, cookieOperation([sid, color]), {
+      cookie: { sid: "abc", color: ["blue", "black", "brown"] },
+    });
+    await execute(transport, cookieOperation([color]), {
+      cookie: { color: { R: 100, G: 200, B: 150 } },
+    });
+    // An empty exploded array is no pair at all, so no Cookie header is attached.
+    await execute(transport, cookieOperation([color]), { cookie: { color: [] } });
+
+    assert.deepEqual(seen, [
+      "sid=abc; color=blue; color=black; color=brown",
+      "R=100; G=200; B=150",
+      null,
+    ]);
+  });
+
+  test("a style: cookie value outside cookie-octet is an encode failure", async () => {
+    let sends = 0;
+    const result = requestFailure(
+      await execute(
+        createTransport({
+          fetch: async () => {
+            sends += 1;
+            return new Response();
+          },
+        }),
+        cookieOperation([color]),
+        { cookie: { color: "dark blue" } },
+      ),
+    );
+
+    assert.equal(sends, 0);
+    assert.equal(result.outcome, "request-encode");
+  });
+
+  test("layer 2 writes each pair of a style: cookie fragment on its own", async () => {
+    installStrippingRequest();
+    const jar = makeJar("");
+    Reflect.set(globalThis, "document", jar);
+    Reflect.set(globalThis, "location", { origin: SAME_ORIGIN });
+    const result = await execute(
+      createTransport({ fetch: async () => new Response(null, { status: 204 }) }),
+      cookieOperation([sid, color]),
+      { cookie: { sid: "abc", color: { R: 100, G: 200 } } },
+    );
+
+    assert.ok(!isRequestPhaseFailure(result));
+    assert.deepEqual(jar.writes, ["sid=abc; path=/", "R=100; path=/", "G=200; path=/"]);
+  });
+
+  test("layer 2 -> 3: a jar cannot hold a repeated cookie name, so nothing is written", async () => {
+    installStrippingRequest();
+    const jar = makeJar("");
+    Reflect.set(globalThis, "document", jar);
+    Reflect.set(globalThis, "location", { origin: SAME_ORIGIN });
+    const result = requestFailure(
+      await execute(
+        createTransport({ fetch: async () => new Response() }),
+        cookieOperation([color]),
+        { cookie: { color: ["blue", "black"] } },
+      ),
+    );
+
+    assert.deepEqual(jar.writes, []);
+    assert.equal(result.outcome, "cookie-params-unsendable");
+    assert.deepEqual(result.names, ["color"]);
+  });
+
+  test("layer 2 -> 3: a later write that displaces an earlier pair fails the read-back", async () => {
+    installStrippingRequest();
+    // A jar that keeps only the most recent cookie, the way one whose storage is full evicts.
+    let stored = "";
+    const evictingJar = {
+      get cookie(): string {
+        return stored;
+      },
+      set cookie(pair: string) {
+        stored = pair.slice(0, pair.indexOf(";"));
+      },
+    };
+    Reflect.set(globalThis, "document", evictingJar);
+    Reflect.set(globalThis, "location", { origin: SAME_ORIGIN });
+    const result = requestFailure(
+      await execute(
+        createTransport({ fetch: async () => new Response() }),
+        cookieOperation([sid, theme]),
+        { cookie: { sid: "abc", theme: "dark" } },
+      ),
+    );
+
+    assert.equal(stored, "theme=dark");
+    assert.equal(result.outcome, "cookie-params-unsendable");
+    assert.deepEqual(result.names, ["sid", "theme"]);
   });
 
   test("no present cookie parameter leaves dispatch untouched", async () => {

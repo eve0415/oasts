@@ -2031,7 +2031,8 @@ function operationCookieParams(
       continue;
     }
     const serialized = serializedParam(plan, input);
-    if (serialized !== null) {
+    // An empty exploded `style: cookie` array serializes to no pair at all.
+    if (serialized !== null && serialized.length !== 0) {
       cookies.push({ name: plan.name, serialized });
     }
   }
@@ -2089,22 +2090,30 @@ function readCookieValue(jarText: string, name: string): string | null {
   return null;
 }
 
-// Writes each cookie-pair into the document jar and reads it back; a browser silently rejects a
+// Writes each cookie-pair into the document jar and reads them back; a browser silently rejects a
 // cookie it will not store (e.g. a disallowed name), so the round-trip is the only proof it took.
+// A `style: cookie` fragment holds several `; `-joined pairs. A jar keeps one value per name, so a
+// request repeating a name (an exploded array) cannot be delivered this way and is refused before
+// anything is written, and the read-back runs after every write so a later pair cannot shadow an
+// earlier one unnoticed.
 function writeVerifiedCookies(jar: CookieJar, cookies: readonly CookieParam[]): boolean {
-  for (const cookie of cookies) {
+  const pairs = cookies.flatMap((cookie) =>
+    cookie.serialized.split('; ').map((pair) => {
+      const separator = pair.indexOf('=');
+      return { pair, name: pair.slice(0, separator), value: pair.slice(separator + 1) };
+    }),
+  );
+  if (new Set(pairs.map((entry) => entry.name)).size !== pairs.length) {
+    return false;
+  }
+  for (const { pair } of pairs) {
     // Explicit `path=/` scopes the cookie to the whole origin. A bare `name=value` inherits the
     // document's default path (RFC 6265 §5.1.4), which can exclude the API route even though the
     // read-back below — resolved against the document URL — still verifies.
-    jar.cookie = `${cookie.serialized}; path=/`;
-    const separator = cookie.serialized.indexOf('=');
-    const name = cookie.serialized.slice(0, separator);
-    const value = cookie.serialized.slice(separator + 1);
-    if (readCookieValue(jar.cookie, name) !== value) {
-      return false;
-    }
+    jar.cookie = `${pair}; path=/`;
   }
-  return true;
+  const jarText = jar.cookie;
+  return pairs.every(({ name, value }) => readCookieValue(jarText, name) === value);
 }
 
 type CookieRequestPlan =
