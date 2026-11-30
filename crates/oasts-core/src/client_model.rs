@@ -2306,7 +2306,7 @@ pub(crate) fn reachable_schemes<'ir>(
         .collect()
 }
 
-/// A query API key is appended to the query string the querystring produced. For a form-urlencoded querystring a field declared under the same name would reach the wire twice (`OASTS5003`, as for a query parameter), and fields only an open schema admits are caught by the runtime instead. Any other media type stops describing the query string once a pair is appended (`OASTS5009`).
+/// A query API key is appended to the query string the querystring produced. For a form-urlencoded querystring a field declared under the same name would reach the wire twice (`OASTS5003`, as for a query parameter), while a key only an open schema admits is never serialized, as in a form request body, so it cannot collide. Any other media type stops describing the query string once a pair is appended (`OASTS5009`).
 fn diagnose_querystring_security(
     querystring: &QuerystringPlan,
     security: &[SecurityRequirement],
