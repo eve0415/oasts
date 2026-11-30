@@ -15,8 +15,8 @@ use crate::config::{
     ReferrerPolicyValue, RequestModeValue, ValidationEngine,
 };
 use crate::ir::{
-    Operation, Param, ParamLocation, ParamStyle, PrimitiveType, SchemaNode, SecKind, SegmentPart,
-    ServerVariable,
+    Operation, Param, ParamLocation, ParamStyle, PrimitiveType, QuerystringParam, SchemaNode,
+    SecKind, SegmentPart, ServerVariable,
 };
 use crate::media::media_essence;
 use crate::response_media::StreamKind;
@@ -452,7 +452,8 @@ fn emit_operation(
         } else {
             // The interned set is extended only when a representation renders a global, so the
             // `string` default still borrows it and owns nothing per module.
-            let globals = super::representation_globals(&model.config.types);
+            let mut globals = super::representation_globals(&model.config.types);
+            globals.extend(super::querystring_globals(model, operation));
             let extended;
             let reserved = if globals.is_empty() {
                 client_module_bindings()
@@ -2332,11 +2333,13 @@ fn render_input(
     let mut output = String::from("{\n");
     for group_key in super::PARAMETER_GROUPS {
         let ParameterGroup::Location(location) = group_key else {
-            if let Some(querystring) = &plan.querystring_plan {
+            if let (Some(querystring), Some(parameter)) =
+                (&plan.querystring_plan, &operation.querystring)
+            {
                 write_querystring_input(
                     &mut output,
                     renderer,
-                    operation,
+                    parameter,
                     querystring,
                     documentation,
                     axis,
@@ -2420,16 +2423,12 @@ fn render_input(
 fn write_querystring_input(
     output: &mut String,
     renderer: &TypesEmitter<'_, '_>,
-    operation: &Operation,
+    parameter: &QuerystringParam,
     plan: &QuerystringPlan,
     documentation: &DocumentationConfig,
     axis: TypeAxis,
 ) {
-    if let Some(description) = operation
-        .querystring
-        .as_ref()
-        .and_then(|querystring| querystring.description.as_ref())
-    {
+    if let Some(description) = &parameter.description {
         write_parameter_property_tsdoc(output, description, documentation, 2);
     }
     output.push_str("  ");
@@ -2448,12 +2447,7 @@ fn write_querystring_input(
             output.push_str(&render_form_input(renderer, fields, 2, axis));
         }
         QuerystringEncoding::Json | QuerystringEncoding::Text => {
-            output.push_str(&renderer.render_type(
-                &plan.schema,
-                TypePosition::Request,
-                value_axis,
-                2,
-            ));
+            output.push_str(&renderer.render_querystring_value(parameter, value_axis, 2));
         }
         // The client cannot serialize this media type, so the input is the caller's pre-serialized query string rather than the declared schema (OASTS5006).
         QuerystringEncoding::CallerSerialized => output.push_str("string"),
@@ -9800,7 +9794,7 @@ mod tests {
         );
     }
 
-    /// One OpenAPI 3.2 operation per querystring media class: a required form-urlencoded value with an `encoding` entry, an optional JSON value over a component, a required text value, and an optional caller-serialized value over the same component.
+    /// One OpenAPI 3.2 operation per querystring media class: a required form-urlencoded value with an `encoding` entry, an optional JSON value over a component, a required text value, a required text value whose schema also admits null, and an optional caller-serialized value over the same component.
     fn querystring_client_document() -> Value {
         let querystring = |name: &str, required: bool, media: Value| json!({ "name": name, "in": "querystring", "required": required, "content": media });
         let operation = |id: &str, parameter: Value| {
@@ -9857,12 +9851,57 @@ mod tests {
                         json!({ "text/plain": { "schema": { "type": "string" } } })
                     )
                 ),
+                "/nullable-text": operation(
+                    "nullableTextSearch",
+                    querystring(
+                        "selector",
+                        true,
+                        json!({ "text/plain": { "schema": { "type": ["string", "null"] } } })
+                    )
+                ),
                 "/raw": operation(
                     "rawSearch",
                     querystring("path", false, json!({ "application/jsonpath": filter }))
                 )
             }
         })
+    }
+
+    #[test]
+    fn a_component_named_like_the_null_excluding_generic_is_imported_under_an_alias() {
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "test", "version": "1" },
+            "components": {
+                "schemas": {
+                    "NonNullable": { "type": ["string", "null"], "enum": ["a", null] }
+                }
+            },
+            "paths": {
+                "/pick": {
+                    "get": {
+                        "operationId": "pick",
+                        "parameters": [{
+                            "name": "choice",
+                            "in": "querystring",
+                            "required": true,
+                            "content": { "text/plain": { "schema": { "$ref": "#/components/schemas/NonNullable" } } }
+                        }],
+                        "responses": { "204": { "description": "ok" } }
+                    }
+                }
+            }
+        });
+        let (files, _) = emit_validated_files(&document, true, false);
+        let pick = operation_file(&files, "pick");
+        assert!(
+            pick.contains("import type { NonNullable as NonNullableBody } from \"../../types/components/nonnullable.js\";\n"),
+            "{pick}"
+        );
+        assert_eq!(
+            block(&pick, "export type PickInput = {", "\n};"),
+            "export type PickInput = {\n  querystring: NonNullable<NonNullableBody>;\n};"
+        );
     }
 
     /// The text from the first line starting with `start` through the next line equal to `end`.
@@ -10020,6 +10059,17 @@ mod tests {
         assert!(
             text.contains("import { execute, textQuerystring, type CallOptions"),
             "{text}"
+        );
+
+        // A query string cannot carry a JSON null, so a text value is typed without it.
+        let nullable = operation_file(&files, "nullabletextsearch");
+        assert_eq!(
+            block(&nullable, "export type NullableTextSearchInput = {", "\n};"),
+            "export type NullableTextSearchInput = {\n  querystring: NonNullable<string | null>;\n};"
+        );
+        assert!(
+            nullable.contains("  querystring: { required: true, encode: textQuerystring },\n"),
+            "{nullable}"
         );
 
         // The caller's pre-serialized string is neither typed by the schema nor checked against it.

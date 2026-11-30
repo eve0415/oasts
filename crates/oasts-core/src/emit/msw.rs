@@ -619,6 +619,7 @@ fn emit_operation(
         let mut reserved = BTreeSet::from(HANDLER_MODULE_IMPORTS);
         reserved.extend(["Record", "requestBody"]);
         reserved.extend(super::representation_globals(&model.config.types));
+        reserved.extend(super::querystring_globals(model, operation));
         let (aliases, diagnostics) =
             assign_import_aliases(&declared, &reserved, &component_imports, &operation.source);
         renderer.set_import_aliases(aliases.clone());
@@ -747,12 +748,7 @@ fn emit_operation(
         output.push_str("  ");
         output.push_str(parameter_group_name(ParameterGroup::Querystring));
         output.push_str(": ");
-        output.push_str(&renderer.render_type(
-            &querystring.media.schema,
-            TypePosition::Request,
-            TypeAxis::Application,
-            2,
-        ));
+        output.push_str(&renderer.render_querystring_value(querystring, TypeAxis::Application, 2));
         if !projected.required {
             output.push_str(" | undefined");
         }
@@ -3062,6 +3058,18 @@ paths:
             text/plain:
               schema: { type: string }
       responses: { "204": { description: ok } }
+  /nullable-text:
+    get:
+      operationId: searchNullableText
+      security: []
+      parameters:
+        - name: selector
+          in: querystring
+          required: true
+          content:
+            text/plain:
+              schema: { type: [string, "null"] }
+      responses: { "204": { description: ok } }
 "#;
 
     #[test]
@@ -3109,6 +3117,59 @@ paths:
             text.contains("        kind: \"text\",\n        required: true,\n        sourcePointer: { logicalSourceId: \"workspace/openapi.yaml\", jsonPointer: \"/paths/~1text/get/parameters/0\" },\n        applicationPath: [\"querystring\"],\n        shape: { kind: \"string\" },\n      }),\n"),
             "{text}"
         );
+
+        // A query string cannot carry a JSON null, so a text value arrives typed without it.
+        let nullable = generated(&files, "msw/handlers/searchnullabletext.ts");
+        assert!(
+            nullable.contains("  querystring: NonNullable<string | null>;\n"),
+            "{nullable}"
+        );
+    }
+
+    #[test]
+    fn a_component_named_like_the_null_excluding_generic_is_imported_under_an_alias() {
+        let document = r##"
+openapi: 3.2.0
+info: { title: t, version: "1" }
+servers: [{ url: "https://x.test" }]
+components:
+  schemas:
+    NonNullable:
+      type: [string, "null"]
+      enum: [a, null]
+paths:
+  /pick:
+    get:
+      operationId: pick
+      parameters:
+        - name: choice
+          in: querystring
+          required: true
+          content:
+            text/plain:
+              schema: { $ref: "#/components/schemas/NonNullable" }
+      responses: { "204": { description: ok } }
+"##;
+        let files = generate(document, MSW_CONFIG);
+        for (path, import) in [
+            ("types/operations/pick.ts", "../components/nonnullable.js"),
+            (
+                "msw/handlers/pick.ts",
+                "../../types/components/nonnullable.js",
+            ),
+        ] {
+            let module = generated(&files, path);
+            assert!(
+                module.contains(&format!(
+                    "import type {{ NonNullable as NonNullableBody }} from \"{import}\";\n"
+                )),
+                "{path}: {module}"
+            );
+            assert!(
+                module.contains("  querystring: NonNullable<NonNullableBody>;\n"),
+                "{path}: {module}"
+            );
+        }
     }
 
     #[test]

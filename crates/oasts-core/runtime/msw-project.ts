@@ -1116,15 +1116,17 @@ type FieldProperties<F extends readonly UrlencodedFieldDescriptor[]> = {
   };
 };
 
-/** The value a querystring descriptor projects: a form's fields as an object, or the JSON or text value. */
+/** The value a querystring descriptor projects: a form's fields as an object, or the JSON or text value. Text is never null, because the query string it is read from is a string. */
 export type ProjectedQuerystring<D extends QuerystringDescriptor> = D extends {
   readonly kind: "urlencoded";
   readonly fields: infer F extends readonly UrlencodedFieldDescriptor[];
 }
   ? ProjectedObject<FieldProperties<F>, []>
-  : D extends { readonly shape: infer S extends ParameterShape }
-    ? ProjectedValue<S>
-    : never;
+  : D extends { readonly kind: "text"; readonly shape: infer S extends ParameterShape }
+    ? NonNullable<ProjectedValue<S>>
+    : D extends { readonly shape: infer S extends ParameterShape }
+      ? ProjectedValue<S>
+      : never;
 
 /** Reads the querystring from the request URL, where an empty query string is an absent querystring, like an omitted parameter. */
 export function projectQuerystring<

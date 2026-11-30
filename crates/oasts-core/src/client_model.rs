@@ -849,6 +849,18 @@ pub(crate) fn classify_querystring_media(
     }
 }
 
+/// Whether a querystring's value is typed as its schema without `null`: a text querystring whose schema also admits null. A query string is text and cannot carry a JSON null, so the value every artifact types is the string part of the schema.
+pub(crate) fn querystring_excludes_null(
+    media: &MediaType,
+    projector: &PrimitiveDomainProjector<'_>,
+) -> bool {
+    classify_querystring_media(media, projector) == QuerystringMediaClass::Text
+        && matches!(
+            projector.project(&media.schema),
+            Projection::Known(domain) if domain.contains(Domain::NULL)
+        )
+}
+
 fn plan_querystring(
     querystring: &QuerystringParam,
     projector: &PrimitiveDomainProjector<'_>,

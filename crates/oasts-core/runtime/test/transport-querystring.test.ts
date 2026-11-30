@@ -127,6 +127,16 @@ describe("querystring parameters", () => {
     assert.equal(url, `${BASE}/items?${encoded}`);
   });
 
+  test("a text querystring refuses null, which no query string can carry", async () => {
+    const { url, result } = await sentUrl(operation(textQuerystring), { querystring: null });
+    assert.equal(url, undefined);
+    assert.equal(requestFailure(result).outcome, "request-encode");
+    assert.equal(
+      (await sentUrl(operation(textQuerystring), { querystring: "null" })).url,
+      `${BASE}/items?null`,
+    );
+  });
+
   test("a text querystring that starts with ? keeps it", async () => {
     const { url } = await sentUrl(operation(textQuerystring), { querystring: "?a=1" });
     assert.equal(url, `${BASE}/items??a=1`);

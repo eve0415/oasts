@@ -1852,6 +1852,17 @@ describe("MSW querystring projection", () => {
     );
   });
 
+  test("text over a schema that admits null is still the string, typed without null", () => {
+    const nullable = {
+      ...TEXT_QUERYSTRING,
+      shape: { kind: "nullable", value: STRING_SHAPE },
+    } as const satisfies QuerystringDescriptor;
+    // The annotation is the type-level half: it compiles only while a text projection excludes null.
+    const projected: string = projectQuerystring(searchRequest("?null"), nullable);
+    assert.equal(projected, "null");
+    assert.equal(projectQuerystring(searchRequest(""), nullable), "");
+  });
+
   test("an empty query string is an absent querystring when optional and its empty value when required", () => {
     assert.equal(projectQuerystring(searchRequest(""), JSON_QUERYSTRING), undefined);
     assert.equal(projectQuerystring(searchRequest("?"), JSON_QUERYSTRING), undefined);

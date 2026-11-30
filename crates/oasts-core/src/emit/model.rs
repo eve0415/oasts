@@ -2,6 +2,7 @@ use foldhash::{HashMap, HashMapExt, HashSet};
 
 use crate::client_model::{
     PrimitiveDomainProjector, QuerystringMediaClass, classify_querystring_media,
+    querystring_excludes_null,
 };
 use crate::config::ResolvedConfig;
 use crate::diag::DiagnosticSink;
@@ -74,6 +75,8 @@ pub(crate) struct EmissionModel<'input> {
     transform_facts: TransformFacts<'input>,
     /// The source of every querystring parameter whose value is the caller's pre-serialized string. Classified once here, and only for a document that declares a querystring, because the classification projects schemas through a projector built over every component.
     caller_serialized_querystrings: Vec<SourceRef>,
+    /// The source of every text querystring whose schema also admits null, typed without it (`querystring_excludes_null`), classified in the same walk.
+    null_excluding_querystrings: Vec<SourceRef>,
 }
 
 /// The two mutable side-channels emission writes: the diagnostic sink and the case-folded
@@ -139,8 +142,12 @@ impl<'input> EmissionModel<'input> {
             callback_files: vec![None; analyzed.callback_names.len()],
             transform_facts: TransformFacts::compute(&analyzed.ir, config),
             caller_serialized_querystrings: Vec::new(),
+            null_excluding_querystrings: Vec::new(),
         };
-        model.caller_serialized_querystrings = model.classify_querystrings();
+        (
+            model.caller_serialized_querystrings,
+            model.null_excluding_querystrings,
+        ) = model.classify_querystrings();
         model.allocate_paths(registrar);
         model.resolve_variant_shapes(registrar);
         // After variance, because a wire name composes onto `variant_name(position)` — including the
@@ -160,10 +167,19 @@ impl<'input> EmissionModel<'input> {
             .contains(&querystring.source)
     }
 
-    fn classify_querystrings(&self) -> Vec<SourceRef> {
+    /// Whether a querystring's value is typed as its schema without `null`, the answer every artifact renders its type from (`querystring_excludes_null`).
+    pub(crate) fn querystring_excludes_null(&self, querystring: &QuerystringParam) -> bool {
+        self.null_excluding_querystrings
+            .contains(&querystring.source)
+    }
+
+    /// The caller-serialized querystrings and the null-excluding ones, in that order.
+    fn classify_querystrings(&self) -> (Vec<SourceRef>, Vec<SourceRef>) {
+        let mut caller_serialized = Vec::new();
+        let mut null_excluding = Vec::new();
         // `in: querystring` exists only from OpenAPI 3.2, so an earlier document skips the walk.
         if self.analyzed.ir.version < OasVersion::V3_2 {
-            return Vec::new();
+            return (caller_serialized, null_excluding);
         }
         let querystrings = self
             .every_operation()
@@ -171,17 +187,19 @@ impl<'input> EmissionModel<'input> {
             .filter_map(|operation| operation.querystring.as_ref())
             .collect::<Vec<_>>();
         if querystrings.is_empty() {
-            return Vec::new();
+            return (caller_serialized, null_excluding);
         }
         let projector = PrimitiveDomainProjector::new(&self.analyzed.ir);
-        querystrings
-            .into_iter()
-            .filter(|querystring| {
-                classify_querystring_media(&querystring.media, &projector)
-                    == QuerystringMediaClass::CallerSerialized
-            })
-            .map(|querystring| querystring.source.clone())
-            .collect()
+        for querystring in querystrings {
+            if classify_querystring_media(&querystring.media, &projector)
+                == QuerystringMediaClass::CallerSerialized
+            {
+                caller_serialized.push(querystring.source.clone());
+            } else if querystring_excludes_null(&querystring.media, &projector) {
+                null_excluding.push(querystring.source.clone());
+            }
+        }
+        (caller_serialized, null_excluding)
     }
 
     /// Names each transforming component's wire twins, one per declaring position.

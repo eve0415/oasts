@@ -3328,6 +3328,21 @@ impl<'model, 'input> Emitter<'model, 'input> {
 /// module — `at: Date` comes to mean the component rather than the built-in, which compiles and is
 /// wrong. Every emitter that renders the application axis reserves these so `assign_import_aliases`
 /// renames the import instead; the alias is file-local, so no exported name changes.
+/// The global generic a module names when it types a querystring without `null` (`render_querystring_value`).
+const NULL_EXCLUDING_GENERIC: &str = "NonNullable";
+
+/// The global generic an operation's module names for its querystring, which a component import of that name must not shadow. Only a null-excluding querystring names one, so every other module keeps its import bindings.
+pub(super) fn querystring_globals(
+    model: &EmissionModel<'_>,
+    operation: &Operation,
+) -> Option<&'static str> {
+    operation
+        .querystring
+        .as_ref()
+        .filter(|querystring| model.querystring_excludes_null(querystring))
+        .map(|_| NULL_EXCLUDING_GENERIC)
+}
+
 pub(super) fn representation_globals(types: &TypesConfig) -> BTreeSet<&'static str> {
     let mut globals = BTreeSet::new();
     if types.date_time == DateTimeRepresentation::Date {
@@ -3635,12 +3650,9 @@ impl Emitter<'_, '_> {
                     declared.insert(format!("{response_name}Headers"));
                 }
             }
-            assign_import_aliases(
-                &declared,
-                &representation_globals(&self.model.config.types),
-                &imports,
-                &operation.source,
-            )
+            let mut globals = representation_globals(&self.model.config.types);
+            globals.extend(querystring_globals(self.model, operation));
+            assign_import_aliases(&declared, &globals, &imports, &operation.source)
         };
         self.set_import_aliases(aliases);
         self.deferred_diagnostics
@@ -3931,14 +3943,29 @@ impl Emitter<'_, '_> {
         if self.model.querystring_caller_serialized(querystring) {
             output.push_str("string");
         } else {
-            output.push_str(&self.render_type(
-                &querystring.media.schema,
-                TypePosition::Request,
-                axis,
-                indent,
-            ));
+            output.push_str(&self.render_querystring_value(querystring, axis, indent));
         }
         output.push_str(";\n");
+    }
+
+    /// A typed querystring's value: its schema, without `null` where the value is text (`querystring_excludes_null`). Every artifact that types the value renders it here.
+    pub(super) fn render_querystring_value(
+        &self,
+        querystring: &QuerystringParam,
+        axis: TypeAxis,
+        indent: usize,
+    ) -> String {
+        let rendered = self.render_type(
+            &querystring.media.schema,
+            TypePosition::Request,
+            axis,
+            indent,
+        );
+        if self.model.querystring_excludes_null(querystring) {
+            format!("{NULL_EXCLUDING_GENERIC}<{rendered}>")
+        } else {
+            rendered
+        }
     }
 
     pub(super) fn render_parameter_group(
