@@ -1482,14 +1482,17 @@ fn multipart_response_plan(
             open: true,
         };
     };
+    let encodings_by_name: HashMap<&str, &EncodingObject> = encodings
+        .iter()
+        .map(|(name, encoding)| (name.as_str(), encoding))
+        .collect();
     let parts = properties
         .iter()
         .map(|(name, property, meta)| {
             // As on the request side, an RFC 6570 field on a multipart Encoding Object means its `contentType` is ignored (OAS 3.2 §4.15.1.2).
-            let encoding = encodings
-                .iter()
-                .find(|(encoded, _)| encoded == name)
-                .map(|(_, encoding)| encoding)
+            let encoding = encodings_by_name
+                .get(name.as_str())
+                .copied()
                 .filter(|encoding| !encoding.has_rfc6570_fields());
             let declared = encoding.and_then(|encoding| encoding.content_type.as_deref());
             let (shape, refused) = multipart_response_shape(property, declared, version, projector);
