@@ -467,7 +467,7 @@ const server = bundle.setupServer(
     });
   }, { baseUrl }),
 );
-server.listen({ onUnhandledRequest: "error" });
+server.listen({ onUnhandledFrame: "error" });
 try {
   const result = await bundle.searchItems(bundle.createTransport({ baseUrl }), { body: { term: "lamp" } });
   assert.equal(result.ok, true);
