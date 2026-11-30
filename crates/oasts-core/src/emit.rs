@@ -4898,10 +4898,17 @@ pub(super) fn write_client_operation_tsdoc(
                 tsdoc.params = operation
                     .parameters
                     .iter()
-                    .filter_map(|parameter| {
-                        parameter.description.as_ref().map(|description| {
+                    .map(|parameter| (&parameter.name, &parameter.description))
+                    .chain(
+                        operation
+                            .querystring
+                            .iter()
+                            .map(|querystring| (&querystring.name, &querystring.description)),
+                    )
+                    .filter_map(|(name, description)| {
+                        description.as_ref().map(|description| {
                             (
-                                Cow::Borrowed(parameter.name.as_str()),
+                                Cow::Borrowed(name.as_str()),
                                 Cow::Borrowed(description.as_str()),
                             )
                         })

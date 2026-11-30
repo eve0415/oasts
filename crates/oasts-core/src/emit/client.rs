@@ -7,7 +7,8 @@ use crate::client_model::{
     AuthAlternative, AuthKind, AuthSchemeUse, BaseUrlPlan, BodyPlan, ClientModel, DecoderClass,
     FieldSerializationPlan, FormFieldPlan, HelperId, MultipartResponsePayload,
     MultipartResponsePlan, MultipartResponseShape, OperationPlan, ParameterPlan, PartMediaPlan,
-    PayloadDisposition, PayloadKind, ResponseMatchKind, ResponseMediaPlan, ResponsePlan,
+    PayloadDisposition, PayloadKind, QuerystringEncoding, QuerystringPlan, ResponseMatchKind,
+    ResponseMediaPlan, ResponsePlan,
 };
 use crate::config::{
     AuthEnforcement, CacheMode, CredentialsMode, DocumentationConfig, FetchDefaults, RedirectMode,
@@ -25,12 +26,13 @@ use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use super::model::{EmissionModel, Registrar};
 use super::paths::{TRANSFORM_SUBDIR, relative_import};
 use super::runtime_assets::{RuntimeSelection, emit_runtime_files};
-use super::validators::operation_parameter_validator_names;
+use super::validators::{operation_parameter_validator_names, querystring_validator_position};
 use super::{
-    ClientDocKind, Emitter as TypesEmitter, GeneratedFile, RequestBodyAccess, TypeAxis,
-    TypePosition, assign_import_aliases, encode_comment_text, import_clause, import_extension,
-    push_indent, render_property_key, render_ts_string, request_body_validator_positions,
-    response_media_names, uppercase_first, write_client_operation_tsdoc, write_source_metadata,
+    ClientDocKind, Emitter as TypesEmitter, GeneratedFile, ParameterGroup, RequestBodyAccess,
+    TypeAxis, TypePosition, assign_import_aliases, encode_comment_text, import_clause,
+    import_extension, push_indent, render_property_key, render_ts_string,
+    request_body_validator_positions, response_media_names, uppercase_first,
+    write_client_operation_tsdoc, write_source_metadata,
 };
 
 pub(crate) fn emit_client_from_model(
@@ -374,6 +376,14 @@ fn emit_operation(
                 );
             }
         }
+        if let Some(querystring) = &plan.querystring_plan {
+            collect_querystring_imports(
+                &renderer,
+                querystring,
+                TypeAxis::Application,
+                &mut component_imports,
+            );
+        }
         if let Some(body) = &plan.body_plan {
             collect_body_imports(
                 &renderer,
@@ -669,6 +679,10 @@ fn emit_operation(
                     true;
             }
         }
+    }
+    if let Some(querystring) = &plan.querystring_plan {
+        transport_values[transport_import_index(querystring_encoder_name(&querystring.encoding))] =
+            true;
     }
     if let Some(body) = &plan.body_plan {
         mark_body_encoders(body, &mut transport_values);
@@ -1112,6 +1126,20 @@ pub(super) fn request_transform_binding(model: &EmissionModel<'_>, plan: &Operat
         || request_body_transforms(model, plan.body_plan.as_ref())
 }
 
+/// Whether a querystring carries an application value the operation encoder converts. A JSON value
+/// converts as a JSON content parameter does, int64 included; text converts its date/time leaves as
+/// a schema parameter does; form fields convert as a urlencoded body's do.
+pub(super) fn querystring_transforms(model: &EmissionModel<'_>, plan: &QuerystringPlan) -> bool {
+    match &plan.encoding {
+        QuerystringEncoding::FormUrlencoded { fields } => fields
+            .iter()
+            .any(|field| form_field_transforms(model, field)),
+        QuerystringEncoding::Json => model.transform_facts().reaches(&plan.schema),
+        QuerystringEncoding::Text => reaches_non_integer_transform(model, &plan.schema),
+        QuerystringEncoding::CallerSerialized => false,
+    }
+}
+
 pub(super) fn reaches_non_integer_transform(
     model: &EmissionModel<'_>,
     schema: &SchemaNode,
@@ -1284,6 +1312,17 @@ fn request_validation_checks(
                 render_ts_string(super::parameter_group_name(parameter.location.into())),
                 render_ts_string(&parameter.name)
             ),
+            guarded: true,
+            content_type: None,
+        });
+    }
+    // Called exactly where the validator artifacts export one, which is only for a typed value.
+    if let Some((type_name, _)) = querystring_validator_position(model, operation, stem) {
+        let group = super::parameter_group_name(ParameterGroup::Querystring);
+        checks.push(RequestCheck {
+            access: input_member(InputMember::Querystring, root),
+            validator: format!("validate{type_name}"),
+            base_path: format!("[{}]", render_ts_string(group)),
             guarded: true,
             content_type: None,
         });
@@ -1580,6 +1619,7 @@ enum InputMember<'a> {
         location: ParamLocation,
         name: &'a str,
     },
+    Querystring,
     Body,
 }
 
@@ -1601,6 +1641,10 @@ fn input_member(member: InputMember<'_>, root: &str) -> String {
                 format!("{root}.{location}?.[{key}]")
             }
         }
+        InputMember::Querystring => format!(
+            "{root}.{}",
+            super::parameter_group_name(ParameterGroup::Querystring)
+        ),
         InputMember::Body => format!("{root}.body"),
     }
 }
@@ -1987,11 +2031,15 @@ const CLIENT_MODULE_BINDINGS: &[&str] = &[
     "headerKeyCredential",
     "httpSchemeCredential",
     "jsonBody",
+    "jsonQuerystring",
     "multipartBody",
     "mutualTlsCredential",
     "queryKeyCredential",
+    "serializedQuerystring",
     "textBody",
+    "textQuerystring",
     "urlencodedBody",
+    "urlencodedQuerystring",
     // runtime/serialize
     "decodeMultipartResponse",
     // validators/runtime
@@ -2129,6 +2177,38 @@ fn body_uses_json_alias(plan: &BodyPlan) -> bool {
     }
 }
 
+/// The component types a querystring's input member names: its planned fields' for a form value,
+/// its schema's for a typed one, and none for the caller's pre-serialized string.
+fn collect_querystring_imports(
+    renderer: &TypesEmitter<'_, '_>,
+    plan: &QuerystringPlan,
+    axis: TypeAxis,
+    imports: &mut BTreeMap<String, BTreeSet<String>>,
+) {
+    match &plan.encoding {
+        QuerystringEncoding::FormUrlencoded { fields } => {
+            collect_form_field_imports(renderer, fields, axis, imports);
+        }
+        QuerystringEncoding::Json | QuerystringEncoding::Text => {
+            renderer.collect_operation_imports(&plan.schema, TypePosition::Request, axis, imports);
+        }
+        QuerystringEncoding::CallerSerialized => {}
+    }
+}
+
+fn collect_form_field_imports(
+    renderer: &TypesEmitter<'_, '_>,
+    fields: &[FormFieldPlan],
+    axis: TypeAxis,
+    imports: &mut BTreeMap<String, BTreeSet<String>>,
+) {
+    for field in fields {
+        if let Some(schema) = form_field_render_schema(renderer.model, field).schema {
+            renderer.collect_operation_imports(schema, TypePosition::Request, axis, imports);
+        }
+    }
+}
+
 fn collect_body_imports(
     renderer: &TypesEmitter<'_, '_>,
     plan: &BodyPlan,
@@ -2137,16 +2217,7 @@ fn collect_body_imports(
 ) {
     match plan {
         BodyPlan::FormUrlencoded { fields, .. } | BodyPlan::Multipart { fields, .. } => {
-            for field in fields {
-                if let Some(schema) = form_field_render_schema(renderer.model, field).schema {
-                    renderer.collect_operation_imports(
-                        schema,
-                        TypePosition::Request,
-                        axis,
-                        imports,
-                    );
-                }
-            }
+            collect_form_field_imports(renderer, fields, axis, imports);
         }
         BodyPlan::ContentTypeDiscriminated { arms, .. } => {
             let inline_json = json_body_count(plan) > 1;
@@ -2206,17 +2277,25 @@ fn render_input(
     axis: TypeAxis,
     request_twin: bool,
 ) -> String {
-    if plan.param_plans.is_empty() && plan.body_plan.is_none() {
+    if plan.param_plans.is_empty() && plan.querystring_plan.is_none() && plan.body_plan.is_none() {
         return "{}".to_owned();
     }
     let parameters = planned_parameters(operation, plan);
     let mut output = String::from("{\n");
-    for location in [
-        ParamLocation::Path,
-        ParamLocation::Query,
-        ParamLocation::Header,
-        ParamLocation::Cookie,
-    ] {
+    for group_key in super::PARAMETER_GROUPS {
+        let ParameterGroup::Location(location) = group_key else {
+            if let Some(querystring) = &plan.querystring_plan {
+                write_querystring_input(
+                    &mut output,
+                    renderer,
+                    operation,
+                    querystring,
+                    documentation,
+                    axis,
+                );
+            }
+            continue;
+        };
         let group = parameters
             .iter()
             .filter(|(_, parameter, _)| parameter.location == location)
@@ -2227,7 +2306,7 @@ fn render_input(
         output.push_str("  ");
         // Shared with the types artifact's `Request`, with the descriptor's `location` literal,
         // and with the input-member access, because all four name the same property.
-        output.push_str(super::parameter_group_name(location.into()));
+        output.push_str(super::parameter_group_name(group_key));
         if !group.iter().any(|(_, parameter, _)| parameter.required) {
             output.push('?');
         }
@@ -2287,6 +2366,53 @@ fn render_input(
     }
     output.push('}');
     output
+}
+
+/// The `querystring` input member. A form-urlencoded value renders its planned fields, as a
+/// urlencoded body's input does, because those fields are what the descriptor serializes.
+fn write_querystring_input(
+    output: &mut String,
+    renderer: &TypesEmitter<'_, '_>,
+    operation: &Operation,
+    plan: &QuerystringPlan,
+    documentation: &DocumentationConfig,
+    axis: TypeAxis,
+) {
+    if let Some(description) = operation
+        .querystring
+        .as_ref()
+        .and_then(|querystring| querystring.description.as_ref())
+    {
+        write_parameter_property_tsdoc(output, description, documentation, 2);
+    }
+    output.push_str("  ");
+    output.push_str(super::parameter_group_name(ParameterGroup::Querystring));
+    if !plan.required {
+        output.push('?');
+    }
+    output.push_str(": ");
+    let value_axis = if axis == TypeAxis::Wire && !querystring_transforms(renderer.model, plan) {
+        TypeAxis::Application
+    } else {
+        axis
+    };
+    match &plan.encoding {
+        QuerystringEncoding::FormUrlencoded { fields } => {
+            output.push_str(&render_form_input(renderer, fields, 2, axis));
+        }
+        QuerystringEncoding::Json | QuerystringEncoding::Text => {
+            output.push_str(&renderer.render_type(
+                &plan.schema,
+                TypePosition::Request,
+                value_axis,
+                2,
+            ));
+        }
+        // The client cannot serialize this media type, so the input is the caller's pre-serialized
+        // query string rather than the declared schema (OASTS5006).
+        QuerystringEncoding::CallerSerialized => output.push_str("string"),
+    }
+    output.push_str(";\n");
 }
 
 fn planned_parameters<'operation>(
@@ -3060,6 +3186,22 @@ fn write_descriptor(
         }
         output.push_str("  ]");
     }
+    if let Some(querystring) = &plan.querystring_plan {
+        output.push_str(",\n  querystring: { required: ");
+        output.push_str(if querystring.required {
+            "true"
+        } else {
+            "false"
+        });
+        output.push_str(", encode: ");
+        output.push_str(querystring_encoder_name(&querystring.encoding));
+        if let QuerystringEncoding::FormUrlencoded { fields } = &querystring.encoding {
+            output.push_str("([\n");
+            write_urlencoded_fields(output, fields, 4);
+            output.push_str("  ])");
+        }
+        output.push_str(" }");
+    }
     output.push_str(",\n  body: ");
     if let Some(body) = &plan.body_plan {
         write_body_descriptor(output, model, body, 2);
@@ -3460,7 +3602,7 @@ fn auth_kind_param(kind: &AuthKind) -> Option<&str> {
 /// clause; keeping it a fixed sorted table rather than a collected set is what makes the clause
 /// byte-stable across runs without allocating a set per module. `transport_value_imports_are_sorted`
 /// pins the ordering.
-const TRANSPORT_VALUE_IMPORTS: [&str; 17] = [
+const TRANSPORT_VALUE_IMPORTS: [&str; 21] = [
     "authAlternatives",
     "basicCredential",
     "bearerCredential",
@@ -3472,19 +3614,23 @@ const TRANSPORT_VALUE_IMPORTS: [&str; 17] = [
     "headerKeyCredential",
     "httpSchemeCredential",
     "jsonBody",
+    "jsonQuerystring",
     "multipartBody",
     "mutualTlsCredential",
     "queryKeyCredential",
+    "serializedQuerystring",
     "streamBody",
     "textBody",
+    "textQuerystring",
     "urlencodedBody",
+    "urlencodedQuerystring",
 ];
 
 /// The name's slot in `TRANSPORT_VALUE_IMPORTS`. Looked up rather than hand-numbered so adding an
 /// import cannot silently renumber the others.
 fn transport_import_index(name: &str) -> usize {
-    // Callers pass either a literal from this table or `body_encoder_name`, whose match arms are
-    // entries in the same table.
+    // Callers pass either a literal from this table, `body_encoder_name` or
+    // `querystring_encoder_name`, whose match arms are entries in the same table.
     TRANSPORT_VALUE_IMPORTS
         .iter()
         .position(|candidate| *candidate == name)
@@ -3503,6 +3649,16 @@ fn body_encoder_name(plan: &BodyPlan) -> &'static str {
         BodyPlan::FormUrlencoded { .. } => "urlencodedBody",
         BodyPlan::Multipart { .. } => "multipartBody",
         BodyPlan::ContentTypeDiscriminated { .. } => "discriminatedBody",
+    }
+}
+
+/// The runtime encoder a querystring's descriptor names, called with its fields when form-urlencoded.
+fn querystring_encoder_name(encoding: &QuerystringEncoding) -> &'static str {
+    match encoding {
+        QuerystringEncoding::FormUrlencoded { .. } => "urlencodedQuerystring",
+        QuerystringEncoding::Json => "jsonQuerystring",
+        QuerystringEncoding::Text => "textQuerystring",
+        QuerystringEncoding::CallerSerialized => "serializedQuerystring",
     }
 }
 
@@ -3534,43 +3690,7 @@ fn write_body_descriptor(
             output.push_str("urlencodedBody(");
             output.push_str(&render_ts_string(media));
             output.push_str(", [\n");
-            for field in fields {
-                push_indent(output, indent + 2);
-                output.push_str("{ name: ");
-                output.push_str(&render_ts_string(&field.name));
-                output.push_str(", required: ");
-                output.push_str(if field.required { "true" } else { "false" });
-                match &field.serialization {
-                    FieldSerializationPlan::Style {
-                        style,
-                        explode,
-                        allow_reserved,
-                        ..
-                    } => {
-                        output.push_str(", style: ");
-                        output.push_str(&render_ts_string(style_name(*style)));
-                        output.push_str(", explode: ");
-                        output.push_str(if *explode { "true" } else { "false" });
-                        output.push_str(", allowReserved: ");
-                        output.push_str(if *allow_reserved { "true" } else { "false" });
-                    }
-                    FieldSerializationPlan::Content {
-                        media: part_media, ..
-                    } => {
-                        // A wrapped field carries the caller-selected media set; every content field
-                        // carries per-media payload kinds so the descriptor is self-describing and
-                        // never silently falls back to style serialization. The inner binding is the
-                        // field's `PartMediaPlan`, distinct from the outer body-level `media` string.
-                        if field.wrapper.wrapped {
-                            output.push_str(", contentType: ");
-                            write_selected_content_type(output, part_media);
-                        }
-                        output.push_str(", ");
-                        write_payloads_array(output, part_media);
-                    }
-                }
-                output.push_str(" },\n");
-            }
+            write_urlencoded_fields(output, fields, indent + 2);
             push_indent(output, indent);
             output.push_str("])");
         }
@@ -3595,6 +3715,48 @@ fn write_body_descriptor(
             push_indent(output, indent);
             output.push_str("])");
         }
+    }
+}
+
+/// The field descriptors `urlencodedBody` and `urlencodedQuerystring` both take, one per line at
+/// `indent`.
+fn write_urlencoded_fields(output: &mut String, fields: &[FormFieldPlan], indent: usize) {
+    for field in fields {
+        push_indent(output, indent);
+        output.push_str("{ name: ");
+        output.push_str(&render_ts_string(&field.name));
+        output.push_str(", required: ");
+        output.push_str(if field.required { "true" } else { "false" });
+        match &field.serialization {
+            FieldSerializationPlan::Style {
+                style,
+                explode,
+                allow_reserved,
+                ..
+            } => {
+                output.push_str(", style: ");
+                output.push_str(&render_ts_string(style_name(*style)));
+                output.push_str(", explode: ");
+                output.push_str(if *explode { "true" } else { "false" });
+                output.push_str(", allowReserved: ");
+                output.push_str(if *allow_reserved { "true" } else { "false" });
+            }
+            FieldSerializationPlan::Content {
+                media: part_media, ..
+            } => {
+                // A wrapped field carries the caller-selected media set; every content field
+                // carries per-media payload kinds so the descriptor is self-describing and
+                // never silently falls back to style serialization. The inner binding is the
+                // field's `PartMediaPlan`, distinct from the outer body-level `media` string.
+                if field.wrapper.wrapped {
+                    output.push_str(", contentType: ");
+                    write_selected_content_type(output, part_media);
+                }
+                output.push_str(", ");
+                write_payloads_array(output, part_media);
+            }
+        }
+        output.push_str(" },\n");
     }
 }
 
@@ -9579,5 +9741,168 @@ mod tests {
             !serialize.contains("export function readRawStream("),
             "{serialize}"
         );
+    }
+
+    /// One OpenAPI 3.2 operation per querystring media class: a required form-urlencoded value with
+    /// an `encoding` entry, an optional JSON value over a component, a required text value, and an
+    /// optional caller-serialized value over the same component.
+    fn querystring_client_document() -> Value {
+        let querystring = |name: &str, required: bool, media: Value| json!({ "name": name, "in": "querystring", "required": required, "content": media });
+        let operation = |id: &str, parameter: Value| {
+            json!({
+                "get": {
+                    "operationId": id,
+                    "parameters": [parameter],
+                    "responses": { "204": { "description": "ok" } }
+                }
+            })
+        };
+        let mut form = querystring(
+            "terms",
+            true,
+            json!({
+                "application/x-www-form-urlencoded": {
+                    "schema": { "$ref": "#/components/schemas/Terms" },
+                    "encoding": { "tags": { "explode": false } }
+                }
+            }),
+        );
+        form["description"] = json!("Every search term.");
+        let filter = json!({ "schema": { "$ref": "#/components/schemas/Filter" } });
+        json!({
+            "openapi": "3.2.0",
+            "info": { "title": "test", "version": "1" },
+            "components": {
+                "schemas": {
+                    "Terms": {
+                        "type": "object",
+                        "required": ["term"],
+                        "properties": {
+                            "term": { "type": "string" },
+                            "tags": { "type": "array", "items": { "type": "string" } }
+                        }
+                    },
+                    "Filter": {
+                        "type": "object",
+                        "properties": { "limit": { "type": "integer" } }
+                    }
+                }
+            },
+            "paths": {
+                "/form": operation("formSearch", form),
+                "/json": operation(
+                    "jsonSearch",
+                    querystring("filter", false, json!({ "application/json": filter }))
+                ),
+                "/text": operation(
+                    "textSearch",
+                    querystring(
+                        "selector",
+                        true,
+                        json!({ "text/plain": { "schema": { "type": "string" } } })
+                    )
+                ),
+                "/raw": operation(
+                    "rawSearch",
+                    querystring("path", false, json!({ "application/jsonpath": filter }))
+                )
+            }
+        })
+    }
+
+    /// The text from the first line starting with `start` through the next line equal to `end`.
+    fn block<'a>(content: &'a str, start: &str, end: &str) -> &'a str {
+        let from = content.find(start).expect("the block's first line");
+        let to = from + content[from..].find(end).expect("the block's end") + end.len();
+        &content[from..to]
+    }
+
+    #[test]
+    fn a_querystring_is_typed_described_and_sent_by_its_media_encoder() {
+        let (files, diagnostics) = emit_validated_files(&querystring_client_document(), true, true);
+        assert_eq!(
+            diagnostics
+                .iter()
+                .map(|diagnostic| diagnostic.code)
+                .collect::<Vec<_>>(),
+            ["OASTS5006"]
+        );
+
+        let form = operation_file(&files, "formsearch");
+        assert_eq!(
+            block(&form, "export type FormSearchInput = {", "\n};"),
+            "export type FormSearchInput = {\n  /**\n   * Every search term.\n   */\n  querystring: {\n    term: string;\n    tags?: string[];\n  };\n};"
+        );
+        assert_eq!(
+            block(&form, "  params: [],", "  body: null,"),
+            "  params: [],\n  querystring: { required: true, encode: urlencodedQuerystring([\n    { name: \"term\", required: true, payloads: [\"text\"] },\n    { name: \"tags\", required: false, style: \"form\", explode: false, allowReserved: false },\n  ]) },\n  body: null,"
+        );
+        assert!(
+            form.contains("import { execute, urlencodedQuerystring, type CallOptions, type OperationDescriptor, type Transport } from \"../../runtime/transport.js\";\n"),
+            "{form}"
+        );
+        assert!(
+            form.contains(" * @param terms - Every search term.\n"),
+            "{form}"
+        );
+        assert!(
+            form.contains("  if (input.querystring !== undefined) {\n    validateFormSearchQuerystring(input.querystring, [\"querystring\"], requestIssues);\n  }\n"),
+            "{form}"
+        );
+
+        let json = operation_file(&files, "jsonsearch");
+        assert_eq!(
+            block(&json, "export type JsonSearchInput = {", "\n};"),
+            "export type JsonSearchInput = {\n  querystring?: Filter;\n};"
+        );
+        assert!(
+            json.contains("import type { Filter } from \"../../types/components/filter.js\";\n"),
+            "{json}"
+        );
+        assert!(
+            json.contains("  params: [],\n  querystring: { required: false, encode: jsonQuerystring },\n  body: null,"),
+            "{json}"
+        );
+        assert!(
+            json.contains("import { execute, jsonQuerystring, type CallOptions"),
+            "{json}"
+        );
+        assert!(
+            json.contains("    validateJsonSearchQuerystring(input.querystring, [\"querystring\"], requestIssues);\n"),
+            "{json}"
+        );
+
+        let text = operation_file(&files, "textsearch");
+        assert_eq!(
+            block(&text, "export type TextSearchInput = {", "\n};"),
+            "export type TextSearchInput = {\n  querystring: string;\n};"
+        );
+        assert!(
+            text.contains("  querystring: { required: true, encode: textQuerystring },\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("import { execute, textQuerystring, type CallOptions"),
+            "{text}"
+        );
+
+        // The caller's pre-serialized string is neither typed by the schema nor checked against it.
+        let raw = operation_file(&files, "rawsearch");
+        assert_eq!(
+            block(&raw, "export type RawSearchInput = {", "\n};"),
+            "export type RawSearchInput = {\n  querystring?: string;\n};"
+        );
+        assert!(
+            raw.contains("  querystring: { required: false, encode: serializedQuerystring },\n"),
+            "{raw}"
+        );
+        assert!(
+            raw.contains(
+                "import { execute, executeOrThrow, serializedQuerystring, type CallOptions"
+            ),
+            "{raw}"
+        );
+        assert!(!raw.contains("Filter"), "{raw}");
+        assert!(!raw.contains("requestIssues"), "{raw}");
     }
 }
