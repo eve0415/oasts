@@ -3526,8 +3526,8 @@ paths:
     #[test]
     fn every_serialization_helper_has_a_projection_name() {
         let names = HelperId::ALL.map(parameter_helper_name);
-        assert_eq!(names.len(), 19);
-        assert_eq!(names.into_iter().collect::<BTreeSet<_>>().len(), 19);
+        assert_eq!(names.len(), 20);
+        assert_eq!(names.into_iter().collect::<BTreeSet<_>>().len(), 20);
         assert_eq!(parameter_location_name(ParamLocation::Cookie), "cookie");
         for (style, expected) in [
             (ParamStyle::Form, "form"),
