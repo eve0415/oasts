@@ -101,6 +101,10 @@ pub(super) fn collect_operation_rejects(
         for response in &operation.responses {
             for media in &response.media_types {
                 collect_rejects(emitter, &media.schema, diagnostic, out);
+                // The envelope of an OpenAPI 3.2 JSON-data event stream is a checked position of its own.
+                if let Some(envelope) = crate::response_media::sse_envelope(media) {
+                    collect_rejects(emitter, envelope, diagnostic, out);
+                }
             }
             for (_, header) in &response.headers {
                 collect_rejects(emitter, &header.schema, diagnostic, out);

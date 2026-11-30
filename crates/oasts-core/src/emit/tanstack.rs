@@ -22,9 +22,7 @@ use super::{
     parameter_group_name, render_literal_key, render_property_key, render_ts_string,
     source_diagnostic, uppercase_first, warning_diagnostic, write_source_metadata,
 };
-use crate::client_model::{
-    BodyPlan, ClientModel, DecoderClass, FormFieldPlan, OperationPlan, PayloadDisposition,
-};
+use crate::client_model::{BodyPlan, ClientModel, FormFieldPlan, OperationPlan, PayloadDisposition};
 use crate::ir::{
     MethodKind, Operation, ParamLocation, QUERY_METHOD, Segment, SegmentPart, SourceRef,
 };
@@ -1054,16 +1052,17 @@ fn body_is_keyable(plan: &BodyPlan) -> bool {
         BodyPlan::FormUrlencoded { fields, .. } | BodyPlan::Multipart { fields, .. } => {
             !fields.iter().any(FormFieldPlan::is_binary_upload)
         }
-        BodyPlan::TopLevelStream { .. } => false,
+        BodyPlan::TopLevelStream { .. } | BodyPlan::Sequence { .. } => false,
     }
 }
 
 /// Whether any arm of this body can be a stream. A discriminated body is checked arm by arm: the
 /// caller picks the wire type at the call site, so an operation offering one streaming media among
 /// several buffered ones can still be handed a stream, and a retry would resend an exhausted one.
+/// An OpenAPI 3.2 sequential body counts too: the items it is handed may be a one-shot iterator.
 fn body_can_stream(plan: &BodyPlan) -> bool {
     match plan {
-        BodyPlan::TopLevelStream { .. } => true,
+        BodyPlan::TopLevelStream { .. } | BodyPlan::Sequence { .. } => true,
         BodyPlan::ContentTypeDiscriminated { arms, .. } => {
             arms.iter().any(|arm| body_can_stream(&arm.plan))
         }
@@ -1086,12 +1085,10 @@ fn streaming_ineligibility(plan: &OperationPlan) -> Option<&'static str> {
     }
     let streams = plan.response_table.iter().any(|response| {
         matches!(response.payload, PayloadDisposition::Payload)
-            && response.media.iter().any(|media| {
-                matches!(
-                    media.decoder,
-                    DecoderClass::StreamingSse | DecoderClass::StreamingRaw
-                )
-            })
+            && response
+                .media
+                .iter()
+                .any(|media| media.decoder.is_streaming())
     });
     streams.then_some(
         "it responds with a stream, which is consumable once and cannot be handed to two cache readers",
@@ -2875,6 +2872,7 @@ paths:
         let stream = BodyPlan::TopLevelStream {
             media: "application/octet-stream".to_owned(),
             source: SourceRef::default(),
+            items: None,
         };
         assert!(!body_is_keyable(&stream));
     }
@@ -4254,6 +4252,35 @@ paths:
             reasons.iter().any(|reason| reason.contains("publishEither")
                 && reason.contains("its request body can be a stream")),
             "{reasons:?}"
+        );
+    }
+
+    #[test]
+    fn an_openapi_3_2_sequential_operation_emits_no_descriptor_either_way() {
+        let document = "openapi: 3.2.0\ninfo:\n  title: t\n  version: '1'\npaths:\n  /feed:\n    get:\n      operationId: watchFeed\n      responses:\n        '200':\n          description: streamed\n          content:\n            application/jsonl:\n              itemSchema:\n                type: string\n  /records:\n    put:\n      operationId: putRecords\n      requestBody:\n        required: true\n        content:\n          application/json-seq:\n            itemSchema:\n              type: string\n      responses:\n        '204':\n          description: stored\n";
+        let (files, diagnostics) = emit(document, TANSTACK_CONFIG);
+        let skipped = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == "OASTS6301")
+            .map(|diagnostic| diagnostic.message.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            skipped,
+            [
+                "operation 'putRecords' emits no descriptor: its request body can be a stream, which cannot be consumed twice and so cannot be retried",
+                "operation 'watchFeed' emits no descriptor: it responds with a stream, which is consumable once and cannot be handed to two cache readers",
+            ],
+            "{diagnostics:#?}"
+        );
+        assert!(
+            !files
+                .iter()
+                .any(|file| file.relative_path.starts_with("tanstack/operations/")),
+            "{:?}",
+            files
+                .iter()
+                .map(|file| &file.relative_path)
+                .collect::<Vec<_>>()
         );
     }
 }

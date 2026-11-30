@@ -47,13 +47,13 @@ use super::{
     ObjectKeyMode, OperationModule, TypeAxis, TypePosition, callback_operation, import_extension,
     lowercase_first, merge_emission, property_in_position, render_json_compact, render_ts_string,
     request_body_validator_positions, response_media_names, response_status_type_suffix,
-    source_diagnostic, uppercase_first, warning_diagnostic,
+    source_diagnostic, sse_envelope_name, uppercase_first, warning_diagnostic,
 };
 use crate::client_model::{
     FormFieldPlan, PrimitiveDomainProjector, QuerystringMediaClass, build_body_plan,
     classify_querystring_media, form_fields,
 };
-use crate::response_media::media_has_validatable_schema;
+use crate::response_media::{media_has_validatable_schema, sse_envelope};
 
 /// Emitted verbatim as `validators/runtime.ts`; the generated-validator call ABI is fixed to it.
 const VALIDATORS_RUNTIME_TS: &str = include_str!("../../runtime/validators-runtime.ts");
@@ -112,7 +112,7 @@ fn response_body_validators<'ir>(
     let json: Vec<&crate::ir::MediaType> = response
         .media_types
         .iter()
-        .filter(|media| media_has_validatable_schema(&media.essence, media.streaming_marked))
+        .filter(|media| media_has_validatable_schema(media))
         .collect();
     if json.is_empty() {
         return Vec::new();
@@ -133,6 +133,10 @@ fn response_body_validators<'ir>(
                 ),
                 &media.source,
             ));
+        }
+        // An OpenAPI 3.2 JSON-data event stream also checks each framed event, its `data` still text, against the event schema before `data` is decoded.
+        if let Some(envelope) = sse_envelope(media) {
+            named.push((sse_envelope_name(&name.name), envelope));
         }
         named.push((name.name, &media.schema));
     }
@@ -9223,5 +9227,125 @@ mod tests {
             generated(&files, "validators/webhooks/index.ts")
                 .contains("        querystring: {\n          \"terms\": wrappedPostQuerystringValidator,\n        },\n"),
         );
+    }
+
+    /// An OpenAPI 3.2 JSON-data event stream whose event schema carries `extra` beside its `data`.
+    fn sse_envelope_document(extra: Value) -> Value {
+        json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "components": { "schemas": { "Tick": {
+                "type": "object",
+                "required": ["seq"],
+                "properties": { "seq": { "type": "integer" } }
+            } } },
+            "paths": { "/ticks": { "get": {
+                "operationId": "watchTicks",
+                "responses": { "200": { "description": "streamed", "content": {
+                    "text/event-stream": { "itemSchema": {
+                        "type": "object",
+                        "required": ["data"],
+                        "properties": {
+                            "data": {
+                                "type": "string",
+                                "contentMediaType": "application/json",
+                                "contentSchema": { "$ref": "#/components/schemas/Tick" }
+                            },
+                            "event": extra
+                        }
+                    } }
+                } } }
+            } } }
+        })
+    }
+
+    #[test]
+    fn a_json_data_event_stream_declares_its_envelope_check_beside_its_data_check() {
+        let (files, diagnostics) = compile(sse_envelope_document(json!({ "const": "tick" })));
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let operation = operation_validators(&files, "watchticks");
+        // The data check is the decoded `contentSchema`, and the envelope check sees `data` as the field text.
+        assert!(
+            operation.contains("export type WatchTicksResponse200 = Tick;\n"),
+            "{operation}"
+        );
+        assert!(
+            operation.contains(
+                "export type WatchTicksResponse200Envelope = {\n  data: string;\n  event?: \"tick\";\n};\n"
+            ),
+            "{operation}"
+        );
+        assert!(
+            operation
+                .contains("export function validateWatchTicksResponse200Envelope(value: unknown,"),
+            "{operation}"
+        );
+    }
+
+    #[test]
+    fn the_envelope_of_a_json_data_event_stream_is_walked_for_unsupported_schemas() {
+        let (_files, diagnostics) = compile(sse_envelope_document(json!({ "type": "mystery" })));
+        let unknown = diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.code == "OASTS6003")
+            .expect("an unsupported envelope schema fails with OASTS6003");
+        assert_eq!(
+            unknown.json_pointer.as_deref(),
+            Some(
+                "/paths/~1ticks/get/responses/200/content/text~1event-stream/itemSchema/properties/event"
+            )
+        );
+    }
+
+    #[test]
+    fn the_envelope_is_composed_analyzed_and_seeded_like_any_checked_response_schema() {
+        let mut document = sse_envelope_document(json!({
+            "allOf": [{ "type": "string" }, { "type": "integer" }]
+        }));
+        document["components"]["schemas"]["Meta"] = json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "string", "readOnly": true },
+                "note": { "type": "string", "writeOnly": true }
+            }
+        });
+        let envelope = "/paths/~1ticks/get/responses/200/content/text~1event-stream/itemSchema";
+        let properties = &mut document["paths"]["/ticks"]["get"]["responses"]["200"]["content"]["text/event-stream"]
+            ["itemSchema"]["properties"];
+        properties["meta"] = json!({ "$ref": "#/components/schemas/Meta" });
+        properties["retry"] = serde_json::from_str(r#"{ "type": "integer", "maximum": 1e400 }"#)
+            .expect("a bound beyond binary64 is still JSON");
+        let (files, diagnostics) = compile(document);
+        // Composition: the disjoint `allOf` is lowered to `never`, with its warning.
+        let disjoint = diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.code == "OASTS4201")
+            .expect("the envelope's allOf is inspected");
+        assert_eq!(
+            disjoint.json_pointer.as_deref(),
+            Some(format!("{envelope}/properties/event").as_str())
+        );
+        // Semantic analysis: the numeric bound outside binary64 is reported where it is declared.
+        let bound = diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.code == "OASTS3102")
+            .expect("the envelope's numeric bounds are analyzed");
+        assert_eq!(
+            bound.json_pointer.as_deref(),
+            Some(format!("{envelope}/properties/retry").as_str())
+        );
+        let operation = operation_validators(&files, "watchticks");
+        assert!(operation.contains("  event?: never;\n"), "{operation}");
+        // Position seeding: `Meta` is reached only as a response, so only its response variant is declared.
+        let meta = &files
+            .iter()
+            .find(|file| file.relative_path == "validators/components/meta.ts")
+            .expect("component validator file")
+            .content;
+        assert!(
+            meta.contains("export function validateMetaResponse("),
+            "{meta}"
+        );
+        assert!(!meta.contains("MetaRequest"), "{meta}");
     }
 }

@@ -559,6 +559,10 @@ impl<'input> EmissionModel<'input> {
             for entry in &operation.responses {
                 for media in &entry.media_types {
                     self.seed_position(&media.schema, TypePosition::Response, &mut response);
+                    // The validators render an OpenAPI 3.2 JSON-data event's envelope in the response position too.
+                    if let Some(envelope) = crate::response_media::sse_envelope(media) {
+                        self.seed_position(envelope, TypePosition::Response, &mut response);
+                    }
                 }
                 for (_, header) in &entry.headers {
                     self.seed_position(&header.schema, TypePosition::Response, &mut response);

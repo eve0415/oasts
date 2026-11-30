@@ -47,7 +47,8 @@ use crate::ir::{
 };
 use crate::loader::HEX_DIGITS;
 use crate::response_media::{
-    ResponseMediaKind, classify_response_media, diagnose_operation_response_media,
+    ResponseMediaKind, SequenceKind, StreamKind, classify_response_media,
+    diagnose_operation_response_media,
 };
 use crate::semantic::AllocatedOperationName;
 use crate::transform::TransformKind;
@@ -112,7 +113,7 @@ const PATH_TEMPLATE_HANDLER_IMPORT: &str = "pathTemplateHandler as matchPathTemp
 /// The module declares `<name>Handler`, `<Name>Response`, `<Name>ResolverInput` and `<Name>ResponseBody` for its operation, whose name can be any identifier once an override supplies it, so an imported binding of one of those shapes could be taken by an operation (`operationId: method` declares `methodHandler`).
 /// The four imports whose own names have such a shape are bound under the aliases above instead, and a test checks every binding here against the shapes.
 /// The same list is reserved against component imports, which are aliased away from it.
-const HANDLER_MODULE_IMPORTS: [&str; 17] = [
+const HANDLER_MODULE_IMPORTS: [&str; 18] = [
     "AsyncResponseResolverReturnType",
     HTTP_HANDLER_BINDING,
     HTTP_RESPONSE_BINDING,
@@ -122,6 +123,7 @@ const HANDLER_MODULE_IMPORTS: [&str; 17] = [
     "ProjectionContext",
     "RequestBodyDescriptor",
     "SendableBody",
+    "SseEvent",
     "StrictRequest",
     "http",
     METHOD_HANDLER_BINDING,
@@ -358,7 +360,10 @@ fn emit_paths(
     let extension = import_extension(model);
     let relative_path = format!("{}/paths.ts", model.dirs.msw);
     let mut output = model.header();
-    let has_component_imports = !component_imports.is_empty();
+    let names_sse_event = operations
+        .iter()
+        .any(|operation| responses_name_sse_event(operation, projector));
+    let has_component_imports = !component_imports.is_empty() || names_sse_event;
     write_component_imports(
         &mut output,
         component_imports,
@@ -367,6 +372,9 @@ fn emit_paths(
         &relative_path,
         model.dirs.types,
     );
+    if names_sse_event {
+        write_sse_event_import(&mut output, &extension, &relative_path, model.dirs.types);
+    }
     if has_component_imports {
         output.push('\n');
     }
@@ -709,6 +717,9 @@ fn emit_operation(
         &relative_path,
         model.dirs.types,
     );
+    if responses_name_sse_event(operation, projector) {
+        write_sse_event_import(&mut output, &extension, &relative_path, model.dirs.types);
+    }
     output.push('\n');
 
     write_source_metadata(&mut output, &operation.source, 0);
@@ -1130,8 +1141,19 @@ fn inspect_body_projection(
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     match plan {
-        BodyPlan::TopLevelStream { media, source } => {
+        BodyPlan::TopLevelStream { media, source, .. } => {
             diagnostics.push(streaming_operation_diagnostic(source, media));
+        }
+        // A JSON sequence is decoded item by item into JSON values, so like a JSON body it cannot reproduce a conversion.
+        BodyPlan::Sequence { items, source, .. } => {
+            if let Some(transform) = unsupported_transform(model, &items.schema) {
+                diagnostics.push(body_projection_diagnostic(
+                    source,
+                    &format!(
+                        "each item's application type applies {transform} transform this artifact does not reproduce: MSW handlers import only the types artifact and their own kernel, so the client's codecs are out of reach"
+                    ),
+                ));
+            }
         }
         BodyPlan::Json {
             schema: Some(schema),
@@ -1269,7 +1291,11 @@ fn response_transform_diagnostics(
     let mut diagnostics = Vec::new();
     for response in &operation.responses {
         for media in &response.media_types {
-            if response_payload_kind(media, projector) != "json" {
+            // Every payload the kernel writes with `JSON.stringify`, one value or one item at a time, which throws on a `bigint`.
+            if !matches!(
+                response_payload_kind(media, projector),
+                "json" | "json-lines" | "json-seq" | "sse-json" | "sse-text"
+            ) {
                 continue;
             }
             if model
@@ -1354,6 +1380,7 @@ fn render_request_body_descriptor(
         | BodyPlan::TopLevelText { .. }
         | BodyPlan::TopLevelBinary { .. }
         | BodyPlan::TopLevelStream { .. }
+        | BodyPlan::Sequence { .. }
         | BodyPlan::FormUrlencoded { .. }
         | BodyPlan::Multipart { .. } => {
             output.push_str("    ");
@@ -1376,6 +1403,11 @@ fn write_request_body_media_descriptor(
         BodyPlan::TopLevelBinary { media, source, .. } => (media, "binary", source),
         BodyPlan::FormUrlencoded { media, source, .. } => (media, "urlencoded", source),
         BodyPlan::Multipart { media, source, .. } => (media, "multipart", source),
+        BodyPlan::Sequence {
+            media,
+            items,
+            source,
+        } => (media, items.kind.json_framing().unwrap_or_default(), source),
         BodyPlan::TopLevelStream { source, .. } => {
             // Unreachable from any document: `inspect_body_projection` recurses into
             // content-discriminated arms and refuses a stream — nested or top-level — before the
@@ -1669,6 +1701,16 @@ fn render_request_body_type(
         // Unreachable: a streaming operation is refused before any type is rendered for it. The
         // arm exists so adding a body kind is a compile error here rather than a silent `unknown`.
         BodyPlan::TopLevelStream { .. } => "never".to_owned(),
+        // The kernel decodes the items lazily as the resolver iterates them.
+        BodyPlan::Sequence { items, .. } => format!(
+            "AsyncIterable<{}>",
+            renderer.render_type(
+                &items.schema,
+                TypePosition::Request,
+                TypeAxis::Application,
+                indent
+            )
+        ),
         BodyPlan::FormUrlencoded { fields, .. } => {
             render_projected_form_type(renderer, model, fields, false, indent)
         }
@@ -1739,6 +1781,12 @@ fn collect_request_body_imports(
             ..
         } => renderer.collect_operation_imports(
             schema,
+            TypePosition::Request,
+            TypeAxis::Application,
+            imports,
+        ),
+        BodyPlan::Sequence { items, .. } => renderer.collect_operation_imports(
+            &items.schema,
             TypePosition::Request,
             TypeAxis::Application,
             imports,
@@ -2453,6 +2501,19 @@ fn response_body_type(
     if matches!(response_payload_kind(media, projector), "stream") {
         return "ReadableStream<Uint8Array>".to_owned();
     }
+    // An OpenAPI 3.2 sequential body is either the items, which the kernel frames, or bytes the resolver already framed.
+    if let ResponseMediaKind::Streaming(StreamKind::Sequence(kind)) =
+        classify_response_media(media, projector)
+    {
+        let item = renderer.sequence_item_type(
+            kind,
+            &media.schema,
+            TypePosition::Response,
+            TypeAxis::Application,
+            4,
+        );
+        return format!("ReadableStream<Uint8Array> | AsyncIterable<{item}> | Iterable<{item}>");
+    }
     if response_body_uses_schema(media, projector) {
         renderer.render_type(
             &media.schema,
@@ -2472,6 +2533,30 @@ fn response_body_uses_schema(
     !matches!(response_payload_kind(media, projector), "binary" | "stream")
 }
 
+/// Whether a response body type this module renders names `SseEvent`: only an OpenAPI 3.2 event stream's items do, since an OpenAPI 3.0/3.1 one is returned as bytes.
+fn responses_name_sse_event(
+    operation: &Operation,
+    projector: &PrimitiveDomainProjector<'_>,
+) -> bool {
+    operation.responses.iter().any(|response| {
+        response
+            .media_types
+            .iter()
+            .any(|media| match classify_response_media(media, projector) {
+                ResponseMediaKind::Streaming(kind @ StreamKind::Sequence(_)) => {
+                    kind.names_sse_event(false)
+                }
+                ResponseMediaKind::Streaming(StreamKind::Sse | StreamKind::Raw)
+                | ResponseMediaKind::Json
+                | ResponseMediaKind::Xml
+                | ResponseMediaKind::Multipart
+                | ResponseMediaKind::MultipartUnnamed
+                | ResponseMediaKind::Text
+                | ResponseMediaKind::Binary => false,
+            })
+    })
+}
+
 /// How a declared response media is written to the wire.
 ///
 /// The emitter is the only place this is decided. The handler kernel used to re-derive it from the
@@ -2486,10 +2571,17 @@ fn response_payload_kind(
     match classify_response_media(media, projector) {
         ResponseMediaKind::Json => "json",
         ResponseMediaKind::Text => "text",
-        // Both streaming families reach the wire the same way here: the resolver returns bytes it
-        // has already framed. The client side is where SSE and raw diverge, because that is the
-        // side that has to decode them.
-        ResponseMediaKind::StreamingSse | ResponseMediaKind::StreamingRaw => "stream",
+        // Both OpenAPI 3.0/3.1 streaming families reach the wire the same way here: the resolver
+        // returns bytes it has already framed. The client side is where SSE and raw diverge,
+        // because that is the side that has to decode them.
+        ResponseMediaKind::Streaming(StreamKind::Sse | StreamKind::Raw) => "stream",
+        // An OpenAPI 3.2 sequential body is framed by the kernel from the items the resolver returns, so the kernel is told which framing to write.
+        ResponseMediaKind::Streaming(StreamKind::Sequence(kind)) => match kind {
+            SequenceKind::JsonLines => "json-lines",
+            SequenceKind::JsonSeq => "json-seq",
+            SequenceKind::SseJson => "sse-json",
+            SequenceKind::SseText { .. } => "sse-text",
+        },
         ResponseMediaKind::Xml
         | ResponseMediaKind::Multipart
         | ResponseMediaKind::MultipartUnnamed
@@ -2573,6 +2665,17 @@ fn no_payload_match_union(operation: &Operation) -> String {
     } else {
         matches.join(" | ")
     }
+}
+
+/// The types artifact's `SseEvent`, which an OpenAPI 3.2 event-stream response body names. It is reserved in `HANDLER_MODULE_IMPORTS`, so a component import is aliased away from it.
+fn write_sse_event_import(output: &mut String, extension: &str, from_file: &str, types_dir: &str) {
+    output.push_str("import type { SseEvent } from ");
+    output.push_str(&render_ts_string(&relative_import(
+        from_file,
+        &[types_dir, "stream"],
+        extension,
+    )));
+    output.push_str(";\n");
 }
 
 fn write_component_imports(
@@ -6216,6 +6319,7 @@ components:
         let source = SourceRef::default();
         let stream = BodyPlan::TopLevelStream {
             media: "text/event-stream".to_owned(),
+            items: None,
             source: source.clone(),
         };
 
@@ -6236,6 +6340,170 @@ components:
         assert_eq!(
             render_request_body_type(&renderer, &model, &stream, 2),
             "never"
+        );
+    }
+
+    const SEQUENTIAL_RESPONSES: &str = r#"
+openapi: 3.2.0
+info:
+  title: t
+  version: '1'
+paths:
+  /feed:
+    get:
+      operationId: watchFeed
+      responses:
+        '200':
+          description: streamed
+          content:
+            application/jsonl:
+              itemSchema:
+                type: string
+            application/json-seq:
+              itemSchema:
+                type: integer
+  /ticks:
+    get:
+      operationId: watchTicks
+      responses:
+        '200':
+          description: streamed
+          content:
+            text/event-stream:
+              itemSchema:
+                type: object
+                properties:
+                  data:
+                    type: string
+                    contentMediaType: application/json
+                    contentSchema:
+                      type: boolean
+  /messages:
+    get:
+      operationId: watchMessages
+      responses:
+        '200':
+          description: streamed
+          content:
+            text/event-stream: {}
+"#;
+
+    #[test]
+    fn a_sequential_response_is_items_the_kernel_frames_or_bytes_the_resolver_framed() {
+        let files = generate(SEQUENTIAL_RESPONSES, MSW_CONFIG);
+        let feed = generated(&files, "msw/handlers/watchfeed.ts");
+        assert!(
+            feed.contains("  | { match: 200; status: 200; contentType: \"application/jsonl\"; body: ReadableStream<Uint8Array> | AsyncIterable<string> | Iterable<string> }\n"),
+            "{feed}"
+        );
+        assert!(
+            feed.contains("  | { match: 200; status: 200; contentType: \"application/json-seq\"; body: ReadableStream<Uint8Array> | AsyncIterable<number> | Iterable<number> };\n"),
+            "{feed}"
+        );
+        assert!(
+            feed.contains("const responsePayloads = { [\"application/json-seq\"]: \"json-seq\", [\"application/jsonl\"]: \"json-lines\" } as const;"),
+            "{feed}"
+        );
+        // Only an event item names `SseEvent`, so only those modules import it.
+        assert!(!feed.contains("SseEvent"), "{feed}");
+        let ticks = generated(&files, "msw/handlers/watchticks.ts");
+        assert!(
+            ticks.contains("body: ReadableStream<Uint8Array> | AsyncIterable<SseEvent<boolean>> | Iterable<SseEvent<boolean>> };"),
+            "{ticks}"
+        );
+        assert!(
+            ticks.contains(
+                "const responsePayloads = { [\"text/event-stream\"]: \"sse-json\" } as const;"
+            ),
+            "{ticks}"
+        );
+        assert!(
+            ticks.contains("import type { SseEvent } from \"../../types/stream.js\";\n"),
+            "{ticks}"
+        );
+        let messages = generated(&files, "msw/handlers/watchmessages.ts");
+        assert!(
+            messages.contains("body: ReadableStream<Uint8Array> | AsyncIterable<SseEvent<string>> | Iterable<SseEvent<string>> };"),
+            "{messages}"
+        );
+        assert!(
+            messages.contains(
+                "const responsePayloads = { [\"text/event-stream\"]: \"sse-text\" } as const;"
+            ),
+            "{messages}"
+        );
+        let paths = generated(&files, "msw/paths.ts");
+        assert!(
+            paths.contains("import type { SseEvent } from \"../types/stream.js\";\n"),
+            "{paths}"
+        );
+    }
+
+    #[test]
+    fn a_json_sequence_request_body_reaches_the_resolver_as_decoded_items_and_an_event_stream_does_not()
+     {
+        let document = r#"
+openapi: 3.2.0
+info:
+  title: t
+  version: '1'
+paths:
+  /records:
+    post:
+      operationId: putRecords
+      requestBody:
+        required: true
+        content:
+          application/json-seq:
+            itemSchema:
+              type: integer
+      responses:
+        '204':
+          description: stored
+  /publish:
+    post:
+      operationId: publishTicks
+      requestBody:
+        required: true
+        content:
+          text/event-stream: {}
+      responses:
+        '204':
+          description: accepted
+"#;
+        let (files, diagnostics) = generate_with_diagnostics(document, MSW_CONFIG);
+        let records = generated(&files, "msw/handlers/putrecords.ts");
+        assert!(
+            records.contains("  body: AsyncIterable<number>;\n"),
+            "{records}"
+        );
+        assert!(
+            records
+                .contains("{ media: \"application/json-seq\", kind: \"json-seq\", sourcePointer: "),
+            "{records}"
+        );
+        assert!(
+            records.contains(
+                "const body = await projectRequestBody<AsyncIterable<number>>(request, requestBody);"
+            ),
+            "{records}"
+        );
+        assert!(
+            !files
+                .iter()
+                .any(|file| file.relative_path == "msw/handlers/publishticks.ts"),
+            "an event-stream request body gets no handler"
+        );
+        let streaming = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == "OASTS6206")
+            .map(|diagnostic| diagnostic.message.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            streaming,
+            [
+                "operation streams media 'text/event-stream', which has no buffered value a handler could project, so no handler is emitted"
+            ]
         );
     }
 }

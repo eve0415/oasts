@@ -1,17 +1,13 @@
 //! Response media classification shared by artifacts that read or write response bodies.
 
 use crate::diag::{Diagnostic, DiagnosticSink, Severity};
-use crate::ir::{MediaType, Operation, ResponseStatus, SchemaNode, SourceRef};
+use crate::ir::{MediaType, Operation, ResponseStatus, SchemaNode, Sequence, SourceRef, SseData};
 use crate::media::{is_json, is_xml};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ResponseMediaKind {
-    /// `text/event-stream`: framed events, each event's `data` field JSON-decoded against the
-    /// declared schema. The one streaming family with a schema position at all.
-    StreamingSse,
-    /// A streaming-marked media type that is not `text/event-stream`: opaque bytes, permanently
-    /// schema-unchecked.
-    StreamingRaw,
+    /// A streaming branch, decoded at the runtime per item or per chunk rather than buffered.
+    Streaming(StreamKind),
     Json,
     Xml,
     Multipart,
@@ -22,16 +18,102 @@ pub enum ResponseMediaKind {
 
 impl ResponseMediaKind {
     pub(crate) fn is_streaming(self) -> bool {
-        matches!(self, Self::StreamingSse | Self::StreamingRaw)
+        self.stream().is_some()
+    }
+
+    /// The streaming family, or `None` for a buffered decoder.
+    pub(crate) fn stream(self) -> Option<StreamKind> {
+        match self {
+            Self::Streaming(kind) => Some(kind),
+            Self::Json
+            | Self::Xml
+            | Self::Multipart
+            | Self::MultipartUnnamed
+            | Self::Text
+            | Self::Binary => None,
+        }
     }
 }
 
 /// Which streaming family a media entry belongs to. Kept apart from `ResponseMediaKind` because a
 /// request body needs the same question answered and never goes through the response classifier.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum StreamKind {
+pub enum StreamKind {
+    /// An OpenAPI 3.0/3.1 `text/event-stream`: framed events, each event's `data` field JSON-decoded against the declared schema, and as a request body the caller's own bytes.
     Sse,
+    /// An OpenAPI 3.2 sequential media type, whose declared schema describes each item.
+    Sequence(SequenceKind),
+    /// A streaming-marked media type that is neither: opaque bytes, permanently schema-unchecked.
     Raw,
+}
+
+/// The framing of an OpenAPI 3.2 sequential media type, as the emitted code reads and writes it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SequenceKind {
+    /// One JSON value per line.
+    JsonLines,
+    /// RFC 7464 JSON text sequences.
+    JsonSeq,
+    /// Server-sent events whose `data` is JSON-decoded: the schema describes the decoded `data`, and the event envelope is checked on its own.
+    SseJson,
+    /// Server-sent events whose `data` stays text: the schema describes the whole event object, and `typed` says whether one was declared at all.
+    SseText { typed: bool },
+}
+
+impl SequenceKind {
+    /// The runtime's framing literal for a JSON sequence, or `None` for server-sent events.
+    pub(crate) fn json_framing(self) -> Option<&'static str> {
+        match self {
+            Self::JsonLines => Some("json-lines"),
+            Self::JsonSeq => Some("json-seq"),
+            Self::SseJson | Self::SseText { .. } => None,
+        }
+    }
+}
+
+impl StreamKind {
+    /// Whether each streamed unit is a value the declared schema describes, checked and converted one at a time; only a raw stream carries none.
+    pub(crate) fn checks_items(self) -> bool {
+        match self {
+            Self::Sse | Self::Sequence(_) => true,
+            Self::Raw => false,
+        }
+    }
+
+    /// Whether each item is produced by `JSON.parse`, which cannot preserve an integer beyond the safe range.
+    pub(crate) fn parses_json(self) -> bool {
+        match self {
+            Self::Sse
+            | Self::Sequence(
+                SequenceKind::JsonLines | SequenceKind::JsonSeq | SequenceKind::SseJson,
+            ) => true,
+            Self::Sequence(SequenceKind::SseText { .. }) | Self::Raw => false,
+        }
+    }
+
+    /// Whether this stream's rendered type names `SseEvent` in the given direction. An OpenAPI 3.0/3.1 request stream is bytes, and a declared text-data event renders its own schema instead.
+    pub(crate) fn names_sse_event(self, request: bool) -> bool {
+        match self {
+            Self::Sse => !request,
+            Self::Sequence(SequenceKind::SseJson | SequenceKind::SseText { typed: false }) => true,
+            Self::Sequence(
+                SequenceKind::JsonLines
+                | SequenceKind::JsonSeq
+                | SequenceKind::SseText { typed: true },
+            )
+            | Self::Raw => false,
+        }
+    }
+
+    /// The word a per-item pipeline and its codec pair are named with: an event for server-sent events, an item for a JSON sequence.
+    pub(crate) fn item_noun(self) -> &'static str {
+        match self {
+            Self::Sse | Self::Sequence(SequenceKind::SseJson | SequenceKind::SseText { .. }) => {
+                "Event"
+            }
+            Self::Sequence(SequenceKind::JsonLines | SequenceKind::JsonSeq) | Self::Raw => "Item",
+        }
+    }
 }
 
 /// Whether this entry's declared schema describes a whole JSON value the client will hold — the
@@ -41,29 +123,55 @@ pub(crate) enum StreamKind {
 /// its payload is a byte stream, so a validator built from its schema would be handed a
 /// `ReadableStream` and a transform would be asked to convert one. Both are wrong, and both look
 /// right to a bare essence test.
-pub(crate) fn media_carries_json_value(essence: &str, streaming_marked: bool) -> bool {
-    is_json(essence) && media_stream_kind(essence, streaming_marked).is_none()
+pub(crate) fn media_carries_json_value(media: &MediaType) -> bool {
+    is_json(&media.essence) && media_stream_kind(media).is_none()
 }
 
 /// Whether this entry declares a schema a validator can be built from. Two shapes qualify: a JSON
-/// value the client holds whole, and an event stream, whose schema describes each event's decoded
-/// `data` and so is checked once per event rather than once per body. A raw stream has no schema
-/// position at all, which is what the unchecked-data policy reports.
-pub(crate) fn media_has_validatable_schema(essence: &str, streaming_marked: bool) -> bool {
-    media_carries_json_value(essence, streaming_marked)
-        || media_stream_kind(essence, streaming_marked) == Some(StreamKind::Sse)
+/// value the client holds whole, and a stream of items, whose schema describes each event's decoded
+/// `data` or each sequence item and so is checked once per item rather than once per body. A raw
+/// stream has no schema position at all, which is what the unchecked-data policy reports.
+pub(crate) fn media_has_validatable_schema(media: &MediaType) -> bool {
+    media_carries_json_value(media)
+        || media_stream_kind(media).is_some_and(StreamKind::checks_items)
 }
 
-/// `text/event-stream` is SSE whether or not it carries the mark; the mark makes anything else an
-/// opaque byte stream. Refusal is not this function's job — the callers that can refuse a media
-/// class do so before asking.
-pub(crate) fn media_stream_kind(essence: &str, streaming_marked: bool) -> Option<StreamKind> {
+/// An OpenAPI 3.2 sequential media type is decided by the framing the parser derived from its essence.
+/// Before 3.2, `text/event-stream` is SSE whether or not it carries the mark, and the mark makes
+/// anything else an opaque byte stream. Refusal is not this function's job — the callers that can
+/// refuse a media class do so before asking.
+pub(crate) fn media_stream_kind(media: &MediaType) -> Option<StreamKind> {
+    match &media.sequence {
+        Some(Sequence::JsonLines) => Some(StreamKind::Sequence(SequenceKind::JsonLines)),
+        Some(Sequence::JsonSeq) => Some(StreamKind::Sequence(SequenceKind::JsonSeq)),
+        Some(Sequence::EventStream(SseData::Json { .. })) => {
+            Some(StreamKind::Sequence(SequenceKind::SseJson))
+        }
+        Some(Sequence::EventStream(SseData::Text)) => {
+            Some(StreamKind::Sequence(SequenceKind::SseText {
+                typed: media.schema_present,
+            }))
+        }
+        None => legacy_stream_kind(&media.essence, media.streaming_marked),
+    }
+}
+
+fn legacy_stream_kind(essence: &str, streaming_marked: bool) -> Option<StreamKind> {
     if essence == "text/event-stream" {
         Some(StreamKind::Sse)
     } else if streaming_marked {
         Some(StreamKind::Raw)
     } else {
         None
+    }
+}
+
+/// The envelope an OpenAPI 3.2 JSON-data event is checked against before its `data` is decoded, or `None` for every other media.
+pub(crate) fn sse_envelope(media: &MediaType) -> Option<&SchemaNode> {
+    match &media.sequence {
+        Some(Sequence::EventStream(SseData::Json { envelope })) => Some(envelope),
+        Some(Sequence::JsonLines | Sequence::JsonSeq | Sequence::EventStream(SseData::Text))
+        | None => None,
     }
 }
 
@@ -91,17 +199,18 @@ pub(crate) fn classify_response_media(
     media: &MediaType,
     projector: &impl ResponseMediaProjector,
 ) -> ResponseMediaKind {
-    if media.essence == "text/event-stream" {
-        return ResponseMediaKind::StreamingSse;
+    let stream = media_stream_kind(media);
+    if let Some(kind @ (StreamKind::Sse | StreamKind::Sequence(_))) = stream {
+        return ResponseMediaKind::Streaming(kind);
     }
     let buffered = classify_buffered_media(media, projector);
-    if media.streaming_marked
+    if let Some(kind @ StreamKind::Raw) = stream
         && !matches!(
             buffered,
             ResponseMediaKind::Xml | ResponseMediaKind::MultipartUnnamed
         )
     {
-        return ResponseMediaKind::StreamingRaw;
+        return ResponseMediaKind::Streaming(kind);
     }
     buffered
 }
@@ -202,8 +311,7 @@ fn response_media_diagnostic(
         // A streaming branch decodes at the runtime, per item or per chunk, so there is nothing
         // here to refuse: SSE carries its schema to each event, and a raw stream carries none at
         // all, which the unchecked-data policy is what reports.
-        ResponseMediaKind::StreamingSse
-        | ResponseMediaKind::StreamingRaw
+        ResponseMediaKind::Streaming(_)
         | ResponseMediaKind::Json
         | ResponseMediaKind::Multipart
         | ResponseMediaKind::Text
@@ -237,7 +345,9 @@ pub(crate) fn diagnose_unchecked_raw_streams(
             continue;
         }
         for media in &response.media_types {
-            if classify_response_media(media, projector) != ResponseMediaKind::StreamingRaw {
+            if classify_response_media(media, projector)
+                != ResponseMediaKind::Streaming(StreamKind::Raw)
+            {
                 continue;
             }
             let (code, severity) = if reject {
@@ -348,18 +458,153 @@ mod tests {
         // `text/event-stream` is SSE either way: the media type itself decides the family, so a
         // document that also writes the mark cannot demote its events to opaque bytes.
         assert_eq!(
-            media_stream_kind("text/event-stream", false),
+            legacy_stream_kind("text/event-stream", false),
             Some(StreamKind::Sse)
         );
         assert_eq!(
-            media_stream_kind("text/event-stream", true),
+            legacy_stream_kind("text/event-stream", true),
             Some(StreamKind::Sse)
         );
         // Every other media type needs the mark, and the mark only ever buys the raw family.
         assert_eq!(
-            media_stream_kind("application/octet-stream", true),
+            legacy_stream_kind("application/octet-stream", true),
             Some(StreamKind::Raw)
         );
-        assert_eq!(media_stream_kind("application/octet-stream", false), None);
+        assert_eq!(legacy_stream_kind("application/octet-stream", false), None);
+    }
+
+    fn media(essence: &str, sequence: Option<Sequence>, schema_present: bool) -> MediaType {
+        MediaType {
+            essence: essence.to_owned(),
+            full: essence.to_owned(),
+            range_kind: crate::media::MediaRangeKind::Concrete,
+            raw_name: essence.to_owned(),
+            schema: SchemaNode::Any {
+                meta: crate::ir::SchemaMeta::default(),
+            },
+            schema_present,
+            examples: Vec::new(),
+            encodings: Vec::new(),
+            streaming_marked: false,
+            sequence,
+            oas_version: crate::ir::OasVersion::V3_2,
+            source: SourceRef::new("openapi.json", "/media"),
+        }
+    }
+
+    #[test]
+    fn a_sequential_media_is_classified_by_its_framing_and_anything_else_by_its_essence() {
+        let envelope = SseData::Json {
+            envelope: Box::new(SchemaNode::Any {
+                meta: crate::ir::SchemaMeta::default(),
+            }),
+        };
+        let cases = [
+            (
+                media("application/jsonl", Some(Sequence::JsonLines), true),
+                Some(StreamKind::Sequence(SequenceKind::JsonLines)),
+            ),
+            (
+                media("application/json-seq", Some(Sequence::JsonSeq), true),
+                Some(StreamKind::Sequence(SequenceKind::JsonSeq)),
+            ),
+            (
+                media(
+                    "text/event-stream",
+                    Some(Sequence::EventStream(envelope)),
+                    true,
+                ),
+                Some(StreamKind::Sequence(SequenceKind::SseJson)),
+            ),
+            (
+                media(
+                    "text/event-stream",
+                    Some(Sequence::EventStream(SseData::Text)),
+                    true,
+                ),
+                Some(StreamKind::Sequence(SequenceKind::SseText { typed: true })),
+            ),
+            (
+                media(
+                    "text/event-stream",
+                    Some(Sequence::EventStream(SseData::Text)),
+                    false,
+                ),
+                Some(StreamKind::Sequence(SequenceKind::SseText { typed: false })),
+            ),
+            // With no framing, as before OpenAPI 3.2, the essence decides exactly as it always did.
+            (
+                media("text/event-stream", None, true),
+                Some(StreamKind::Sse),
+            ),
+            (media("application/jsonl", None, true), None),
+        ];
+        for (entry, expected) in cases {
+            assert_eq!(media_stream_kind(&entry), expected, "{}", entry.essence);
+        }
+    }
+
+    #[test]
+    fn each_stream_family_answers_how_its_items_are_read_and_named() {
+        let kinds = [
+            StreamKind::Sse,
+            StreamKind::Sequence(SequenceKind::JsonLines),
+            StreamKind::Sequence(SequenceKind::JsonSeq),
+            StreamKind::Sequence(SequenceKind::SseJson),
+            StreamKind::Sequence(SequenceKind::SseText { typed: true }),
+            StreamKind::Sequence(SequenceKind::SseText { typed: false }),
+            StreamKind::Raw,
+        ];
+        // (checks items, parses JSON, names SseEvent as a response, as a request body, noun)
+        let expected = [
+            (true, true, true, false, "Event"),
+            (true, true, false, false, "Item"),
+            (true, true, false, false, "Item"),
+            (true, true, true, true, "Event"),
+            (true, false, false, false, "Event"),
+            (true, false, true, true, "Event"),
+            (false, false, false, false, "Item"),
+        ];
+        for (kind, expected) in kinds.into_iter().zip(expected) {
+            assert_eq!(
+                (
+                    kind.checks_items(),
+                    kind.parses_json(),
+                    kind.names_sse_event(false),
+                    kind.names_sse_event(true),
+                    kind.item_noun(),
+                ),
+                expected,
+                "{kind:?}"
+            );
+        }
+        assert_eq!(SequenceKind::JsonLines.json_framing(), Some("json-lines"));
+        assert_eq!(SequenceKind::JsonSeq.json_framing(), Some("json-seq"));
+        assert_eq!(SequenceKind::SseJson.json_framing(), None);
+    }
+
+    #[test]
+    fn only_a_json_data_event_stream_carries_an_envelope() {
+        let schema = SchemaNode::Never {
+            meta: crate::ir::SchemaMeta::default(),
+        };
+        let json = media(
+            "text/event-stream",
+            Some(Sequence::EventStream(SseData::Json {
+                envelope: Box::new(schema.clone()),
+            })),
+            true,
+        );
+        assert_eq!(sse_envelope(&json), Some(&schema));
+        let text = media(
+            "text/event-stream",
+            Some(Sequence::EventStream(SseData::Text)),
+            true,
+        );
+        assert_eq!(sse_envelope(&text), None);
+        assert_eq!(
+            sse_envelope(&media("application/jsonl", Some(Sequence::JsonLines), true)),
+            None
+        );
     }
 }

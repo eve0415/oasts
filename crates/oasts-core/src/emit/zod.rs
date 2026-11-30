@@ -17,7 +17,7 @@ use crate::ir::{
     SchemaMeta, SchemaNode, SourceRef, TupleRest, finite_parts,
 };
 use crate::num::render_number_value;
-use crate::response_media::media_has_validatable_schema;
+use crate::response_media::{media_has_validatable_schema, sse_envelope};
 
 use super::descriptor_index::{
     DescriptorTarget, Reject, SiblingImports, collect_operation_rejects, collect_rejects,
@@ -34,7 +34,7 @@ use super::{
     TypePosition, callback_operation, emit_in_parallel, import_extension, lowercase_first,
     merge_emission, property_in_position, render_json_compact, render_ts_string,
     request_body_validator_positions, response_media_names, response_status_type_suffix,
-    source_diagnostic, uppercase_first, warning_diagnostic,
+    source_diagnostic, sse_envelope_name, uppercase_first, warning_diagnostic,
 };
 use crate::client_model::{PrimitiveDomainProjector, build_body_plan};
 use crate::semantic::{AllocatedOperationName, AllocatedSchemaName};
@@ -2115,7 +2115,7 @@ fn response_body_schemas<'ir>(
     let json = response
         .media_types
         .iter()
-        .filter(|media| media_has_validatable_schema(&media.essence, media.streaming_marked))
+        .filter(|media| media_has_validatable_schema(media))
         .collect::<Vec<_>>();
     if json.is_empty() {
         return Vec::new();
@@ -2136,6 +2136,10 @@ fn response_body_schemas<'ir>(
                 ),
                 &media.source,
             ));
+        }
+        // An OpenAPI 3.2 JSON-data event stream also checks each framed event, its `data` still text, against the event schema before `data` is decoded.
+        if let Some(envelope) = sse_envelope(media) {
+            named.push((sse_envelope_name(&name.name), envelope));
         }
         named.push((name.name, &media.schema));
     }
@@ -4742,5 +4746,48 @@ mod tests {
             "{plain}"
         );
         assert!(!plain.contains("QuerystringLimit"), "{plain}");
+    }
+
+    #[test]
+    fn a_json_data_event_stream_declares_its_envelope_schema_beside_its_data_schema() {
+        let (files, diagnostics) = compile(json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": { "/ticks": { "get": {
+                "operationId": "watchTicks",
+                "responses": { "200": { "description": "streamed", "content": {
+                    "text/event-stream": { "itemSchema": {
+                        "type": "object",
+                        "properties": { "data": {
+                            "type": "string",
+                            "contentMediaType": "application/json",
+                            "contentSchema": { "type": "integer" }
+                        } }
+                    } }
+                } } }
+            } } }
+        }));
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let operation = &files
+            .iter()
+            .find(|file| file.relative_path == "zod/operations/watchticks.ts")
+            .expect("operation zod file")
+            .content;
+        assert!(
+            operation.contains(
+                "export const watchTicksResponse200Schema = z.number().check(integer());"
+            ),
+            "{operation}"
+        );
+        assert!(
+            operation.contains("export function validateWatchTicksResponse200Envelope(value: unknown, path: readonly (string | number)[], issues: Issue[]): void {"),
+            "{operation}"
+        );
+        assert!(
+            operation.contains(
+                "export const watchTicksResponse200EnvelopeSchema = z.looseObject({\"data\":z.optional(z.string())});"
+            ),
+            "{operation}"
+        );
     }
 }

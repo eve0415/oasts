@@ -349,6 +349,9 @@ fn analyze_with_options_and_config_path(
         for response in &operation.responses {
             for media_type in &response.media_types {
                 analyze_schema_enums(&media_type.schema, &mut enum_analysis);
+                if let Some(envelope) = crate::response_media::sse_envelope(media_type) {
+                    analyze_schema_enums(envelope, &mut enum_analysis);
+                }
             }
         }
     }

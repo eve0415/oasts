@@ -26,7 +26,7 @@ use foldhash::{HashMap, HashSet, HashSetExt};
 use serde_json::Value;
 
 use crate::client_model::{
-    BodyPlan, ClientModel, DecoderClass, FormFieldPlan, MultipartResponsePayload, OperationPlan,
+    BodyPlan, ClientModel, FormFieldPlan, MultipartResponsePayload, OperationPlan,
     PayloadDisposition, PayloadKind, QuerystringEncoding, QuerystringPlan, ResponseMediaPlan,
 };
 use crate::diag::Diagnostic;
@@ -34,6 +34,7 @@ use crate::ir::{
     AdditionalProperties, Discriminator, Operation, PatternProperty, PatternPropertyKey,
     PrimitiveType, PropMeta, SchemaMeta, SchemaNode, SchemaRef, SourceRef, TupleRest,
 };
+use crate::response_media::{SequenceKind, StreamKind};
 use crate::transform::{JsonKinds, KindBranch, TransformFacts, TransformKind, UnionDispatch};
 
 use super::client::{FormFieldRenderSchema, ResponseConversion, form_field_render_schema};
@@ -669,15 +670,27 @@ fn unconvertible_transform_diagnostics(
             continue;
         }
         for entry in &response.media {
-            if entry.decoder == DecoderClass::StreamingSse
+            // Every stream whose items come out of `JSON.parse` loses an unsafe integer token before any codec sees it; a text-data event parses nothing.
+            if let Some(stream) = entry.decoder.stream()
+                && stream.parses_json()
                 && model
                     .transform_facts()
                     .reaches_kind(&entry.schema, TransformKind::IntegerBigInt)
             {
+                let reader = match stream {
+                    StreamKind::Sequence(SequenceKind::JsonLines | SequenceKind::JsonSeq) => {
+                        "the JSON sequence item schema applies an int64 transform, but the sequence decoder"
+                    }
+                    StreamKind::Sse
+                    | StreamKind::Sequence(SequenceKind::SseJson | SequenceKind::SseText { .. })
+                    | StreamKind::Raw => {
+                        "the SSE event schema applies an int64 transform, but the SSE frame parser"
+                    }
+                };
                 diagnostics.push(source_diagnostic(
                     CODE_UNCONVERTIBLE_TRANSFORM,
                     format!(
-                        "response '{}' entry '{}': the SSE event schema applies an int64 transform, but the SSE frame parser cannot preserve unsafe integer tokens; set the integer representation back to number",
+                        "response '{}' entry '{}': {reader} cannot preserve unsafe integer tokens; set the integer representation back to number",
                         response.match_key, entry.media,
                     ),
                     &entry.source,
@@ -1809,7 +1822,8 @@ fn collect_non_json_body_roots(
         BodyPlan::Json { .. }
         | BodyPlan::TopLevelText { .. }
         | BodyPlan::TopLevelBinary { .. }
-        | BodyPlan::TopLevelStream { .. } => {}
+        | BodyPlan::TopLevelStream { .. }
+        | BodyPlan::Sequence { .. } => {}
     }
 }
 
@@ -1837,7 +1851,8 @@ fn request_body_schema(
         BodyPlan::Json { .. }
         | BodyPlan::TopLevelText { .. }
         | BodyPlan::TopLevelBinary { .. }
-        | BodyPlan::TopLevelStream { .. } => SchemaNode::Any {
+        | BodyPlan::TopLevelStream { .. }
+        | BodyPlan::Sequence { .. } => SchemaNode::Any {
             meta: operation_schema_meta(source),
         },
         BodyPlan::ContentTypeDiscriminated { arms, all_concrete } => SchemaNode::AnyOf {
@@ -8120,6 +8135,111 @@ mod temporal_reference_tests {
         assert!(
             stripped.contains("Temporal."),
             "the asset still names Temporal"
+        );
+    }
+}
+
+#[cfg(test)]
+mod sequence_tests {
+    use serde_json::{Value, json};
+
+    use super::tests::compile_document;
+    use crate::config::{DateTimeRepresentation, IntegerRepresentation, ResolvedConfig};
+
+    fn feed_document(media: &str, item: Value) -> Value {
+        json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": { "/feed": { "get": {
+                "operationId": "watchFeed",
+                "responses": { "200": { "description": "streamed", "content": {
+                    media: { "itemSchema": item }
+                } } }
+            } } }
+        })
+    }
+
+    fn bigint_mode(config: &mut ResolvedConfig) {
+        config.types.integer = IntegerRepresentation::Bigint;
+    }
+
+    #[test]
+    fn a_json_sequence_converts_each_item_through_its_own_codec() {
+        let (files, diagnostics, has_errors) = compile_document(
+            feed_document(
+                "application/jsonl",
+                json!({ "type": "object", "properties": { "at": { "type": "string", "format": "date-time" } } }),
+            ),
+            |config| config.types.date_time = DateTimeRepresentation::Date,
+        );
+        assert!(!has_errors, "{diagnostics:#?}");
+        let codecs = &files
+            .iter()
+            .find(|file| file.relative_path == "client/transform/operations/watchfeed.ts")
+            .expect("operation codecs")
+            .content;
+        assert!(
+            codecs.contains("export function decodeWatchFeedResponse200Item(value: WatchFeedResponse200ItemWire, path: ApplicationPath = []): WatchFeedResponse200Item {"),
+            "{codecs}"
+        );
+        let client = &files
+            .iter()
+            .find(|file| file.relative_path == "client/operations/watchfeed.ts")
+            .expect("operation client")
+            .content;
+        assert!(
+            client.contains("{ sequence: decodeJsonSequence, framing: \"json-lines\", onItem: checkWatchFeedResponse200Item }"),
+            "{client}"
+        );
+    }
+
+    #[test]
+    fn every_json_parsed_stream_refuses_an_int64_item_and_a_text_data_event_does_not() {
+        let int64 = json!({ "type": "object", "properties": { "n": { "type": "integer", "format": "int64" } } });
+        for (media, item, reader) in [
+            (
+                "application/jsonl",
+                int64.clone(),
+                "the JSON sequence item schema applies an int64 transform, but the sequence decoder cannot preserve unsafe integer tokens",
+            ),
+            (
+                "application/json-seq",
+                int64.clone(),
+                "the JSON sequence item schema applies an int64 transform, but the sequence decoder cannot preserve unsafe integer tokens",
+            ),
+            (
+                "text/event-stream",
+                json!({ "type": "object", "properties": { "data": {
+                    "type": "string",
+                    "contentMediaType": "application/json",
+                    "contentSchema": int64
+                } } }),
+                "the SSE event schema applies an int64 transform, but the SSE frame parser cannot preserve unsafe integer tokens",
+            ),
+        ] {
+            let (_files, diagnostics, has_errors) =
+                compile_document(feed_document(media, item), bigint_mode);
+            assert!(has_errors, "{media}");
+            assert!(
+                diagnostics
+                    .iter()
+                    .any(|diagnostic| diagnostic.message.contains(reader)),
+                "{media}: {diagnostics:#?}"
+            );
+        }
+        // A text-data event parses nothing, so its integer reaches the codec as the declared value.
+        let (_files, diagnostics, _has_errors) = compile_document(
+            feed_document(
+                "text/event-stream",
+                json!({ "type": "object", "properties": { "data": { "type": "string" }, "retry": { "type": "integer", "format": "int64" } } }),
+            ),
+            bigint_mode,
+        );
+        assert!(
+            !diagnostics.iter().any(|diagnostic| diagnostic
+                .message
+                .contains("cannot preserve unsafe integer tokens")),
+            "{diagnostics:#?}"
         );
     }
 }
