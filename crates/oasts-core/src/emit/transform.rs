@@ -825,7 +825,7 @@ fn body_transform_refusals(
                     "each event's data is framed with JSON.stringify, which cannot write a bigint"
                 }
                 SequenceKind::SseText { .. } => {
-                    "each event is framed as text fields, none of which can take a bigint"
+                    "each event is framed from its data, event, id and retry fields as text, which refuses a bigint there and drops any other field"
                 }
             };
             diagnostics.push(source_diagnostic(
@@ -8302,7 +8302,7 @@ mod sequence_tests {
                     "data": { "type": "string" },
                     "retry": { "type": "integer", "format": "int64" }
                 } }),
-                "each event is framed as text fields, none of which can take a bigint",
+                "each event is framed from its data, event, id and retry fields as text, which refuses a bigint there and drops any other field",
             ),
         ] {
             let document = json!({
