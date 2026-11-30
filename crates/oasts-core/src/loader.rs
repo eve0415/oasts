@@ -3360,9 +3360,8 @@ fn child_context(
         WalkContext::SchemaMap => WalkContext::Schema,
         WalkContext::SchemaArray => WalkContext::Schema,
         WalkContext::Skip => WalkContext::Skip,
-        WalkContext::Example if matches!(name, "dataValue" | "serializedValue") => {
-            WalkContext::Skip
-        }
+        // `serializedValue` is data too, but a string, which the walk never descends into; skipping it as well would only misread a map key of that name below an object named `examples`.
+        WalkContext::Example if name == "dataValue" => WalkContext::Skip,
         WalkContext::NonSchema | WalkContext::Example => {
             if name == "schema" || (item_schema && name == "itemSchema") {
                 WalkContext::Schema
@@ -8085,7 +8084,7 @@ mod tests {
         }
     }
 
-    /// An Example Object reached through a `$ref` from an `examples` entry is still one, whether the reference names a whole file or a pointer into one, so a `$ref` inside its `dataValue`, `serializedValue` or `value` is data.
+    /// An Example Object reached through a `$ref` from an `examples` entry is still one, whether the reference names a whole file or a pointer into one, so a `$ref` inside its `dataValue` or `value` is data.
     #[test]
     fn a_referenced_example_objects_data_is_never_walked() {
         let directory = TempDir::new().expect("tempdir should be created");
@@ -8102,7 +8101,7 @@ mod tests {
         write(
             directory.path(),
             "workspace/examples.yaml",
-            "Ex:\n  serializedValue:\n    $ref: missing.yaml\n  value:\n    $ref: missing.yaml\n",
+            "Ex:\n  dataValue:\n    $ref: missing.yaml\n  value:\n    $ref: missing.yaml\n",
         );
         let config = resolved_config(directory.path(), "");
 
@@ -8114,6 +8113,30 @@ mod tests {
                 ("example.yaml".to_owned(), 1, String::new()),
                 ("examples.yaml#/Ex".to_owned(), 2, "/Ex".to_owned()),
             ]
+        );
+    }
+
+    /// A header named `serializedValue` is walked even below a component named `examples`, which the walk cannot tell from an `examples` map.
+    #[test]
+    fn a_header_named_serialized_value_is_walked_below_a_component_named_examples() {
+        let directory = TempDir::new().expect("tempdir should be created");
+        write(
+            directory.path(),
+            "workspace/entry.yaml",
+            "openapi: 3.2.0\ncomponents:\n  responses:\n    examples:\n      description: ok\n      headers:\n        serializedValue:\n          $ref: headers.yaml#/H\n",
+        );
+        write(
+            directory.path(),
+            "workspace/headers.yaml",
+            "H:\n  schema:\n    type: integer\n",
+        );
+        let config = resolved_config(directory.path(), "");
+
+        let graph = load_ok(&config);
+
+        assert_eq!(
+            edge_targets(&graph),
+            [("headers.yaml#/H".to_owned(), 1, "/H".to_owned())]
         );
     }
 
