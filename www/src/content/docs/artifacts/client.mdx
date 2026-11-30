@@ -99,14 +99,46 @@ client:
 
 ## Parameter serialization
 
-The full OpenAPI matrix is implemented to the letter, not approximated: `style`/`explode` for path, query, header and cookie parameters (`form`, `spaceDelimited`, `pipeDelimited`, `deepObject`, `label`, `matrix`, `simple`), and multipart encoding with per-part content types.
+The full OpenAPI matrix is implemented to the letter, not approximated: `style`/`explode` for path, query, header and cookie parameters (`form`, `spaceDelimited`, `pipeDelimited`, `deepObject`, `label`, `matrix`, `simple`, and in OpenAPI 3.2 documents `cookie`), and multipart encoding with per-part content types.
 Combinations OpenAPI leaves undefined are refused rather than guessed — `deepObject` over an array or a scalar is one, and `compat.deepObjectEncoding: extended` opts into a bracket-path encoding for it.
 `allowReserved` applies to query parameters, and in OpenAPI 3.2 documents also to path parameters and `form` cookie parameters.
 A path value still encodes `/`, `?`, `#`, `[` and `]`, and a cookie value still encodes `,`, `;` and every other character a Cookie header cannot carry.
 A percent-encoded triple in the value, such as `%2F`, passes through unchanged under `allowReserved`, and a `%` that begins none is still sent as `%25`.
 A cookie parameter whose schema admits or may admit an array or an object ignores `allowReserved` with a warning (`OASTS5008`) and is serialized exactly as without it, because the Cookie header cannot carry the comma that separates the members, and an encoded one could not be told apart from a member's own comma.
-A 3.2 cookie parameter declaring `explode: false` is refused (`OASTS5007`), because the non-exploded form joins values with a comma.
+A 3.2 cookie parameter declaring `explode: false` is refused (`OASTS5007`) in both the `form` and the `cookie` style, because a non-exploded value joins with a comma.
 The [MSW artifact](/artifacts/msw) runs the same matrix backwards to decode request values.
+
+### Cookie style
+
+An OpenAPI 3.2 cookie parameter can declare `style: cookie`, which follows the Cookie header's own syntax instead of form encoding.
+A value is one `name=value` pair, an array repeats the name (`color=blue; color=black; color=brown`), and an object names each pair after its property (`R=100; G=200; B=150`).
+Nothing is percent-encoded, so a value the Cookie header cannot carry has to be escaped before you pass it in.
+A name that is not a token, or a value outside RFC 6265's `cookie-value`, fails the call with `outcome: "request-encode"` rather than being escaped for you.
+So does an object key that would send a cookie the object does not own: one named like another cookie parameter of the operation, a cookie API key, or a cookie another parameter of the same call already sends. A declared property named like a cookie API key or like another cookie parameter of the operation is refused at generation time (`OASTS5003`).
+In a browser the cookies go through `document.cookie`, which holds one value per name, so an array that repeats its name fails the call with `cookie-params-unsendable` there.
+
+### Querystring parameters
+
+An OpenAPI 3.2 parameter declared `in: querystring` carries the whole query string, and its value goes in the input's `querystring` member, not under its name:
+
+```ts
+await searchByForm(transport, { querystring: { foo: "a + b", bar: true } });
+// GET /form-search?foo=a%20%2B%20b&bar=true
+```
+
+Its one `content` entry decides how the value is written:
+
+- **`application/x-www-form-urlencoded`** — the fields are encoded the way a urlencoded request body is, including the media type's `encoding` map. A space is sent as `%20` and a `+` as `%2B`.
+- **JSON** (`application/json` or any `+json`) — the JSON text, percent-encoded, is the query string, with no `name=` before it.
+- **`text/plain` over a string schema** — your string is sent as written, except that the characters a URL query cannot hold, and `'`, which a URL encodes in an `http` or `https` query, are percent-encoded. A percent-encoded triple you include, such as `%41`, passes through unchanged, so a receiver that percent-decodes the query string, as the MSW handlers do, reads `x=%41` as `x=A`.
+  A query string cannot carry a JSON `null`, so when the schema also admits `null` the input is typed as the schema without it, and `null` is refused with `outcome: "request-encode"`; the string `"null"` is sent as the text `null`.
+  A `text/plain` schema that admits anything besides a string and `null` is the next case.
+- **Any other media type** — your input is the string you have already serialized, percent-encoded as one component, with an `OASTS5006` warning.
+
+With request validation on, a form querystring is checked as one value, unless it has a field you pass as `{ body, contentType }`: then it is checked field by field, as a urlencoded body is, with that field checked on its `body`.
+
+A query API key is appended after the query string as `&name=value`.
+For a form querystring a field with the key's name is refused (`OASTS5003`); for any other media type the appended pair stops the query string being that media type, which `OASTS5009` warns about.
 
 ## One module per operation, or one object
 

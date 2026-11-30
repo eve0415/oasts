@@ -23,10 +23,11 @@ use super::descriptor_index::{
     DescriptorTarget, Reject, SiblingImports, collect_operation_rejects, collect_rejects,
     embedded_asset, emit_callbacks_index, emit_webhooks_index, render_sibling_imports,
 };
+use super::form_field_positions;
 use super::model::{EmissionModel, Registrar};
 use super::validators::{
     CODE_MEDIA_TAG_COLLISION, identical_component_delegate, operation_parameter_validator_names,
-    validator_wire_type_name,
+    querystring_form_fields, querystring_validator_position, validator_wire_type_name,
 };
 use super::{
     Emission, Emitter, EmitterFactory, GeneratedFile, ObjectKeyMode, OperationModule, TypeAxis,
@@ -1861,6 +1862,21 @@ fn emit_operation_file(
         .zip(&operation.parameters)
     {
         positions.push((export_type, &parameter.schema, TypePosition::Request));
+    }
+    // Held across `positions` for the reason `body_plan` is.
+    let querystring_fields = querystring_form_fields(operation, projector);
+    if let Some((export_type, schema)) = querystring_validator_position(model, operation, &stem) {
+        let fields = querystring_fields
+            .as_deref()
+            .zip(operation.querystring.as_ref())
+            .map(|(fields, querystring)| {
+                form_field_positions(fields, &export_type, querystring.required)
+            })
+            .unwrap_or_default();
+        positions.push((export_type, schema, TypePosition::Request));
+        for position in fields {
+            positions.push((position.name, position.schema, TypePosition::Request));
+        }
     }
     if let Some(body) = &operation.request_body {
         for position in request_body_validator_positions(body, body_plan.as_ref(), &stem) {
@@ -4647,5 +4663,84 @@ mod tests {
                 "predicate declaration '{name}' diverged"
             );
         }
+    }
+
+    #[test]
+    fn a_typed_querystring_gets_a_schema_and_a_caller_serialized_one_does_not() {
+        let filter = json!({ "type": "object", "properties": { "limit": { "type": "integer" } } });
+        let operation = |name: &str, media: &str| {
+            json!({
+                "get": {
+                    "parameters": [{
+                        "name": name,
+                        "in": "querystring",
+                        "content": { media: { "schema": filter } }
+                    }],
+                    "responses": { "204": { "description": "ok" } }
+                }
+            })
+        };
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": {
+                "/json": operation("filter", "application/json"),
+                "/raw": operation("path", "application/jsonpath"),
+                "/form": {
+                    "get": {
+                        "parameters": [{
+                            "name": "terms",
+                            "in": "querystring",
+                            "content": {
+                                "application/x-www-form-urlencoded": {
+                                    "schema": filter,
+                                    "encoding": { "limit": { "contentType": "text/plain, application/json" } }
+                                }
+                            }
+                        }],
+                        "responses": { "204": { "description": "ok" } }
+                    }
+                },
+                "/plain-form": operation("terms", "application/x-www-form-urlencoded")
+            }
+        });
+        let (files, diagnostics) = compile(document);
+        assert_clean(&diagnostics);
+        let typed = generated(&files, "zod/operations/getjson.ts");
+        assert!(
+            typed.contains("export const getJsonQuerystringSchema = "),
+            "{typed}"
+        );
+        assert!(
+            typed.contains("export function validateGetJsonQuerystring(value: unknown, path: readonly (string | number)[], issues: Issue[]): void {"),
+            "{typed}"
+        );
+        assert!(
+            !files
+                .iter()
+                .any(|file| file.relative_path == "zod/operations/getraw.ts")
+        );
+        // A form querystring with a wrapped field also gets one schema per field, which the client checks the wrapped field's body against; without one the whole-value schema is all there is.
+        let form = generated(&files, "zod/operations/getform.ts");
+        assert!(
+            form.contains("export const getFormQuerystringSchema = "),
+            "{form}"
+        );
+        assert!(
+            form.contains(
+                "export const getFormQuerystringLimitSchema = z.number().check(integer());"
+            ),
+            "{form}"
+        );
+        assert!(
+            form.contains("export function validateGetFormQuerystringLimit(value: unknown, path: readonly (string | number)[], issues: Issue[]): void {"),
+            "{form}"
+        );
+        let plain = generated(&files, "zod/operations/getplainform.ts");
+        assert!(
+            plain.contains("export const getPlainFormQuerystringSchema = "),
+            "{plain}"
+        );
+        assert!(!plain.contains("QuerystringLimit"), "{plain}");
     }
 }

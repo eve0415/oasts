@@ -11,8 +11,8 @@ use crate::diag::{Diagnostic, DiagnosticSink, Severity};
 use crate::headers::forbidden_request_header_name;
 use crate::ir::{
     AdditionalProperties, EncodingObject, Ir, MediaType, NamedSecurityScheme, OAuthFlow,
-    OasVersion, Operation, ParamLocation, ParamStyle, PrimitiveType, ResponseStatus, SchemaMeta,
-    SchemaNode, SecKind, SecurityRequirement, ServerEntry, SourceRef,
+    OasVersion, Operation, ParamLocation, ParamStyle, PrimitiveType, QuerystringParam,
+    ResponseStatus, SchemaMeta, SchemaNode, SecKind, SecurityRequirement, ServerEntry, SourceRef,
 };
 use crate::loader::append_pointer;
 use crate::media::{MediaRangeKind, is_json, media_essence};
@@ -32,10 +32,12 @@ use crate::semantic::Analyzed;
 
 const CODE_DEEP_OBJECT_FALSE_EXPLODE: &str = "OASTS5005";
 const CODE_CONTENT_CALLER_SERIALIZED: &str = "OASTS5006";
-/// An `in: cookie` parameter declaring `explode: false`. A non-exploded form value joins with `,`, which a Cookie header cannot carry unencoded, so OAS 3.2 §4.12.2.2 makes the combination invalid.
+/// An `in: cookie` parameter declaring `explode: false`, in the form or the cookie style. A non-exploded value joins with `,`, which a Cookie header cannot carry unencoded, so OAS 3.2 §4.12.2.2 makes the combination invalid.
 const CODE_COOKIE_FALSE_EXPLODE: &str = "OASTS5007";
 /// An OpenAPI 3.2 `form` cookie parameter whose schema admits or may admit an array or an object and that declares `allowReserved: true`. The flag is ignored, because the Cookie header cannot carry the list separator raw and an encoded one is indistinguishable from a value's own comma.
 const CODE_COOKIE_COLLECTION_ALLOW_RESERVED_IGNORED: &str = "OASTS5008";
+/// A query API key reachable from an operation whose querystring is not form-urlencoded. The key is appended to the query string as `&name=value`, after which the query string is no longer the value its media type describes.
+const CODE_QUERY_KEY_AFTER_QUERYSTRING: &str = "OASTS5009";
 const CODE_FORM_SCHEMA_PROPERTIES: &str = "OASTS5106";
 const CODE_URLENCODED_CONTENT_TYPE_IGNORED: &str = "OASTS5109";
 const CODE_MULTIPART_30_STYLE_IGNORED: &str = "OASTS5111";
@@ -62,6 +64,7 @@ pub struct ClientModel {
 pub struct OperationPlan {
     pub operation_index: usize,
     pub param_plans: Vec<ParameterPlan>,
+    pub querystring_plan: Option<QuerystringPlan>,
     pub body_plan: Option<BodyPlan>,
     pub response_table: Vec<ResponsePlan>,
     pub accept: Option<String>,
@@ -70,6 +73,8 @@ pub struct OperationPlan {
     /// alternative is the anonymous `{}` option and is preserved in place.
     pub auth_plan: Vec<AuthAlternative>,
     pub credential_headers: Vec<String>,
+    /// The cookie API keys the effective security reaches, listed only for an operation with a `style: cookie` parameter, whose object keys the transport keeps from naming one.
+    pub credential_cookies: Vec<String>,
 }
 
 /// One security OR alternative: the AND-set of scheme uses a caller satisfies together.
@@ -116,6 +121,38 @@ pub struct ParameterPlan {
     /// text/plain-over-string passthrough (the OASTS5006 case); every typed case keeps this false.
     pub caller_serialized: bool,
     pub source: SourceRef,
+}
+
+/// How an OpenAPI 3.2 `in: querystring` parameter's value becomes the whole URL query string.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QuerystringPlan {
+    pub name: String,
+    pub required: bool,
+    /// The value's schema, which the input type ignores when the value is caller-serialized.
+    pub schema: SchemaNode,
+    pub encoding: QuerystringEncoding,
+    pub source: SourceRef,
+}
+
+impl QuerystringPlan {
+    /// The caller supplies the query string pre-serialized, so the input is a `string`.
+    #[must_use]
+    pub fn caller_serialized(&self) -> bool {
+        self.encoding == QuerystringEncoding::CallerSerialized
+    }
+}
+
+/// The serialization a querystring's content media type selects.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum QuerystringEncoding {
+    /// `application/x-www-form-urlencoded`: the fields serialize the way a request body of that media type does, its `encoding` map included.
+    FormUrlencoded { fields: Vec<FormFieldPlan> },
+    /// A JSON-family media type: the JSON text, percent-encoded, is the whole query string.
+    Json,
+    /// `text/plain` over a string schema: the caller's string, with every character a URL query cannot hold percent-encoded.
+    Text,
+    /// Any other media type: the caller's pre-serialized string, percent-encoded as one component.
+    CallerSerialized,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -505,7 +542,22 @@ pub fn build_client_model(
             };
             let param_plans =
                 plan_parameters(operation, &projector, deep_object, oas_version, sink);
+            let querystring_plan = operation
+                .querystring
+                .as_ref()
+                .map(|querystring| plan_querystring(querystring, &projector, deep_object, sink));
             diagnose_security(operation, &effective_security, &analyzed.ir, sink);
+            diagnose_cookie_object_security(
+                &param_plans,
+                &effective_security,
+                &analyzed.ir,
+                &projector,
+                sink,
+            );
+            diagnose_cookie_object_parameters(operation, &param_plans, &projector, sink);
+            if let Some(querystring) = &querystring_plan {
+                diagnose_querystring_security(querystring, &effective_security, &analyzed.ir, sink);
+            }
             let auth_plan = plan_auth(
                 operation,
                 &effective_security,
@@ -513,6 +565,17 @@ pub fn build_client_model(
                 oas_version,
                 sink,
             );
+            let credential_cookies = if param_plans
+                .iter()
+                .any(|plan| plan.resolved.helper == HelperId::CookieStyle)
+            {
+                reachable_api_key_names(&effective_security, &analyzed.ir, ParamLocation::Cookie)
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect()
+            } else {
+                Vec::new()
+            };
             diagnose_base_url(operation, &base_url, sink);
             if let Some(body) = &operation.request_body {
                 diagnose_request_media(&body.media_types, &projector, sink);
@@ -534,11 +597,13 @@ pub fn build_client_model(
             OperationPlan {
                 operation_index,
                 param_plans,
+                querystring_plan,
                 body_plan,
                 response_table,
                 accept,
                 base_url,
                 credential_headers: credential_headers(&effective_security, &analyzed.ir),
+                credential_cookies,
                 auth_plan,
             }
         })
@@ -754,6 +819,87 @@ pub(crate) fn parameter_plan(
     }
 }
 
+/// Which serialization a querystring's content media type selects, without the planned fields.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum QuerystringMediaClass {
+    FormUrlencoded,
+    Json,
+    Text,
+    CallerSerialized,
+}
+
+/// The one decision every artifact reads about a querystring's media type. The client plans its encoding from it, and the types, validators and zod artifacts read it to type a caller-serialized value as the caller's `string` rather than as its schema.
+pub(crate) fn classify_querystring_media(
+    media: &MediaType,
+    projector: &PrimitiveDomainProjector<'_>,
+) -> QuerystringMediaClass {
+    if media.essence == "application/x-www-form-urlencoded" {
+        QuerystringMediaClass::FormUrlencoded
+    } else if is_json(&media.essence) {
+        QuerystringMediaClass::Json
+    } else if media.essence == "text/plain"
+        && matches!(
+            projector.project(&media.schema),
+            Projection::Known(domain)
+                if domain_is_required_with_optional_null(domain, Domain::STRING)
+        )
+    {
+        QuerystringMediaClass::Text
+    } else {
+        QuerystringMediaClass::CallerSerialized
+    }
+}
+
+/// Whether a querystring's value is typed as its schema without `null`: a text querystring whose schema also admits null. A query string is text and cannot carry a JSON null, so the value every artifact types is the string part of the schema.
+pub(crate) fn querystring_excludes_null(
+    media: &MediaType,
+    projector: &PrimitiveDomainProjector<'_>,
+) -> bool {
+    classify_querystring_media(media, projector) == QuerystringMediaClass::Text
+        && matches!(
+            projector.project(&media.schema),
+            Projection::Known(domain) if domain.contains(Domain::NULL)
+        )
+}
+
+fn plan_querystring(
+    querystring: &QuerystringParam,
+    projector: &PrimitiveDomainProjector<'_>,
+    deep_object: DeepObjectEncoding,
+    sink: &mut DiagnosticSink,
+) -> QuerystringPlan {
+    let media = &querystring.media;
+    let encoding = match classify_querystring_media(media, projector) {
+        QuerystringMediaClass::FormUrlencoded => {
+            diagnose_form_media(media, projector, deep_object, sink);
+            QuerystringEncoding::FormUrlencoded {
+                fields: form_fields(media, false, projector),
+            }
+        }
+        QuerystringMediaClass::Json => QuerystringEncoding::Json,
+        QuerystringMediaClass::Text => QuerystringEncoding::Text,
+        QuerystringMediaClass::CallerSerialized => {
+            sink.push(source_diagnostic(
+            CODE_CONTENT_CALLER_SERIALIZED,
+            format!(
+                "querystring parameter '{}' media type '{}' is caller-serialized; input is the pre-serialized string",
+                querystring.name, media.full
+            ),
+            &querystring.source,
+            Severity::Warning,
+        ));
+            QuerystringEncoding::CallerSerialized
+        }
+    };
+    QuerystringPlan {
+        name: querystring.name.clone(),
+        required: querystring.required,
+        schema: media.schema.clone(),
+        encoding,
+        source: querystring.source.clone(),
+    }
+}
+
 pub(crate) fn build_body_plan(
     media_types: &[MediaType],
     projector: &PrimitiveDomainProjector<'_>,
@@ -837,7 +983,7 @@ pub(crate) fn body_plan_for_media(
     }
 }
 
-fn form_fields(
+pub(crate) fn form_fields(
     media: &MediaType,
     multipart: bool,
     projector: &PrimitiveDomainProjector<'_>,
@@ -1785,13 +1931,13 @@ fn plan_parameters(
             }
             if version >= OasVersion::V3_2
                 && plan.resolved.location == ParamLocation::Cookie
-                && plan.resolved.style == ParamStyle::Form
+                && matches!(plan.resolved.style, ParamStyle::Form | ParamStyle::Cookie)
                 && parameter.explode == Some(false)
             {
                 sink.push(source_diagnostic(
                     CODE_COOKIE_FALSE_EXPLODE,
                     format!(
-                        "cookie parameter '{}' declares explode: false, which OpenAPI 3.2 makes invalid for cookies because the non-exploded form joins values with ',', a character a Cookie header cannot carry unencoded",
+                        "cookie parameter '{}' declares explode: false, which OpenAPI 3.2 makes invalid for cookies because a non-exploded value joins with ',', a character a Cookie header cannot carry unencoded",
                         parameter.name
                     ),
                     &parameter.source,
@@ -1865,8 +2011,8 @@ fn invalid_style_combination(
                 | ParamStyle::DeepObject
         ),
         ParamLocation::Header => style == ParamStyle::Simple,
-        // OAS 3.1 §4.8.12: `form` is the only style defined for `in: cookie`.
-        ParamLocation::Cookie => style == ParamStyle::Form,
+        // OAS 3.1 §4.8.12: `form` is the only style defined for `in: cookie`; OAS 3.2 §4.12.3 adds `cookie`, which parsing admits from 3.2 on only.
+        ParamLocation::Cookie => matches!(style, ParamStyle::Form | ParamStyle::Cookie),
     };
     if !legal {
         return true;
@@ -2175,7 +2321,7 @@ fn auth_scheme_use(
     })
 }
 
-fn reachable_schemes<'ir>(
+pub(crate) fn reachable_schemes<'ir>(
     security: &[SecurityRequirement],
     ir: &'ir Ir,
 ) -> Vec<&'ir NamedSecurityScheme> {
@@ -2192,6 +2338,179 @@ fn reachable_schemes<'ir>(
                 .find(|scheme| &scheme.name == name)
         })
         .collect()
+}
+
+/// The wire names of the API keys `security` reaches in `location`, each once and in sorted order.
+pub(crate) fn reachable_api_key_names<'ir>(
+    security: &[SecurityRequirement],
+    ir: &'ir Ir,
+    location: ParamLocation,
+) -> BTreeSet<&'ir str> {
+    reachable_schemes(security, ir)
+        .into_iter()
+        .filter_map(|scheme| match &scheme.kind {
+            SecKind::ApiKey {
+                location: key_location,
+                name,
+            } if *key_location == location => Some(name.as_str()),
+            SecKind::ApiKey { .. }
+            | SecKind::Http { .. }
+            | SecKind::OAuth2 { .. }
+            | SecKind::OpenIdConnect { .. }
+            | SecKind::MutualTls
+            | SecKind::Other => None,
+        })
+        .collect()
+}
+
+/// An exploded `style: cookie` object sends each declared property as a cookie of that name, so a property named like a cookie API key would send that key's cookie a second time (`OASTS5003`, as for a cookie parameter of that name).
+fn diagnose_cookie_object_security(
+    plans: &[ParameterPlan],
+    security: &[SecurityRequirement],
+    ir: &Ir,
+    projector: &PrimitiveDomainProjector<'_>,
+    sink: &mut DiagnosticSink,
+) {
+    let mut objects = plans
+        .iter()
+        .filter(|plan| plan.resolved.helper == HelperId::CookieStyle)
+        .peekable();
+    if objects.peek().is_none() {
+        return;
+    }
+    let keys = reachable_schemes(security, ir)
+        .into_iter()
+        .filter_map(|scheme| match &scheme.kind {
+            SecKind::ApiKey {
+                location: ParamLocation::Cookie,
+                name,
+            } => Some((scheme, name.as_str())),
+            SecKind::ApiKey { .. }
+            | SecKind::Http { .. }
+            | SecKind::OAuth2 { .. }
+            | SecKind::OpenIdConnect { .. }
+            | SecKind::MutualTls
+            | SecKind::Other => None,
+        })
+        .collect::<Vec<_>>();
+    if keys.is_empty() {
+        return;
+    }
+    for plan in objects {
+        let Ok(properties) = collect_form_properties(&plan.schema, projector) else {
+            continue;
+        };
+        for property in properties {
+            for (scheme, _) in keys.iter().filter(|(_, key)| *key == property.name) {
+                sink.push(source_diagnostic(
+                    "OASTS5003",
+                    format!(
+                        "security scheme '{}' collides with property '{}' of cookie parameter '{}' at the same wire key",
+                        scheme.name, property.name, plan.name
+                    ),
+                    &scheme.source,
+                    Severity::Error,
+                ));
+            }
+        }
+    }
+}
+
+/// An exploded `style: cookie` object sends each declared property as a cookie of that name, so a property named like another cookie parameter of the operation would send that parameter's cookie a second time (`OASTS5003`, as for a cookie API key of that name). A cookie parameter's cookie is named either as written or percent-encoded, the form and content styles' spelling, so a property spelling either collides, as the client refuses it at call time.
+fn diagnose_cookie_object_parameters(
+    operation: &Operation,
+    plans: &[ParameterPlan],
+    projector: &PrimitiveDomainProjector<'_>,
+    sink: &mut DiagnosticSink,
+) {
+    let mut objects = plans
+        .iter()
+        .filter(|plan| plan.resolved.helper == HelperId::CookieStyle)
+        .peekable();
+    if objects.peek().is_none() {
+        return;
+    }
+    let cookies = operation
+        .parameters
+        .iter()
+        .filter(|parameter| parameter.location == ParamLocation::Cookie)
+        .map(|parameter| (parameter, percent_encoded_name(&parameter.name)))
+        .collect::<Vec<_>>();
+    for plan in objects {
+        let Ok(properties) = collect_form_properties(&plan.schema, projector) else {
+            continue;
+        };
+        for property in properties {
+            for (parameter, _) in cookies.iter().filter(|(parameter, encoded)| {
+                parameter.name != plan.name
+                    && (parameter.name == property.name || *encoded == property.name)
+            }) {
+                sink.push(source_diagnostic(
+                    "OASTS5003",
+                    format!(
+                        "cookie parameter '{}' collides with property '{}' of cookie parameter '{}' at the same wire key",
+                        parameter.name, property.name, plan.name
+                    ),
+                    &plan.source,
+                    Severity::Error,
+                ));
+            }
+        }
+    }
+}
+
+/// `name` percent-encoded as one URI component, every byte outside RFC 3986's unreserved set written as `%XX` in uppercase, as the client writes a form or content cookie's name.
+fn percent_encoded_name(name: &str) -> String {
+    let mut encoded = String::with_capacity(name.len());
+    for byte in name.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+/// A query API key is appended to the query string the querystring produced. For a form-urlencoded querystring a field declared under the same name would reach the wire twice (`OASTS5003`, as for a query parameter), while a key only an open schema admits is never serialized, as in a form request body, so it cannot collide. Any other media type stops describing the query string once a pair is appended (`OASTS5009`).
+fn diagnose_querystring_security(
+    querystring: &QuerystringPlan,
+    security: &[SecurityRequirement],
+    ir: &Ir,
+    sink: &mut DiagnosticSink,
+) {
+    for scheme in reachable_schemes(security, ir) {
+        let SecKind::ApiKey {
+            location: ParamLocation::Query,
+            name,
+        } = &scheme.kind
+        else {
+            continue;
+        };
+        let QuerystringEncoding::FormUrlencoded { fields } = &querystring.encoding else {
+            sink.push(source_diagnostic(
+                CODE_QUERY_KEY_AFTER_QUERYSTRING,
+                format!(
+                    "query API key '{}' is appended to querystring parameter '{}', whose value then no longer is the whole query string its media type describes",
+                    scheme.name, querystring.name
+                ),
+                &querystring.source,
+                Severity::Warning,
+            ));
+            continue;
+        };
+        for field in fields.iter().filter(|field| &field.name == name) {
+            sink.push(source_diagnostic(
+                "OASTS5003",
+                format!(
+                    "security scheme '{}' collides with querystring field '{}' at the same wire key",
+                    scheme.name, field.name
+                ),
+                &scheme.source,
+                Severity::Error,
+            ));
+        }
+    }
 }
 
 fn security_wire_key(scheme: &NamedSecurityScheme) -> Option<(ParamLocation, String)> {
@@ -6096,6 +6415,7 @@ mod tests {
             deprecated: false,
             external_docs: None,
             parameters: Vec::new(),
+            querystring: None,
             request_body: None,
             responses: Vec::new(),
             callbacks: Vec::new(),
@@ -10141,5 +10461,458 @@ mod tests {
                 .count();
             assert_eq!(hits, expected, "version {version}: {diagnostics:#?}");
         }
+    }
+
+    #[test]
+    fn a_3_2_cookie_style_parameter_selects_the_cookie_serializer_exploded_by_default() {
+        let (model, sink) = parameter_model(
+            "3.2.0",
+            json!([
+                { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } },
+                {
+                    "name": "color",
+                    "in": "cookie",
+                    "style": "cookie",
+                    "allowReserved": true,
+                    "schema": { "type": "array", "items": { "type": "string" } }
+                },
+                { "name": "session", "in": "cookie", "schema": { "type": "string" } }
+            ]),
+        );
+        assert!(sink.as_slice().is_empty(), "{:#?}", sink.as_slice());
+        assert_eq!(
+            model.operations[0]
+                .param_plans
+                .iter()
+                .map(|plan| (
+                    plan.resolved.style,
+                    plan.resolved.explode,
+                    plan.resolved.allow_reserved,
+                    plan.resolved.helper
+                ))
+                .collect::<Vec<_>>(),
+            [
+                (ParamStyle::Simple, false, false, HelperId::PathSimple),
+                (ParamStyle::Cookie, true, false, HelperId::CookieStyle),
+                (ParamStyle::Form, true, false, HelperId::QueryForm),
+            ]
+        );
+    }
+
+    #[test]
+    fn cookie_style_outside_in_cookie_is_an_unsupported_combination() {
+        for (location, name) in [("query", "q"), ("header", "x-color"), ("path", "id")] {
+            let mut parameters = vec![
+                json!({ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }),
+            ];
+            let styled = json!({
+                "name": name,
+                "in": location,
+                "required": true,
+                "style": "cookie",
+                "schema": { "type": "string" }
+            });
+            if location == "path" {
+                parameters[0] = styled;
+            } else {
+                parameters.push(styled);
+            }
+            let (_model, sink) = parameter_model("3.2.0", Value::Array(parameters));
+            assert_eq!(
+                sink.as_slice()
+                    .iter()
+                    .map(|diagnostic| (diagnostic.code, diagnostic.severity))
+                    .collect::<Vec<_>>(),
+                [("OASTS5004", Severity::Error)],
+                "{location}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_cookie_style_parameter_rejects_an_explicit_false_explode() {
+        let (_model, sink) = parameter_model(
+            "3.2.0",
+            json!([
+                { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } },
+                { "name": "color", "in": "cookie", "style": "cookie", "explode": false, "schema": { "type": "string" } }
+            ]),
+        );
+        assert_eq!(
+            sink.as_slice()
+                .iter()
+                .map(|diagnostic| (diagnostic.code, diagnostic.severity))
+                .collect::<Vec<_>>(),
+            [("OASTS5007", Severity::Error)]
+        );
+    }
+
+    /// The client model for one 3.2 operation whose only parameter is a querystring with `content`, under `security`, with a query API key scheme `queryKey` sent as `api_key` and a header API key scheme `headerKey` sent as `term`.
+    fn querystring_model(content: Value, security: Value) -> (ClientModel, DiagnosticSink) {
+        let document = json!({
+            "openapi": "3.2.0",
+            "components": {
+                "securitySchemes": {
+                    "queryKey": { "type": "apiKey", "in": "query", "name": "api_key" },
+                    "headerKey": { "type": "apiKey", "in": "header", "name": "term" }
+                }
+            },
+            "paths": {
+                "/items": {
+                    "get": {
+                        "operationId": "searchItems",
+                        "security": security,
+                        "parameters": [
+                            { "name": "filter", "in": "querystring", "required": true, "content": content }
+                        ],
+                        "responses": { "200": { "description": "ok" } }
+                    }
+                }
+            }
+        });
+        let (_temp, analyzed, config) = analyzed(
+            &document,
+            json!({ "authEnforcement": "types", "baseUrl": { "source": "runtime" } }),
+        );
+        let mut sink = DiagnosticSink::new();
+        let model = build_client_model(&analyzed, &config, &mut sink);
+        (model, sink)
+    }
+
+    fn querystring_plan(model: &ClientModel) -> &QuerystringPlan {
+        model.operations[0]
+            .querystring_plan
+            .as_ref()
+            .expect("querystring plan")
+    }
+
+    fn querystring_fields(plan: &QuerystringPlan) -> Option<&[FormFieldPlan]> {
+        if let QuerystringEncoding::FormUrlencoded { fields } = &plan.encoding {
+            Some(fields)
+        } else {
+            None
+        }
+    }
+
+    fn diagnostic_codes(sink: &DiagnosticSink) -> Vec<(&str, Severity)> {
+        sink.as_slice()
+            .iter()
+            .map(|diagnostic| (diagnostic.code, diagnostic.severity))
+            .collect()
+    }
+
+    #[test]
+    fn a_form_querystring_plans_its_fields_with_their_encodings() {
+        let (model, sink) = querystring_model(
+            json!({
+                "application/x-www-form-urlencoded": {
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            "term": { "type": "string" },
+                            "tags": { "type": "array", "items": { "type": "string" } }
+                        }
+                    },
+                    "encoding": { "tags": { "explode": false } }
+                }
+            }),
+            json!([]),
+        );
+        assert!(sink.as_slice().is_empty(), "{:#?}", sink.as_slice());
+        let plan = querystring_plan(&model);
+        assert_eq!((plan.name.as_str(), plan.required), ("filter", true));
+        assert!(!plan.caller_serialized());
+        let fields = querystring_fields(plan).expect("a form-urlencoded querystring");
+        assert_eq!(
+            fields
+                .iter()
+                .map(|field| match &field.serialization {
+                    FieldSerializationPlan::Style { style, explode, .. } => {
+                        (field.name.as_str(), Some((*style, *explode)))
+                    }
+                    FieldSerializationPlan::Content { .. } => (field.name.as_str(), None),
+                })
+                .collect::<Vec<_>>(),
+            [("term", None), ("tags", Some((ParamStyle::Form, false)))]
+        );
+    }
+
+    #[test]
+    fn a_form_querystring_is_diagnosed_as_a_form_body_is() {
+        let (_model, sink) = querystring_model(
+            json!({ "application/x-www-form-urlencoded": { "schema": { "type": "string" } } }),
+            json!([]),
+        );
+        assert_eq!(
+            diagnostic_codes(&sink),
+            [(CODE_FORM_SCHEMA_PROPERTIES, Severity::Error)]
+        );
+    }
+
+    #[test]
+    fn querystring_media_selects_its_encoding() {
+        for (content, expected) in [
+            (
+                json!({ "application/json": { "schema": { "type": "object" } } }),
+                QuerystringEncoding::Json,
+            ),
+            (
+                json!({ "application/problem+json": { "schema": { "type": "array" } } }),
+                QuerystringEncoding::Json,
+            ),
+            (
+                json!({ "text/plain": { "schema": { "type": "string" } } }),
+                QuerystringEncoding::Text,
+            ),
+        ] {
+            let (model, sink) = querystring_model(content.clone(), json!([]));
+            assert!(
+                sink.as_slice().is_empty(),
+                "{content}: {:#?}",
+                sink.as_slice()
+            );
+            assert_eq!(querystring_plan(&model).encoding, expected, "{content}");
+            assert!(
+                querystring_fields(querystring_plan(&model)).is_none(),
+                "{content}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_querystring_the_client_cannot_serialize_is_caller_serialized_with_a_warning() {
+        for content in [
+            json!({ "application/jsonpath": { "schema": { "type": "string" } } }),
+            json!({ "text/plain": { "schema": { "type": "integer" } } }),
+        ] {
+            let (model, sink) = querystring_model(content.clone(), json!([]));
+            assert_eq!(
+                diagnostic_codes(&sink),
+                [(CODE_CONTENT_CALLER_SERIALIZED, Severity::Warning)],
+                "{content}"
+            );
+            assert!(querystring_plan(&model).caller_serialized(), "{content}");
+        }
+    }
+
+    #[test]
+    fn a_cookie_parameter_named_like_a_property_of_an_exploded_cookie_object_collides() {
+        let collisions = |parameters: Value| {
+            let document = json!({
+                "openapi": "3.2.0",
+                "components": {
+                    "schemas": {
+                        "Theme": { "type": "object", "properties": { "theme": { "type": "string" } } },
+                        "Prefs": {
+                            "allOf": [
+                                { "type": "object", "properties": { "R": { "type": "integer" } } },
+                                { "$ref": "#/components/schemas/Theme" }
+                            ]
+                        },
+                        "Spaced": { "type": "object", "properties": { "a%20b": { "type": "string" } } },
+                        "Either": {
+                            "oneOf": [
+                                { "type": "object", "properties": { "color": { "type": "string" } } },
+                                { "type": "object", "properties": { "R": { "type": "integer" } } }
+                            ]
+                        }
+                    }
+                },
+                "paths": {
+                    "/preferences": {
+                        "get": {
+                            "operationId": "getPreferences",
+                            "parameters": parameters,
+                            "responses": { "204": { "description": "ok" } }
+                        }
+                    }
+                }
+            });
+            let (_temp, analyzed, config) = analyzed(
+                &document,
+                json!({ "authEnforcement": "types", "baseUrl": { "source": "runtime" } }),
+            );
+            let mut sink = DiagnosticSink::new();
+            let model = build_client_model(&analyzed, &config, &mut sink);
+            assert_eq!(model.operations.len(), 1);
+            sink.as_slice()
+                .iter()
+                .filter(|diagnostic| diagnostic.code == "OASTS5003")
+                .map(|diagnostic| {
+                    (
+                        diagnostic.message.clone(),
+                        diagnostic.severity,
+                        diagnostic.json_pointer.as_deref().map(str::to_owned),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let object = |style: &str, schema: &str| {
+            json!({
+                "name": "prefs",
+                "in": "cookie",
+                "style": style,
+                "schema": { "$ref": format!("#/components/schemas/{schema}") }
+            })
+        };
+        let cookie = |name: &str, style: &str| json!({ "name": name, "in": "cookie", "style": style, "schema": { "type": "string" } });
+        // A property reached through `allOf` and `$ref` collides with a cookie parameter of any style.
+        for style in ["cookie", "form"] {
+            assert_eq!(
+                collisions(json!([object("cookie", "Prefs"), cookie("theme", style)])),
+                [(
+                    "cookie parameter 'theme' collides with property 'theme' of cookie parameter 'prefs' at the same wire key".to_owned(),
+                    Severity::Error,
+                    Some("/paths/~1preferences/get/parameters/0".to_owned())
+                )],
+                "{style}"
+            );
+        }
+        // A property one `oneOf` branch declares is sent whenever that branch's value is.
+        assert_eq!(
+            collisions(json!([object("cookie", "Either"), cookie("color", "cookie")])),
+            [(
+                "cookie parameter 'color' collides with property 'color' of cookie parameter 'prefs' at the same wire key".to_owned(),
+                Severity::Error,
+                Some("/paths/~1preferences/get/parameters/0".to_owned())
+            )]
+        );
+        // A form cookie is sent under its percent-encoded name, which a property can spell out.
+        assert_eq!(
+            collisions(json!([object("cookie", "Spaced"), cookie("a b", "form")])),
+            [(
+                "cookie parameter 'a b' collides with property 'a%20b' of cookie parameter 'prefs' at the same wire key".to_owned(),
+                Severity::Error,
+                Some("/paths/~1preferences/get/parameters/0".to_owned())
+            )]
+        );
+        assert_eq!(
+            collisions(json!([object("cookie", "Spaced"), cookie("a c", "form")])),
+            []
+        );
+        // A form cookie sends the whole object under its own name, and a query parameter shares no wire key with a cookie.
+        assert_eq!(
+            collisions(json!([object("form", "Prefs"), cookie("theme", "cookie")])),
+            []
+        );
+        assert_eq!(
+            collisions(json!([
+                object("cookie", "Prefs"),
+                { "name": "theme", "in": "query", "schema": { "type": "string" } }
+            ])),
+            []
+        );
+    }
+
+    #[test]
+    fn a_cookie_api_key_named_like_a_property_of_an_exploded_cookie_object_collides() {
+        let collisions = |parameter: Value, security: Value| {
+            let document = json!({
+                "openapi": "3.2.0",
+                "components": {
+                    "securitySchemes": {
+                        "cookieKey": { "type": "apiKey", "in": "cookie", "name": "sid" },
+                        "headerKey": { "type": "apiKey", "in": "header", "name": "sid" }
+                    },
+                    "schemas": {
+                        "Session": { "type": "object", "properties": { "sid": { "type": "string" } } },
+                        "Rgb": {
+                            "allOf": [
+                                { "type": "object", "properties": { "R": { "type": "integer" } } },
+                                { "$ref": "#/components/schemas/Session" }
+                            ]
+                        }
+                    }
+                },
+                "paths": {
+                    "/preferences": {
+                        "get": {
+                            "operationId": "getPreferences",
+                            "security": security,
+                            "parameters": [parameter],
+                            "responses": { "204": { "description": "ok" } }
+                        }
+                    }
+                }
+            });
+            let (_temp, analyzed, config) = analyzed(
+                &document,
+                json!({ "authEnforcement": "types", "baseUrl": { "source": "runtime" } }),
+            );
+            let mut sink = DiagnosticSink::new();
+            let model = build_client_model(&analyzed, &config, &mut sink);
+            assert_eq!(model.operations.len(), 1);
+            sink.as_slice()
+                .iter()
+                .filter(|diagnostic| diagnostic.code == "OASTS5003")
+                .map(|diagnostic| (diagnostic.message.clone(), diagnostic.severity))
+                .collect::<Vec<_>>()
+        };
+        let object = |style: &str| {
+            json!({
+                "name": "rgb",
+                "in": "cookie",
+                "style": style,
+                "schema": { "$ref": "#/components/schemas/Rgb" }
+            })
+        };
+        assert_eq!(
+            collisions(object("cookie"), json!([{ "cookieKey": [] }])),
+            [(
+                "security scheme 'cookieKey' collides with property 'sid' of cookie parameter 'rgb' at the same wire key".to_owned(),
+                Severity::Error
+            )]
+        );
+        // A form cookie sends the whole object under its own name, and a header key shares no wire key with a cookie.
+        assert_eq!(collisions(object("form"), json!([{ "cookieKey": [] }])), []);
+        assert_eq!(
+            collisions(object("cookie"), json!([{ "headerKey": [] }])),
+            []
+        );
+        // An exploded array repeats its own name and declares no property names.
+        assert_eq!(
+            collisions(
+                json!({
+                    "name": "color",
+                    "in": "cookie",
+                    "style": "cookie",
+                    "schema": { "type": "array", "items": { "type": "string" } }
+                }),
+                json!([{ "cookieKey": [] }])
+            ),
+            []
+        );
+    }
+
+    #[test]
+    fn a_query_api_key_named_like_a_form_querystring_field_collides() {
+        let form = |field: &str| {
+            json!({
+                "application/x-www-form-urlencoded": {
+                    "schema": { "type": "object", "properties": { field: { "type": "string" } } }
+                }
+            })
+        };
+        let (_model, sink) = querystring_model(form("api_key"), json!([{ "queryKey": [] }]));
+        assert_eq!(diagnostic_codes(&sink), [("OASTS5003", Severity::Error)]);
+        let (_model, sink) = querystring_model(form("term"), json!([{ "queryKey": [] }]));
+        assert!(sink.as_slice().is_empty(), "{:#?}", sink.as_slice());
+        // A header API key never shares a wire key with a query field, whatever it is named.
+        let (_model, sink) = querystring_model(form("term"), json!([{ "headerKey": [] }]));
+        assert!(sink.as_slice().is_empty(), "{:#?}", sink.as_slice());
+        // A JSON querystring names no fields statically, and a query key appended to it leaves a query string that is no longer JSON.
+        let (_model, sink) = querystring_model(
+            json!({ "application/json": { "schema": { "type": "object", "properties": { "api_key": {} } } } }),
+            json!([{ "queryKey": [] }]),
+        );
+        assert_eq!(
+            diagnostic_codes(&sink),
+            [(CODE_QUERY_KEY_AFTER_QUERYSTRING, Severity::Warning)]
+        );
+        let (_model, sink) = querystring_model(
+            json!({ "text/plain": { "schema": { "type": "string" } } }),
+            json!([{ "headerKey": [] }]),
+        );
+        assert!(sink.as_slice().is_empty(), "{:#?}", sink.as_slice());
     }
 }

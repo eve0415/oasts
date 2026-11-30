@@ -9,6 +9,8 @@ import {
   type UnknownHttpError,
 } from './result.ts';
 import {
+  EncodeError,
+  encodeComponent,
   encodeFormUrlencodedBody,
   encodeMultipart,
   parseMediaType,
@@ -294,14 +296,26 @@ export type ServerTemplate = {
   readonly variables: readonly (readonly [string, string])[];
 };
 
+// Turns an OpenAPI 3.2 `in: querystring` value into the whole query string, chosen by the parameter's content media type. Shipped as a function for the reason `BodyEncoder` is: only an operation that declares a querystring links an encoder.
+export type QuerystringEncoder = (value: unknown) => string;
+
+export type QuerystringPlan = {
+  readonly required: boolean;
+  readonly encode: QuerystringEncoder;
+};
+
 export type OperationDescriptor = {
   readonly operationId: string;
   readonly method: string;
   readonly path: readonly (readonly PathPart[])[];
   readonly params: readonly ParamPlan[];
+  // Present only on an operation with a querystring parameter, so every other descriptor keeps its bytes.
+  readonly querystring?: QuerystringPlan;
   readonly body: BodyEncoder | null;
   readonly accept: string | null;
   readonly credentialHeaders: readonly string[];
+  // The cookie API keys the operation's security reaches, present only beside a `style: cookie` parameter, whose object keys could otherwise name one.
+  readonly credentialCookies?: readonly string[];
   readonly security: AuthResolver | null;
   readonly responses: readonly ResponsePlan[];
   readonly baseUrl:
@@ -1048,8 +1062,67 @@ function operationUrl(
     const prefix = url.search.length === 0 ? '' : `${url.search.slice(1)}&`;
     url.search = `${prefix}${query.join('&')}`;
   }
+  // A querystring parameter is the whole query string (OAS 3.2 §4.12.1), and no query parameter can sit beside it. The `?` is written explicitly because the setter strips one leading `?` from the value itself.
+  if (descriptor.querystring !== undefined) {
+    const value = input.querystring;
+    if (value === undefined) {
+      if (descriptor.querystring.required) {
+        throw new TypeError('required querystring parameter is missing');
+      }
+    } else {
+      const search = descriptor.querystring.encode(value);
+      url.search = search.length === 0 ? '' : `?${search}`;
+    }
+  }
   return url;
 }
+
+/** A form-urlencoded querystring: the fields serialize exactly as a urlencoded body's do. */
+export function urlencodedQuerystring(fields: readonly UrlencodedFieldPlan[]): QuerystringEncoder {
+  return (value) =>
+    encodeFormUrlencodedBody(urlencodedFields(fields, value, 'form-urlencoded querystring'));
+}
+
+function querystringJson(value: unknown): string {
+  const serialized = JSON.stringify(value);
+  if (serialized === undefined) {
+    throw new TypeError('querystring value is not JSON-serializable');
+  }
+  return serialized;
+}
+
+/** A JSON querystring: the JSON text, percent-encoded, with no `name=` (OAS 3.2 §4.12.8). */
+export const jsonQuerystring: QuerystringEncoder = (value) =>
+  encodeComponent(querystringJson(value), false);
+
+function querystringString(value: unknown): string {
+  if (typeof value !== 'string') {
+    throw new TypeError('querystring value must be a string');
+  }
+  return value;
+}
+
+// RFC 3986 §3.4: a query holds pchar, `/` and `?`, which leaves `#`, `[`, `]`, and a `%` that does not start a percent-encoded triple as the reserved characters it cannot hold. `'` is encoded as well, because the URL setter encodes it in an http(s) query (WHATWG URL, special-query percent-encode set), so what this returns is what is sent.
+const QUERY_RESERVED = "!$&()*+,;=:@/?";
+const PERCENT_TRIPLE = /%[0-9A-Fa-f]{2}/gu;
+
+/**
+ * A text/plain querystring: the caller's string is the query string, kept as written except that every character a URL query cannot hold is percent-encoded. Percent-encoded triples pass through.
+ */
+export const textQuerystring: QuerystringEncoder = (value) => {
+  const text = querystringString(value);
+  let encoded = '';
+  let start = 0;
+  for (const triple of text.matchAll(PERCENT_TRIPLE)) {
+    encoded += encodeComponent(text.slice(start, triple.index), QUERY_RESERVED) + triple[0];
+    start = triple.index + triple[0].length;
+  }
+  return encoded + encodeComponent(text.slice(start), QUERY_RESERVED);
+};
+
+/** Any other media type: the caller's pre-serialized string, percent-encoded as one component. */
+export const serializedQuerystring: QuerystringEncoder = (value) =>
+  encodeComponent(querystringString(value), false);
 
 function sameParameters(left: ParsedMediaType, right: ParsedMediaType): boolean {
   if (left.parameters.length !== right.parameters.length) {
@@ -1183,12 +1256,24 @@ function serializeUrlencoded(
   plan: readonly UrlencodedFieldPlan[],
   input: unknown,
 ): SerializedBody {
+  return {
+    body: encodeFormUrlencodedBody(urlencodedFields(plan, input, 'form-urlencoded body')),
+    contentType,
+  };
+}
+
+function urlencodedFields(
+  plan: readonly UrlencodedFieldPlan[],
+  input: unknown,
+  subject: string,
+): UrlencodedField[] {
   if (!isRecord(input)) {
-    throw new TypeError('form-urlencoded body must be an object');
+    throw new TypeError(`${subject} must be an object`);
   }
   const fields: UrlencodedField[] = [];
   for (const field of plan) {
-    const value = input[field.name];
+    // An own property only, so a field named like an `Object.prototype` member (`constructor`, `toString`) is absent when the caller leaves it out.
+    const value = Object.hasOwn(input, field.name) ? input[field.name] : undefined;
     if (value === undefined) {
       if (field.required) {
         throw new TypeError(`required form field ${field.name} is missing`);
@@ -1245,7 +1330,7 @@ function serializeUrlencoded(
       ...(field.allowReserved === undefined ? {} : { allowReserved: field.allowReserved }),
     });
   }
-  return { body: encodeFormUrlencodedBody(fields), contentType };
+  return fields;
 }
 
 function urlencodedWrapper(value: unknown): {
@@ -1372,7 +1457,8 @@ async function serializeMultipart(
   }
   const parts: MultipartPart[] = [];
   for (const field of plan) {
-    const value = input[field.name];
+    // An own property only, so a field named like an `Object.prototype` member (`constructor`, `toString`) is absent when the caller leaves it out.
+    const value = Object.hasOwn(input, field.name) ? input[field.name] : undefined;
     if (value === undefined) {
       if (field.required) {
         throw new TypeError(`required multipart field ${field.name} is missing`);
@@ -2026,14 +2112,34 @@ function operationCookieParams(
   input: Readonly<Record<string, unknown>>,
 ): readonly CookieParam[] {
   const cookies: CookieParam[] = [];
+  // A form or content cookie is sent under its percent-encoded name, a `style: cookie` one under its name as written, so both spellings name a parameter's cookie.
+  const declared = descriptor.params.flatMap((plan) =>
+    plan.location === 'cookie' ? [plan.name, encodeComponent(plan.name, false)] : [],
+  );
+  const credentials = descriptor.credentialCookies ?? [];
+  const written = new Set<string>();
   for (const plan of descriptor.params) {
     if (plan.location !== 'cookie') {
       continue;
     }
     const serialized = serializedParam(plan, input);
-    if (serialized !== null) {
-      cookies.push({ name: plan.name, serialized });
+    // An empty exploded `style: cookie` array serializes to no pair at all.
+    if (serialized === null || serialized.length === 0) {
+      continue;
     }
+    // An exploded `style: cookie` object names a pair after each of its keys, so a key must not take over a cookie another parameter or a cookie API key owns, or one another parameter already wrote. A pair under the parameter's own name is its own, and generation already refuses a parameter named like a cookie API key.
+    const own = [plan.name, encodeComponent(plan.name, false)];
+    for (const pair of serialized.split('; ')) {
+      const name = pair.slice(0, pair.indexOf('='));
+      if (own.includes(name)) {
+        continue;
+      }
+      if (credentials.includes(name) || declared.includes(name) || written.has(name)) {
+        throw new EncodeError(`cookie parameter ${plan.name} would send cookie ${name}, which it does not own`);
+      }
+      written.add(name);
+    }
+    cookies.push({ name: plan.name, serialized });
   }
   return cookies;
 }
@@ -2089,22 +2195,28 @@ function readCookieValue(jarText: string, name: string): string | null {
   return null;
 }
 
-// Writes each cookie-pair into the document jar and reads it back; a browser silently rejects a
-// cookie it will not store (e.g. a disallowed name), so the round-trip is the only proof it took.
+// Writes each cookie-pair into the document jar and reads it back; a browser silently rejects a cookie it will not store (e.g. a disallowed name), so the round-trip is the only proof it took. A `style: cookie` fragment holds several `; `-joined pairs. A jar keeps one value per name, so a request repeating a name (an exploded array) cannot be delivered this way and is refused before anything is written. Each write is read back at once, so nothing follows a rejected pair, and every pair is read back again at the end, so a later write that displaced an earlier pair fails.
 function writeVerifiedCookies(jar: CookieJar, cookies: readonly CookieParam[]): boolean {
-  for (const cookie of cookies) {
+  const pairs = cookies.flatMap((cookie) =>
+    cookie.serialized.split('; ').map((pair) => {
+      const separator = pair.indexOf('=');
+      return { pair, name: pair.slice(0, separator), value: pair.slice(separator + 1) };
+    }),
+  );
+  if (new Set(pairs.map((entry) => entry.name)).size !== pairs.length) {
+    return false;
+  }
+  for (const { pair, name, value } of pairs) {
     // Explicit `path=/` scopes the cookie to the whole origin. A bare `name=value` inherits the
     // document's default path (RFC 6265 §5.1.4), which can exclude the API route even though the
     // read-back below — resolved against the document URL — still verifies.
-    jar.cookie = `${cookie.serialized}; path=/`;
-    const separator = cookie.serialized.indexOf('=');
-    const name = cookie.serialized.slice(0, separator);
-    const value = cookie.serialized.slice(separator + 1);
+    jar.cookie = `${pair}; path=/`;
     if (readCookieValue(jar.cookie, name) !== value) {
       return false;
     }
   }
-  return true;
+  const jarText = jar.cookie;
+  return pairs.every(({ name, value }) => readCookieValue(jarText, name) === value);
 }
 
 type CookieRequestPlan =

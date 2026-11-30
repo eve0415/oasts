@@ -42,6 +42,8 @@ pub enum HelperId {
     ContentJsonHeader,
     /// A `form` cookie value under OpenAPI 3.2 `allowReserved`: the reserved characters a Cookie header admits pass raw, while `,` and `;` stay encoded because they would end the pair.
     CookieForm,
+    /// OpenAPI 3.2 `style: cookie`: RFC 6265 `name=value` pairs joined by `; `, never percent-encoded, refusing a value outside `cookie-octet`.
+    CookieStyle,
 }
 
 impl HelperId {
@@ -49,7 +51,7 @@ impl HelperId {
     /// name against component imports, and that reservation is only sound if this covers the enum;
     /// `helper_id_all_lists_every_variant` fails to compile when a variant is added without being
     /// listed here.
-    pub(crate) const ALL: [Self; 20] = [
+    pub(crate) const ALL: [Self; 21] = [
         Self::PathSimple,
         Self::PathSimpleExplode,
         Self::PathLabel,
@@ -70,6 +72,7 @@ impl HelperId {
         Self::ContentJsonQuery,
         Self::ContentJsonHeader,
         Self::CookieForm,
+        Self::CookieStyle,
     ];
 
     /// The `serialize.ts` helper region that defines this serializer, which is also the name the MSW kernel looks the serializer's inverse up by.
@@ -96,6 +99,7 @@ impl HelperId {
             HelperId::ContentJsonQuery => "content-json-query",
             HelperId::ContentJsonHeader => "content-json-header",
             HelperId::CookieForm => "cookie-form",
+            HelperId::CookieStyle => "cookie-style",
         }
     }
 
@@ -165,9 +169,11 @@ pub(crate) fn resolve_parameter_serialization(
         ParamLocation::Query | ParamLocation::Cookie => ParamStyle::Form,
         ParamLocation::Path | ParamLocation::Header => ParamStyle::Simple,
     });
-    let explode = parameter
-        .explode
-        .unwrap_or(matches!(style, ParamStyle::Form | ParamStyle::DeepObject));
+    // OAS 3.2 §4.12.2.2: `explode` defaults to true for the form and cookie styles.
+    let explode = parameter.explode.unwrap_or(matches!(
+        style,
+        ParamStyle::Form | ParamStyle::Cookie | ParamStyle::DeepObject
+    ));
     // OAS 3.1 §4.8.12 applies allowReserved to `in: query` only. OAS 3.2 §4.12.2.2 widens it to every location that percent-encodes: path, query, and a `form` cookie. A header never percent-encodes, so the flag never reaches its serializer.
     let allow_reserved = parameter.allow_reserved
         && match parameter.location {
@@ -266,6 +272,7 @@ fn helper_id(
         (ParamLocation::Query, ParamStyle::DeepObject, _) => HelperId::QueryDeepObjectExtended,
         (ParamLocation::Header, ParamStyle::Simple, false) => HelperId::HeaderSimple,
         (ParamLocation::Header, ParamStyle::Simple, true) => HelperId::HeaderSimpleExplode,
+        (ParamLocation::Cookie, ParamStyle::Cookie, _) => HelperId::CookieStyle,
         _ => location_default_helper(location),
     }
 }
@@ -421,6 +428,7 @@ mod tests {
                 HelperId::ContentJsonQuery => 17,
                 HelperId::ContentJsonHeader => 18,
                 HelperId::CookieForm => 19,
+                HelperId::CookieStyle => 20,
             };
             assert_eq!(HelperId::ALL[position], helper);
         }

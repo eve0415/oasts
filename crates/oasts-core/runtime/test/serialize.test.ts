@@ -3,12 +3,14 @@ import { readFileSync } from "node:fs";
 import { describe, test } from "node:test";
 
 import {
+  EncodeError,
   encodeFormUrlencodedBody,
   parseMediaType,
   serializeContentJsonHeader,
   serializeContentJsonPath,
   serializeContentJsonQuery,
   serializeCookieForm,
+  serializeCookieStyle,
   serializeHeaderSimple,
   serializeHeaderSimpleExplode,
   serializeMediaType,
@@ -163,6 +165,63 @@ describe("allowReserved outside the query", () => {
   });
 });
 
+describe("cookie style serialization", () => {
+  // OAS 3.2 §4.12.6, the `cookie` rows of the style table, for a parameter named `color`.
+  test("a primitive is one pair", () => {
+    assert.equal(serializeCookieStyle("color", "blue", false), "color=blue");
+    assert.equal(serializeCookieStyle("color", "", false), "color=");
+    assert.equal(serializeCookieStyle("color", 7, false), "color=7");
+  });
+
+  test("an exploded array repeats the name", () => {
+    assert.equal(
+      serializeCookieStyle("color", ["blue", "black", "brown"], false),
+      "color=blue; color=black; color=brown",
+    );
+    assert.equal(serializeCookieStyle("color", [], false), "");
+  });
+
+  test("an exploded object names each pair after its property", () => {
+    assert.equal(
+      serializeCookieStyle("color", { R: 100, G: 200, B: 150 }, false),
+      "R=100; G=200; B=150",
+    );
+  });
+
+  test("a value passes through unencoded", () => {
+    // OAS 3.2 §4.12.8's style: cookie example: the caller pre-encodes what a cookie cannot carry.
+    assert.equal(
+      serializeCookieStyle("cookie", { greeting: "Hello%2C%20world!", code: 42 }, false),
+      "greeting=Hello%2C%20world!; code=42",
+    );
+    // Every cookie-octet boundary character, unchanged.
+    const octets = "!#$%&'()*+-./09:<=>?@AZ[]^_`az{|}~";
+    assert.equal(serializeCookieStyle("c", octets, false), `c=${octets}`);
+  });
+
+  test("a double-quoted value passes through with its quotes", () => {
+    assert.equal(serializeCookieStyle("c", '"abc"', false), 'c="abc"');
+    assert.equal(serializeCookieStyle("c", '""', false), 'c=""');
+    for (const value of ['"a', 'a"', '"a"b"', '"a b"', '"""']) {
+      assert.throws(() => serializeCookieStyle("c", value, false), EncodeError, value);
+    }
+  });
+
+  test("a value outside cookie-octet is refused rather than escaped", () => {
+    for (const value of [" ", '"', ",", ";", "\\", "\x7f", "\x01", "é"]) {
+      assert.throws(() => serializeCookieStyle("c", `a${value}`, false), EncodeError, value);
+      assert.throws(() => serializeCookieStyle("c", [`a${value}`], false), EncodeError, value);
+      assert.throws(() => serializeCookieStyle("c", { k: `a${value}` }, false), EncodeError, value);
+    }
+  });
+
+  test("a name that is not a token is refused", () => {
+    assert.throws(() => serializeCookieStyle("a b", "v", false), EncodeError);
+    assert.throws(() => serializeCookieStyle("c", { "a=b": "v" }, false), EncodeError);
+    assert.throws(() => serializeCookieStyle("c", { "": "v" }, false), EncodeError);
+  });
+});
+
 describe("content JSON serialization", () => {
   // A content-sourced JSON parameter (OpenAPI Parameter Object `content`) stringifies the raw typed
   // value — including nested shapes a flat ParamValue could never hold — then applies the location's
@@ -226,6 +285,25 @@ describe("delimited query objects", () => {
 });
 
 describe("form-urlencoded body", () => {
+  test("an empty exploded field contributes no pair and no separator", () => {
+    assert.equal(
+      encodeFormUrlencodedBody([
+        { name: "must", value: "m" },
+        { name: "arr", value: [] },
+      ]),
+      "must=m",
+    );
+    assert.equal(
+      encodeFormUrlencodedBody([
+        { name: "arr", value: [] },
+        { name: "must", value: "m" },
+        { name: "obj", value: {} },
+      ]),
+      "must=m",
+    );
+    assert.equal(encodeFormUrlencodedBody([{ name: "arr", value: [] }]), "");
+  });
+
   test("defaults each field to form with explode enabled", () => {
     assert.equal(
       encodeFormUrlencodedBody([

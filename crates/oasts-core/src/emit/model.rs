@@ -1,8 +1,14 @@
 use foldhash::{HashMap, HashMapExt, HashSet};
 
+use crate::client_model::{
+    PrimitiveDomainProjector, QuerystringMediaClass, classify_querystring_media,
+    querystring_excludes_null,
+};
 use crate::config::ResolvedConfig;
 use crate::diag::DiagnosticSink;
-use crate::ir::{AdditionalProperties, Operation, SchemaNode, SourceRef, TupleRest};
+use crate::ir::{
+    AdditionalProperties, OasVersion, Operation, QuerystringParam, SchemaNode, SourceRef, TupleRest,
+};
 use crate::semantic::Analyzed;
 
 use crate::transform::TransformFacts;
@@ -67,6 +73,10 @@ pub(crate) struct EmissionModel<'input> {
     /// Which schemas reach a date/time transform, computed once here so every emitter reads one
     /// answer rather than recomputing it or threading it through every render call.
     transform_facts: TransformFacts<'input>,
+    /// The source of every querystring parameter whose value is the caller's pre-serialized string. Classified once here, and only for a document that declares a querystring, because the classification projects schemas through a projector built over every component.
+    caller_serialized_querystrings: Vec<SourceRef>,
+    /// The source of every text querystring whose schema also admits null, typed without it (`querystring_excludes_null`), classified in the same walk.
+    null_excluding_querystrings: Vec<SourceRef>,
 }
 
 /// The two mutable side-channels emission writes: the diagnostic sink and the case-folded
@@ -131,7 +141,13 @@ impl<'input> EmissionModel<'input> {
             webhook_files: vec![None; analyzed.webhook_names.len()],
             callback_files: vec![None; analyzed.callback_names.len()],
             transform_facts: TransformFacts::compute(&analyzed.ir, config),
+            caller_serialized_querystrings: Vec::new(),
+            null_excluding_querystrings: Vec::new(),
         };
+        (
+            model.caller_serialized_querystrings,
+            model.null_excluding_querystrings,
+        ) = model.classify_querystrings();
         model.allocate_paths(registrar);
         model.resolve_variant_shapes(registrar);
         // After variance, because a wire name composes onto `variant_name(position)` — including the
@@ -143,6 +159,47 @@ impl<'input> EmissionModel<'input> {
     /// The transform reachability this compile was configured for.
     pub(crate) fn transform_facts(&self) -> &TransformFacts<'input> {
         &self.transform_facts
+    }
+
+    /// Whether a querystring's value is the caller's pre-serialized string, the answer the client plans its encoding from (`classify_querystring_media`).
+    pub(crate) fn querystring_caller_serialized(&self, querystring: &QuerystringParam) -> bool {
+        self.caller_serialized_querystrings
+            .contains(&querystring.source)
+    }
+
+    /// Whether a querystring's value is typed as its schema without `null`, the answer every artifact renders its type from (`querystring_excludes_null`).
+    pub(crate) fn querystring_excludes_null(&self, querystring: &QuerystringParam) -> bool {
+        self.null_excluding_querystrings
+            .contains(&querystring.source)
+    }
+
+    /// The caller-serialized querystrings and the null-excluding ones, in that order.
+    fn classify_querystrings(&self) -> (Vec<SourceRef>, Vec<SourceRef>) {
+        let mut caller_serialized = Vec::new();
+        let mut null_excluding = Vec::new();
+        // `in: querystring` exists only from OpenAPI 3.2, so an earlier document skips the walk.
+        if self.analyzed.ir.version < OasVersion::V3_2 {
+            return (caller_serialized, null_excluding);
+        }
+        let querystrings = self
+            .every_operation()
+            .into_iter()
+            .filter_map(|operation| operation.querystring.as_ref())
+            .collect::<Vec<_>>();
+        if querystrings.is_empty() {
+            return (caller_serialized, null_excluding);
+        }
+        let projector = PrimitiveDomainProjector::new(&self.analyzed.ir);
+        for querystring in querystrings {
+            if classify_querystring_media(&querystring.media, &projector)
+                == QuerystringMediaClass::CallerSerialized
+            {
+                caller_serialized.push(querystring.source.clone());
+            } else if querystring_excludes_null(&querystring.media, &projector) {
+                null_excluding.push(querystring.source.clone());
+            }
+        }
+        (caller_serialized, null_excluding)
     }
 
     /// Names each transforming component's wire twins, one per declaring position.
@@ -486,8 +543,8 @@ impl<'input> EmissionModel<'input> {
         let mut request = vec![false; count];
         let mut response = vec![false; count];
         for operation in self.every_operation() {
-            for parameter in &operation.parameters {
-                self.seed_position(&parameter.schema, TypePosition::Request, &mut request);
+            for schema in operation.parameter_schemas() {
+                self.seed_position(schema, TypePosition::Request, &mut request);
             }
             if let Some(body) = &operation.request_body {
                 for media in &body.media_types {

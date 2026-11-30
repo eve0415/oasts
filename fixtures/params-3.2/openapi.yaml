@@ -1,0 +1,218 @@
+openapi: 3.2.1
+info:
+  title: OpenAPI 3.2 parameters
+  version: 1.0.0
+  description: >-
+    The querystring parameter location with form-urlencoded, JSON and text content, text over a schema that also admits null, a query API key beside a querystring, and cookie parameters in the cookie style as a primitive, an exploded array and an exploded object.
+servers:
+  - url: https://params.example.test/v1
+components:
+  securitySchemes:
+    queryKey:
+      type: apiKey
+      in: query
+      name: api_key
+  schemas:
+    Paging:
+      type: object
+      properties:
+        page:
+          type: integer
+    SearchForm:
+      allOf:
+        - type: object
+          properties:
+            foo:
+              type: string
+            bar:
+              type: boolean
+            tags:
+              type: array
+              items:
+                type: string
+        - $ref: '#/components/schemas/Paging'
+    JsonFilter:
+      type: object
+      properties:
+        numbers:
+          type: array
+          items:
+            type: integer
+        flag:
+          type:
+            - boolean
+            - 'null'
+    Selector:
+      type:
+        - string
+        - 'null'
+      enum:
+        - name
+        - price
+        - null
+    Rgb:
+      type: object
+      required:
+        - R
+        - G
+        - B
+      properties:
+        R:
+          type: integer
+        G:
+          type: integer
+        B:
+          type: integer
+    Matches:
+      type: object
+      required:
+        - count
+      properties:
+        count:
+          type: integer
+paths:
+  /form-search:
+    get:
+      operationId: searchByForm
+      parameters:
+        - name: metadata
+          in: querystring
+          required: true
+          description: The whole query string as form fields.
+          content:
+            application/x-www-form-urlencoded:
+              schema:
+                $ref: '#/components/schemas/SearchForm'
+              encoding:
+                tags:
+                  explode: false
+      responses:
+        '200':
+          description: how many items matched
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Matches'
+  /json-search:
+    get:
+      operationId: searchByJson
+      parameters:
+        - name: json
+          in: querystring
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonFilter'
+      responses:
+        '200':
+          description: how many items matched
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Matches'
+  /text-search:
+    parameters:
+      - name: selector
+        in: querystring
+        required: true
+        content:
+          text/plain:
+            schema:
+              type: string
+    get:
+      operationId: searchByText
+      responses:
+        '200':
+          description: how many items matched
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Matches'
+  /nullable-text-search:
+    get:
+      operationId: searchByNullableText
+      parameters:
+        - name: selector
+          in: querystring
+          required: true
+          content:
+            text/plain:
+              schema:
+                type:
+                  - string
+                  - 'null'
+      responses:
+        '200':
+          description: how many items matched
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Matches'
+  /selector-search:
+    get:
+      operationId: searchBySelector
+      parameters:
+        - name: selector
+          in: querystring
+          content:
+            text/plain:
+              schema:
+                $ref: '#/components/schemas/Selector'
+      responses:
+        '200':
+          description: how many items matched
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Matches'
+  /keyed-search:
+    get:
+      operationId: searchWithKey
+      security:
+        - queryKey: []
+      parameters:
+        - name: terms
+          in: querystring
+          content:
+            application/x-www-form-urlencoded:
+              schema:
+                type: object
+                properties:
+                  term:
+                    type: string
+      responses:
+        '200':
+          description: how many items matched
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Matches'
+  /preferences:
+    get:
+      operationId: getPreferences
+      parameters:
+        - name: theme
+          in: cookie
+          style: cookie
+          schema:
+            type: string
+        - name: color
+          in: cookie
+          style: cookie
+          schema:
+            type: array
+            items:
+              type: string
+        - name: rgb
+          in: cookie
+          style: cookie
+          explode: true
+          schema:
+            $ref: '#/components/schemas/Rgb'
+      responses:
+        '200':
+          description: how many preferences were read
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Matches'

@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 
-import { getResponse, HttpResponse, type HttpHandler } from "msw";
+import { getResponse, http, HttpResponse, type HttpHandler } from "msw";
 
 import {
   methodHandler,
   pathTemplateHandler,
   projectParameter,
+  projectQuerystring,
+  type QuerystringDescriptor,
   type ParameterHelper,
   type ParameterShape,
   type ProjectedValue,
@@ -17,8 +19,10 @@ import { OastsHandlerError } from "../msw-runtime.ts";
 import {
   serializeContentJsonHeader,
   serializeContentJsonPath,
+  encodeFormUrlencodedBody,
   serializeContentJsonQuery,
   serializeCookieForm,
+  serializeCookieStyle,
   serializeHeaderSimple,
   serializeHeaderSimpleExplode,
   serializePathLabel,
@@ -36,6 +40,7 @@ import {
   serializeQuerySpaceDelimited,
   serializeQuerySpaceDelimitedObject,
 } from "../serialize.ts";
+import { jsonQuerystring, textQuerystring } from "../transport.ts";
 
 const SOURCE_POINTER = {
   logicalSourceId: "$single",
@@ -107,6 +112,18 @@ function cookieContext(serialized: string): ProjectionContext {
   };
 }
 
+function searchRequest(search: string): Request {
+  return new Request(`https://api.test/v1/search${search}`);
+}
+
+// A request carrying a raw `Cookie` header beside an empty parsed record, so only the header can supply a value.
+function cookieHeaderContext(header: string): ProjectionContext {
+  return {
+    request: new Request("https://api.test/v1/preferences", { headers: { cookie: header } }),
+    cookies: {},
+  };
+}
+
 function projectRequired<const S extends ParameterShape>(
   context: ProjectionContext,
   location: "path" | "query" | "header" | "cookie",
@@ -156,6 +173,17 @@ function projectContentHeader<const S extends ParameterShape>(
 
 function expectDecodeError(project: () => unknown): void {
   assert.throws(project, OastsHandlerError);
+}
+
+// Checks a decode failure that refuses a name-value pair sent more than once, naming what the pair is.
+function repeated(location: string, name: string): (error: unknown) => true {
+  return (error) => {
+    assert.ok(error instanceof OastsHandlerError);
+    assert.equal(error.code, "parameter-decode");
+    assert.ok(error.cause instanceof TypeError);
+    assert.equal(error.cause.message, `${location} ${name} occurs more than once`);
+    return true;
+  };
 }
 
 describe("MSW parameter projection round trips", () => {
@@ -1482,5 +1510,390 @@ describe("MSW handlers for methods without an http factory", () => {
       "purged",
     );
     assert.equal(await responseText(purge, new Request(`${BASE}/cache`, { method: "COPY" })), null);
+  });
+});
+
+describe("MSW style: cookie projection", () => {
+  const RGB_PROPERTIES = {
+    R: { required: true, shape: INTEGER_SHAPE },
+    G: { required: true, shape: INTEGER_SHAPE },
+    B: { required: true, shape: INTEGER_SHAPE },
+  } as const;
+  const CLOSED_RGB_SHAPE = {
+    kind: "object",
+    properties: RGB_PROPERTIES,
+    additional: false,
+  } as const;
+  const OPEN_RGB_SHAPE = { kind: "object", properties: RGB_PROPERTIES, additional: true } as const;
+  const COOKIE_PARAMETER_NAMES = ["theme", "color", "rgb"] as const;
+
+  function projectCookie<const S extends ParameterShape>(
+    context: ProjectionContext,
+    name: string,
+    shape: S,
+    // `null` leaves the names out of the descriptor; by default they are the other parameters, as the emitter lists them.
+    cookieParameterNames: readonly string[] | null = COOKIE_PARAMETER_NAMES.filter(
+      (other) => other !== name,
+    ),
+    credentialNames: readonly string[] | null = null,
+  ): ProjectedValue<S> | undefined {
+    return projectParameter(context, {
+      location: "cookie",
+      name,
+      helper: "cookie-style",
+      required: false,
+      shape,
+      sourcePointer: SOURCE_POINTER,
+      applicationPath: [name],
+      queryParameterNames: [],
+      ...(cookieParameterNames === null ? {} : { cookieParameterNames }),
+      ...(credentialNames === null ? {} : { credentialNames }),
+    });
+  }
+
+  test("an exploded array reads every pair that repeats its name, in order", () => {
+    assert.equal(
+      serializeCookieStyle("color", ["blue", "black", "brown"], false),
+      "color=blue; color=black; color=brown",
+    );
+    assert.deepEqual(
+      projectCookie(
+        cookieHeaderContext("color=blue; color=black; color=brown"),
+        "color",
+        STRING_ARRAY_SHAPE,
+      ),
+      ["blue", "black", "brown"],
+    );
+    assert.equal(
+      projectCookie(cookieHeaderContext("theme=dark"), "color", STRING_ARRAY_SHAPE),
+      undefined,
+    );
+  });
+
+  test("an exploded object claims its declared properties and a closed one ignores other cookies", () => {
+    assert.equal(
+      serializeCookieStyle("rgb", { R: 100, G: 200, B: 150 }, false),
+      "R=100; G=200; B=150",
+    );
+    assert.deepEqual(
+      projectCookie(cookieHeaderContext("R=100; G=200; B=150; session=x"), "rgb", CLOSED_RGB_SHAPE),
+      { R: 100, G: 200, B: 150 },
+    );
+    assert.equal(
+      projectCookie(cookieHeaderContext("session=x"), "rgb", CLOSED_RGB_SHAPE),
+      undefined,
+    );
+  });
+
+  test("an object with additional properties still claims only its declared properties", () => {
+    assert.equal(
+      projectCookie(cookieHeaderContext("theme=dark; session=abc"), "rgb", OPEN_RGB_SHAPE),
+      undefined,
+    );
+    assert.deepEqual(
+      projectCookie(cookieHeaderContext("R=1; G=2; B=3; session=abc"), "rgb", OPEN_RGB_SHAPE),
+      { R: 1, G: 2, B: 3 },
+    );
+    assert.deepEqual(
+      projectCookie(cookieHeaderContext("orphan; R=1; G=2; B=3"), "rgb", OPEN_RGB_SHAPE, null),
+      { R: 1, G: 2, B: 3 },
+    );
+  });
+
+  test("an object leaves a cookie another parameter or a cookie API key owns to its owner", () => {
+    const shape = {
+      kind: "object",
+      properties: {
+        R: { required: true, shape: INTEGER_SHAPE },
+        theme: { required: false, shape: STRING_SHAPE },
+        sid: { required: false, shape: STRING_SHAPE },
+      },
+      additional: true,
+    } as const;
+    const context = cookieHeaderContext("R=1; theme=dark; sid=k");
+    assert.deepEqual(projectCookie(context, "rgb", shape, ["theme"], ["sid"]), { R: 1 });
+    assert.deepEqual(projectCookie(context, "rgb", shape, null, null), {
+      R: 1,
+      theme: "dark",
+      sid: "k",
+    });
+    assert.equal(projectCookie(context, "theme", STRING_SHAPE, ["rgb"], ["sid"]), "dark");
+  });
+
+  test("a required object none of whose properties arrived is a missing parameter", () => {
+    assert.throws(
+      () =>
+        projectParameter(cookieHeaderContext("theme=dark; session=abc"), {
+          location: "cookie",
+          name: "rgb",
+          helper: "cookie-style",
+          required: true,
+          shape: OPEN_RGB_SHAPE,
+          sourcePointer: SOURCE_POINTER,
+          applicationPath: ["rgb"],
+          queryParameterNames: [],
+          cookieParameterNames: ["theme", "color"],
+          credentialNames: [],
+        }),
+      (error: unknown) =>
+        error instanceof OastsHandlerError &&
+        error.cause instanceof TypeError &&
+        error.cause.message === "required cookie parameter is absent",
+    );
+  });
+
+  test("a primitive is the one pair with its name, kept as sent", () => {
+    assert.equal(
+      projectCookie(
+        cookieHeaderContext("session=x; greeting=Hello%2C%20world!"),
+        "greeting",
+        STRING_SHAPE,
+      ),
+      "Hello%2C%20world!",
+    );
+    assert.equal(
+      projectCookie(cookieHeaderContext("theme=dark"), "greeting", STRING_SHAPE),
+      undefined,
+    );
+  });
+
+  test("a repeated primitive is refused as a cookie, not as a query parameter", () => {
+    assert.throws(
+      () => projectCookie(cookieHeaderContext("theme=dark; theme=light"), "theme", STRING_SHAPE),
+      repeated("cookie", "theme"),
+    );
+    assert.throws(
+      () => projectRequired(queryContext("p=a&p=b"), "query", "query-form-explode", STRING_SHAPE),
+      repeated("query parameter", "p"),
+    );
+  });
+
+  test("a Cookie header splits on ';' with the whitespace around each pair trimmed and empty parts skipped", () => {
+    assert.deepEqual(
+      projectCookie(cookieHeaderContext("R=1;  G=2; B=3; "), "rgb", CLOSED_RGB_SHAPE),
+      { R: 1, G: 2, B: 3 },
+    );
+    assert.equal(
+      projectCookie(cookieHeaderContext("R=1;  theme=dark"), "theme", STRING_SHAPE),
+      "dark",
+    );
+  });
+
+  test("without a Cookie header the parsed cookie record is read instead", () => {
+    const noHeader = { request: new Request("https://api.test/v1/preferences") };
+    assert.equal(
+      projectCookie({ ...noHeader, cookies: { theme: "dark" } }, "theme", STRING_SHAPE),
+      "dark",
+    );
+    assert.equal(projectCookie(noHeader, "theme", STRING_SHAPE), undefined);
+  });
+
+  test("a value is raw from the Cookie header but percent-decoded from MSW's parsed record", async () => {
+    const url = "https://api.test/v1/preferences";
+    const recorder = http.get(url, ({ cookies }) => HttpResponse.json(cookies));
+    const response = await getResponse(
+      [recorder],
+      new Request(url, { headers: { cookie: "theme=a%20b" } }),
+    );
+    const record: unknown = await response?.json();
+    assert.deepEqual(record, { theme: "a b" });
+    assert.equal(projectCookie(cookieHeaderContext("theme=a%20b"), "theme", STRING_SHAPE), "a%20b");
+    assert.equal(
+      projectCookie(
+        { request: new Request(url), cookies: { theme: "a b" } },
+        "theme",
+        STRING_SHAPE,
+      ),
+      "a b",
+    );
+  });
+});
+
+describe("MSW querystring projection", () => {
+  const QUERYSTRING_SOURCE = {
+    logicalSourceId: "$single",
+    jsonPointer: "/paths/~1search/get/parameters/0",
+  } as const;
+  const formField = <const N extends string, const S extends ParameterShape>(name: N, shape: S) =>
+    ({
+      name,
+      required: false,
+      sourcePointer: QUERYSTRING_SOURCE,
+      decoder: "style",
+      helper: "query-form-explode",
+      shape,
+    }) as const;
+  const FORM_QUERYSTRING = {
+    kind: "urlencoded",
+    required: true,
+    sourcePointer: QUERYSTRING_SOURCE,
+    applicationPath: ["querystring"],
+    fields: [formField("foo", STRING_SHAPE), formField("bar", BOOLEAN_SHAPE)],
+    credentialNames: ["api_key"],
+  } as const satisfies QuerystringDescriptor;
+  const JSON_QUERYSTRING = {
+    kind: "json",
+    required: false,
+    sourcePointer: QUERYSTRING_SOURCE,
+    applicationPath: ["querystring"],
+    shape: {
+      kind: "object",
+      properties: {
+        numbers: { required: false, shape: { kind: "array", items: INTEGER_SHAPE } },
+        flag: { required: false, shape: { kind: "nullable", value: BOOLEAN_SHAPE } },
+      },
+      additional: false,
+    },
+  } as const satisfies QuerystringDescriptor;
+  const TEXT_QUERYSTRING = {
+    kind: "text",
+    required: true,
+    sourcePointer: QUERYSTRING_SOURCE,
+    applicationPath: ["querystring"],
+    shape: STRING_SHAPE,
+  } as const satisfies QuerystringDescriptor;
+
+  function expectQuerystringError(project: () => unknown): void {
+    assert.throws(project, (error: unknown) => {
+      assert.ok(error instanceof OastsHandlerError);
+      assert.equal(error.code, "parameter-decode");
+      assert.deepEqual(error.sourcePointer, QUERYSTRING_SOURCE);
+      assert.deepEqual(error.applicationPath, ["querystring"]);
+      assert.ok(error.cause instanceof Error);
+      return true;
+    });
+  }
+
+  test("a form decodes the client's bytes and the raw plus a URLSearchParams sender writes alike", () => {
+    assert.equal(
+      encodeFormUrlencodedBody([
+        { name: "foo", value: "a + b" },
+        { name: "bar", value: true },
+      ]),
+      "foo=a%20%2B%20b&bar=true",
+    );
+    for (const search of ["?foo=a%20%2B%20b&bar=true", "?foo=a+%2B+b&bar=true"]) {
+      const projected = projectQuerystring(searchRequest(search), FORM_QUERYSTRING);
+      // Typed reads: each field projects to its own shape's type, not to `unknown`.
+      const foo: string | undefined = projected.foo;
+      const bar: boolean | undefined = projected.bar;
+      assert.deepEqual([foo, bar], ["a + b", true]);
+      assert.deepEqual(projected, { foo: "a + b", bar: true });
+    }
+  });
+
+  test("a form leaves out the query API keys the client appends after it", () => {
+    assert.deepEqual(projectQuerystring(searchRequest("?foo=x&api_key=secret"), FORM_QUERYSTRING), {
+      foo: "x",
+    });
+    expectQuerystringError(() =>
+      projectQuerystring(searchRequest("?foo=x&api_key=secret"), {
+        ...FORM_QUERYSTRING,
+        credentialNames: [],
+      }),
+    );
+  });
+
+  test("a form skips an empty segment and reads a segment without = as an empty value", () => {
+    const withDebug = {
+      ...FORM_QUERYSTRING,
+      fields: [...FORM_QUERYSTRING.fields, formField("debug", STRING_SHAPE)],
+    } as const satisfies QuerystringDescriptor;
+    assert.deepEqual(projectQuerystring(searchRequest("?foo=x&"), FORM_QUERYSTRING), {
+      foo: "x",
+    });
+    assert.deepEqual(projectQuerystring(searchRequest("?&foo=x&&bar=true"), FORM_QUERYSTRING), {
+      foo: "x",
+      bar: true,
+    });
+    assert.deepEqual(projectQuerystring(searchRequest("?foo=x&debug"), withDebug), {
+      foo: "x",
+      debug: "",
+    });
+    // A segment without `=` is still a field, so an undeclared one is refused as any undeclared field is.
+    assert.throws(
+      () => projectQuerystring(searchRequest("?foo=x&debug"), FORM_QUERYSTRING),
+      (error: unknown) => {
+        assert.ok(error instanceof OastsHandlerError);
+        assert.equal(error.code, "parameter-decode");
+        assert.ok(error.cause instanceof Error);
+        assert.equal(error.cause.message, "form body carries an undeclared field");
+        return true;
+      },
+    );
+  });
+
+  test("JSON is the whole query string, parsed and checked against its shape", () => {
+    const value = { numbers: [1, 2], flag: null };
+    assert.equal(jsonQuerystring(value), "%7B%22numbers%22%3A%5B1%2C2%5D%2C%22flag%22%3Anull%7D");
+    assert.deepEqual(
+      projectQuerystring(
+        searchRequest("?%7B%22numbers%22%3A%5B1%2C2%5D%2C%22flag%22%3Anull%7D"),
+        JSON_QUERYSTRING,
+      ),
+      value,
+    );
+    expectQuerystringError(() =>
+      projectQuerystring(searchRequest("?%7B%22numbers%22%3A%22x%22%7D"), JSON_QUERYSTRING),
+    );
+    expectQuerystringError(() => projectQuerystring(searchRequest("?%7B"), JSON_QUERYSTRING));
+  });
+
+  test("text is the whole query string percent-decoded, a plus included", () => {
+    assert.equal(textQuerystring("div > p+q"), "div%20%3E%20p+q");
+    assert.equal(
+      projectQuerystring(searchRequest("?div%20%3E%20p+q"), TEXT_QUERYSTRING),
+      "div > p+q",
+    );
+    // A percent-encoded triple the client passes through is decoded here like any other.
+    assert.equal(textQuerystring("x=%41"), "x=%41");
+    assert.equal(projectQuerystring(searchRequest("?x=%41"), TEXT_QUERYSTRING), "x=A");
+    expectQuerystringError(() =>
+      projectQuerystring(searchRequest("?b"), {
+        ...TEXT_QUERYSTRING,
+        shape: { kind: "string", enum: ["a"] },
+      }),
+    );
+  });
+
+  test("text over a schema that admits null is still the string, typed without null", () => {
+    const nullable = {
+      ...TEXT_QUERYSTRING,
+      shape: { kind: "nullable", value: STRING_SHAPE },
+    } as const satisfies QuerystringDescriptor;
+    // The annotation is the type-level half: it compiles only while a text projection excludes null.
+    const projected: string = projectQuerystring(searchRequest("?null"), nullable);
+    assert.equal(projected, "null");
+    assert.equal(projectQuerystring(searchRequest(""), nullable), "");
+  });
+
+  test("an empty query string is an absent querystring when optional and its empty value when required", () => {
+    assert.equal(projectQuerystring(searchRequest(""), JSON_QUERYSTRING), undefined);
+    assert.equal(projectQuerystring(searchRequest("?"), JSON_QUERYSTRING), undefined);
+    expectQuerystringError(() =>
+      projectQuerystring(searchRequest(""), { ...JSON_QUERYSTRING, required: true }),
+    );
+    // The client sends no query string for a required form whose fields are all absent, or for a required empty text.
+    assert.deepEqual(projectQuerystring(searchRequest(""), FORM_QUERYSTRING), {});
+    assert.equal(projectQuerystring(searchRequest(""), TEXT_QUERYSTRING), "");
+    assert.equal(
+      projectQuerystring(searchRequest(""), { ...TEXT_QUERYSTRING, required: false }),
+      undefined,
+    );
+    expectQuerystringError(() =>
+      projectQuerystring(searchRequest(""), {
+        ...FORM_QUERYSTRING,
+        fields: [{ ...formField("foo", STRING_SHAPE), required: true }],
+      }),
+    );
+  });
+
+  test("an optional form carrying only a query API key is absent", () => {
+    const optional = { ...FORM_QUERYSTRING, required: false } as const;
+    assert.equal(projectQuerystring(searchRequest("?api_key=secret"), optional), undefined);
+    assert.equal(projectQuerystring(searchRequest(""), optional), undefined);
+    assert.deepEqual(projectQuerystring(searchRequest("?foo=x&api_key=secret"), optional), {
+      foo: "x",
+    });
   });
 });

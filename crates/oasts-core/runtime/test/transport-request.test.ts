@@ -211,6 +211,41 @@ describe("request serialization and fetch contract", () => {
     assert.match(await requests[2].text(), new RegExp(`\\r\\n\\r\\n${id}\\r\\n`, "u"));
   });
 
+  test("leaves out a form field named like an Object.prototype member when the caller does", async () => {
+    const bodies: string[] = [];
+    const transport = createTransport({
+      fetch: async (request) => {
+        bodies.push(await request.text());
+        return new Response();
+      },
+    });
+    const field = {
+      required: false,
+      repeated: false,
+      wrapper: false,
+      payload: "text",
+      contentType: { kind: "fixed", value: "text/plain" },
+      filename: false,
+    } as const;
+
+    await execute(
+      transport,
+      operation({
+        method: "POST",
+        body: multipartBody([
+          { ...field, name: "id", required: true },
+          { ...field, name: "constructor" },
+        ]),
+      }),
+      { body: { id: "7" } },
+    );
+
+    // The request is sent at all only because the absent field is skipped rather than read off the prototype.
+    assert.equal(bodies.length, 1);
+    assert.match(bodies[0] ?? "", /name="id"/u);
+    assert.doesNotMatch(bodies[0] ?? "", /constructor/u);
+  });
+
   test("forwards a content JSON parameter's raw object value past the ParamValue guard", async () => {
     let url = "";
     const transport = createTransport({

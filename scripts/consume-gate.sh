@@ -476,3 +476,73 @@ try {
 }
 NODE
 echo "ok: QUERY round trip (generated client to generated MSW handler under setupServer)"
+
+# An OpenAPI 3.2 querystring and a `style: cookie` array end to end through consumed output.
+# The wire query and the Cookie header are compared byte for byte with OAS 3.2 §4.12.8 and §4.12.6, except that a form space travels as `%20` where the spec's example writes `+`, which §4.12.4 allows.
+generate_fixture params-js .js fixtures/params-3.2 oasts-msw.yaml
+params_fixture="$work/params-js"
+ln -s "$runtime_root/node_modules" "$params_fixture/node_modules"
+printf '%s\n' \
+  'export { searchByForm } from "./generated-msw/client/operations/searchbyform.js";' \
+  'export { getPreferences } from "./generated-msw/client/operations/getpreferences.js";' \
+  'export { createTransport } from "./generated-msw/runtime/transport.js";' \
+  'export { searchByFormHandler } from "./generated-msw/msw/handlers/searchbyform.js";' \
+  'export { getPreferencesHandler } from "./generated-msw/msw/handlers/getpreferences.js";' \
+  'export { setupServer } from "msw/node";' \
+  >"$params_fixture/params-entry.ts"
+params_bundle="$params_fixture/params-bundle.mjs"
+if ! "$esbuild_bin" "$params_fixture/params-entry.ts" --bundle --format=esm --platform=node \
+  --target=es2022 --packages=external --outfile="$params_bundle" >"$work/esbuild-params.log" 2>&1; then
+  cat "$work/esbuild-params.log" >&2
+  exit 1
+fi
+node --input-type=module - "$params_bundle" <<'NODE'
+import assert from "node:assert/strict";
+import { pathToFileURL } from "node:url";
+
+const bundle = await import(pathToFileURL(process.argv[2]).href);
+const baseUrl = "https://params.example.test/v1";
+const seen = [];
+const matched = (respond) =>
+  respond({ match: 200, status: 200, contentType: "application/json", body: { count: 1 } });
+const server = bundle.setupServer(
+  bundle.searchByFormHandler(({ request, querystring, respond }) => {
+    seen.push(["query", new URL(request.url).search, querystring]);
+    return matched(respond);
+  }, { baseUrl }),
+  bundle.getPreferencesHandler(({ request, cookies, respond }) => {
+    seen.push(["cookie", request.headers.get("cookie"), cookies.color]);
+    return matched(respond);
+  }, { baseUrl }),
+);
+server.listen({ onUnhandledFrame: "error" });
+try {
+  const transport = bundle.createTransport({ baseUrl });
+  const form = await bundle.searchByForm(transport, { querystring: { foo: "a + b", bar: true } });
+  assert.equal(form.ok, true, JSON.stringify(form));
+  const cookie = await bundle.getPreferences(transport, {
+    cookie: { color: ["blue", "black", "brown"] },
+  });
+  assert.equal(cookie.ok, true, JSON.stringify(cookie));
+  assert.deepEqual(seen, [
+    ["query", "?foo=a%20%2B%20b&bar=true", { foo: "a + b", bar: true }],
+    ["cookie", "color=blue; color=black; color=brown", ["blue", "black", "brown"]],
+  ]);
+  // Cookies are ambient, so the exploded `rgb` object claims only its declared properties: an unrelated cookie leaves it absent, and neither it nor the `sid` API key cookie is folded in.
+  const rgbSeen = [];
+  server.use(
+    bundle.getPreferencesHandler(({ cookies, respond }) => {
+      rgbSeen.push(cookies.rgb ?? null);
+      return matched(respond);
+    }, { baseUrl }),
+  );
+  for (const cookie of ["theme=dark; session=abc", "R=1; G=2; B=3; session=abc", "sid=k; R=1; G=2; B=3"]) {
+    const response = await fetch(`${baseUrl}/preferences`, { headers: { cookie } });
+    assert.equal(response.status, 200, cookie);
+  }
+  assert.deepEqual(rgbSeen, [null, { R: 1, G: 2, B: 3 }, { R: 1, G: 2, B: 3 }]);
+} finally {
+  server.close();
+}
+NODE
+echo "ok: querystring and style: cookie round trip (generated client to generated MSW handler under setupServer)"

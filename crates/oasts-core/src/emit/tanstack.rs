@@ -18,9 +18,9 @@ use super::model::{EmissionModel, Registrar};
 use super::paths::{TRANSFORM_SUBDIR, relative_import};
 use super::runtime_assets::rewrite_relative_ts_imports;
 use super::{
-    Emission, GeneratedFile, merge_emission, render_literal_key, render_property_key,
-    render_ts_string, source_diagnostic, uppercase_first, warning_diagnostic,
-    write_source_metadata,
+    Emission, GeneratedFile, PARAMETER_GROUPS, ParameterGroup, merge_emission,
+    parameter_group_name, render_literal_key, render_property_key, render_ts_string,
+    source_diagnostic, uppercase_first, warning_diagnostic, write_source_metadata,
 };
 use crate::client_model::{
     BodyPlan, ClientModel, DecoderClass, FormFieldPlan, OperationPlan, PayloadDisposition,
@@ -1148,17 +1148,17 @@ fn is_query_eligible(plan: &OperationPlan) -> Result<(), &'static str> {
 /// A request body is included when one is declared. Only reads reach this. A `QUERY` body is the query itself, so it is what tells two of its calls apart. Fetch forbids a body on `GET` or `HEAD`, so such a call always fails at request construction and the body can never actually vary a response; it is keyed anyway, because leaving it out would make two descriptor calls that differ only in their body produce the same key, which is a claim about cache identity that is wrong on its own terms, whatever the transport later does with the request.
 fn input_sections(operation: &Operation) -> Vec<&'static str> {
     let mut sections = Vec::new();
-    for (location, name) in [
-        (ParamLocation::Query, "query"),
-        (ParamLocation::Header, "header"),
-        (ParamLocation::Cookie, "cookie"),
-    ] {
-        if operation
-            .parameters
-            .iter()
-            .any(|parameter| parameter.location == location)
-        {
-            sections.push(name);
+    for group in PARAMETER_GROUPS {
+        let declared = match group {
+            ParameterGroup::Location(ParamLocation::Path) => false,
+            ParameterGroup::Location(location) => operation
+                .parameters
+                .iter()
+                .any(|parameter| parameter.location == location),
+            ParameterGroup::Querystring => operation.querystring.is_some(),
+        };
+        if declared {
+            sections.push(parameter_group_name(group));
         }
     }
     if operation.request_body.is_some() {
@@ -2963,6 +2963,48 @@ paths:
         let module = emitted(&files, "tanstack/operations/searchwithbody.ts");
         assert!(
             module.contains("queryKey: withInput(apiSearchAll, { body: input.body }),"),
+            "{module}"
+        );
+    }
+
+    #[test]
+    fn a_querystring_is_keyed_before_the_header_and_cookie_sections() {
+        const QUERYSTRING_READ: &str = r#"
+openapi: 3.2.0
+info:
+  title: querystring read
+  version: 1.0.0
+paths:
+  /search:
+    get:
+      operationId: search
+      parameters:
+        - name: filter
+          in: querystring
+          content:
+            application/json:
+              schema:
+                type: object
+        - name: trace
+          in: header
+          schema:
+            type: string
+        - name: session
+          in: cookie
+          schema:
+            type: string
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema:
+                type: object
+"#;
+        let (files, _) = emit(QUERYSTRING_READ, TANSTACK_CONFIG);
+        let module = emitted(&files, "tanstack/operations/search.ts");
+        assert!(
+            module.contains("queryKey: withInput(apiSearchAll, { querystring: input.querystring, header: input.header, cookie: input.cookie }),"),
             "{module}"
         );
     }

@@ -44,6 +44,13 @@ Not as the raw strings MSW hands a hand-written handler.
 A path parameter documented as an integer is a `number`; an array query parameter is an array, whichever `style`/`explode` the document declares.
 That is the same serialization matrix the [client](/artifacts/client) encodes with, run backwards.
 
+An OpenAPI 3.2 `in: querystring` parameter arrives as the resolver's `querystring` member, decoded from the whole query string by its media type: a form's fields as an object, with the query API keys the client appends after it left out, or the JSON or text value.
+A text querystring is percent-decoded as a whole, so a triple the client passed through unchanged arrives decoded: the text `x=%41` arrives as `x=A`.
+It is always a string, typed as its schema without `null` when the schema admits one: `?null` arrives as the text `"null"` where the schema admits that string, and is refused with `parameter-decode` where it does not.
+A `style: cookie` parameter is read from the raw `Cookie` header, so an exploded array keeps every value its repeated name carries, and its values arrive without percent-decoding, as the style sends them.
+An exploded `style: cookie` object reads only the cookies its declared properties name, because cookies are ambient: under `setupWorker` a request carries every cookie of the page, so an additional property, a cookie another cookie parameter names, and a cookie API key are never folded into the object, and an object none of whose properties arrived is an absent parameter.
+A request without a `Cookie` header, which is what a `setupWorker` service worker sees because browsers keep that header from it, is read from the cookie record MSW parses instead: that record keeps one value per name and percent-decodes every value, so there `a%20b` arrives as `a b`.
+
 ## No mock data
 
 oasts emits none.
@@ -106,7 +113,7 @@ The group is the one the document declares, so a filter that excludes some of it
 ## When an operation cannot be mocked
 
 An operation MSW cannot express gets no handler and a warning naming it, rather than a handler that silently never matches (which otherwise surfaces as some unrelated test's unhandled-request warning).
-The reasons: `TRACE`, `CONNECT` or `TRACK`, which Fetch forbids sending; a method that differs from another of its path item only by case; a parameter or body whose wire form has no unique inverse (`allowReserved` on a query parameter, on an exploded `matrix` parameter, on a path parameter sharing its segment with another, or on a collection; or an exploded `label` over a collection) or that this artifact cannot project back into its declared type (recursive or tuple schemas, `patternProperties`, or a date/int64 codec, which lives in the client output a handler never imports); and a streaming body, which has no buffered value in either direction.
+The reasons: `TRACE`, `CONNECT` or `TRACK`, which Fetch forbids sending; a method that differs from another of its path item only by case; a parameter or body whose wire form has no unique inverse (`allowReserved` on a query parameter, on an exploded `matrix` parameter, on a path parameter sharing its segment with another, or on a collection; or an exploded `label` over a collection) or that this artifact cannot project back into its declared type (recursive or tuple schemas, `patternProperties`, or a date/int64 codec, which lives in the client output a handler never imports); a querystring the caller serializes, or a form querystring with a JSON-content field, neither of which has a typed inverse; a `style: cookie` object that declares no properties, which no cookie could fill; a JSON or text querystring on an operation with a query API key, because the key the client appends after it has no boundary the handler can split off; and a streaming body, which has no buffered value in either direction.
 
 The rest of the document still generates: one operation the mock cannot express should not cost you the others.
 That holds for anything the *handler* cannot express.

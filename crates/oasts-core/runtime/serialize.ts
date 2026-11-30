@@ -352,6 +352,41 @@ export function serializeCookieForm(
 }
 //#endregion
 
+//#region oxs:helper:cookie-style
+// RFC 6265 §4.2.1 `cookie-value`: `cookie-octet`s (printable US-ASCII except the space, `"`, `,`, `;` and `\`), bare or wrapped in one pair of double quotes.
+const COOKIE_VALUE_PATTERN =
+  /^(?:[\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]*|"[\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]*")$/u;
+
+// One cookie-pair passed through unchanged (OAS 3.2 Appendix D: `style: cookie` neither applies nor removes percent-encoding), so a name that is not a token or a value outside `cookie-octet` is refused rather than escaped.
+function cookiePair(name: string, value: ParamPrimitive): string {
+  const text = String(value);
+  if (!TOKEN_PATTERN.test(name)) {
+    throw new EncodeError(`cookie name ${name} is not an RFC 6265 token`);
+  }
+  if (!COOKIE_VALUE_PATTERN.test(text)) {
+    throw new EncodeError(`cookie ${name} has a value that is not an RFC 6265 cookie-value`);
+  }
+  return `${name}=${text}`;
+}
+
+export function serializeCookieStyle(
+  name: string,
+  value: ParamValue,
+  _allowReserved: boolean,
+): string {
+  // OAS 3.2 §4.12.6: an exploded array repeats the name, an exploded object names each pair after its property, and either joins its pairs with `; ` as RFC 6265 §4.2.1 does.
+  if (isParamArray(value)) {
+    return value.map((item) => cookiePair(name, item)).join("; ");
+  }
+  if (isParamObject(value)) {
+    return Object.entries(value)
+      .map(([key, item]) => cookiePair(key, item))
+      .join("; ");
+  }
+  return cookiePair(name, value);
+}
+//#endregion
+
 //#region oxs:helper:form-urlencoded-body
 export type UrlencodedStyleField = {
   readonly name: string;
@@ -429,6 +464,8 @@ export function encodeFormUrlencodedBody(
         allowReserved,
       );
     })
+    // An empty exploded array or object contributes no pair, so it must not leave an empty one between its neighbours' separators.
+    .filter((pair) => pair.length !== 0)
     .join("&");
 }
 //#endregion

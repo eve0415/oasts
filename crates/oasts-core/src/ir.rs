@@ -252,6 +252,8 @@ pub struct Operation {
     pub deprecated: bool,
     pub external_docs: Option<(String, Option<String>)>,
     pub parameters: Vec<Param>,
+    /// The OpenAPI 3.2 `in: querystring` parameter, which carries the whole URL query string as one value. Kept apart from `parameters` because it has no per-name wire key, and at most one exists per operation.
+    pub querystring: Option<QuerystringParam>,
     pub request_body: Option<Body>,
     pub responses: Vec<ResponseEntry>,
     /// Named callbacks, in source insertion order.
@@ -264,6 +266,18 @@ pub struct Operation {
 }
 
 impl Operation {
+    /// Every request parameter schema in source order, the querystring's last, for walkers that visit schemas without caring how each one reaches the wire.
+    pub fn parameter_schemas(&self) -> impl Iterator<Item = &SchemaNode> {
+        self.parameters
+            .iter()
+            .map(|parameter| &parameter.schema)
+            .chain(
+                self.querystring
+                    .iter()
+                    .map(|querystring| &querystring.media.schema),
+            )
+    }
+
     /// The method as a request sends it: a fixed method uppercased, an additional one verbatim, since its key already carries the capitalization the document wants on the wire.
     #[must_use]
     pub fn wire_method(&self) -> String {
@@ -342,6 +356,8 @@ pub enum ParamStyle {
     SpaceDelimited,
     PipeDelimited,
     DeepObject,
+    /// OpenAPI 3.2 `style: cookie`: RFC 6265 `name=value` pairs joined by `; `, with no percent-encoding. Legal only with `in: cookie`.
+    Cookie,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -360,6 +376,18 @@ pub struct Param {
     pub explode: Option<bool>,
     /// Explicit `allowReserved`, defaulting to false when absent.
     pub allow_reserved: bool,
+    pub source: SourceRef,
+}
+
+/// An OpenAPI 3.2 `in: querystring` parameter. Its `name` never reaches the wire; the single `content` entry decides how the value becomes the query string.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QuerystringParam {
+    pub name: String,
+    pub required: bool,
+    pub deprecated: bool,
+    pub description: Option<String>,
+    /// The parameter's one `content` entry, its `encoding` map included.
+    pub media: MediaType,
     pub source: SourceRef,
 }
 

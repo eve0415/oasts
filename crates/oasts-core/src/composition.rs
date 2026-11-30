@@ -79,6 +79,9 @@ impl<'ir> CompositionAnalysis<'ir> {
         for parameter in &operation.parameters {
             self.inspect_schema(&parameter.schema, lowerings, diagnostics);
         }
+        if let Some(querystring) = &operation.querystring {
+            self.inspect_media_type(&querystring.media, lowerings, diagnostics);
+        }
         if let Some(body) = &operation.request_body {
             for media_type in &body.media_types {
                 self.inspect_media_type(media_type, lowerings, diagnostics);
@@ -497,6 +500,9 @@ fn lower_operation(operation: &mut Operation, lowerings: &HashSet<SchemaRef>) {
     for parameter in &mut operation.parameters {
         lower_schema(&mut parameter.schema, lowerings);
     }
+    if let Some(querystring) = &mut operation.querystring {
+        lower_media_type(&mut querystring.media, lowerings);
+    }
     if let Some(body) = &mut operation.request_body {
         for media_type in &mut body.media_types {
             lower_media_type(media_type, lowerings);
@@ -770,6 +776,7 @@ mod tests {
             deprecated: false,
             external_docs: None,
             parameters: Vec::new(),
+            querystring: None,
             request_body: None,
             responses: Vec::new(),
             callbacks: Vec::new(),
@@ -1037,6 +1044,14 @@ mod tests {
             explode: None,
             allow_reserved: false,
             source: meta("/operation/parameter").source,
+        });
+        operation.querystring = Some(crate::ir::QuerystringParam {
+            name: "filter".to_owned(),
+            required: false,
+            deprecated: false,
+            description: None,
+            media: media_type("/operation/querystring", true),
+            source: meta("/operation/querystring").source,
         });
         operation.request_body = Some(Body {
             required: false,

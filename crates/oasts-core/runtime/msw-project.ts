@@ -29,6 +29,7 @@ export type ParameterHelper =
   | "query-deep-object-extended"
   | "header-simple"
   | "header-simple-explode"
+  | "cookie-style"
   | "content-json-path"
   | "content-json-query"
   | "content-json-header";
@@ -496,7 +497,13 @@ function decodeUrlencodedBody(
   text: string,
   fields: readonly UrlencodedFieldDescriptor[],
 ): Readonly<Record<string, unknown>> {
-  const pairs = bodyQueryPairs(text);
+  return decodeUrlencodedPairs(bodyQueryPairs(text), fields);
+}
+
+function decodeUrlencodedPairs(
+  pairs: readonly QueryPair[],
+  fields: readonly UrlencodedFieldDescriptor[],
+): Readonly<Record<string, unknown>> {
   const claimed = new Set<number>();
   const decoded: Record<string, unknown> = {};
   const fieldNames = fields.map((field) => field.name);
@@ -529,7 +536,7 @@ function decodeUrlencodedField(
   fieldNames: readonly string[],
 ): unknown {
   if (field.decoder === "json") {
-    const raw = singleQueryValue(pairs, field.name);
+    const raw = singleQueryValue(pairs, field.name, "query parameter");
     return raw === MISSING ? MISSING : JSON.parse(decodeComponent(raw));
   }
   const descriptor: ParameterDescriptor = {
@@ -1039,6 +1046,10 @@ type ParameterDescriptor<S extends ParameterShape = ParameterShape> = {
   readonly sourcePointer: SourcePointer;
   readonly applicationPath: ApplicationPath;
   readonly queryParameterNames: readonly string[];
+  /** The operation's other cookie parameters, whose cookies a `cookie-style` parameter never reads. */
+  readonly cookieParameterNames?: readonly string[];
+  /** The cookie API keys the operation's security reaches, whose cookies a `cookie-style` parameter never reads. */
+  readonly credentialNames?: readonly string[];
 };
 
 type RequiredParameterDescriptor<S extends ParameterShape> = ParameterDescriptor<S> & {
@@ -1080,6 +1091,91 @@ export function projectParameter(
   }
 }
 
+/** An OpenAPI 3.2 `in: querystring` parameter, whose value is the whole query string, decoded by its media type. */
+export type QuerystringDescriptor = {
+  readonly required: boolean;
+  readonly sourcePointer: SourcePointer;
+  readonly applicationPath: ApplicationPath;
+} & (
+  | {
+      readonly kind: "urlencoded";
+      readonly fields: readonly UrlencodedFieldDescriptor[];
+      /** The query API keys the client appends after the querystring, which are not its fields. */
+      readonly credentialNames: readonly string[];
+    }
+  | { readonly kind: "json" | "text"; readonly shape: ParameterShape }
+);
+
+// A JSON-content form field carries no shape, which is why the emitter emits no querystring handler with one.
+type FieldProperties<F extends readonly UrlencodedFieldDescriptor[]> = {
+  readonly [Field in F[number] as Field["name"]]: {
+    readonly required: Field["required"];
+    readonly shape: Field extends { readonly shape: infer S extends ParameterShape }
+      ? S
+      : { readonly kind: "unknown" };
+  };
+};
+
+/** The value a querystring descriptor projects: a form's fields as an object, or the JSON or text value. Text is never null, because the query string it is read from is a string. */
+export type ProjectedQuerystring<D extends QuerystringDescriptor> = D extends {
+  readonly kind: "urlencoded";
+  readonly fields: infer F extends readonly UrlencodedFieldDescriptor[];
+}
+  ? ProjectedObject<FieldProperties<F>, []>
+  : D extends { readonly kind: "text"; readonly shape: infer S extends ParameterShape }
+    ? NonNullable<ProjectedValue<S>>
+    : D extends { readonly shape: infer S extends ParameterShape }
+      ? ProjectedValue<S>
+      : never;
+
+/** Reads the querystring from the request URL, where an empty query string is an absent querystring, like an omitted parameter. */
+export function projectQuerystring<
+  const D extends QuerystringDescriptor & { readonly required: true },
+>(request: Request, descriptor: D): ProjectedQuerystring<D>;
+export function projectQuerystring<
+  const D extends QuerystringDescriptor & { readonly required: false },
+>(request: Request, descriptor: D): ProjectedQuerystring<D> | undefined;
+export function projectQuerystring(request: Request, descriptor: QuerystringDescriptor): unknown {
+  try {
+    return decodeQuerystring(new URL(request.url).search.slice(1), descriptor);
+  } catch (cause) {
+    throw new OastsHandlerError({
+      code: "parameter-decode",
+      sourcePointer: descriptor.sourcePointer,
+      applicationPath: descriptor.applicationPath,
+      cause,
+    });
+  }
+}
+
+/**
+ * A form reads as `URLSearchParams` does, so a raw `+` is a space while `%2B` stays a plus.
+ * JSON and text are the whole query string as one percent-encoded component.
+ * The client sends no query string both for an absent querystring and for one that encodes to nothing (a form whose fields are all absent, an empty text), so nothing left is absent when the parameter is optional and that empty value when it is required.
+ */
+function decodeQuerystring(search: string, descriptor: QuerystringDescriptor): unknown {
+  if (descriptor.kind === "urlencoded") {
+    // Split as `URLSearchParams` splits: an empty segment is skipped, and a segment without `=` is that name with an empty value, as for a query parameter.
+    const pairs = search
+      .replaceAll("+", "%20")
+      .split("&")
+      .flatMap((segment) => (segment === "" ? [] : [queryPair(segment)]))
+      .filter((pair) => !descriptor.credentialNames.includes(pair.name));
+    if (pairs.length === 0 && !descriptor.required) {
+      return undefined;
+    }
+    return decodeUrlencodedPairs(pairs, descriptor.fields);
+  }
+  // A required JSON querystring has no empty value, so an empty one fails to parse below.
+  if (search === "" && !descriptor.required) {
+    return undefined;
+  }
+  const text = decodeComponent(search);
+  return descriptor.kind === "json"
+    ? decodeJson(text, descriptor.shape)
+    : validateJson(text, descriptor.shape);
+}
+
 const MISSING = Symbol("missing parameter");
 
 type QueryPair = {
@@ -1100,7 +1196,11 @@ function projectWireValue(context: ProjectionContext, descriptor: ParameterDescr
       const raw = cookieValue(context, descriptor.name);
       return raw === MISSING ? MISSING : decodeJson(decodeComponent(raw), descriptor.shape);
     }
-    const raw = singleQueryValue(queryPairs(context.request.url), descriptor.name);
+    const raw = singleQueryValue(
+      queryPairs(context.request.url),
+      descriptor.name,
+      "query parameter",
+    );
     return raw === MISSING ? MISSING : decodeJson(decodeComponent(raw), descriptor.shape);
   }
   if (descriptor.helper === "content-json-header") {
@@ -1117,6 +1217,21 @@ function projectWireValue(context: ProjectionContext, descriptor: ParameterDescr
     return decodeQueryValue(queryPairs(context.request.url), descriptor);
   }
   if (descriptor.location === "cookie") {
+    if (descriptor.helper === "cookie-style") {
+      // Cookies are ambient: under `setupWorker` every cookie of the page arrives, so an object claims only the cookies its declared properties name, never an additional key, and nothing another parameter or a cookie API key owns.
+      const owned = [
+        ...(descriptor.cookieParameterNames ?? []),
+        ...(descriptor.credentialNames ?? []),
+      ];
+      return decodeFormExplode(
+        cookiePairs(context).filter((pair) => !owned.includes(pair.name)),
+        descriptor.name,
+        descriptor.shape,
+        null,
+        decodeScalar,
+        "cookie",
+      );
+    }
     const raw = cookieValue(context, descriptor.name);
     if (raw === MISSING) {
       return MISSING;
@@ -1128,6 +1243,31 @@ function projectWireValue(context: ProjectionContext, descriptor: ParameterDescr
   }
   const raw = context.request.headers.get(descriptor.name);
   return raw === null ? MISSING : decodeHeaderValue(raw, descriptor.helper, descriptor.shape);
+}
+
+// The optional whitespace a sender may leave around a cookie-pair: RFC 6265 §5.4 joins pairs with "; ", and lenient senders add more or leave a trailing separator.
+const COOKIE_PAIR_OWS = /^[\t ]+|[\t ]+$/gu;
+
+/**
+ * Every cookie-pair the request carries, in order, read from the raw `Cookie` header because MSW's parsed record keeps one value per name and an exploded `style: cookie` array repeats its name.
+ * A request without the header, as a browser's service worker sees it, falls back to that record, whose values MSW has already percent-decoded.
+ * Values read from the header stay as sent, because `style: cookie` applies no percent-encoding, and a pair without `=` is a nameless cookie, as browsers store one.
+ */
+function cookiePairs(context: ProjectionContext): readonly QueryPair[] {
+  const header = context.request.headers.get("cookie");
+  if (header === null) {
+    return Object.entries(context.cookies ?? {}).map(([name, rawValue]) => ({ name, rawValue }));
+  }
+  return header.split(";").flatMap((part) => {
+    const pair = part.replace(COOKIE_PAIR_OWS, "");
+    if (pair === "") {
+      return [];
+    }
+    const equals = pair.indexOf("=");
+    return equals < 0
+      ? [{ name: "", rawValue: pair }]
+      : [{ name: pair.slice(0, equals), rawValue: pair.slice(equals + 1) }];
+  });
 }
 
 function cookieValue(context: ProjectionContext, name: string): string | typeof MISSING {
@@ -1354,24 +1494,33 @@ function queryPairs(url: string): readonly QueryPair[] {
   if (query === "") {
     return [];
   }
-  return query.split("&").map((pair) => {
-    const equals = pair.indexOf("=");
-    const rawName = equals < 0 ? pair : pair.slice(0, equals);
-    return {
-      name: decodeComponent(rawName),
-      rawValue: equals < 0 ? "" : pair.slice(equals + 1),
-    };
-  });
+  return query.split("&").map(queryPair);
 }
 
-function singleQueryValue(pairs: readonly QueryPair[], name: string): string | typeof MISSING {
+function queryPair(segment: string): QueryPair {
+  const equals = segment.indexOf("=");
+  const rawName = equals < 0 ? segment : segment.slice(0, equals);
+  return {
+    name: decodeComponent(rawName),
+    rawValue: equals < 0 ? "" : segment.slice(equals + 1),
+  };
+}
+
+/** What a name-value pair names, for the message that refuses a repeated one. */
+type PairOwner = "query parameter" | "cookie";
+
+function singleQueryValue(
+  pairs: readonly QueryPair[],
+  name: string,
+  owner: PairOwner,
+): string | typeof MISSING {
   const matching = pairs.filter((pair) => pair.name === name);
   const [first] = matching;
   if (first === undefined) {
     return MISSING;
   }
   if (matching.length !== 1) {
-    throw new TypeError(`query parameter ${name} occurs more than once`);
+    throw new TypeError(`${owner} ${name} occurs more than once`);
   }
   return first.rawValue;
 }
@@ -1426,11 +1575,18 @@ function decodeHeaderValue(raw: string, helper: ParameterHelper, shape: Paramete
 function decodeQueryValue(pairs: readonly QueryPair[], descriptor: ParameterDescriptor): unknown {
   const { helper, name, shape } = descriptor;
   if (helper === "query-form") {
-    const raw = singleQueryValue(pairs, name);
+    const raw = singleQueryValue(pairs, name, "query parameter");
     return raw === MISSING ? MISSING : decodeSimple(raw, false, shape, ",");
   }
   if (helper === "query-form-explode") {
-    return decodeQueryFormExplode(pairs, descriptor);
+    return decodeFormExplode(
+      pairs,
+      descriptor.name,
+      descriptor.shape,
+      descriptor.queryParameterNames,
+      decodeComponentValue,
+      "query parameter",
+    );
   }
   if (
     helper === "query-space-delimited" ||
@@ -1438,7 +1594,7 @@ function decodeQueryValue(pairs: readonly QueryPair[], descriptor: ParameterDesc
     helper === "query-pipe-delimited" ||
     helper === "query-pipe-delimited-object"
   ) {
-    const raw = singleQueryValue(pairs, name);
+    const raw = singleQueryValue(pairs, name, "query parameter");
     if (raw === MISSING) {
       return MISSING;
     }
@@ -1451,33 +1607,41 @@ function decodeQueryValue(pairs: readonly QueryPair[], descriptor: ParameterDesc
   throw new TypeError(`helper ${helper} cannot decode a query parameter`);
 }
 
-function decodeQueryFormExplode(
+/**
+ * An exploded form serialization over name-value pairs: a query string's, or a `Cookie` header's under `style: cookie`, which has the same structure without percent-encoding.
+ * `parameterNames` are the other parameters in the same location, whose pairs an object with additional properties leaves alone, or `null` when an object claims only its declared properties.
+ */
+function decodeFormExplode(
   pairs: readonly QueryPair[],
-  descriptor: ParameterDescriptor,
+  name: string,
+  shape: ParameterShape,
+  parameterNames: readonly string[] | null,
+  decodeValue: (raw: string, shape: ParameterShape) => unknown,
+  owner: PairOwner,
 ): unknown {
-  const direct = pairs.filter((pair) => pair.name === descriptor.name);
+  const direct = pairs.filter((pair) => pair.name === name);
   const soleDirect = direct.length === 1 ? direct[0] : undefined;
   return decodeComposedShape(
-    descriptor.shape,
+    shape,
     soleDirect !== undefined && soleDirect.rawValue === "null",
-    (shape) => {
-      if (shape.kind === "array") {
+    (structural) => {
+      if (structural.kind === "array") {
         return direct.length === 0
           ? MISSING
-          : direct.map((pair) => decodeComponentValue(pair.rawValue, shape.items));
+          : direct.map((pair) => decodeValue(pair.rawValue, structural.items));
       }
-      if (shape.kind === "object") {
+      if (structural.kind === "object") {
         const claimed = pairs.filter(
           (pair) =>
-            Object.hasOwn(shape.properties, pair.name) ||
-            (shape.additional !== false && !descriptor.queryParameterNames.includes(pair.name)),
+            Object.hasOwn(structural.properties, pair.name) ||
+            (parameterNames !== null &&
+              structural.additional !== false &&
+              !parameterNames.includes(pair.name)),
         );
-        return claimed.length === 0
-          ? MISSING
-          : decodeObjectPairs(claimed, shape, decodeComponentValue);
+        return claimed.length === 0 ? MISSING : decodeObjectPairs(claimed, structural, decodeValue);
       }
-      const raw = singleQueryValue(pairs, descriptor.name);
-      return raw === MISSING ? MISSING : decodeComponentValue(raw, shape);
+      const raw = singleQueryValue(pairs, name, owner);
+      return raw === MISSING ? MISSING : decodeValue(raw, structural);
     },
   );
 }
@@ -1532,7 +1696,8 @@ function decodeDeepObject(
           : decodeObjectPairs(nested, structural, decodeComponentValue);
       }
       if (extended) {
-        const raw = direct.length === 0 ? MISSING : singleQueryValue(direct, name);
+        const raw =
+          direct.length === 0 ? MISSING : singleQueryValue(direct, name, "query parameter");
         return raw === MISSING ? MISSING : decodeComponentValue(raw, structural);
       }
       throw new TypeError("deep-object serialization requires an object schema");

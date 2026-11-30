@@ -12,10 +12,11 @@ use crate::ir::{
     LinkTarget, MediaType, MethodKind, NamedSchema, NamedSecurityScheme, NumericConstraints,
     OAuthFlow, OAuthFlows, OasVersion, ObjectConstraints, Operation, Param, ParamLocation,
     ParamStyle, PatternProperty, PatternPropertyKey, PrimitiveType, PropMeta, QUERY_METHOD,
-    RemovedDeclarations, ResponseEntry, ResponseHeader, ResponseStatus, SchemaDocs, SchemaMeta,
-    SchemaNode, SchemaRef, SecKind, SecurityRequirement, Segment, SegmentPart, ServerEntry,
-    ServerVariable, SourceRef, StringConstraints, TupleRest, ValidationApplicators, Webhook,
-    box_if_populated, is_root_component_pointer, mapping_schema_ref,
+    QuerystringParam, RemovedDeclarations, ResponseEntry, ResponseHeader, ResponseStatus,
+    SchemaDocs, SchemaMeta, SchemaNode, SchemaRef, SecKind, SecurityRequirement, Segment,
+    SegmentPart, ServerEntry, ServerVariable, SourceRef, StringConstraints, TupleRest,
+    ValidationApplicators, Webhook, box_if_populated, is_root_component_pointer,
+    mapping_schema_ref,
 };
 use crate::loader::{
     DocId, DocumentGraph, DynamicResolution, append_pointer, append_pointer_index,
@@ -41,6 +42,10 @@ const CODE_DUPLICATE_MEDIA_TYPE: &str = "OASTS2112";
 const CODE_RESERVED_HEADER_PARAMETER: &str = "OASTS2113";
 const CODE_HEADER_CONTENT_TYPE: &str = "OASTS2114";
 const CODE_HEADER_DUPLICATE: &str = "OASTS2115";
+/// An OpenAPI 3.2 `in: querystring` parameter that does not take the form the Parameter Object requires: exactly one `content` entry, and none of `style`, `explode`, `allowReserved` or `schema`.
+const CODE_QUERYSTRING_SHAPE: &str = "OASTS2116";
+/// An operation whose parameters, merged with its path item's, hold more than one querystring parameter, or a querystring parameter beside an `in: query` one.
+const CODE_QUERYSTRING_CONFLICT: &str = "OASTS2117";
 const CODE_SERVER_VAR_ENUM_EMPTY: &str = "OASTS2121";
 const CODE_SERVER_VAR_DEFAULT: &str = "OASTS2122";
 const CODE_WEBHOOKS_VERSION: &str = "OASTS2123";
@@ -80,6 +85,7 @@ const CODE_SECURITY_FLOWS_SHAPE: &str = "OASTS5406";
 struct PathItemContext<'context> {
     path: Option<&'context str>,
     parameters: &'context [Param],
+    querystrings: &'context [QuerystringParam],
     servers: &'context [ServerEntry],
 }
 
@@ -217,6 +223,18 @@ struct NodeView<'a> {
     doc_id: DocId,
     pointer: String,
     value: &'a Value,
+}
+
+/// One `parameters` array split by kind: a querystring parameter has no `(name, in)` wire key, so it is merged and validated apart from the others.
+#[derive(Default)]
+struct ParsedParameters {
+    parameters: Vec<Param>,
+    querystrings: Vec<QuerystringParam>,
+}
+
+enum ParsedParameter {
+    Param(Param),
+    Querystring(QuerystringParam),
 }
 
 enum ContentSchema {
@@ -747,17 +765,18 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
         let Some(path_item) = self.resolve_object(path_item, "path item") else {
             return Vec::new();
         };
-        let path_parameters = path_item
-            .value
-            .get("parameters")
-            .map_or_else(Vec::new, |value| {
-                let pointer = append_pointer(&path_item.pointer, "parameters");
-                self.parse_parameters(NodeView {
-                    doc_id: path_item.doc_id,
-                    pointer,
-                    value,
-                })
-            });
+        let path_parameters =
+            path_item
+                .value
+                .get("parameters")
+                .map_or_else(ParsedParameters::default, |value| {
+                    let pointer = append_pointer(&path_item.pointer, "parameters");
+                    self.parse_parameters(NodeView {
+                        doc_id: path_item.doc_id,
+                        pointer,
+                        value,
+                    })
+                });
         let path_servers = path_item
             .value
             .get("servers")
@@ -771,7 +790,8 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             });
         let context = PathItemContext {
             path: path_context,
-            parameters: &path_parameters,
+            parameters: &path_parameters.parameters,
+            querystrings: &path_parameters.querystrings,
             servers: &path_servers,
         };
         let mut operations = Vec::new();
@@ -919,17 +939,26 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
         let PathItemContext {
             path: path_context,
             parameters: path_parameters,
+            querystrings: path_querystrings,
             servers: path_servers,
         } = *context;
-        let operation_parameters = object.get("parameters").map_or_else(Vec::new, |value| {
-            let pointer = append_pointer(&node.pointer, "parameters");
-            self.parse_parameters(NodeView {
-                doc_id: node.doc_id,
-                pointer,
-                value,
-            })
-        });
-        let parameters = merge_parameters(path_parameters, operation_parameters);
+        let operation_parameters =
+            object
+                .get("parameters")
+                .map_or_else(ParsedParameters::default, |value| {
+                    let pointer = append_pointer(&node.pointer, "parameters");
+                    self.parse_parameters(NodeView {
+                        doc_id: node.doc_id,
+                        pointer,
+                        value,
+                    })
+                });
+        let parameters = merge_parameters(path_parameters, operation_parameters.parameters);
+        let querystring = self.merge_querystrings(
+            path_querystrings,
+            operation_parameters.querystrings,
+            &parameters,
+        );
         let path_template = path_context.map_or_else(Vec::new, parse_path_template);
         if let Some(path) = path_context {
             self.validate_path_parameters(path, &path_template, &parameters, &node);
@@ -997,6 +1026,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             deprecated: bool_field(object, "deprecated"),
             external_docs: self.parse_external_docs(&node, object.get("externalDocs")),
             parameters,
+            querystring,
             request_body,
             responses,
             callbacks,
@@ -1004,6 +1034,52 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             security,
             source: self.source(node.doc_id, &node.pointer),
         }
+    }
+
+    /// The operation's one querystring parameter after path-item merging, where an operation-level querystring of the same name overrides the path item's as any other parameter does. OAS 3.2 §4.12.1 allows at most one, and none beside an `in: query` parameter, so either conflict is an error and leaves the operation without a querystring.
+    fn merge_querystrings(
+        &mut self,
+        path_querystrings: &[QuerystringParam],
+        operation_querystrings: Vec<QuerystringParam>,
+        parameters: &[Param],
+    ) -> Option<QuerystringParam> {
+        let mut merged: Vec<QuerystringParam> = path_querystrings
+            .iter()
+            .filter(|inherited| {
+                !operation_querystrings
+                    .iter()
+                    .any(|declared| declared.name == inherited.name)
+            })
+            .cloned()
+            .collect();
+        merged.extend(operation_querystrings);
+        let querystring = merged.pop()?;
+        if let Some(first) = merged.first() {
+            self.sink.push(source_input_diagnostic(
+                CODE_QUERYSTRING_CONFLICT,
+                &querystring.source,
+                format!(
+                    "querystring parameter '{}' is the operation's second, after '{}'; OpenAPI 3.2 allows one querystring parameter per operation",
+                    querystring.name, first.name
+                ),
+            ));
+            return None;
+        }
+        if let Some(query) = parameters
+            .iter()
+            .find(|parameter| parameter.location == ParamLocation::Query)
+        {
+            self.sink.push(source_input_diagnostic(
+                CODE_QUERYSTRING_CONFLICT,
+                &query.source,
+                format!(
+                    "query parameter '{}' cannot be used with querystring parameter '{}', which carries the whole query string",
+                    query.name, querystring.name
+                ),
+            ));
+            return None;
+        }
+        Some(querystring)
     }
 
     fn parse_callbacks(&mut self, node: NodeView<'graph>) -> Vec<Callback> {
@@ -1071,26 +1147,30 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
         Some((url.to_owned(), string_field(object, "description")))
     }
 
-    fn parse_parameters(&mut self, node: NodeView<'graph>) -> Vec<Param> {
+    fn parse_parameters(&mut self, node: NodeView<'graph>) -> ParsedParameters {
+        let mut parsed = ParsedParameters::default();
         let Some(values) = node.value.as_array() else {
             self.shape_error(node.doc_id, &node.pointer, "parameters must be an array");
-            return Vec::new();
+            return parsed;
         };
-        values
-            .iter()
-            .enumerate()
-            .filter_map(|(index, value)| {
-                let pointer = append_pointer_index(&node.pointer, index);
-                self.parse_parameter(NodeView {
-                    doc_id: node.doc_id,
-                    pointer,
-                    value,
-                })
-            })
-            .collect()
+        for (index, value) in values.iter().enumerate() {
+            let pointer = append_pointer_index(&node.pointer, index);
+            match self.parse_parameter(NodeView {
+                doc_id: node.doc_id,
+                pointer,
+                value,
+            }) {
+                Some(ParsedParameter::Param(parameter)) => parsed.parameters.push(parameter),
+                Some(ParsedParameter::Querystring(querystring)) => {
+                    parsed.querystrings.push(querystring);
+                }
+                None => {}
+            }
+        }
+        parsed
     }
 
-    fn parse_parameter(&mut self, node: NodeView<'graph>) -> Option<Param> {
+    fn parse_parameter(&mut self, node: NodeView<'graph>) -> Option<ParsedParameter> {
         let node = self.resolve_object(node, "parameter")?;
         let object = node.value.as_object()?;
         let Some(name) = object.get("name").and_then(Value::as_str) else {
@@ -1106,6 +1186,11 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             Some("query") => ParamLocation::Query,
             Some("header") => ParamLocation::Header,
             Some("cookie") => ParamLocation::Cookie,
+            Some("querystring") if self.version >= OasVersion::V3_2 => {
+                return self
+                    .parse_querystring(&node, object, name)
+                    .map(ParsedParameter::Querystring);
+            }
             _ => {
                 self.shape_error(
                     node.doc_id,
@@ -1180,7 +1265,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 bool_field(object, "allowReserved"),
             )
         };
-        Some(Param {
+        Some(ParsedParameter::Param(Param {
             name: name.to_owned(),
             location,
             required: bool_field(object, "required"),
@@ -1191,6 +1276,70 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             style,
             explode,
             allow_reserved,
+            source: self.source(node.doc_id, &node.pointer),
+        }))
+    }
+
+    /// An OpenAPI 3.2 `in: querystring` parameter (§4.12.1, §4.12.2.2). Its single `content` entry is parsed as a Media Type Object, `encoding` included, because an `application/x-www-form-urlencoded` querystring is encoded the way a request body of that media type is. Every violation is reported before the parameter is dropped.
+    fn parse_querystring(
+        &mut self,
+        node: &NodeView<'graph>,
+        object: &'graph Map<String, Value>,
+        name: &str,
+    ) -> Option<QuerystringParam> {
+        let mut valid = true;
+        for field in ["style", "explode", "allowReserved", "schema"] {
+            if object.contains_key(field) {
+                self.sink.push(self.input_diagnostic(
+                    CODE_QUERYSTRING_SHAPE,
+                    node.doc_id,
+                    &append_pointer(&node.pointer, field),
+                    format!(
+                        "querystring parameter '{name}' declares {field}, which OpenAPI 3.2 forbids with in: querystring"
+                    ),
+                ));
+                valid = false;
+            }
+        }
+        let media = match object.get("content") {
+            None => {
+                self.sink.push(self.input_diagnostic(
+                    CODE_QUERYSTRING_SHAPE,
+                    node.doc_id,
+                    &node.pointer,
+                    format!("querystring parameter '{name}' must declare its value with content"),
+                ));
+                None
+            }
+            Some(value) if value.as_object().is_some_and(|content| content.len() != 1) => {
+                self.sink.push(self.input_diagnostic(
+                    CODE_QUERYSTRING_SHAPE,
+                    node.doc_id,
+                    &append_pointer(&node.pointer, "content"),
+                    format!(
+                        "querystring parameter '{name}' content must contain exactly one entry"
+                    ),
+                ));
+                None
+            }
+            Some(value) => self
+                .parse_media_types(
+                    NodeView {
+                        doc_id: node.doc_id,
+                        pointer: append_pointer(&node.pointer, "content"),
+                        value,
+                    },
+                    true,
+                )
+                .pop(),
+        };
+        let media = media.filter(|_| valid)?;
+        Some(QuerystringParam {
+            name: name.to_owned(),
+            required: bool_field(object, "required"),
+            deprecated: bool_field(object, "deprecated"),
+            description: string_field(object, "description"),
+            media,
             source: self.source(node.doc_id, &node.pointer),
         })
     }
@@ -1852,6 +2001,10 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             Some("spaceDelimited") => ParamStyle::SpaceDelimited,
             Some("pipeDelimited") => ParamStyle::PipeDelimited,
             Some("deepObject") => ParamStyle::DeepObject,
+            // OAS 3.2 §4.12.3 adds `cookie` for Parameter Objects only; an Encoding Object takes the query styles.
+            Some("cookie") if kind == "parameter" && self.version >= OasVersion::V3_2 => {
+                ParamStyle::Cookie
+            }
             _ => {
                 self.shape_error(
                     node.doc_id,
@@ -4156,8 +4309,8 @@ pub(crate) fn collect_schema_refs(schema: &SchemaNode, out: &mut Vec<(SchemaRef,
 /// Collects the `$ref` targets of an operation's schemas, and of its callbacks' operations, so every schema they name is materialized and survives pruning: parameters, response headers, and request-body and response media types including their Encoding Object header schemas.
 /// Emission renders and validates only the request-body encoding headers (`validate_model`, `prewarm_all_of`, `resolve_positions_used`); response encoding headers describe part headers the response decoder never surfaces, so their targets are collected only to keep them resolvable.
 pub(crate) fn collect_operation_refs(operation: &Operation, out: &mut Vec<(SchemaRef, RefOrigin)>) {
-    for parameter in &operation.parameters {
-        collect_schema_refs(&parameter.schema, out);
+    for schema in operation.parameter_schemas() {
+        collect_schema_refs(schema, out);
     }
     if let Some(body) = &operation.request_body {
         for media_type in &body.media_types {
@@ -4265,6 +4418,17 @@ fn external_schema_name(json_pointer: &str, document_stem: &str) -> String {
 
 fn uppercase_first_ascii(value: &str) -> String {
     format!("{}{}", value[..1].to_ascii_uppercase(), &value[1..])
+}
+
+/// An input error at an already-parsed node, the way `Parser::input_diagnostic` reports one.
+fn source_input_diagnostic(
+    code: &'static str,
+    source: &SourceRef,
+    message: impl Into<String>,
+) -> Diagnostic {
+    Diagnostic::input(code, message)
+        .with_source(&source.source_id)
+        .with_json_pointer(&source.json_pointer)
 }
 
 fn merge_parameters(path_parameters: &[Param], operation_parameters: Vec<Param>) -> Vec<Param> {
@@ -7445,6 +7609,7 @@ mod tests {
             "petstore-3.2",
             "rules-3.2",
             "methods-3.2",
+            "params-3.2",
         ] {
             let (_config, graph) = load_fixture(name);
             let mut sink = DiagnosticSink::new();
@@ -12199,6 +12364,307 @@ mod tests {
                     "/paths/~1subscribe/post/callbacks/onEvent/{$request.body#~1url}/additionalOperations/NOTIFY"
                 ),
             ]
+        );
+    }
+
+    fn diagnostic_sites(sink: &DiagnosticSink) -> Vec<(&str, Severity, &str)> {
+        sink.as_slice()
+            .iter()
+            .map(|diagnostic| {
+                (
+                    diagnostic.code,
+                    diagnostic.severity,
+                    diagnostic.json_pointer.as_deref().unwrap_or(""),
+                )
+            })
+            .collect()
+    }
+
+    fn querystring_operation(version: &str, path_parameters: Value, parameters: Value) -> Value {
+        method_document(
+            version,
+            json!({
+                "parameters": path_parameters,
+                "get": { "parameters": parameters, "responses": { "200": { "description": "ok" } } }
+            }),
+        )
+    }
+
+    #[test]
+    fn querystring_parameters_are_read_from_3_2() {
+        let (_temp, ir, sink) = parse_value(&querystring_operation(
+            "3.2.0",
+            json!([
+                {
+                    "name": "filter",
+                    "in": "querystring",
+                    "content": { "application/json": { "schema": { "type": "object" } } }
+                }
+            ]),
+            json!([
+                {
+                    "name": "filter",
+                    "in": "querystring",
+                    "required": true,
+                    "deprecated": true,
+                    "description": "the whole query",
+                    "content": {
+                        "application/x-www-form-urlencoded": {
+                            "schema": {
+                                "type": "object",
+                                "properties": { "tags": { "type": "array", "items": { "type": "string" } } }
+                            },
+                            "encoding": { "tags": { "explode": false } }
+                        }
+                    }
+                },
+                { "name": "session", "in": "cookie", "schema": { "type": "string" } }
+            ]),
+        ));
+        assert!(sink.as_slice().is_empty(), "{:#?}", sink.as_slice());
+        let operation = &ir.operations[0];
+        let querystring = operation
+            .querystring
+            .as_ref()
+            .expect("querystring parameter");
+        assert_eq!(querystring.name, "filter");
+        assert!(querystring.required);
+        assert!(querystring.deprecated);
+        assert_eq!(querystring.description.as_deref(), Some("the whole query"));
+        assert_eq!(
+            querystring.source.json_pointer,
+            "/paths/~1items/get/parameters/0"
+        );
+        assert_eq!(
+            querystring.media.essence,
+            "application/x-www-form-urlencoded"
+        );
+        assert_eq!(
+            querystring
+                .media
+                .encodings
+                .iter()
+                .map(|(name, encoding)| (name.as_str(), encoding.explode))
+                .collect::<Vec<_>>(),
+            [("tags", Some(false))]
+        );
+        assert_eq!(
+            operation
+                .parameters
+                .iter()
+                .map(|parameter| (parameter.name.as_str(), parameter.location))
+                .collect::<Vec<_>>(),
+            [("session", ParamLocation::Cookie)]
+        );
+    }
+
+    #[test]
+    fn path_item_querystring_reaches_operations_without_their_own() {
+        let (_temp, ir, sink) = parse_value(&querystring_operation(
+            "3.2.0",
+            json!([
+                {
+                    "name": "selector",
+                    "in": "querystring",
+                    "content": { "text/plain": { "schema": { "type": "string" } } }
+                }
+            ]),
+            json!([]),
+        ));
+        assert!(sink.as_slice().is_empty(), "{:#?}", sink.as_slice());
+        let querystring = ir.operations[0]
+            .querystring
+            .as_ref()
+            .expect("inherited querystring");
+        assert_eq!(
+            (querystring.name.as_str(), querystring.media.full.as_str()),
+            ("selector", "text/plain")
+        );
+        assert_eq!(
+            querystring.source.json_pointer,
+            "/paths/~1items/parameters/0"
+        );
+    }
+
+    #[test]
+    fn querystring_is_refused_before_3_2() {
+        for version in ["3.0.3", "3.1.1"] {
+            let (_temp, ir, sink) = parse_value(&querystring_operation(
+                version,
+                json!([]),
+                json!([
+                    {
+                        "name": "filter",
+                        "in": "querystring",
+                        "content": { "application/json": { "schema": { "type": "object" } } }
+                    }
+                ]),
+            ));
+            assert_eq!(
+                diagnostic_sites(&sink),
+                [(
+                    CODE_SHAPE,
+                    Severity::Error,
+                    "/paths/~1items/get/parameters/0"
+                )],
+                "{version}"
+            );
+            assert!(ir.operations[0].querystring.is_none());
+        }
+    }
+
+    #[test]
+    fn querystring_shape_violations_are_errors() {
+        let (_temp, ir, sink) = parse_value(&querystring_operation(
+            "3.2.0",
+            json!([]),
+            json!([
+                {
+                    "name": "styled",
+                    "in": "querystring",
+                    "style": "form",
+                    "explode": true,
+                    "allowReserved": true,
+                    "schema": { "type": "string" },
+                    "content": { "text/plain": { "schema": { "type": "string" } } }
+                },
+                { "name": "bare", "in": "querystring" },
+                {
+                    "name": "two",
+                    "in": "querystring",
+                    "content": {
+                        "text/plain": { "schema": { "type": "string" } },
+                        "application/json": {}
+                    }
+                },
+                { "name": "empty", "in": "querystring", "content": {} }
+            ]),
+        ));
+        let base = "/paths/~1items/get/parameters";
+        assert_eq!(
+            diagnostic_sites(&sink),
+            [
+                (
+                    CODE_QUERYSTRING_SHAPE,
+                    Severity::Error,
+                    format!("{base}/0/style").as_str()
+                ),
+                (
+                    CODE_QUERYSTRING_SHAPE,
+                    Severity::Error,
+                    format!("{base}/0/explode").as_str()
+                ),
+                (
+                    CODE_QUERYSTRING_SHAPE,
+                    Severity::Error,
+                    format!("{base}/0/allowReserved").as_str()
+                ),
+                (
+                    CODE_QUERYSTRING_SHAPE,
+                    Severity::Error,
+                    format!("{base}/0/schema").as_str()
+                ),
+                (
+                    CODE_QUERYSTRING_SHAPE,
+                    Severity::Error,
+                    format!("{base}/1").as_str()
+                ),
+                (
+                    CODE_QUERYSTRING_SHAPE,
+                    Severity::Error,
+                    format!("{base}/2/content").as_str()
+                ),
+                (
+                    CODE_QUERYSTRING_SHAPE,
+                    Severity::Error,
+                    format!("{base}/3/content").as_str()
+                ),
+            ]
+        );
+        assert!(ir.operations[0].querystring.is_none());
+    }
+
+    #[test]
+    fn querystring_conflicts_are_errors() {
+        let text = json!({ "text/plain": { "schema": { "type": "string" } } });
+        let (_temp, ir, sink) = parse_value(&querystring_operation(
+            "3.2.0",
+            json!([{ "name": "inherited", "in": "querystring", "content": text }]),
+            json!([{ "name": "declared", "in": "querystring", "content": text }]),
+        ));
+        assert_eq!(
+            diagnostic_sites(&sink),
+            [(
+                CODE_QUERYSTRING_CONFLICT,
+                Severity::Error,
+                "/paths/~1items/get/parameters/0"
+            )]
+        );
+        assert!(ir.operations[0].querystring.is_none());
+
+        let (_temp, ir, sink) = parse_value(&querystring_operation(
+            "3.2.0",
+            json!([{ "name": "page", "in": "query", "schema": { "type": "integer" } }]),
+            json!([{ "name": "declared", "in": "querystring", "content": text }]),
+        ));
+        assert_eq!(
+            diagnostic_sites(&sink),
+            [(
+                CODE_QUERYSTRING_CONFLICT,
+                Severity::Error,
+                "/paths/~1items/parameters/0"
+            )]
+        );
+        assert!(ir.operations[0].querystring.is_none());
+    }
+
+    #[test]
+    fn cookie_style_is_read_for_3_2_parameters_only() {
+        let cookie = json!([
+            { "name": "color", "in": "cookie", "style": "cookie", "schema": { "type": "string" } }
+        ]);
+        let (_temp, ir, sink) =
+            parse_value(&querystring_operation("3.2.0", json!([]), cookie.clone()));
+        assert!(sink.as_slice().is_empty(), "{:#?}", sink.as_slice());
+        assert_eq!(
+            ir.operations[0].parameters[0].style,
+            Some(ParamStyle::Cookie)
+        );
+
+        let (_temp, ir, sink) = parse_value(&querystring_operation("3.1.1", json!([]), cookie));
+        assert_eq!(
+            diagnostic_sites(&sink),
+            [(
+                CODE_SHAPE,
+                Severity::Error,
+                "/paths/~1items/get/parameters/0/style"
+            )]
+        );
+        assert_eq!(ir.operations[0].parameters[0].style, None);
+
+        let (_temp, _ir, sink) = parse_value(&method_document(
+            "3.2.0",
+            json!({
+                "post": {
+                    "requestBody": {
+                        "content": {
+                            "application/x-www-form-urlencoded": {
+                                "schema": { "type": "object", "properties": { "color": { "type": "string" } } },
+                                "encoding": { "color": { "style": "cookie" } }
+                            }
+                        }
+                    },
+                    "responses": { "200": { "description": "ok" } }
+                }
+            }),
+        ));
+        assert_eq!(
+            diagnostic_sites(&sink),
+            [(
+                CODE_SHAPE,
+                Severity::Error,
+                "/paths/~1items/post/requestBody/content/application~1x-www-form-urlencoded/encoding/color/style"
+            )]
         );
     }
 }

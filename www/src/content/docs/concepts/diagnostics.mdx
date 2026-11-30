@@ -113,6 +113,8 @@ In the order they happen. The first two are refused before a request is made; th
 | `OASTS2107` | warning | Pruning removed every component schema and no operation survived either |
 | `OASTS2108` | warning | A referenced OpenAPI document declaring a different minor version from the entry document. It is interpreted under the entry document's version |
 | `OASTS2109` | error | An OpenAPI 3.2 `additionalOperations` key that is not an HTTP method token, or one sent as a method a fixed path-item field defines, which the specification forbids — the uppercase name (`PATCH`, `QUERY`), any spelling of a method Fetch uppercases itself (`post`, `Get`), or any spelling of `query` (`Query`), which runtimes such as Node uppercase although Fetch does not. Another spelling, such as `patch`, is a method of its own |
+| `OASTS2116` | error | An OpenAPI 3.2 `in: querystring` parameter without exactly one `content` entry, or declaring `style`, `explode`, `allowReserved` or `schema`, none of which a querystring parameter may carry |
+| `OASTS2117` | error | An operation whose parameters, merged with its path item's, hold a second querystring parameter, or a querystring parameter beside an `in: query` one |
 | `OASTS2124` | error | A server URL template that names one variable more than once, which OpenAPI 3.2 forbids |
 | `OASTS2201` | warning | A schema construct this OpenAPI version does not define — a 3.1-only keyword in a 3.0 document, a boolean schema in 3.0, a parameter with neither `schema` nor `content`, a 3.2-only field such as a response `summary`, a discriminator `defaultMapping`, or a path item's `query` or `additionalOperations` in an earlier document. The construct is dropped; the type widens to `unknown` only where no representable sibling remains |
 | `OASTS2205` | warning | A narrowing keyword the emitted TypeScript cannot apply, where the leaf does *not* widen to `unknown`. The validators artifact enforces it instead |
@@ -148,8 +150,10 @@ Each has a remedy in `naming.overrides`, and the run prints a ready-made block o
 
 | Code | Severity | Meaning |
 | --- | --- | --- |
-| `OASTS5007` | error | An OpenAPI 3.2 cookie parameter declaring `explode: false`, which joins values with a comma the Cookie header cannot carry |
+| `OASTS5003` | error | Two senders of one wire key: a security scheme and a parameter in the same location (an API key named like a parameter, case-insensitively for a header, or an `http`, `oauth2` or `openIdConnect` scheme beside an `Authorization` header parameter); two schemes of one AND security requirement that map to the same key; a query API key named like a field of an OpenAPI 3.2 form-urlencoded querystring; or an OpenAPI 3.2 exploded `style: cookie` object whose declared property, reached through `$ref`, `allOf`, `oneOf` or `anyOf`, is named like a cookie API key or like another cookie parameter of the operation, as written or percent-encoded |
+| `OASTS5007` | error | An OpenAPI 3.2 cookie parameter declaring `explode: false`, in the `form` or the `cookie` style, which joins values with a comma the Cookie header cannot carry |
 | `OASTS5008` | warning | An OpenAPI 3.2 cookie parameter declaring `allowReserved: true` whose schema admits or may admit an array or an object. The flag is ignored and the value is serialized as without it, because the Cookie header cannot carry the comma that separates the members |
+| `OASTS5009` | warning | A query API key reachable from an operation whose querystring parameter is JSON, text or caller-serialized: the key is appended to the query string as `&name=value`, which then no longer parses as that media type |
 | `OASTS5114` | warning | An OpenAPI 3.2 multipart response part whose Encoding Object declares a `text/*` `contentType` although its schema admits no string. The part keeps the decoding its schema implies, so the decoded value still has its declared type |
 
 ### Artifact projections
