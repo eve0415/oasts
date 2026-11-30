@@ -8705,27 +8705,29 @@ mod tests {
     }
 
     #[test]
-    fn server_variable_empty_enum_errors_in_31() {
-        let document = json!({
-            "openapi": "3.1.0",
-            "servers": [{
-                "url": "https://{region}.example.test",
-                "variables": { "region": { "default": "us", "enum": [] } }
-            }]
-        });
-        let (_temp, ir, sink) = parse_value(&document);
-        let diagnostic = sink
-            .as_slice()
-            .iter()
-            .find(|diagnostic| diagnostic.code == CODE_SERVER_VAR_ENUM_EMPTY)
-            .expect("empty enum diagnostic");
-        assert_eq!(diagnostic.severity, Severity::Error);
-        assert_eq!(
-            diagnostic.json_pointer.as_deref(),
-            Some("/servers/0/variables/region/enum")
-        );
-        assert!(sink.has_errors());
-        assert!(ir.root_servers[0].variables[0].1.enum_values.is_empty());
+    fn server_variable_empty_enum_errors_from_31() {
+        for version in ["3.1.0", "3.2.0"] {
+            let document = json!({
+                "openapi": version,
+                "servers": [{
+                    "url": "https://{region}.example.test",
+                    "variables": { "region": { "default": "us", "enum": [] } }
+                }]
+            });
+            let (_temp, ir, sink) = parse_value(&document);
+            let diagnostic = sink
+                .as_slice()
+                .iter()
+                .find(|diagnostic| diagnostic.code == CODE_SERVER_VAR_ENUM_EMPTY)
+                .expect("empty enum diagnostic");
+            assert_eq!(diagnostic.severity, Severity::Error, "{version}");
+            assert_eq!(
+                diagnostic.json_pointer.as_deref(),
+                Some("/servers/0/variables/region/enum")
+            );
+            assert!(sink.has_errors());
+            assert!(ir.root_servers[0].variables[0].1.enum_values.is_empty());
+        }
     }
 
     #[test]
@@ -8752,26 +8754,28 @@ mod tests {
     }
 
     #[test]
-    fn server_variable_default_not_in_enum_errors_in_31() {
-        let document = json!({
-            "openapi": "3.1.0",
-            "servers": [{
-                "url": "https://{region}.example.test",
-                "variables": { "region": { "default": "ap", "enum": ["us", "eu"] } }
-            }]
-        });
-        let (_temp, _ir, sink) = parse_value(&document);
-        let diagnostic = sink
-            .as_slice()
-            .iter()
-            .find(|diagnostic| diagnostic.code == CODE_SERVER_VAR_DEFAULT)
-            .expect("default membership diagnostic");
-        assert_eq!(diagnostic.severity, Severity::Error);
-        assert_eq!(
-            diagnostic.json_pointer.as_deref(),
-            Some("/servers/0/variables/region/default")
-        );
-        assert!(sink.has_errors());
+    fn server_variable_default_not_in_enum_errors_from_31() {
+        for version in ["3.1.0", "3.2.0"] {
+            let document = json!({
+                "openapi": version,
+                "servers": [{
+                    "url": "https://{region}.example.test",
+                    "variables": { "region": { "default": "ap", "enum": ["us", "eu"] } }
+                }]
+            });
+            let (_temp, _ir, sink) = parse_value(&document);
+            let diagnostic = sink
+                .as_slice()
+                .iter()
+                .find(|diagnostic| diagnostic.code == CODE_SERVER_VAR_DEFAULT)
+                .expect("default membership diagnostic");
+            assert_eq!(diagnostic.severity, Severity::Error, "{version}");
+            assert_eq!(
+                diagnostic.json_pointer.as_deref(),
+                Some("/servers/0/variables/region/default")
+            );
+            assert!(sink.has_errors());
+        }
     }
 
     #[test]

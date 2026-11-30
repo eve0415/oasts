@@ -8204,31 +8204,39 @@ mod tests {
 
     #[test]
     fn multipart_31_style_keywords_no_1426() {
-        let document = json!({
-            "openapi": "3.1.0",
-            "paths": { "/forms": { "post": {
-                "requestBody": { "content": {
-                    "multipart/form-data": {
-                        "schema": { "type": "object", "properties": { "field": { "type": "string" } } },
-                        "encoding": { "field": { "style": "form", "explode": true, "allowReserved": true } }
-                    }
-                }},
-                "responses": { "204": { "description": "ok" } }
-            }}}
-        });
-        let diagnostics = client_diagnostics(&document);
-        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        for version in ["3.1.0", "3.2.0"] {
+            let document = json!({
+                "openapi": version,
+                "paths": { "/forms": { "post": {
+                    "requestBody": { "content": {
+                        "multipart/form-data": {
+                            "schema": { "type": "object", "properties": { "field": { "type": "string" } } },
+                            "encoding": { "field": { "style": "form", "explode": true, "allowReserved": true } }
+                        }
+                    }},
+                    "responses": { "204": { "description": "ok" } }
+                }}}
+            });
+            let diagnostics = client_diagnostics(&document);
+            assert!(diagnostics.is_empty(), "{version}: {diagnostics:#?}");
+        }
     }
 
     #[test]
     fn oasts1427_rejects_undefined_multipart_style_combinations() {
+        for version in ["3.1.0", "3.2.0"] {
+            rejects_undefined_multipart_style_combinations(version);
+        }
+    }
+
+    fn rejects_undefined_multipart_style_combinations(version: &str) {
         // Four ways a 3.1 multipart field can have no defined per-part serialization: an array
         // explicitly opting out of the repeated-parts default (`explode: false`), an array under a
         // delimited/deep style (which multipart never defines, unlike urlencoded), an array whose
         // items are objects even under the otherwise-supported form+explode:true pair, and an
         // object with any explicit style keyword at all.
         let document = json!({
-            "openapi": "3.1.0",
+            "openapi": version,
             "paths": { "/forms": { "post": {
                 "requestBody": { "content": {
                     "multipart/form-data": {
@@ -9481,6 +9489,7 @@ mod tests {
         for (version, expected_code) in [
             ("3.0.3", Some(CODE_NON_OAUTH_REQUIREMENT_SCOPES)),
             ("3.1.0", None),
+            ("3.2.0", None),
         ] {
             let document = json!({
                 "openapi": version,
@@ -9525,7 +9534,7 @@ mod tests {
         // so the 3.0-only non-oauth-scopes gate (OASTS5409) still fires; the same document as 3.1 is
         // clean. (Regression: media inference defaulted a media-less document to 3.1 and silently
         // skipped the gate.)
-        for (version, expected) in [("3.0.3", 1usize), ("3.1.0", 0usize)] {
+        for (version, expected) in [("3.0.3", 1usize), ("3.1.0", 0usize), ("3.2.0", 0usize)] {
             let document = json!({
                 "openapi": version,
                 "components": { "securitySchemes": {
