@@ -262,7 +262,7 @@ export async function projectRequestBody(
   // msw 2 checked for a missing body before it read the Content-Type, so an absent required body reports `body-missing` rather than a content-type mismatch.
   const content = await requestBodyContent(request);
   const contentType = request.headers.get("content-type");
-  if (content === "none" || (content === "empty" && contentType === null)) {
+  if (content === "none") {
     return absentRequestBody(descriptor);
   }
 
