@@ -1,5 +1,7 @@
 //! OpenAPI 3.0/3.1/3.2 parsing into the version-neutral IR.
 
+use std::collections::hash_map::Entry;
+
 use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use rayon::prelude::*;
 use serde_json::{Map, Value};
@@ -19,7 +21,8 @@ use crate::ir::{
     mapping_schema_ref,
 };
 use crate::loader::{
-    DocId, DocumentGraph, DynamicResolution, append_pointer, append_pointer_index,
+    DocId, DocumentGraph, DynamicResolution, SECURITY_SCHEME_TYPES, append_pointer,
+    append_pointer_index, may_name_security_scheme,
 };
 use crate::media::canonical_content_key;
 use crate::semantic::CODE_ENUM_RULE_14;
@@ -46,6 +49,10 @@ const CODE_HEADER_DUPLICATE: &str = "OASTS2115";
 const CODE_QUERYSTRING_SHAPE: &str = "OASTS2116";
 /// An operation whose parameters, merged with its path item's, hold more than one querystring parameter, or a querystring parameter beside an `in: query` one.
 const CODE_QUERYSTRING_CONFLICT: &str = "OASTS2117";
+/// An OpenAPI 3.2 component security scheme name that looks like a URI reference. A requirement key equal to a component name is read as that name, so such a name can capture a key meant as a URI (OAS 3.2 §4.30, §6.3).
+const CODE_SECURITY_SCHEME_URI_NAME: &str = "OASTS2119";
+/// A Security Scheme Object field that is ignored: a non-boolean OpenAPI 3.2 `deprecated`, an `oauth2MetadataUrl` on a scheme that is not `oauth2`, or one that is not an absolute `https` URL.
+const CODE_SECURITY_SCHEME_FIELD: &str = "OASTS2120";
 const CODE_SERVER_VAR_ENUM_EMPTY: &str = "OASTS2121";
 const CODE_SERVER_VAR_DEFAULT: &str = "OASTS2122";
 const CODE_WEBHOOKS_VERSION: &str = "OASTS2123";
@@ -79,6 +86,92 @@ const CODE_DYNAMIC_SCOPE: &str = "OASTS2216";
 const CODE_MAPPING_VALUE_SHAPE: &str = "OASTS2221";
 const CODE_LINK_TARGET: &str = "OASTS3204";
 const CODE_SECURITY_FLOWS_SHAPE: &str = "OASTS5406";
+
+/// Where a list of security requirements is written: the document and the pointer whose base its URI keys resolve against.
+type SecuritySite<'ir> = (DocId, String, &'ir mut Vec<SecurityRequirement>);
+
+/// A security requirement key's URI target, and the Security Scheme Object it reaches past any Reference Object.
+#[derive(Clone)]
+struct ReachedScheme<'graph> {
+    target: NodeView<'graph>,
+    scheme: NodeView<'graph>,
+    /// The members of `scheme`, which is always an object.
+    object: &'graph Map<String, Value>,
+}
+
+/// The names a scheme reached through a URI may not take: the entry document's component names, and the keys left unresolved, which the client model still looks up by name.
+struct ReservedSchemeNames<'names> {
+    entry: DocId,
+    component_names: &'names HashSet<&'names str>,
+    unresolved: &'names HashSet<String>,
+}
+
+/// The names given so far to the schemes security requirements reach, by the scheme's source, and the same names as a set for checking whether a candidate is taken.
+#[derive(Default)]
+struct AssignedSchemeNames {
+    by_source: HashMap<SourceRef, String>,
+    taken: HashSet<String>,
+}
+
+impl AssignedSchemeNames {
+    /// Gives the scheme at `source` the name `name`, unless it already has one.
+    fn assign(&mut self, source: SourceRef, name: &str) {
+        if let Entry::Vacant(slot) = self.by_source.entry(source) {
+            slot.insert(name.to_owned());
+            self.taken.insert(name.to_owned());
+        }
+    }
+}
+
+/// Merges the entries of `requirement` that renaming gave one name into the first of them, appending the scopes it does not already list, in first-seen order.
+fn merge_repeated_scheme_names(requirement: &mut SecurityRequirement) {
+    let mut positions: HashMap<String, usize> = HashMap::with_capacity(requirement.len());
+    let mut listed: HashMap<usize, HashSet<String>> = HashMap::new();
+    let mut merged: SecurityRequirement = Vec::with_capacity(requirement.len());
+    for (name, scopes) in requirement.drain(..) {
+        let Some(&position) = positions.get(&name) else {
+            positions.insert(name.clone(), merged.len());
+            merged.push((name, scopes));
+            continue;
+        };
+        let target = &mut merged[position].1;
+        let seen = listed
+            .entry(position)
+            .or_insert_with(|| target.iter().cloned().collect());
+        for scope in scopes {
+            if seen.insert(scope.clone()) {
+                target.push(scope);
+            }
+        }
+    }
+    *requirement = merged;
+}
+
+/// Collects the security requirements every operation in `operations` overrides, and those of its callbacks' operations, in source order.
+fn collect_security_sites<'ir>(
+    documents: &HashMap<&str, DocId>,
+    operations: &'ir mut [Operation],
+    sites: &mut Vec<SecuritySite<'ir>>,
+) {
+    for operation in operations {
+        let Operation {
+            security,
+            source,
+            callbacks,
+            ..
+        } = operation;
+        if let Some(security) = security
+            && let Some(doc_id) = documents.get(source.source_id.as_str())
+        {
+            sites.push((*doc_id, source.json_pointer.clone(), security));
+        }
+        for callback in callbacks {
+            for expression in &mut callback.expressions {
+                collect_security_sites(documents, &mut expression.operations, sites);
+            }
+        }
+    }
+}
 
 /// What a path item hands every operation it declares.
 #[derive(Clone, Copy)]
@@ -451,16 +544,30 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 value,
             }),
         };
-        let root_security = root.value.get("security").map_or_else(Vec::new, |value| {
+        let mut root_security = root.value.get("security").map_or_else(Vec::new, |value| {
             self.parse_security_requirements(NodeView {
                 doc_id: root.doc_id,
                 pointer: "/security".to_owned(),
                 value,
             })
         });
-        let security_schemes = self.parse_security_schemes(&root);
-        let webhooks = self.parse_webhooks(&root);
-        let operations = self.parse_operations(root.clone());
+        let mut security_schemes = self.parse_security_schemes(&root);
+        let mut webhooks = self.parse_webhooks(&root);
+        let mut operations = self.parse_operations(root.clone());
+        if self.version >= OasVersion::V3_2 {
+            let documents = self
+                .graph
+                .documents()
+                .iter()
+                .map(|document| (document.source_id.as_str(), document.id))
+                .collect::<HashMap<_, _>>();
+            let mut sites = vec![(root.doc_id, String::new(), &mut root_security)];
+            collect_security_sites(&documents, &mut operations, &mut sites);
+            for webhook in &mut webhooks {
+                collect_security_sites(&documents, &mut webhook.operations, &mut sites);
+            }
+            self.resolve_security_requirement_uris(&root, &mut sites, &mut security_schemes);
+        }
         let mut schemas = self.parse_named_schemas(root);
         self.materialize_external_schemas(&mut schemas, &operations, &webhooks);
         Ir {
@@ -2269,51 +2376,324 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
         object
             .iter()
             .filter_map(|(name, value)| {
+                let scheme_pointer = append_pointer(pointer, name);
+                if self.version >= OasVersion::V3_2 && looks_like_uri_reference(name) {
+                    self.sink.push(self.warning_diagnostic(
+                        CODE_SECURITY_SCHEME_URI_NAME,
+                        root.doc_id,
+                        &scheme_pointer,
+                        format!(
+                            "security scheme component name '{name}' looks like a URI reference; a security requirement key spelled the same is read as this component name rather than resolved as a URI, which OpenAPI 3.2 does not recommend"
+                        ),
+                    ));
+                }
                 let scheme_node = self.resolve_object(
                     NodeView {
                         doc_id: root.doc_id,
-                        pointer: append_pointer(pointer, name),
+                        pointer: scheme_pointer,
                         value,
                     },
                     "security scheme",
                 )?;
-                let scheme = scheme_node.value.as_object()?;
-                let kind = match scheme.get("type").and_then(Value::as_str) {
-                    Some("http") => SecKind::Http {
-                        scheme: string_field(scheme, "scheme").unwrap_or_default(),
-                        bearer_format: string_field(scheme, "bearerFormat"),
-                    },
-                    Some("apiKey") => match scheme.get("in").and_then(Value::as_str) {
-                        Some("query") => SecKind::ApiKey {
-                            location: ParamLocation::Query,
-                            name: string_field(scheme, "name").unwrap_or_default(),
-                        },
-                        Some("header") => SecKind::ApiKey {
-                            location: ParamLocation::Header,
-                            name: string_field(scheme, "name").unwrap_or_default(),
-                        },
-                        Some("cookie") => SecKind::ApiKey {
-                            location: ParamLocation::Cookie,
-                            name: string_field(scheme, "name").unwrap_or_default(),
-                        },
-                        _ => SecKind::Other,
-                    },
-                    Some("oauth2") => SecKind::OAuth2 {
-                        flows: self.parse_oauth_flows(&scheme_node, scheme),
-                    },
-                    Some("openIdConnect") => SecKind::OpenIdConnect {
-                        url: string_field(scheme, "openIdConnectUrl").unwrap_or_default(),
-                    },
-                    Some("mutualTLS") => SecKind::MutualTls,
-                    _ => SecKind::Other,
-                };
-                Some(NamedSecurityScheme {
-                    name: name.clone(),
-                    kind,
-                    source: self.source(scheme_node.doc_id, &scheme_node.pointer),
-                })
+                self.parse_security_scheme(name, &scheme_node)
             })
             .collect()
+    }
+
+    /// Lowers one Security Scheme Object, already resolved past any Reference Object, under the name the document's security requirements use for it.
+    fn parse_security_scheme(
+        &mut self,
+        name: &str,
+        scheme_node: &NodeView<'graph>,
+    ) -> Option<NamedSecurityScheme> {
+        let scheme = scheme_node.value.as_object()?;
+        Some(self.parse_security_scheme_object(name, scheme_node, scheme))
+    }
+
+    /// [`Self::parse_security_scheme`] for a node already known to be an object, whose members are `scheme`.
+    fn parse_security_scheme_object(
+        &mut self,
+        name: &str,
+        scheme_node: &NodeView<'graph>,
+        scheme: &Map<String, Value>,
+    ) -> NamedSecurityScheme {
+        let kind = match scheme.get("type").and_then(Value::as_str) {
+            Some("http") => SecKind::Http {
+                scheme: string_field(scheme, "scheme").unwrap_or_default(),
+                bearer_format: string_field(scheme, "bearerFormat"),
+            },
+            Some("apiKey") => match scheme.get("in").and_then(Value::as_str) {
+                Some("query") => SecKind::ApiKey {
+                    location: ParamLocation::Query,
+                    name: string_field(scheme, "name").unwrap_or_default(),
+                },
+                Some("header") => SecKind::ApiKey {
+                    location: ParamLocation::Header,
+                    name: string_field(scheme, "name").unwrap_or_default(),
+                },
+                Some("cookie") => SecKind::ApiKey {
+                    location: ParamLocation::Cookie,
+                    name: string_field(scheme, "name").unwrap_or_default(),
+                },
+                _ => SecKind::Other,
+            },
+            Some("oauth2") => SecKind::OAuth2 {
+                flows: self.parse_oauth_flows(scheme_node, scheme),
+                metadata_url: self.parse_oauth2_metadata_url(scheme_node, scheme),
+            },
+            Some("openIdConnect") => SecKind::OpenIdConnect {
+                url: string_field(scheme, "openIdConnectUrl").unwrap_or_default(),
+            },
+            Some("mutualTLS") => SecKind::MutualTls,
+            _ => SecKind::Other,
+        };
+        if !matches!(kind, SecKind::OAuth2 { .. })
+            && scheme.contains_key("oauth2MetadataUrl")
+            && self.reads_oas32_security_scheme_field(scheme_node, "oauth2MetadataUrl")
+        {
+            self.sink.push(self.warning_diagnostic(
+                CODE_SECURITY_SCHEME_FIELD,
+                scheme_node.doc_id,
+                &append_pointer(&scheme_node.pointer, "oauth2MetadataUrl"),
+                "security scheme 'oauth2MetadataUrl' applies only to oauth2 schemes and is ignored",
+            ));
+        }
+        let deprecated = match scheme.get("deprecated") {
+            Some(value) if self.reads_oas32_security_scheme_field(scheme_node, "deprecated") => {
+                value.as_bool().unwrap_or_else(|| {
+                    self.sink.push(self.warning_diagnostic(
+                        CODE_SECURITY_SCHEME_FIELD,
+                        scheme_node.doc_id,
+                        &append_pointer(&scheme_node.pointer, "deprecated"),
+                        "security scheme 'deprecated' must be a boolean and is ignored",
+                    ));
+                    false
+                })
+            }
+            _ => false,
+        };
+        NamedSecurityScheme {
+            name: name.to_owned(),
+            kind,
+            deprecated,
+            source: self.source(scheme_node.doc_id, &scheme_node.pointer),
+        }
+    }
+
+    /// Whether a Security Scheme Object field OpenAPI 3.2 introduced is read: in an earlier document it is diagnosed and ignored instead.
+    fn reads_oas32_security_scheme_field(
+        &mut self,
+        scheme_node: &NodeView<'graph>,
+        field: &str,
+    ) -> bool {
+        if self.version >= OasVersion::V3_2 {
+            return true;
+        }
+        self.sink.push(self.unsupported_diagnostic(
+            scheme_node.doc_id,
+            &append_pointer(&scheme_node.pointer, field),
+            format!("security scheme '{field}' requires OpenAPI 3.2 and is ignored"),
+        ));
+        false
+    }
+
+    /// Reads an oauth2 scheme's OpenAPI 3.2 `oauth2MetadataUrl`, which RFC 8414 serves over TLS, so only an absolute `https` URL is kept.
+    fn parse_oauth2_metadata_url(
+        &mut self,
+        scheme_node: &NodeView<'graph>,
+        scheme: &Map<String, Value>,
+    ) -> Option<String> {
+        let value = scheme.get("oauth2MetadataUrl")?;
+        if !self.reads_oas32_security_scheme_field(scheme_node, "oauth2MetadataUrl") {
+            return None;
+        }
+        let url = value
+            .as_str()
+            // The URL parser drops tabs and newlines and tolerates spaces, so the string itself is checked for them first.
+            .filter(|url| {
+                !url.contains(|character: char| character.is_whitespace() || character.is_control())
+                    && url::Url::parse(url).is_ok_and(|parsed| parsed.scheme() == "https")
+            });
+        if url.is_none() {
+            self.sink.push(self.warning_diagnostic(
+                CODE_SECURITY_SCHEME_FIELD,
+                scheme_node.doc_id,
+                &append_pointer(&scheme_node.pointer, "oauth2MetadataUrl"),
+                "security scheme 'oauth2MetadataUrl' must be an absolute https URL, since the authorization server metadata it names requires TLS, and is ignored",
+            ));
+        }
+        url.map(str::to_owned)
+    }
+
+    /// Reads the OpenAPI 3.2 security requirement keys that name no entry-document component as URI references to Security Scheme Objects, and renames each to the scheme it reaches.
+    ///
+    /// A key equal to a component name of the entry document is that component (OAS 3.2 §4.30), so it is never resolved.
+    /// A key that reads as a URI reference (see [`looks_like_uri_reference`]) is resolved against the base of the document its requirement is written in; a bare name is not, so a misspelled component name is never retrieved as a relative document.
+    /// A key reaching an entry component takes that component's name; any other scheme is appended to `schemes` once, under the component name it has in its own document (or the last pointer token, or the document's file stem), suffixed `_1`, `_2`, … when that name is already an entry component's, another reached scheme's, or a key left unresolved.
+    /// A key that reaches no Security Scheme Object stays as written, so the client model reports it as an undeclared scheme.
+    /// It runs once over the finished requirements rather than inside operation parsing, which may run in parallel, so names are assigned in one source order.
+    fn resolve_security_requirement_uris(
+        &mut self,
+        root: &NodeView<'graph>,
+        sites: &mut [SecuritySite<'_>],
+        schemes: &mut Vec<NamedSecurityScheme>,
+    ) {
+        let component_names: HashSet<&str> = root
+            .value
+            .get("components")
+            .and_then(|components| components.get("securitySchemes"))
+            .and_then(Value::as_object)
+            .map(|object| object.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        // Each key's target and the scheme it reaches past any Reference Object, resolved once per document and key, and once per target.
+        let mut resolved: HashMap<(DocId, String), Option<ReachedScheme<'graph>>> = HashMap::new();
+        let mut chained: HashMap<(DocId, String), Option<NodeView<'graph>>> = HashMap::new();
+        let mut unresolved: HashSet<String> = HashSet::new();
+        for (doc_id, pointer, requirements) in sites.iter() {
+            for (key, _) in requirements.iter().flatten() {
+                if component_names.contains(key.as_str()) {
+                    continue;
+                }
+                let reached = resolved.entry((*doc_id, key.clone())).or_insert_with(|| {
+                    self.reach_security_scheme(*doc_id, pointer, key, &mut chained)
+                });
+                if reached.is_none() {
+                    unresolved.insert(key.clone());
+                }
+            }
+        }
+        let mut names = AssignedSchemeNames::default();
+        for scheme in schemes.iter() {
+            names.assign(scheme.source.clone(), &scheme.name);
+        }
+        let taken = ReservedSchemeNames {
+            entry: root.doc_id,
+            component_names: &component_names,
+            unresolved: &unresolved,
+        };
+        for (doc_id, _, requirements) in sites.iter_mut() {
+            for requirement in requirements.iter_mut() {
+                let mut renamed = false;
+                for (key, _) in requirement.iter_mut() {
+                    if component_names.contains(key.as_str()) {
+                        continue;
+                    }
+                    let Some(reached) = resolved.get(&(*doc_id, key.clone())).cloned().flatten()
+                    else {
+                        continue;
+                    };
+                    *key = self.name_reached_scheme(&reached, &taken, &mut names, schemes);
+                    renamed = true;
+                }
+                if renamed {
+                    merge_repeated_scheme_names(requirement);
+                }
+            }
+        }
+    }
+
+    /// The Security Scheme Object a URI-shaped requirement key written at `pointer` reaches, or `None` when the key is a bare name, resolves to nothing, or reaches something that declares no security scheme `type`.
+    fn reach_security_scheme(
+        &mut self,
+        doc_id: DocId,
+        pointer: &str,
+        key: &str,
+        chained: &mut HashMap<(DocId, String), Option<NodeView<'graph>>>,
+    ) -> Option<ReachedScheme<'graph>> {
+        if !looks_like_uri_reference(key) {
+            return None;
+        }
+        let node = self.graph.resolve_from(doc_id, pointer, key).ok()?;
+        let openapi_root = self
+            .graph
+            .document(node.doc_id)
+            .is_some_and(|document| document.oas_version.is_some());
+        if !may_name_security_scheme(&node.json_pointer, node.value, openapi_root) {
+            return None;
+        }
+        let target = NodeView {
+            doc_id: node.doc_id,
+            pointer: node.json_pointer,
+            value: node.value,
+        };
+        let (scheme, object) = chained
+            .entry((target.doc_id, target.pointer.clone()))
+            .or_insert_with(|| self.resolve_object(target.clone(), "security scheme"))
+            .clone()
+            .and_then(|scheme| {
+                let object = scheme.value.as_object().filter(|object| {
+                    object
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .is_some_and(|kind| SECURITY_SCHEME_TYPES.contains(&kind))
+                })?;
+                Some((scheme, object))
+            })?;
+        Some(ReachedScheme {
+            target,
+            scheme,
+            object,
+        })
+    }
+
+    /// The name a security requirement key reaching `reached` takes, parsing the scheme the first time it is reached.
+    fn name_reached_scheme(
+        &mut self,
+        reached: &ReachedScheme<'graph>,
+        taken: &ReservedSchemeNames<'_>,
+        names: &mut AssignedSchemeNames,
+        schemes: &mut Vec<NamedSecurityScheme>,
+    ) -> String {
+        let ReachedScheme {
+            target,
+            scheme,
+            object,
+        } = reached;
+        let base = self.reached_scheme_base_name(target);
+        // A key naming an entry component by its own pointer is that component, even when an earlier component is a Reference Object to the same scheme.
+        if target.doc_id == taken.entry
+            && target.pointer == append_pointer("/components/securitySchemes", &base)
+            && taken.component_names.contains(base.as_str())
+        {
+            return base;
+        }
+        let identity = self.source(scheme.doc_id, &scheme.pointer);
+        if let Some(name) = names.by_source.get(&identity) {
+            return name.clone();
+        }
+        let is_taken = |candidate: &str| {
+            taken.component_names.contains(candidate)
+                || taken.unresolved.contains(candidate)
+                || names.taken.contains(candidate)
+        };
+        let mut name = base.clone();
+        let mut suffix = 1_u64;
+        while is_taken(&name) {
+            name = format!("{base}_{suffix}");
+            suffix += 1;
+        }
+        let parsed = self.parse_security_scheme_object(&name, scheme, object);
+        schemes.push(parsed);
+        names.assign(identity, &name);
+        name
+    }
+
+    /// The name the target of a security requirement URI has where it is declared: its component name under `components/securitySchemes`, otherwise the last token of its pointer, or the file stem of a document that is the scheme itself.
+    fn reached_scheme_base_name(&self, target: &NodeView<'graph>) -> String {
+        let token = match target.pointer.rsplit_once('/') {
+            None => self
+                .graph
+                .document(target.doc_id)
+                .and_then(|document| document.location.file_stem())
+                .unwrap_or_default()
+                .to_owned(),
+            Some((_, last)) => last.replace("~1", "/").replace("~0", "~"),
+        };
+        if token.is_empty() {
+            "securityScheme".to_owned()
+        } else {
+            token
+        }
     }
 
     fn parse_oauth_flows(
@@ -2327,6 +2707,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             password: None,
             client_credentials: None,
             authorization_code: None,
+            device_authorization: None,
         };
         let Some(value) = scheme.get("flows") else {
             return empty(false);
@@ -2344,10 +2725,11 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             if key.starts_with("x-") {
                 continue;
             }
-            if !matches!(
+            let known = matches!(
                 key.as_str(),
                 "implicit" | "password" | "clientCredentials" | "authorizationCode"
-            ) {
+            ) || (self.version >= OasVersion::V3_2 && key == "deviceAuthorization");
+            if !known {
                 self.sink.push(self.input_diagnostic(
                     CODE_SECURITY_FLOWS_SHAPE,
                     scheme_node.doc_id,
@@ -2372,6 +2754,16 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 flows,
                 "authorizationCode",
             ),
+            device_authorization: if self.version >= OasVersion::V3_2 {
+                self.parse_oauth_flow(
+                    scheme_node.doc_id,
+                    &flows_pointer,
+                    flows,
+                    "deviceAuthorization",
+                )
+            } else {
+                None
+            },
         }
     }
 
@@ -2424,6 +2816,11 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
         };
         Some(OAuthFlow {
             authorization_url: string_field(flow, "authorizationUrl"),
+            device_authorization_url: if key == "deviceAuthorization" {
+                string_field(flow, "deviceAuthorizationUrl")
+            } else {
+                None
+            },
             token_url: string_field(flow, "tokenUrl"),
             refresh_url: string_field(flow, "refreshUrl"),
             scopes,
@@ -5004,6 +5401,11 @@ fn compact_json(value: &Value) -> String {
     serde_json::to_string(value).expect("serializing a JSON value cannot fail")
 }
 
+/// Whether a component name or a security requirement key reads as a URI reference rather than a plain name: it carries a scheme or path delimiter, or starts a fragment or a dot segment.
+pub(crate) fn looks_like_uri_reference(name: &str) -> bool {
+    name.contains([':', '/']) || name.starts_with(['#', '.'])
+}
+
 fn string_field(object: &Map<String, Value>, key: &str) -> Option<String> {
     object.get(key).and_then(Value::as_str).map(str::to_owned)
 }
@@ -5025,6 +5427,9 @@ fn string_array_field(object: &Map<String, Value>, key: &str) -> Vec<String> {
                 .collect()
         })
 }
+
+#[cfg(test)]
+mod security_tests;
 
 #[cfg(test)]
 mod tests {
@@ -7610,6 +8015,7 @@ mod tests {
             "rules-3.2",
             "methods-3.2",
             "params-3.2",
+            "security-3.2",
         ] {
             let (_config, graph) = load_fixture(name);
             let mut sink = DiagnosticSink::new();
@@ -9350,8 +9756,10 @@ mod tests {
                         implicit: None,
                         password: None,
                         client_credentials: None,
-                        authorization_code: None
-                    }
+                        authorization_code: None,
+                        device_authorization: None
+                    },
+                    metadata_url: None
                 },
                 SecKind::OpenIdConnect { url: String::new() },
                 SecKind::MutualTls,
@@ -9403,6 +9811,7 @@ mod tests {
             declared: true,
             implicit: Some(OAuthFlow {
                 authorization_url: Some(" https://example.test/authorize?raw=%2F ".to_owned()),
+                device_authorization_url: None,
                 token_url: None,
                 refresh_url: Some("refresh:implicit".to_owned()),
                 scopes: vec![
@@ -9412,6 +9821,7 @@ mod tests {
             }),
             password: Some(OAuthFlow {
                 authorization_url: None,
+                device_authorization_url: None,
                 token_url: Some(" token:password ".to_owned()),
                 refresh_url: None,
                 scopes: vec![
@@ -9421,21 +9831,25 @@ mod tests {
             }),
             client_credentials: Some(OAuthFlow {
                 authorization_url: None,
+                device_authorization_url: None,
                 token_url: Some("token:client".to_owned()),
                 refresh_url: Some("refresh:client".to_owned()),
                 scopes: vec![("admin".to_owned(), "Admin access".to_owned())],
             }),
             authorization_code: Some(OAuthFlow {
                 authorization_url: Some("authorize:code".to_owned()),
+                device_authorization_url: None,
                 token_url: Some("token:code".to_owned()),
                 refresh_url: Some("refresh:code".to_owned()),
                 scopes: vec![("final".to_owned(), "Final access".to_owned())],
             }),
+            device_authorization: None,
         };
         assert_eq!(
             ir.security_schemes[0].kind,
             SecKind::OAuth2 {
-                flows: flows.clone()
+                flows: flows.clone(),
+                metadata_url: None
             }
         );
         let implicit = flows.implicit.as_ref().expect("implicit flow");
@@ -9557,13 +9971,15 @@ mod tests {
                     implicit: None,
                     password: None,
                     client_credentials: None,
-                    authorization_code: None
-                }
+                    authorization_code: None,
+                    device_authorization: None
+                },
+                metadata_url: None
             }
         );
         assert!(matches!(
             &ir.security_schemes[1].kind,
-            SecKind::OAuth2 { flows }
+            SecKind::OAuth2 { flows, .. }
                 if flows.password.as_ref().is_some_and(|flow| flow.scopes.is_empty())
         ));
         assert!(sink.as_slice().is_empty());
@@ -9612,7 +10028,7 @@ mod tests {
         let (_temp, ir, sink) = parse_value(&document);
         assert!(matches!(
             &ir.security_schemes[0].kind,
-            SecKind::OAuth2 { flows } if flows.implicit.is_some()
+            SecKind::OAuth2 { flows, .. } if flows.implicit.is_some()
         ));
         assert!(sink.as_slice().is_empty());
     }
@@ -9674,14 +10090,17 @@ mod tests {
                     declared: true,
                     implicit: Some(OAuthFlow {
                         authorization_url: Some("https://example.test/authorize".to_owned()),
+                        device_authorization_url: None,
                         token_url: None,
                         refresh_url: None,
                         scopes: Vec::new()
                     }),
                     password: None,
                     client_credentials: None,
-                    authorization_code: None
-                }
+                    authorization_code: None,
+                    device_authorization: None
+                },
+                metadata_url: None
             }
         );
     }
@@ -9698,11 +10117,11 @@ mod tests {
         let (_temp, ir, sink) = parse_value(&document);
         assert!(matches!(
             &ir.security_schemes[0].kind,
-            SecKind::OAuth2 { flows } if flows.is_empty()
+            SecKind::OAuth2 { flows, .. } if flows.is_empty()
         ));
         assert!(matches!(
             &ir.security_schemes[1].kind,
-            SecKind::OAuth2 { flows } if flows.is_empty()
+            SecKind::OAuth2 { flows, .. } if flows.is_empty()
         ));
         assert_eq!(
             sink.as_slice()

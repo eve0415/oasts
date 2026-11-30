@@ -21,12 +21,8 @@ Any `3.0.x`, `3.1.x` or `3.2.x` patch release is accepted, and any other `openap
 
 A 3.2 document is compiled under the 3.1 rules plus the rules 3.2 changes for existing objects: an optional response `description` and its `summary`, response encodings, `allowReserved` on path and cookie parameters, a cookie's `explode: false` refused, a discriminator's `defaultMapping`, a server variable named once per URL, and the default content type of a nested multipart array.
 The `query` method and `additionalOperations` generate operations in every artifact, and the `querystring` parameter location and the `cookie` parameter style are read.
+The `deviceAuthorization` OAuth flow, a security scheme's `oauth2MetadataUrl` and `deprecated`, and security requirements keyed by URI references are read too (see [Auth](/artifacts/client#auth)).
 What else 3.2 adds is not read yet.
-These currently fail to compile:
-
-- an OAuth flow named `deviceAuthorization`
-- a security requirement keyed by a URI reference rather than a scheme name, when the client artifact is enabled
-
 These are currently ignored, with no diagnostic:
 
 - `$self`

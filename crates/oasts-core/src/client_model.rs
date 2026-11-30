@@ -620,7 +620,7 @@ pub fn build_client_model(
 fn diagnose_security_schemes(ir: &Ir, sink: &mut DiagnosticSink) {
     for scheme in &ir.security_schemes {
         match &scheme.kind {
-            SecKind::OAuth2 { flows } => {
+            SecKind::OAuth2 { flows, .. } => {
                 if flows.is_empty() {
                     sink.push(source_diagnostic(
                         CODE_OAUTH2_EMPTY_FLOWS,
@@ -663,6 +663,13 @@ fn diagnose_security_schemes(ir: &Ir, sink: &mut DiagnosticSink) {
                     "authorizationCode",
                     flows.authorization_code.as_ref(),
                     &["authorizationUrl", "tokenUrl"],
+                    sink,
+                );
+                diagnose_oauth_flow(
+                    scheme,
+                    "deviceAuthorization",
+                    flows.device_authorization.as_ref(),
+                    &["deviceAuthorizationUrl", "tokenUrl"],
                     sink,
                 );
             }
@@ -726,15 +733,18 @@ fn diagnose_oauth_flow(
         return;
     };
     let source = oauth_flow_source(scheme, key);
-    // `refreshUrl` is never a required flow URL, so it carries a literal `false`; the other two ask
-    // the caller's list. Both the missing-required and malformed-reference checks run per field — a
-    // field is never both (a missing URL cannot be malformed) so a single pass over one table emits
-    // the same diagnostics the two separate passes did.
+    // `refreshUrl` is never a required flow URL, so it carries a literal `false`; the others ask the caller's list.
+    // Both the missing-required and malformed-reference checks run per field — a field is never both (a missing URL cannot be malformed) so a single pass over one table emits the same diagnostics the two separate passes did.
     for (field, required, value) in [
         (
             "authorizationUrl",
             required_fields.contains(&"authorizationUrl"),
             flow.authorization_url.as_deref(),
+        ),
+        (
+            "deviceAuthorizationUrl",
+            required_fields.contains(&"deviceAuthorizationUrl"),
+            flow.device_authorization_url.as_deref(),
         ),
         (
             "tokenUrl",
@@ -2189,7 +2199,7 @@ fn index_security_schemes(ir: &Ir) -> HashMap<&str, SchemeLookup<'_>> {
             .or_insert_with(|| SchemeLookup {
                 scheme,
                 declared_scopes: match &scheme.kind {
-                    SecKind::OAuth2 { flows } => flows.declared_scopes(),
+                    SecKind::OAuth2 { flows, .. } => flows.declared_scopes(),
                     _ => Vec::new(),
                 },
             });
@@ -2229,10 +2239,16 @@ fn auth_scheme_use(
     sink: &mut DiagnosticSink,
 ) -> Option<AuthSchemeUse> {
     let Some(lookup) = schemes.get(name) else {
+        // From OpenAPI 3.2 a key may also be a URI reference to a Security Scheme Object; the parser has already renamed every one that resolves.
+        let undeclared = if oas_version >= OasVersion::V3_2 {
+            "which is neither declared in components.securitySchemes nor a URI reference that resolves to a Security Scheme Object"
+        } else {
+            "which is not declared in components.securitySchemes"
+        };
         sink.push(source_diagnostic(
             "OASTS5402",
             format!(
-                "operation '{}' security requirement references security scheme '{name}', which is not declared in components.securitySchemes",
+                "operation '{}' security requirement references security scheme '{name}', {undeclared}",
                 operation_label(operation)
             ),
             &operation.source,
@@ -6385,16 +6401,19 @@ mod tests {
                     scheme: "bearer".to_owned(),
                     bearer_format: None,
                 },
+                deprecated: false,
                 source: SourceRef::new("openapi.json", "/http"),
             },
             NamedSecurityScheme {
                 name: "mutual".to_owned(),
                 kind: SecKind::MutualTls,
+                deprecated: false,
                 source: SourceRef::new("openapi.json", "/mutual"),
             },
             NamedSecurityScheme {
                 name: "other".to_owned(),
                 kind: SecKind::Other,
+                deprecated: false,
                 source: SourceRef::new("openapi.json", "/other"),
             },
         ];

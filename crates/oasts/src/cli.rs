@@ -233,8 +233,14 @@ mod tests {
         let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../fixtures")
             .join(name);
-        for file_name in ["openapi.yaml", "oasts.yaml"] {
-            fs::copy(source.join(file_name), temp.path().join(file_name)).expect("copy fixture");
+        // Every file beside the entry document, since a fixture may split its description across several.
+        for entry in fs::read_dir(&source).expect("read fixture") {
+            let path = entry.expect("fixture entry").path();
+            if path.is_file()
+                && let Some(file_name) = path.file_name()
+            {
+                fs::copy(&path, temp.path().join(file_name)).expect("copy fixture");
+            }
         }
         temp
     }
@@ -317,6 +323,7 @@ mod tests {
             "rules-3.2",
             "methods-3.2",
             "params-3.2",
+            "security-3.2",
         ] {
             let temp = copy_fixture(fixture);
             let output = temp.path().join("generated");

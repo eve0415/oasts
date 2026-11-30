@@ -15,8 +15,8 @@ use crate::config::{
     ReferrerPolicyValue, RequestModeValue, ValidationEngine,
 };
 use crate::ir::{
-    Operation, Param, ParamLocation, ParamStyle, PrimitiveType, QuerystringParam, SchemaNode,
-    SecKind, SegmentPart, ServerVariable,
+    NamedSecurityScheme, Operation, Param, ParamLocation, ParamStyle, PrimitiveType,
+    QuerystringParam, SchemaNode, SecKind, SegmentPart, ServerVariable,
 };
 use crate::media::media_essence;
 use crate::response_media::StreamKind;
@@ -235,15 +235,7 @@ fn emit_document_auth(model: &EmissionModel<'_>, client: &ClientModel) -> Option
         if !usable.contains(scheme.name.as_str()) {
             continue;
         }
-        if let SecKind::Http {
-            bearer_format: Some(format),
-            ..
-        } = &scheme.kind
-        {
-            body.push_str("  /**\n   * @remarks\n   * Bearer token format: ");
-            body.push_str(&encode_comment_text(format));
-            body.push_str("\n   */\n");
-        }
+        push_auth_provider_doc(&mut body, scheme);
         body.push_str("  ");
         body.push_str(&render_property_key(&scheme.name));
         body.push_str(": ");
@@ -273,12 +265,54 @@ fn emit_document_auth(model: &EmissionModel<'_>, client: &ClientModel) -> Option
     })
 }
 
+/// The TSDoc block on one auth provider property: the bearer token format or the OAuth 2.0 authorization server metadata URL as remarks, then `@deprecated` for a scheme the document deprecates. A scheme with none of them gets no block.
+///
+/// The value is encoded on its own, so a fence it opens on its first line is still read as one, and each of its lines is written as a comment line.
+fn push_auth_provider_doc(body: &mut String, scheme: &NamedSecurityScheme) {
+    let remark = match &scheme.kind {
+        SecKind::Http {
+            bearer_format: Some(format),
+            ..
+        } => Some(format!(
+            "Bearer token format: {}",
+            encode_comment_text(format)
+        )),
+        SecKind::OAuth2 {
+            metadata_url: Some(url),
+            ..
+        } => Some(format!(
+            "Authorization server metadata: {}",
+            encode_comment_text(url)
+        )),
+        _ => None,
+    };
+    if remark.is_none() && !scheme.deprecated {
+        return;
+    }
+    body.push_str("  /**\n");
+    if let Some(remark) = &remark {
+        body.push_str("   * @remarks\n");
+        for line in remark.split('\n') {
+            body.push_str("   * ");
+            body.push_str(line);
+            body.push('\n');
+        }
+    }
+    if scheme.deprecated {
+        if remark.is_some() {
+            body.push_str("   * \n");
+        }
+        body.push_str("   * @deprecated This security scheme is deprecated.\n");
+    }
+    body.push_str("   */\n");
+}
+
 /// The `AuthProvider` type for one scheme property. Oauth2 carries its declared and required scopes
 /// as a first-seen string-literal union; every other kind (including openIdConnect, whose scopes
 /// are IdP-defined and invisible to the document) is a plain `AuthProvider`.
 fn document_auth_provider_type(name: &str, kind: &SecKind, client: &ClientModel) -> String {
     match kind {
-        SecKind::OAuth2 { flows } => {
+        SecKind::OAuth2 { flows, .. } => {
             let mut scopes = flows.declared_scopes();
             for plan in &client.operations {
                 for alternative in &plan.auth_plan {
@@ -7788,6 +7822,58 @@ mod tests {
             actual.expect("auth module"),
             format!(
                 "{HEADER}import type {{ AuthProvider }} from \"../runtime/transport.js\";\n\nexport interface DocumentAuthProviders {{\n  /**\n   * @remarks\n   * Bearer token format: JWT\n   */\n  bearerAuth: AuthProvider;\n}}\n"
+            )
+        );
+    }
+
+    #[test]
+    fn a_multi_line_bearer_format_prefixes_every_tsdoc_line() {
+        let document = json!({
+            "openapi": "3.1.0",
+            "info": { "title": "test", "version": "1" },
+            "components": {
+                "securitySchemes": {
+                    "bearerAuth": { "type": "http", "scheme": "bearer", "bearerFormat": "JWT\n@deprecated" }
+                }
+            },
+            "paths": { "/ping": { "get": {
+                "operationId": "ping",
+                "security": [{ "bearerAuth": [] }],
+                "responses": { "200": { "description": "ok", "content": { "application/json": { "schema": { "type": "object" } } } } }
+            } } }
+        });
+        let (actual, diagnostics) = emit_auth_module(document);
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        assert_eq!(
+            actual.expect("auth module"),
+            format!(
+                "{HEADER}import type {{ AuthProvider }} from \"../runtime/transport.js\";\n\nexport interface DocumentAuthProviders {{\n  /**\n   * @remarks\n   * Bearer token format: JWT\n   * \\@deprecated\n   */\n  bearerAuth: AuthProvider;\n}}\n"
+            )
+        );
+    }
+
+    #[test]
+    fn a_fenced_bearer_format_keeps_its_own_fences() {
+        let document = json!({
+            "openapi": "3.1.0",
+            "info": { "title": "test", "version": "1" },
+            "components": {
+                "securitySchemes": {
+                    "bearerAuth": { "type": "http", "scheme": "bearer", "bearerFormat": "```\nX\n```\n@deprecated" }
+                }
+            },
+            "paths": { "/ping": { "get": {
+                "operationId": "ping",
+                "security": [{ "bearerAuth": [] }],
+                "responses": { "200": { "description": "ok", "content": { "application/json": { "schema": { "type": "object" } } } } }
+            } } }
+        });
+        let (actual, diagnostics) = emit_auth_module(document);
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        assert_eq!(
+            actual.expect("auth module"),
+            format!(
+                "{HEADER}import type {{ AuthProvider }} from \"../runtime/transport.js\";\n\nexport interface DocumentAuthProviders {{\n  /**\n   * @remarks\n   * Bearer token format: ```\n   * X\n   * ```\n   * \\@deprecated\n   */\n  bearerAuth: AuthProvider;\n}}\n"
             )
         );
     }
