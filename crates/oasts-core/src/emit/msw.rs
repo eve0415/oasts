@@ -1526,9 +1526,11 @@ fn plan_projected_parameters(
         } else if plan.resolved.allow_reserved
             && (parameter.location == ParamLocation::Query
                 || (plan.resolved.style == ParamStyle::Matrix && plan.resolved.explode)
+                || (parameter.location == ParamLocation::Path
+                    && shares_path_segment(operation, &parameter.name))
                 || projector.admits_collection(&parameter.schema))
         {
-            // A raw reserved character can end a query pair, an exploded matrix entry or a collection member, but every other path or cookie value is read whole, so a scalar there decodes exactly.
+            // A raw reserved character can end a query pair, an exploded matrix entry or a collection member, or read as the literal between two parameters of one path segment, but every other path or cookie value is read whole, so a scalar there decodes exactly.
             diagnostics.push(noninvertible_parameter_diagnostic(
                 parameter,
                 style,
@@ -1562,6 +1564,17 @@ fn plan_projected_parameters(
     } else {
         Err(diagnostics)
     }
+}
+
+/// Whether the path parameter `name` shares its template segment with another parameter, so the matcher has to find the boundary between their values.
+fn shares_path_segment(operation: &Operation, name: &str) -> bool {
+    operation.path_template.iter().any(|segment| {
+        let mut parameters = segment.parts.iter().filter_map(|part| match part {
+            SegmentPart::Param(parameter) => Some(parameter.as_str()),
+            SegmentPart::Literal(_) => None,
+        });
+        parameters.clone().any(|parameter| parameter == name) && parameters.nth(1).is_some()
+    })
 }
 
 fn noninvertible_parameter_diagnostic(parameter: &Param, style: &str, reason: &str) -> Diagnostic {
@@ -4037,12 +4050,19 @@ paths:
         - { name: id, in: path, required: true, allowReserved: true, schema: { type: string } }
         - { name: session, in: cookie, allowReserved: true, schema: { type: string } }
       responses: { "204": { description: ok } }
-  /matrix/{key}{flag}:
+  /matrix/{key}/{flag}:
     get:
       operationId: getMatrix
       parameters:
         - { name: key, in: path, required: true, style: matrix, allowReserved: true, schema: { type: string } }
         - { name: flag, in: path, required: true, style: matrix, explode: true, allowReserved: true, schema: { type: string } }
+      responses: { "204": { description: ok } }
+  /pair/{left};{right}:
+    get:
+      operationId: getPair
+      parameters:
+        - { name: left, in: path, required: true, schema: { type: string } }
+        - { name: right, in: path, required: true, allowReserved: true, schema: { type: string } }
       responses: { "204": { description: ok } }
   /lists/{ids}:
     get:
@@ -4071,6 +4091,7 @@ paths:
                 "parameter 'flag' with matrix serialization is not invertible, so no handler is emitted: allowReserved=true permits reserved delimiters inside the wire value",
                 "parameter 'ids' with simple serialization is not invertible, so no handler is emitted: allowReserved=true permits reserved delimiters inside the wire value",
                 "parameter 'prefs' with form serialization is not invertible, so no handler is emitted: allowReserved=true permits reserved delimiters inside the wire value",
+                "parameter 'right' with simple serialization is not invertible, so no handler is emitted: allowReserved=true permits reserved delimiters inside the wire value",
             ]
         );
         let paths = files
@@ -4078,6 +4099,7 @@ paths:
             .map(|file| file.relative_path.as_str())
             .collect::<Vec<_>>();
         assert!(!paths.contains(&"msw/handlers/getlists.ts"), "{paths:?}");
+        assert!(!paths.contains(&"msw/handlers/getpair.ts"), "{paths:?}");
         // The kernel's cookie decoder is named after the form serializer whichever one the client uses.
         let handler = generated(&files, "msw/handlers/getscalars.ts");
         assert!(
