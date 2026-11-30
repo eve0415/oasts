@@ -7,6 +7,8 @@ import {
   methodHandler,
   pathTemplateHandler,
   projectParameter,
+  projectQuerystring,
+  type QuerystringDescriptor,
   type ParameterHelper,
   type ParameterShape,
   type ProjectedValue,
@@ -17,6 +19,7 @@ import { OastsHandlerError } from "../msw-runtime.ts";
 import {
   serializeContentJsonHeader,
   serializeContentJsonPath,
+  encodeFormUrlencodedBody,
   serializeContentJsonQuery,
   serializeCookieForm,
   serializeCookieStyle,
@@ -37,6 +40,7 @@ import {
   serializeQuerySpaceDelimited,
   serializeQuerySpaceDelimitedObject,
 } from "../serialize.ts";
+import { jsonQuerystring, textQuerystring } from "../transport.ts";
 
 const SOURCE_POINTER = {
   logicalSourceId: "$single",
@@ -106,6 +110,10 @@ function cookieContext(serialized: string): ProjectionContext {
     request: new Request("https://api.test/v1/items/value"),
     cookies: { [serialized.slice(0, equals)]: serialized.slice(equals + 1) },
   };
+}
+
+function searchRequest(search: string): Request {
+  return new Request(`https://api.test/v1/search${search}`);
 }
 
 // A request carrying a raw `Cookie` header beside an empty parsed record, so only the header can supply a value.
@@ -1609,5 +1617,127 @@ describe("MSW style: cookie projection", () => {
       "dark",
     );
     assert.equal(projectCookie(noHeader, "theme", STRING_SHAPE), undefined);
+  });
+});
+
+describe("MSW querystring projection", () => {
+  const QUERYSTRING_SOURCE = {
+    logicalSourceId: "$single",
+    jsonPointer: "/paths/~1search/get/parameters/0",
+  } as const;
+  const formField = <const N extends string, const S extends ParameterShape>(name: N, shape: S) =>
+    ({
+      name,
+      required: false,
+      sourcePointer: QUERYSTRING_SOURCE,
+      decoder: "style",
+      helper: "query-form-explode",
+      shape,
+    }) as const;
+  const FORM_QUERYSTRING = {
+    kind: "urlencoded",
+    required: true,
+    sourcePointer: QUERYSTRING_SOURCE,
+    applicationPath: ["querystring"],
+    fields: [formField("foo", STRING_SHAPE), formField("bar", BOOLEAN_SHAPE)],
+    credentialNames: ["api_key"],
+  } as const satisfies QuerystringDescriptor;
+  const JSON_QUERYSTRING = {
+    kind: "json",
+    required: false,
+    sourcePointer: QUERYSTRING_SOURCE,
+    applicationPath: ["querystring"],
+    shape: {
+      kind: "object",
+      properties: {
+        numbers: { required: false, shape: { kind: "array", items: INTEGER_SHAPE } },
+        flag: { required: false, shape: { kind: "nullable", value: BOOLEAN_SHAPE } },
+      },
+      additional: false,
+    },
+  } as const satisfies QuerystringDescriptor;
+  const TEXT_QUERYSTRING = {
+    kind: "text",
+    required: true,
+    sourcePointer: QUERYSTRING_SOURCE,
+    applicationPath: ["querystring"],
+    shape: STRING_SHAPE,
+  } as const satisfies QuerystringDescriptor;
+
+  function expectQuerystringError(project: () => unknown): void {
+    assert.throws(project, (error: unknown) => {
+      assert.ok(error instanceof OastsHandlerError);
+      assert.equal(error.code, "parameter-decode");
+      assert.deepEqual(error.sourcePointer, QUERYSTRING_SOURCE);
+      assert.deepEqual(error.applicationPath, ["querystring"]);
+      assert.ok(error.cause instanceof Error);
+      return true;
+    });
+  }
+
+  test("a form decodes the client's bytes and the raw plus a URLSearchParams sender writes alike", () => {
+    assert.equal(
+      encodeFormUrlencodedBody([
+        { name: "foo", value: "a + b" },
+        { name: "bar", value: true },
+      ]),
+      "foo=a%20%2B%20b&bar=true",
+    );
+    for (const search of ["?foo=a%20%2B%20b&bar=true", "?foo=a+%2B+b&bar=true"]) {
+      const projected = projectQuerystring(searchRequest(search), FORM_QUERYSTRING);
+      // Typed reads: each field projects to its own shape's type, not to `unknown`.
+      const foo: string | undefined = projected.foo;
+      const bar: boolean | undefined = projected.bar;
+      assert.deepEqual([foo, bar], ["a + b", true]);
+      assert.deepEqual(projected, { foo: "a + b", bar: true });
+    }
+  });
+
+  test("a form leaves out the query API keys the client appends after it", () => {
+    assert.deepEqual(projectQuerystring(searchRequest("?foo=x&api_key=secret"), FORM_QUERYSTRING), {
+      foo: "x",
+    });
+    expectQuerystringError(() =>
+      projectQuerystring(searchRequest("?foo=x&api_key=secret"), {
+        ...FORM_QUERYSTRING,
+        credentialNames: [],
+      }),
+    );
+  });
+
+  test("JSON is the whole query string, parsed and checked against its shape", () => {
+    const value = { numbers: [1, 2], flag: null };
+    assert.equal(jsonQuerystring(value), "%7B%22numbers%22%3A%5B1%2C2%5D%2C%22flag%22%3Anull%7D");
+    assert.deepEqual(
+      projectQuerystring(
+        searchRequest("?%7B%22numbers%22%3A%5B1%2C2%5D%2C%22flag%22%3Anull%7D"),
+        JSON_QUERYSTRING,
+      ),
+      value,
+    );
+    expectQuerystringError(() =>
+      projectQuerystring(searchRequest("?%7B%22numbers%22%3A%22x%22%7D"), JSON_QUERYSTRING),
+    );
+    expectQuerystringError(() => projectQuerystring(searchRequest("?%7B"), JSON_QUERYSTRING));
+  });
+
+  test("text is the whole query string percent-decoded, a plus included", () => {
+    assert.equal(textQuerystring("div > p+q"), "div%20%3E%20p+q");
+    assert.equal(
+      projectQuerystring(searchRequest("?div%20%3E%20p+q"), TEXT_QUERYSTRING),
+      "div > p+q",
+    );
+    expectQuerystringError(() =>
+      projectQuerystring(searchRequest("?b"), {
+        ...TEXT_QUERYSTRING,
+        shape: { kind: "string", enum: ["a"] },
+      }),
+    );
+  });
+
+  test("an empty query string is an absent querystring", () => {
+    assert.equal(projectQuerystring(searchRequest(""), JSON_QUERYSTRING), undefined);
+    assert.equal(projectQuerystring(searchRequest("?"), JSON_QUERYSTRING), undefined);
+    expectQuerystringError(() => projectQuerystring(searchRequest(""), FORM_QUERYSTRING));
   });
 });

@@ -953,7 +953,7 @@ pub(crate) fn body_plan_for_media(
     }
 }
 
-fn form_fields(
+pub(crate) fn form_fields(
     media: &MediaType,
     multipart: bool,
     projector: &PrimitiveDomainProjector<'_>,
@@ -2292,7 +2292,7 @@ fn auth_scheme_use(
     })
 }
 
-fn reachable_schemes<'ir>(
+pub(crate) fn reachable_schemes<'ir>(
     security: &[SecurityRequirement],
     ir: &'ir Ir,
 ) -> Vec<&'ir NamedSecurityScheme> {

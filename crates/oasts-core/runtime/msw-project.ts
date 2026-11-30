@@ -497,7 +497,13 @@ function decodeUrlencodedBody(
   text: string,
   fields: readonly UrlencodedFieldDescriptor[],
 ): Readonly<Record<string, unknown>> {
-  const pairs = bodyQueryPairs(text);
+  return decodeUrlencodedPairs(bodyQueryPairs(text), fields);
+}
+
+function decodeUrlencodedPairs(
+  pairs: readonly QueryPair[],
+  fields: readonly UrlencodedFieldDescriptor[],
+): Readonly<Record<string, unknown>> {
   const claimed = new Set<number>();
   const decoded: Record<string, unknown> = {};
   const fieldNames = fields.map((field) => field.name);
@@ -1081,6 +1087,85 @@ export function projectParameter(
       cause,
     });
   }
+}
+
+/** An OpenAPI 3.2 `in: querystring` parameter, whose value is the whole query string, decoded by its media type. */
+export type QuerystringDescriptor = {
+  readonly required: boolean;
+  readonly sourcePointer: SourcePointer;
+  readonly applicationPath: ApplicationPath;
+} & (
+  | {
+      readonly kind: "urlencoded";
+      readonly fields: readonly UrlencodedFieldDescriptor[];
+      /** The query API keys the client appends after the querystring, which are not its fields. */
+      readonly credentialNames: readonly string[];
+    }
+  | { readonly kind: "json" | "text"; readonly shape: ParameterShape }
+);
+
+// A JSON-content form field carries no shape, which is why the emitter emits no querystring handler with one.
+type FieldProperties<F extends readonly UrlencodedFieldDescriptor[]> = {
+  readonly [Field in F[number] as Field["name"]]: {
+    readonly required: Field["required"];
+    readonly shape: Field extends { readonly shape: infer S extends ParameterShape }
+      ? S
+      : { readonly kind: "unknown" };
+  };
+};
+
+/** The value a querystring descriptor projects: a form's fields as an object, or the JSON or text value. */
+export type ProjectedQuerystring<D extends QuerystringDescriptor> = D extends {
+  readonly kind: "urlencoded";
+  readonly fields: infer F extends readonly UrlencodedFieldDescriptor[];
+}
+  ? ProjectedObject<FieldProperties<F>, []>
+  : D extends { readonly shape: infer S extends ParameterShape }
+    ? ProjectedValue<S>
+    : never;
+
+/** Reads the querystring from the request URL, where an empty query string is an absent querystring, like an omitted parameter. */
+export function projectQuerystring<
+  const D extends QuerystringDescriptor & { readonly required: true },
+>(request: Request, descriptor: D): ProjectedQuerystring<D>;
+export function projectQuerystring<
+  const D extends QuerystringDescriptor & { readonly required: false },
+>(request: Request, descriptor: D): ProjectedQuerystring<D> | undefined;
+export function projectQuerystring(request: Request, descriptor: QuerystringDescriptor): unknown {
+  try {
+    const search = new URL(request.url).search.slice(1);
+    if (search === "") {
+      if (descriptor.required) {
+        throw new TypeError("required querystring parameter is absent");
+      }
+      return undefined;
+    }
+    return decodeQuerystring(search, descriptor);
+  } catch (cause) {
+    throw new OastsHandlerError({
+      code: "parameter-decode",
+      sourcePointer: descriptor.sourcePointer,
+      applicationPath: descriptor.applicationPath,
+      cause,
+    });
+  }
+}
+
+/**
+ * A form reads as `URLSearchParams` does, so a raw `+` is a space while `%2B` stays a plus.
+ * JSON and text are the whole query string as one percent-encoded component.
+ */
+function decodeQuerystring(search: string, descriptor: QuerystringDescriptor): unknown {
+  if (descriptor.kind === "urlencoded") {
+    const pairs = bodyQueryPairs(search.replaceAll("+", "%20")).filter(
+      (pair) => !descriptor.credentialNames.includes(pair.name),
+    );
+    return decodeUrlencodedPairs(pairs, descriptor.fields);
+  }
+  const text = decodeComponent(search);
+  return descriptor.kind === "json"
+    ? decodeJson(text, descriptor.shape)
+    : validateJson(text, descriptor.shape);
 }
 
 const MISSING = Symbol("missing parameter");

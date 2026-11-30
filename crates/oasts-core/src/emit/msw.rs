@@ -27,22 +27,23 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::paths::relative_import;
 use super::{
-    Emission, EmissionModel, Emitter as TypesEmitter, EmitterFactory, GeneratedFile, Registrar,
-    TypeAxis, TypePosition, assign_import_aliases, emit_in_parallel, import_clause,
-    import_extension, merge_emission, render_property_key, render_ts_string, render_ts_value,
-    runtime_assets::rewrite_relative_ts_imports, uppercase_first, warning_diagnostic,
-    write_source_metadata,
+    Emission, EmissionModel, Emitter as TypesEmitter, EmitterFactory, GeneratedFile,
+    ParameterGroup, Registrar, TypeAxis, TypePosition, assign_import_aliases, emit_in_parallel,
+    import_clause, import_extension, merge_emission, parameter_group_name, render_property_key,
+    render_ts_string, render_ts_value, runtime_assets::rewrite_relative_ts_imports,
+    uppercase_first, warning_diagnostic, write_source_metadata,
 };
 use crate::client_model::{
     BodyPlan, FieldSerializationPlan, FormFieldPlan, FormPropertiesError, HelperId, ParameterPlan,
-    PartMediaPlan, PayloadKind, PrimitiveDomainProjector, body_plan_for_media, build_body_plan,
-    collect_form_properties, parameter_plan,
+    PartMediaPlan, PayloadKind, PrimitiveDomainProjector, QuerystringMediaClass,
+    body_plan_for_media, build_body_plan, classify_querystring_media, collect_form_properties,
+    form_fields, parameter_plan, reachable_schemes,
 };
 use crate::composition::{finite_values, json_equal};
 use crate::diag::Diagnostic;
 use crate::ir::{
     AdditionalProperties, MethodKind, Operation, Param, ParamLocation, ParamStyle, PrimitiveType,
-    ResponseStatus, SchemaNode, Segment, SegmentPart, ServerEntry, SourceRef,
+    ResponseStatus, SchemaNode, SecKind, Segment, SegmentPart, ServerEntry, SourceRef,
 };
 use crate::loader::HEX_DIGITS;
 use crate::response_media::{
@@ -111,7 +112,7 @@ const PATH_TEMPLATE_HANDLER_IMPORT: &str = "pathTemplateHandler as matchPathTemp
 /// The module declares `<name>Handler`, `<Name>Response`, `<Name>ResolverInput` and `<Name>ResponseBody` for its operation, whose name can be any identifier once an override supplies it, so an imported binding of one of those shapes could be taken by an operation (`operationId: method` declares `methodHandler`).
 /// The four imports whose own names have such a shape are bound under the aliases above instead, and a test checks every binding here against the shapes.
 /// The same list is reserved against component imports, which are aliased away from it.
-const HANDLER_MODULE_IMPORTS: [&str; 16] = [
+const HANDLER_MODULE_IMPORTS: [&str; 17] = [
     "AsyncResponseResolverReturnType",
     HTTP_HANDLER_BINDING,
     HTTP_RESPONSE_BINDING,
@@ -126,6 +127,7 @@ const HANDLER_MODULE_IMPORTS: [&str; 16] = [
     METHOD_HANDLER_BINDING,
     PATH_TEMPLATE_HANDLER_BINDING,
     "projectParameter",
+    "projectQuerystring",
     "projectRequestBody",
     "respondWith",
 ];
@@ -164,6 +166,11 @@ struct ProjectedParameter {
 
 struct ProjectedBody {
     plan: BodyPlan,
+    required: bool,
+    descriptor: String,
+}
+
+struct ProjectedQuerystring {
     required: bool,
     descriptor: String,
 }
@@ -548,6 +555,13 @@ fn emit_operation(
             return;
         }
     };
+    let projected_querystring = match plan_projected_querystring(model, operation, projector) {
+        Ok(querystring) => querystring,
+        Err(diagnostics) => {
+            emission.diagnostics.extend(diagnostics);
+            return;
+        }
+    };
     let projected_body = match plan_projected_body(model, emission, operation, projector) {
         Ok(body) => body,
         Err(diagnostics) => {
@@ -668,6 +682,7 @@ fn emit_operation(
         (uses_method_handler, METHOD_HANDLER_IMPORT),
         (has_path_parameters, PATH_TEMPLATE_HANDLER_IMPORT),
         (has_projected_parameters, "projectParameter"),
+        (projected_querystring.is_some(), "projectQuerystring"),
         (has_projected_body, "projectRequestBody"),
         (has_projected_parameters, "type Projected"),
         (has_path_parameters, "type PathTemplate"),
@@ -724,6 +739,24 @@ fn emit_operation(
         output.push_str(": Projected<");
         output.push_str(&group);
         output.push_str(">;\n");
+    }
+    // Typed like the body rather than wrapped like a group: it is one value, and projection never stores `undefined` inside it.
+    if let (Some(projected), Some(querystring)) = (&projected_querystring, &operation.querystring) {
+        let renderer = factory.worker();
+        renderer.set_import_aliases(aliases.clone());
+        output.push_str("  ");
+        output.push_str(parameter_group_name(ParameterGroup::Querystring));
+        output.push_str(": ");
+        output.push_str(&renderer.render_type(
+            &querystring.media.schema,
+            TypePosition::Request,
+            TypeAxis::Application,
+            2,
+        ));
+        if !projected.required {
+            output.push_str(" | undefined");
+        }
+        output.push_str(";\n");
     }
     if let Some(body) = &projected_body {
         let renderer = factory.worker();
@@ -838,6 +871,13 @@ fn emit_operation(
     }
     output.push_str("    return resolver({\n      request,\n");
     write_projected_groups(&mut output, operation, &projected_parameters);
+    if let Some(projected) = &projected_querystring {
+        output.push_str("      ");
+        output.push_str(parameter_group_name(ParameterGroup::Querystring));
+        output.push_str(": projectQuerystring(request, ");
+        output.push_str(&projected.descriptor);
+        output.push_str("),\n");
+    }
     if projected_body.is_some() {
         output.push_str("      body,\n");
     }
@@ -921,6 +961,146 @@ fn plan_projected_body(
     }))
 }
 
+/// The descriptor `projectQuerystring` reads an OpenAPI 3.2 querystring with, as an object literal inside the resolver call.
+/// A form names the query API keys the client appends after the querystring, so that the handler does not read them as undeclared fields.
+fn plan_projected_querystring(
+    model: &EmissionModel<'_>,
+    operation: &Operation,
+    projector: &PrimitiveDomainProjector<'_>,
+) -> Result<Option<ProjectedQuerystring>, Vec<Diagnostic>> {
+    let Some(querystring) = &operation.querystring else {
+        return Ok(None);
+    };
+    let refuse = |source: &SourceRef, reason: &str| {
+        warning_diagnostic(
+            CODE_PARAMETER_PROJECTION,
+            format!(
+                "querystring parameter '{}' cannot be projected into its declared type, so no handler is emitted: {reason}",
+                querystring.name
+            ),
+            source,
+        )
+    };
+    let media = &querystring.media;
+    let mut descriptor = String::from("{\n        kind: ");
+    let kind = classify_querystring_media(media, projector);
+    match kind {
+        QuerystringMediaClass::CallerSerialized => {
+            return Err(vec![refuse(
+                &querystring.source,
+                &format!(
+                    "content media type '{}' is caller-serialized and defines no typed inverse",
+                    media.full
+                ),
+            )]);
+        }
+        QuerystringMediaClass::FormUrlencoded => descriptor.push_str("\"urlencoded\""),
+        QuerystringMediaClass::Json => descriptor.push_str("\"json\""),
+        QuerystringMediaClass::Text => descriptor.push_str("\"text\""),
+    }
+    descriptor.push_str(",\n        required: ");
+    descriptor.push_str(if querystring.required {
+        "true"
+    } else {
+        "false"
+    });
+    descriptor.push_str(",\n        sourcePointer: ");
+    write_source_pointer_literal(&mut descriptor, &querystring.source);
+    descriptor.push_str(",\n        applicationPath: [");
+    descriptor.push_str(&render_ts_string(parameter_group_name(
+        ParameterGroup::Querystring,
+    )));
+    descriptor.push_str("],\n");
+    if kind == QuerystringMediaClass::FormUrlencoded {
+        let reason = match collect_form_properties(&media.schema, projector) {
+            Ok(_) => None,
+            Err(FormPropertiesError::Unconstrained) => Some("declares no schema properties"),
+            Err(FormPropertiesError::NotObject) => Some(
+                "requires an object schema to correlate encoded fields with declared properties",
+            ),
+        };
+        if let Some(reason) = reason {
+            return Err(vec![refuse(
+                &media.source,
+                &format!("querystring media '{}' {reason}", media.essence),
+            )]);
+        }
+        let fields = form_fields(media, false, projector);
+        let mut diagnostics = Vec::new();
+        inspect_urlencoded_fields(model, &fields, &mut diagnostics, refuse);
+        for field in &fields {
+            // A JSON field decodes to a value nothing checks, so it has no projected type to assign to the declared one.
+            if matches!(
+                &field.serialization,
+                FieldSerializationPlan::Content { media, .. }
+                    if media.payloads.first() == Some(&PayloadKind::Json)
+            ) {
+                diagnostics.push(refuse(
+                    &field.source,
+                    &format!(
+                        "form field '{}' is JSON content, which this artifact decodes without checking it against its type",
+                        field.name
+                    ),
+                ));
+            }
+        }
+        if !diagnostics.is_empty() {
+            return Err(diagnostics);
+        }
+        descriptor.push_str("        fields: [\n");
+        write_urlencoded_field_list(&mut descriptor, model, &fields, "          ")
+            .map_err(|(source, reason)| vec![refuse(&source, &reason)])?;
+        descriptor.push_str("        ],\n        credentialNames: [");
+        let security = operation
+            .security
+            .as_ref()
+            .unwrap_or(&model.analyzed.ir.root_security);
+        let credential_names = reachable_schemes(security, &model.analyzed.ir)
+            .into_iter()
+            .filter_map(|scheme| match &scheme.kind {
+                SecKind::ApiKey {
+                    location: ParamLocation::Query,
+                    name,
+                } => Some(render_ts_string(name)),
+                SecKind::ApiKey { .. }
+                | SecKind::Http { .. }
+                | SecKind::OAuth2 { .. }
+                | SecKind::OpenIdConnect { .. }
+                | SecKind::MutualTls
+                | SecKind::Other => None,
+            })
+            .collect::<BTreeSet<_>>();
+        descriptor.push_str(&credential_names.into_iter().collect::<Vec<_>>().join(", "));
+        descriptor.push_str("],\n");
+    } else {
+        if let Some(transform) = unsupported_transform(model, &media.schema) {
+            return Err(vec![refuse(
+                &querystring.source,
+                &format!(
+                    "the application type applies {transform} transform this artifact does not reproduce: MSW handlers import only the types artifact and their own kernel, so the client's codecs are out of reach"
+                ),
+            )]);
+        }
+        let shape = render_projection_shape(
+            model,
+            &media.schema,
+            kind == QuerystringMediaClass::Json,
+            false,
+            0,
+            &mut ProjectionLimits::new(),
+        )
+        .map_err(|reason| vec![refuse(&querystring.source, &reason)])?;
+        descriptor.push_str("        shape: ");
+        descriptor.push_str(&shape);
+        descriptor.push_str(",\n");
+    }
+    descriptor.push_str("      }");
+    Ok(Some(ProjectedQuerystring {
+        required: querystring.required,
+        descriptor,
+    }))
+}
+
 fn inspect_body_projection(
     model: &EmissionModel<'_>,
     plan: &BodyPlan,
@@ -945,69 +1125,7 @@ fn inspect_body_projection(
             }
         }
         BodyPlan::FormUrlencoded { fields, .. } => {
-            for field in fields {
-                if let Some(transform) = unsupported_transform(model, &field.schema) {
-                    diagnostics.push(body_projection_diagnostic(
-                        &field.source,
-                        &format!(
-                            "form field '{}' applies {transform} transform this artifact does not reproduce: MSW handlers import only the types artifact and their own kernel, so the client's codecs are out of reach",
-                            field.name
-                        ),
-                    ));
-                }
-                match &field.serialization {
-                    FieldSerializationPlan::Style {
-                        style,
-                        allow_reserved,
-                        ..
-                    } => {
-                        if *allow_reserved {
-                            diagnostics.push(body_projection_diagnostic(
-                                &field.source,
-                                &format!(
-                                    "form field '{}' permits reserved delimiters, so its wire value is not invertible",
-                                    field.name
-                                ),
-                            ));
-                        }
-                        if !matches!(
-                            style,
-                            ParamStyle::Form
-                                | ParamStyle::SpaceDelimited
-                                | ParamStyle::PipeDelimited
-                                | ParamStyle::DeepObject
-                        ) {
-                            diagnostics.push(body_projection_diagnostic(
-                                &field.source,
-                                &format!(
-                                    "form field '{}' uses a serialization style that has no form-body inverse",
-                                    field.name
-                                ),
-                            ));
-                        }
-                    }
-                    FieldSerializationPlan::Content { media, .. } => {
-                        if field.wrapper.wrapped {
-                            diagnostics.push(body_projection_diagnostic(
-                                &field.source,
-                                &format!(
-                                    "form field '{}' selects among media types that are not represented on the wire",
-                                    field.name
-                                ),
-                            ));
-                        }
-                        if media.payloads.first() == Some(&PayloadKind::Binary) {
-                            diagnostics.push(body_projection_diagnostic(
-                                &field.source,
-                                &format!(
-                                    "form field '{}' has a binary payload that form-urlencoded cannot carry",
-                                    field.name
-                                ),
-                            ));
-                        }
-                    }
-                }
-            }
+            inspect_urlencoded_fields(model, fields, diagnostics, body_projection_diagnostic);
         }
         BodyPlan::Multipart { fields, .. } => {
             for field in fields {
@@ -1032,6 +1150,78 @@ fn inspect_body_projection(
         BodyPlan::Json { schema: None, .. }
         | BodyPlan::TopLevelText { .. }
         | BodyPlan::TopLevelBinary { .. } => {}
+    }
+}
+
+/// The form fields a handler cannot decode, for a urlencoded request body and a urlencoded querystring alike, each of which words the refusal for itself.
+fn inspect_urlencoded_fields(
+    model: &EmissionModel<'_>,
+    fields: &[FormFieldPlan],
+    diagnostics: &mut Vec<Diagnostic>,
+    refuse: impl Fn(&SourceRef, &str) -> Diagnostic,
+) {
+    for field in fields {
+        if let Some(transform) = unsupported_transform(model, &field.schema) {
+            diagnostics.push(refuse(
+                &field.source,
+                &format!(
+                    "form field '{}' applies {transform} transform this artifact does not reproduce: MSW handlers import only the types artifact and their own kernel, so the client's codecs are out of reach",
+                    field.name
+                ),
+            ));
+        }
+        match &field.serialization {
+            FieldSerializationPlan::Style {
+                style,
+                allow_reserved,
+                ..
+            } => {
+                if *allow_reserved {
+                    diagnostics.push(refuse(
+                        &field.source,
+                        &format!(
+                            "form field '{}' permits reserved delimiters, so its wire value is not invertible",
+                            field.name
+                        ),
+                    ));
+                }
+                if !matches!(
+                    style,
+                    ParamStyle::Form
+                        | ParamStyle::SpaceDelimited
+                        | ParamStyle::PipeDelimited
+                        | ParamStyle::DeepObject
+                ) {
+                    diagnostics.push(refuse(
+                        &field.source,
+                        &format!(
+                            "form field '{}' uses a serialization style that has no form-body inverse",
+                            field.name
+                        ),
+                    ));
+                }
+            }
+            FieldSerializationPlan::Content { media, .. } => {
+                if field.wrapper.wrapped {
+                    diagnostics.push(refuse(
+                        &field.source,
+                        &format!(
+                            "form field '{}' selects among media types that are not represented on the wire",
+                            field.name
+                        ),
+                    ));
+                }
+                if media.payloads.first() == Some(&PayloadKind::Binary) {
+                    diagnostics.push(refuse(
+                        &field.source,
+                        &format!(
+                            "form field '{}' has a binary payload that form-urlencoded cannot carry",
+                            field.name
+                        ),
+                    ));
+                }
+            }
+        }
     }
 }
 
@@ -1188,11 +1378,7 @@ fn write_request_body_media_descriptor(
     write_source_pointer_literal(output, source);
     if let BodyPlan::FormUrlencoded { fields, .. } = plan {
         output.push_str(", fields: [\n");
-        for field in fields {
-            output.push_str("      ");
-            write_urlencoded_field_descriptor(output, model, field)?;
-            output.push_str(",\n");
-        }
+        write_urlencoded_field_list(output, model, fields, "      ")?;
         output.push_str("    ]");
     } else if let BodyPlan::Multipart { fields, .. } = plan {
         output.push_str(", fields: [\n");
@@ -1204,6 +1390,21 @@ fn write_request_body_media_descriptor(
         output.push_str("    ]");
     }
     output.push_str(" }");
+    Ok(())
+}
+
+/// One indented line per field, the list a urlencoded request body and a urlencoded querystring descriptor both carry.
+fn write_urlencoded_field_list(
+    output: &mut String,
+    model: &EmissionModel<'_>,
+    fields: &[FormFieldPlan],
+    indent: &str,
+) -> Result<(), (SourceRef, String)> {
+    for field in fields {
+        output.push_str(indent);
+        write_urlencoded_field_descriptor(output, model, field)?;
+        output.push_str(",\n");
+    }
     Ok(())
 }
 
@@ -2747,6 +2948,311 @@ validation:
             files
                 .iter()
                 .any(|file| file.relative_path.starts_with("msw/handlers/"))
+        );
+    }
+
+    const QUERYSTRINGS: &str = r#"
+openapi: 3.2.0
+info: { title: Querystrings, version: 1.0.0 }
+security:
+  - rootKey: []
+components:
+  securitySchemes:
+    rootKey: { type: apiKey, in: query, name: root_key }
+    opKey: { type: apiKey, in: query, name: op_key }
+    headerKey: { type: apiKey, in: header, name: X-Key }
+paths:
+  /form:
+    get:
+      operationId: searchForm
+      parameters:
+        - name: filter
+          in: querystring
+          required: true
+          content:
+            application/x-www-form-urlencoded:
+              schema:
+                type: object
+                required: [term]
+                properties:
+                  term: { type: string }
+                  tags: { type: array, items: { type: string } }
+              encoding:
+                tags: { explode: false }
+      responses: { "204": { description: ok } }
+  /keyed:
+    get:
+      operationId: searchKeyed
+      security:
+        - opKey: []
+          headerKey: []
+      parameters:
+        - name: filter
+          in: querystring
+          content:
+            application/x-www-form-urlencoded:
+              schema: { type: object, properties: { term: { type: string } } }
+      responses: { "204": { description: ok } }
+  /json:
+    get:
+      operationId: searchJson
+      parameters:
+        - name: filter
+          in: querystring
+          content:
+            application/json:
+              schema: { type: object, properties: { n: { type: integer } }, additionalProperties: false }
+      responses: { "204": { description: ok } }
+  /text:
+    get:
+      operationId: searchText
+      parameters:
+        - name: selector
+          in: querystring
+          required: true
+          content:
+            text/plain:
+              schema: { type: string }
+      responses: { "204": { description: ok } }
+"#;
+
+    #[test]
+    fn a_querystring_is_typed_and_projected_by_its_media_type() {
+        let files = generate(QUERYSTRINGS, MSW_CONFIG);
+        let form = generated(&files, "msw/handlers/searchform.ts");
+        assert!(
+            form.contains("import { projectQuerystring } from \"../project.js\";\n"),
+            "{form}"
+        );
+        assert!(
+            form.contains("  request: StrictRequest<never>;\n  querystring: {\n    term: string;\n    tags?: string[];\n  };\n  cookies: Record<string, string>;\n"),
+            "{form}"
+        );
+        assert!(
+            form.contains("    return resolver({\n      request,\n      querystring: projectQuerystring(request, {\n        kind: \"urlencoded\",\n        required: true,\n        sourcePointer: { logicalSourceId: \"workspace/openapi.yaml\", jsonPointer: \"/paths/~1form/get/parameters/0\" },\n        applicationPath: [\"querystring\"],\n        fields: [\n          { name: \"term\", required: true, sourcePointer: { logicalSourceId: \"workspace/openapi.yaml\", jsonPointer: \"/paths/~1form/get/parameters/0/content/application~1x-www-form-urlencoded/schema/properties/term\" }, decoder: \"text\", shape: { kind: \"string\" } },\n          { name: \"tags\", required: false, sourcePointer: { logicalSourceId: \"workspace/openapi.yaml\", jsonPointer: \"/paths/~1form/get/parameters/0/content/application~1x-www-form-urlencoded/schema/properties/tags\" }, decoder: \"style\", helper: \"query-form\", shape: { kind: \"array\", items: { kind: \"string\" } } },\n        ],\n        credentialNames: [\"root_key\"],\n      }),\n      cookies: rawCookies,\n"),
+            "{form}"
+        );
+        assert!(!form.contains("projectionContext"), "{form}");
+
+        let keyed = generated(&files, "msw/handlers/searchkeyed.ts");
+        assert!(
+            keyed.contains("  querystring: {\n    term?: string;\n  } | undefined;\n"),
+            "{keyed}"
+        );
+        assert!(keyed.contains("        required: false,\n"), "{keyed}");
+        assert!(
+            keyed.contains("        ],\n        credentialNames: [\"op_key\"],\n      }),\n"),
+            "{keyed}"
+        );
+
+        let json = generated(&files, "msw/handlers/searchjson.ts");
+        assert!(
+            json.contains("  querystring: {\n    n?: number;\n  } | undefined;\n"),
+            "{json}"
+        );
+        assert!(
+            json.contains("      querystring: projectQuerystring(request, {\n        kind: \"json\",\n        required: false,\n        sourcePointer: { logicalSourceId: \"workspace/openapi.yaml\", jsonPointer: \"/paths/~1json/get/parameters/0\" },\n        applicationPath: [\"querystring\"],\n        shape: { kind: \"object\", properties: {[\"n\"]: { required: false, shape: { kind: \"integer\" } }, }, additional: false },\n      }),\n"),
+            "{json}"
+        );
+
+        let text = generated(&files, "msw/handlers/searchtext.ts");
+        assert!(text.contains("  querystring: string;\n"), "{text}");
+        assert!(
+            text.contains("        kind: \"text\",\n        required: true,\n        sourcePointer: { logicalSourceId: \"workspace/openapi.yaml\", jsonPointer: \"/paths/~1text/get/parameters/0\" },\n        applicationPath: [\"querystring\"],\n        shape: { kind: \"string\" },\n      }),\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_querystring_without_a_typed_inverse_gets_no_handler() {
+        let document = r##"
+openapi: 3.2.0
+info: { title: Refused querystrings, version: 1.0.0 }
+components:
+  schemas:
+    Node:
+      type: object
+      properties:
+        next: { $ref: '#/components/schemas/Node' }
+paths:
+  /caller:
+    get:
+      operationId: callerSerialized
+      parameters:
+        - name: raw
+          in: querystring
+          content:
+            application/xml:
+              schema: { type: string }
+      responses: { "204": { description: ok } }
+  /scalar-form:
+    get:
+      operationId: scalarForm
+      parameters:
+        - name: form
+          in: querystring
+          content:
+            application/x-www-form-urlencoded:
+              schema: { type: string }
+      responses: { "204": { description: ok } }
+  /open-form:
+    get:
+      operationId: openForm
+      parameters:
+        - name: form
+          in: querystring
+          content:
+            application/x-www-form-urlencoded:
+              schema: {}
+      responses: { "204": { description: ok } }
+  /json-field:
+    get:
+      operationId: jsonField
+      parameters:
+        - name: form
+          in: querystring
+          content:
+            application/x-www-form-urlencoded:
+              schema:
+                type: object
+                properties:
+                  meta: { type: object, properties: { a: { type: string } } }
+      responses: { "204": { description: ok } }
+  /recursive-field:
+    get:
+      operationId: recursiveField
+      parameters:
+        - name: form
+          in: querystring
+          content:
+            application/x-www-form-urlencoded:
+              schema:
+                type: object
+                properties:
+                  node: { $ref: '#/components/schemas/Node' }
+              encoding:
+                node: { style: deepObject, explode: true }
+      responses: { "204": { description: ok } }
+  /recursive-json:
+    get:
+      operationId: recursiveJson
+      parameters:
+        - name: filter
+          in: querystring
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Node' }
+      responses: { "204": { description: ok } }
+"##;
+        let (files, diagnostics) = generate_with_diagnostics(document, MSW_CONFIG);
+        let pointers = |pointer: &str| {
+            diagnostics
+                .iter()
+                .filter(|diagnostic| {
+                    diagnostic.code == CODE_PARAMETER_PROJECTION
+                        && diagnostic.message.starts_with("querystring parameter '")
+                        && diagnostic.json_pointer.as_deref() == Some(pointer)
+                })
+                .map(|diagnostic| diagnostic.message.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            pointers("/paths/~1caller/get/parameters/0"),
+            [
+                "querystring parameter 'raw' cannot be projected into its declared type, so no handler is emitted: content media type 'application/xml' is caller-serialized and defines no typed inverse"
+            ]
+        );
+        assert_eq!(
+            pointers(
+                "/paths/~1scalar-form/get/parameters/0/content/application~1x-www-form-urlencoded"
+            ),
+            [
+                "querystring parameter 'form' cannot be projected into its declared type, so no handler is emitted: querystring media 'application/x-www-form-urlencoded' requires an object schema to correlate encoded fields with declared properties"
+            ]
+        );
+        assert_eq!(
+            pointers(
+                "/paths/~1open-form/get/parameters/0/content/application~1x-www-form-urlencoded"
+            ),
+            [
+                "querystring parameter 'form' cannot be projected into its declared type, so no handler is emitted: querystring media 'application/x-www-form-urlencoded' declares no schema properties"
+            ]
+        );
+        assert_eq!(
+            pointers(
+                "/paths/~1json-field/get/parameters/0/content/application~1x-www-form-urlencoded/schema/properties/meta"
+            ),
+            [
+                "querystring parameter 'form' cannot be projected into its declared type, so no handler is emitted: form field 'meta' is JSON content, which this artifact decodes without checking it against its type"
+            ]
+        );
+        assert_eq!(
+            pointers(
+                "/paths/~1recursive-field/get/parameters/0/content/application~1x-www-form-urlencoded/schema/properties/node"
+            ),
+            [
+                "querystring parameter 'form' cannot be projected into its declared type, so no handler is emitted: form field 'node' cannot be decoded from its serialized value: the parameter schema is recursive"
+            ]
+        );
+        assert_eq!(
+            pointers("/paths/~1recursive-json/get/parameters/0"),
+            [
+                "querystring parameter 'filter' cannot be projected into its declared type, so no handler is emitted: the parameter schema is recursive"
+            ]
+        );
+        assert!(
+            files
+                .iter()
+                .all(|file| !file.relative_path.starts_with("msw/handlers/"))
+        );
+    }
+
+    #[test]
+    fn a_querystring_reaching_a_date_time_transform_gets_no_handler() {
+        let document = r#"
+openapi: 3.2.0
+info: { title: Dated querystrings, version: 1.0.0 }
+paths:
+  /json:
+    get:
+      operationId: datedJson
+      parameters:
+        - name: filter
+          in: querystring
+          content:
+            application/json:
+              schema: { type: object, properties: { at: { type: string, format: date-time } } }
+      responses: { "204": { description: ok } }
+  /form:
+    get:
+      operationId: datedForm
+      parameters:
+        - name: filter
+          in: querystring
+          content:
+            application/x-www-form-urlencoded:
+              schema: { type: object, properties: { at: { type: string, format: date-time } } }
+      responses: { "204": { description: ok } }
+"#;
+        let (files, diagnostics) = generate_with_config(document, |config| {
+            config.types.date_time = DateTimeRepresentation::Date;
+        });
+        let messages = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == CODE_PARAMETER_PROJECTION)
+            .map(|diagnostic| diagnostic.message.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            messages,
+            [
+                "querystring parameter 'filter' cannot be projected into its declared type, so no handler is emitted: form field 'at' applies a date/time transform this artifact does not reproduce: MSW handlers import only the types artifact and their own kernel, so the client's codecs are out of reach",
+                "querystring parameter 'filter' cannot be projected into its declared type, so no handler is emitted: the application type applies a date/time transform this artifact does not reproduce: MSW handlers import only the types artifact and their own kernel, so the client's codecs are out of reach",
+            ]
+        );
+        assert!(
+            files
+                .iter()
+                .all(|file| !file.relative_path.starts_with("msw/handlers/"))
         );
     }
 
