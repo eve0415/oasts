@@ -7453,9 +7453,8 @@ mod tests {
 
         let mut sink = DiagnosticSink::new();
         assert!(load_graph(&config, &mut InputRecorder::off(), &mut sink).is_none());
-        let [diagnostic] = sink.as_slice() else {
-            panic!("one failure: {:#?}", sink.as_slice());
-        };
+        assert_eq!(sink.as_slice().len(), 1, "{:#?}", sink.as_slice());
+        let diagnostic = &sink.as_slice()[0];
 
         assert_eq!(diagnostic.code, CODE_DOCUMENT_IO);
         assert!(
