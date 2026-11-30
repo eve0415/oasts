@@ -33,6 +33,9 @@ import {
 
 const ENCODER = new TextEncoder();
 
+// The placeholder a resolver variable holds until the promise executor that assigns it has run.
+const NOT_YET_ASSIGNED = (): void => {};
+
 function framerFor(framing: SequenceFraming): SequenceFramer {
   return framing === "json-lines" ? createJsonLinesFramer() : createJsonSeqFramer();
 }
@@ -598,7 +601,7 @@ describe("iterableBody", () => {
   });
 
   test("an item that arrives after release is dropped", async () => {
-    let deliver: (step: IteratorResult<unknown>) => void = () => {};
+    let deliver: (step: IteratorResult<unknown>) => void = NOT_YET_ASSIGNED;
     let returns = 0;
     const source: AsyncIterable<unknown> = {
       [Symbol.asyncIterator]: () => ({
@@ -971,7 +974,7 @@ describe("a sequential request body's item source", () => {
     "runs a generator's own cleanup when fetch rejects after reading part of the body",
     { timeout: 5000 },
     async () => {
-      let cleaned: () => void = () => {};
+      let cleaned: () => void = NOT_YET_ASSIGNED;
       const cleanup = new Promise<void>((resolve) => {
         cleaned = resolve;
       });
