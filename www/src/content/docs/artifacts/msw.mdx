@@ -92,12 +92,14 @@ MSW compares methods case-insensitively, and the client sends an `additionalOper
   The handlers themselves match any spelling once MSW hands them the request, as `getResponse` does.
 </Aside>
 
-`TRACE` gets no handler and an `OASTS6202` warning: Fetch forbids sending it, so no fetch request can reach one.
+`TRACE`, `CONNECT` and `TRACK`, in any capitalization, get no handler and an `OASTS6202` warning: Fetch forbids sending them, so no fetch request can reach one.
+The client still has a function for each, which returns a `request-encode` failure without sending anything.
+`additionalOperations` keys of one path item that differ only by case, such as `LOCK` and `lock`, get no handler either, each with an `OASTS6208` warning naming the group: MSW matches methods case-insensitively, so one handler would answer both.
 
 ## When an operation cannot be mocked
 
 An operation MSW cannot express gets no handler and a warning naming it, rather than a handler that silently never matches (which otherwise surfaces as some unrelated test's unhandled-request warning).
-The reasons: `TRACE`, which Fetch forbids sending; a parameter or body whose wire form has no unique inverse (`allowReserved` on a query parameter, on an exploded `matrix` parameter, on a path parameter sharing its segment with another, or on a collection; or an exploded `label` over a collection) or that this artifact cannot project back into its declared type (recursive or tuple schemas, `patternProperties`, or a date/int64 codec, which lives in the client output a handler never imports); and a streaming body, which has no buffered value in either direction.
+The reasons: `TRACE`, `CONNECT` or `TRACK`, which Fetch forbids sending; an `additionalOperations` key that differs from a sibling only by case; a parameter or body whose wire form has no unique inverse (`allowReserved` on a query parameter, on an exploded `matrix` parameter, on a path parameter sharing its segment with another, or on a collection; or an exploded `label` over a collection) or that this artifact cannot project back into its declared type (recursive or tuple schemas, `patternProperties`, or a date/int64 codec, which lives in the client output a handler never imports); and a streaming body, which has no buffered value in either direction.
 
 The rest of the document still generates: one operation the mock cannot express should not cost you the others.
 That holds for anything the *handler* cannot express.
