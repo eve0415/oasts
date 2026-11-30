@@ -2020,13 +2020,7 @@ fn diagnose_security(
 /// Operation label for auth diagnostics: `operationId`, else `METHOD source`.
 fn operation_label(operation: &Operation) -> String {
     operation.operation_id.as_deref().map_or_else(
-        || {
-            format!(
-                "{} {}",
-                operation.method.to_ascii_uppercase(),
-                operation.source.display()
-            )
-        },
+        || format!("{} {}", operation.wire_method(), operation.source.display()),
         str::to_owned,
     )
 }
