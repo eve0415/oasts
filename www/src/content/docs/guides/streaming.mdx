@@ -65,7 +65,7 @@ type StreamFailure =
 ```
 
   Server-sent events throw the `sse` arm in every OpenAPI version.
-  A JSON Lines or JSON text sequence response throws a `SequenceStreamFailure` instead, for the same causes and for a value that is not JSON:
+  A JSON Lines or JSON text sequence response throws a `SequenceStreamFailure` instead, for the same causes and for a JSON Lines line that is not JSON (a JSON text sequence skips such a record instead):
 
 ```ts
 type SequenceStreamFailure = { kind: "sequence"; itemsYielded: number; cause: unknown };
@@ -215,7 +215,9 @@ An OpenAPI 3.2 `application/json-seq` body, or one of any `+json-seq` type, is r
 A run of record separators carries no empty items between them.
 A record whose value is a number, `true`, `false` or `null` with no whitespace after it is dropped, because RFC 7464 section 2.4 requires a parser to treat it as possibly truncated: `RS 123 RS` might have been `1234` cut short.
 The runtime's encoders write a line feed after every value, so a sequence they produce never meets that rule.
-A record that is not JSON, or anything other than whitespace before the first record separator, fails the stream with a `SequenceStreamFailure`.
+A record that is not JSON, a whitespace-only one included, is skipped and the items after it still arrive, as RFC 7464 sections 2.1 and 2.3 recommend: `RS {"a" RS {"b":1} LF` yields only `{"b":1}`.
+The generated client skips such a record without reporting it; `decodeJsonSequence` in the emitted `runtime/serialize`, and `decodeSequenceBody` in the MSW runtime, take an optional last argument that is called with each skipped record and its parse error, and a callback that throws fails the stream.
+A record that parses but fails response validation still fails the stream, and so does anything other than whitespace before the first record separator, with a `SequenceStreamFailure`.
 
 ### Server-sent events in OpenAPI 3.2
 
@@ -323,7 +325,7 @@ In an OpenAPI 3.0 or 3.1 document the `$ref` gets an `OASTS2201` warning and is 
 ## What the other artifacts do with streams
 
 - **[Validation](/artifacts/validation)** — on the response side, SSE events and OpenAPI 3.2 sequence items are validated individually, as wire values. Request items and raw streams are not validated.
-- **[MSW](/artifacts/msw)** — a streaming response's handler returns the framed bytes as a `ReadableStream<Uint8Array>`. For an OpenAPI 3.2 sequential response it can return the items instead, as a synchronous or asynchronous iterable, and the handler frames them. A 3.2 JSON Lines or JSON text sequence request body reaches the resolver as an `AsyncIterable` of decoded items, and an item that does not parse rejects the iteration with a `body-decode` handler error. Any other streaming request body, raw bytes or server-sent events in any version, has no buffered value to project, so its operation gets no handler and an `OASTS6206` warning naming it. The rest of the document still generates handlers.
+- **[MSW](/artifacts/msw)** — a streaming response's handler returns the framed bytes as a `ReadableStream<Uint8Array>`. For an OpenAPI 3.2 sequential response it can return the items instead, as a synchronous or asynchronous iterable, and the handler frames them. A 3.2 JSON Lines or JSON text sequence request body reaches the resolver as an `AsyncIterable` of decoded items; a JSON Lines line that does not parse rejects the iteration with a `body-decode` handler error, and a JSON text sequence record that does not parse is skipped. Any other streaming request body, raw bytes or server-sent events in any version, has no buffered value to project, so its operation gets no handler and an `OASTS6206` warning naming it. The rest of the document still generates handlers.
 - **[TanStack Query](/artifacts/tanstack)** — a streaming operation gets **no** descriptor at all, read or write, and an `OASTS6301` warning says why: a response stream is consumable once and cannot be handed to two cache readers, and a request-body stream cannot be re-sent on a retry. OpenAPI 3.2 sequential bodies count as streams in either direction, since an iterable cannot be re-sent either. Call the client operation directly.
 
 <Aside type="caution" title="One framing per content type in an MSW handler">
