@@ -219,9 +219,9 @@ keys:
         deallocs: 998
         allocBytes: 139839
       - stage: "parse"
-        allocs: 367
+        allocs: 373
         reallocs: 45
-        deallocs: 164
+        deallocs: 170
         allocBytes: 75024
       - stage: "filter"
         allocs: 18
@@ -249,9 +249,9 @@ keys:
         deallocs: 998
         allocBytes: 139839
       - stage: "parse"
-        allocs: 367
+        allocs: 373
         reallocs: 45
-        deallocs: 164
+        deallocs: 170
         allocBytes: 75024
       - stage: "filter"
         allocs: 18
@@ -264,9 +264,9 @@ keys:
         deallocs: 30
         allocBytes: 2788
       - stage: "emit"
-        allocs: 1329
+        allocs: 1335
         reallocs: 277
-        deallocs: 1302
+        deallocs: 1308
         allocBytes: 247088
     informational:
       peakBytes: 172674
@@ -279,9 +279,9 @@ keys:
         deallocs: 998
         allocBytes: 139839
       - stage: "parse"
-        allocs: 367
+        allocs: 373
         reallocs: 45
-        deallocs: 164
+        deallocs: 170
         allocBytes: 75024
       - stage: "filter"
         allocs: 18
@@ -309,9 +309,9 @@ keys:
         deallocs: 998
         allocBytes: 139839
       - stage: "parse"
-        allocs: 367
+        allocs: 373
         reallocs: 45
-        deallocs: 164
+        deallocs: 170
         allocBytes: 75024
       - stage: "filter"
         allocs: 18
@@ -329,9 +329,9 @@ keys:
         deallocs: 24
         allocBytes: 18194
       - stage: "emit"
-        allocs: 1375
+        allocs: 1380
         reallocs: 353
-        deallocs: 1308
+        deallocs: 1311
         allocBytes: 335446
     informational:
       peakBytes: 308618
@@ -344,9 +344,9 @@ keys:
         deallocs: 998
         allocBytes: 139839
       - stage: "parse"
-        allocs: 367
+        allocs: 373
         reallocs: 45
-        deallocs: 164
+        deallocs: 170
         allocBytes: 75024
       - stage: "filter"
         allocs: 18
@@ -364,9 +364,9 @@ keys:
         deallocs: 30
         allocBytes: 18020
       - stage: "emit"
-        allocs: 1868
+        allocs: 1869
         reallocs: 471
-        deallocs: 1829
+        deallocs: 1830
         allocBytes: 470528
     informational:
       peakBytes: 304455
@@ -379,9 +379,9 @@ keys:
         deallocs: 1953
         allocBytes: 280740
       - stage: "parse"
-        allocs: 698
+        allocs: 706
         reallocs: 93
-        deallocs: 305
+        deallocs: 313
         allocBytes: 112169
       - stage: "filter"
         allocs: 34
@@ -409,9 +409,9 @@ keys:
         deallocs: 3165
         allocBytes: 487694
       - stage: "parse"
-        allocs: 1033
+        allocs: 1047
         reallocs: 54
-        deallocs: 408
+        deallocs: 422
         allocBytes: 222983
       - stage: "filter"
         allocs: 12
@@ -429,9 +429,9 @@ keys:
         deallocs: 175
         allocBytes: 89003
       - stage: "emit"
-        allocs: 4042
+        allocs: 4044
         reallocs: 1016
-        deallocs: 3971
+        deallocs: 3972
         allocBytes: 705709
     informational:
       peakBytes: 534305
@@ -444,9 +444,9 @@ keys:
         deallocs: 1374
         allocBytes: 245116
       - stage: "parse"
-        allocs: 546
+        allocs: 557
         reallocs: 26
-        deallocs: 224
+        deallocs: 235
         allocBytes: 136381
       - stage: "filter"
         allocs: 0
@@ -464,9 +464,9 @@ keys:
         deallocs: 189
         allocBytes: 45476
       - stage: "emit"
-        allocs: 2963
+        allocs: 2964
         reallocs: 843
-        deallocs: 2906
+        deallocs: 2907
         allocBytes: 473887
     informational:
       peakBytes: 405556
@@ -479,9 +479,9 @@ keys:
         deallocs: 9291
         allocBytes: 1332628
       - stage: "parse"
-        allocs: 3989
+        allocs: 3998
         reallocs: 275
-        deallocs: 1739
+        deallocs: 1748
         allocBytes: 734188
       - stage: "filter"
         allocs: 102
