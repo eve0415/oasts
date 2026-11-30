@@ -10708,6 +10708,56 @@ mod tests {
         }
     }
 
+    /// A mapping value written as a component name in a referenced document names that document's component even when it declares none, which materialization walks past and emission reports as dangling.
+    #[test]
+    fn a_dangling_component_name_in_a_referenced_document_is_only_reported() {
+        let mut shared = shared_pets(None);
+        shared["components"]["schemas"]["Pet"] = json!({
+            "oneOf": [
+                { "$ref": "#/components/schemas/Dog" },
+                { "$ref": "#/components/schemas/Cat" }
+            ],
+            "discriminator": {
+                "propertyName": "kind",
+                "mapping": { "doggo": "Dog", "ghost": "Phantom" }
+            }
+        });
+        let entry = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "e", "version": "1" },
+            "paths": {},
+            "components": { "schemas": { "Use": { "$ref": "shared.json#/components/schemas/Pet" } } }
+        });
+        let (files, diagnostics) = compile_beside(entry, &[("shared.json", shared)], json!({}));
+        assert_eq!(
+            diagnostics
+                .iter()
+                .map(|diagnostic| (
+                    diagnostic.code,
+                    diagnostic.severity,
+                    diagnostic.message.as_str()
+                ))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    CODE_MAPPING_TARGET,
+                    Severity::Warning,
+                    "discriminator mapping value 'Phantom' resolves to no component schema; the entry contributes no tag"
+                ),
+                (
+                    CODE_DISCRIMINATOR_NARROWING,
+                    Severity::Warning,
+                    MAPPED_PET_TAGS[0].1
+                ),
+            ]
+        );
+        assert!(
+            find_file(&files, "types/components/pet.ts")
+                .content
+                .contains("export type Pet = Dog | Cat;")
+        );
+    }
+
     /// Every mapping entry dangling still emits the same structural union, with one warning per dead
     /// entry and one narrowing warning after proof falls back to referenced component names.
     #[test]

@@ -776,11 +776,9 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 .get(key.0.as_str())
                 .and_then(|&doc_id| self.graph.node_at(doc_id, &key.1));
             let Some(node) = node else {
-                // A mapping value is not a `$ref`, so nothing validated it upstream and a document
-                // is free to point one at a pointer that resolves to nothing. Emission reports the
-                // dangling entry (OASTS4204) and drops its tag, so there is nothing to materialize
-                // here and nothing to say twice. A `$ref` reaching this arm would mean the loader
-                // let an unresolved target through, which is why the assert stays.
+                // A mapping value written as a component name stands for that component whether or not the document declares one, so it can name nothing.
+                // Emission reports the dangling entry (OASTS4204) and drops its tag, so there is nothing to materialize here and nothing to say twice.
+                // A `$ref` reaching this arm would mean the loader let an unresolved target through, which is why the assert stays.
                 debug_assert_eq!(
                     origin,
                     RefOrigin::DiscriminatorMapping,
