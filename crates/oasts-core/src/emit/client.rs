@@ -26,7 +26,9 @@ use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use super::model::{EmissionModel, Registrar};
 use super::paths::{TRANSFORM_SUBDIR, relative_import};
 use super::runtime_assets::{RuntimeSelection, emit_runtime_files};
-use super::validators::{operation_parameter_validator_names, querystring_validator_position};
+use super::validators::{
+    has_wrapped_field, operation_parameter_validator_names, querystring_validator_position,
+};
 use super::{
     ClientDocKind, Emitter as TypesEmitter, GeneratedFile, ParameterGroup, RequestBodyAccess,
     TypeAxis, TypePosition, assign_import_aliases, encode_comment_text, import_clause,
@@ -1335,7 +1337,7 @@ fn request_validation_checks(
                 required,
                 encoding: QuerystringEncoding::FormUrlencoded { fields },
                 ..
-            }) => {
+            }) if has_wrapped_field(fields) => {
                 for position in super::form_field_positions(fields, &type_name, *required) {
                     let (repeated_wrapper, optional_repeated_wrapper) =
                         wrapper_repetition(model, fields, &position.access);
@@ -9941,7 +9943,7 @@ mod tests {
             "{form}"
         );
         assert!(
-            form.contains("  validateFormSearchQuerystringTerm(input.querystring.term, [\"querystring\", \"term\"], requestIssues);\n  if (input.querystring.tags !== undefined) {\n    validateFormSearchQuerystringTags(input.querystring.tags, [\"querystring\", \"tags\"], requestIssues);\n  }\n  if (requestIssues.length > 0) {\n"),
+            form.contains("  if (input.querystring !== undefined) {\n    validateFormSearchQuerystring(input.querystring, [\"querystring\"], requestIssues);\n  }\n"),
             "{form}"
         );
 

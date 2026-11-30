@@ -1,4 +1,4 @@
-// Request validation of an OpenAPI 3.2 form-urlencoded querystring through a generated client: a field whose `encoding` admits several content types is passed as `{ body, contentType }`, so each field is checked on its own value rather than the querystring against its whole schema.
+// Request validation of an OpenAPI 3.2 form-urlencoded querystring through a generated client: a field whose `encoding` admits several content types is passed as `{ body, contentType }`, so each field is checked on its own value rather than the querystring against its whole schema; without a wrapped field the whole value is checked, object-level keywords included.
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -37,6 +37,21 @@ paths:
                 note: { contentType: 'text/plain, application/json' }
       responses:
         '204': { description: ok }
+  /plain:
+    get:
+      operationId: plain
+      parameters:
+        - name: filter
+          in: querystring
+          content:
+            application/x-www-form-urlencoded:
+              schema:
+                type: object
+                minProperties: 1
+                properties:
+                  a: { type: string }
+      responses:
+        '204': { description: ok }
 `;
 
 const CONFIG = `schemaVersion: 1
@@ -60,6 +75,7 @@ validation:
 let temporaryRoot: string;
 let createTransport: ExportedFunction;
 let search: ExportedFunction;
+let plain: ExportedFunction;
 const sent: string[] = [];
 
 before(async () => {
@@ -88,6 +104,10 @@ before(async () => {
     pathToFileURL(path.join(generatedRoot, "runtime/transport.ts")).href
   );
   search = requiredFunction(searchModule, "search");
+  const plainModule: unknown = await import(
+    pathToFileURL(path.join(generatedRoot, "client/operations/plain.ts")).href
+  );
+  plain = requiredFunction(plainModule, "plain");
   createTransport = requiredFunction(transportModule, "createTransport");
 });
 
@@ -95,7 +115,10 @@ after(async () => {
   await rm(temporaryRoot, { recursive: true, force: true });
 });
 
-async function call(querystring: unknown): Promise<Record<string, unknown>> {
+async function call(
+  querystring: unknown,
+  operation: ExportedFunction = search,
+): Promise<Record<string, unknown>> {
   const transport = createTransport({
     baseUrl: "https://wrapped.example.test/v1",
     fetch: async (request: Request) => {
@@ -103,7 +126,7 @@ async function call(querystring: unknown): Promise<Record<string, unknown>> {
       return new Response(null, { status: 204 });
     },
   });
-  return requiredRecord(await search(transport, { querystring }), "search result");
+  return requiredRecord(await operation(transport, { querystring }), "operation result");
 }
 
 test("a wrapped querystring field is validated on its body, not as the wrapper", async () => {
@@ -120,6 +143,16 @@ test("each querystring field still fails request validation at its own path", as
   assert.deepEqual(result["issues"], [
     { message: "shorter than minLength 2", path: ["querystring", "term"] },
     { message: "longer than maxLength 3", path: ["querystring", "note", "body"] },
+  ]);
+  assert.deepEqual(sent, []);
+});
+
+test("a querystring with no wrapped field is still checked as one value", async () => {
+  sent.length = 0;
+  const result = await call({}, plain);
+  assert.equal(result["outcome"], "request-validation");
+  assert.deepEqual(result["issues"], [
+    { message: "fewer properties than minProperties 1", path: ["querystring"] },
   ]);
   assert.deepEqual(sent, []);
 });

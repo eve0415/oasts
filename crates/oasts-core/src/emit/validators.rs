@@ -4233,8 +4233,8 @@ pub(super) fn querystring_validator_position<'operation>(
     ))
 }
 
-/// The fields of `operation`'s querystring when its media type is form-urlencoded, planned as the client plans them.
-/// The client input wraps a field whose `encoding` admits several content types as `{ body, contentType }`, so the client checks each field's own value under `{querystring validator}{Field}`, while the whole-value validator stays for a receiver that holds the decoded querystring.
+/// The fields of `operation`'s querystring, planned as the client plans them, when its media type is form-urlencoded and the client input wraps one of them.
+/// A wrapped field, one whose `encoding` admits several content types, is passed as `{ body, contentType }`, which the querystring's schema does not describe, so the client then checks each field's own value under `{querystring validator}{Field}`. Otherwise it checks the whole value, object-level keywords included, and the whole-value validator also serves a receiver that holds the decoded querystring.
 pub(super) fn querystring_form_fields(
     operation: &Operation,
     projector: &PrimitiveDomainProjector<'_>,
@@ -4242,6 +4242,12 @@ pub(super) fn querystring_form_fields(
     let media = &operation.querystring.as_ref()?.media;
     (classify_querystring_media(media, projector) == QuerystringMediaClass::FormUrlencoded)
         .then(|| form_fields(media, false, projector))
+        .filter(|fields| has_wrapped_field(fields))
+}
+
+/// Whether the client input wraps one of these form fields as `{ body, contentType }`.
+pub(super) fn has_wrapped_field(fields: &[FormFieldPlan]) -> bool {
+    fields.iter().any(|field| field.wrapper.wrapped)
 }
 
 /// Every parameter's validator name in declared order, then the querystring's, from one namespace.

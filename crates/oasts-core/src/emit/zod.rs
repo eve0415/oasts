@@ -4686,7 +4686,22 @@ mod tests {
             "paths": {
                 "/json": operation("filter", "application/json"),
                 "/raw": operation("path", "application/jsonpath"),
-                "/form": operation("terms", "application/x-www-form-urlencoded")
+                "/form": {
+                    "get": {
+                        "parameters": [{
+                            "name": "terms",
+                            "in": "querystring",
+                            "content": {
+                                "application/x-www-form-urlencoded": {
+                                    "schema": filter,
+                                    "encoding": { "limit": { "contentType": "text/plain, application/json" } }
+                                }
+                            }
+                        }],
+                        "responses": { "204": { "description": "ok" } }
+                    }
+                },
+                "/plain-form": operation("terms", "application/x-www-form-urlencoded")
             }
         });
         let (files, diagnostics) = compile(document);
@@ -4705,19 +4720,27 @@ mod tests {
                 .iter()
                 .any(|file| file.relative_path == "zod/operations/getraw.ts")
         );
-        // A form querystring also gets one schema per field, which the client checks a wrapped field's body against.
+        // A form querystring with a wrapped field also gets one schema per field, which the client checks the wrapped field's body against; without one the whole-value schema is all there is.
         let form = generated(&files, "zod/operations/getform.ts");
         assert!(
             form.contains("export const getFormQuerystringSchema = "),
             "{form}"
         );
         assert!(
-            form.contains("export const getFormQuerystringLimitSchema = z.number().check(integer());"),
+            form.contains(
+                "export const getFormQuerystringLimitSchema = z.number().check(integer());"
+            ),
             "{form}"
         );
         assert!(
             form.contains("export function validateGetFormQuerystringLimit(value: unknown, path: readonly (string | number)[], issues: Issue[]): void {"),
             "{form}"
         );
+        let plain = generated(&files, "zod/operations/getplainform.ts");
+        assert!(
+            plain.contains("export const getPlainFormQuerystringSchema = "),
+            "{plain}"
+        );
+        assert!(!plain.contains("QuerystringLimit"), "{plain}");
     }
 }
