@@ -68,6 +68,8 @@ const CODE_UNSUPPORTED: &str = "OASTS2201";
 const CODE_PATH_PARAMETER: &str = "OASTS2202";
 const CODE_PHANTOM_REQUIRED: &str = "OASTS2203";
 const CODE_MULTIPLE_OF: &str = "OASTS2204";
+/// A `jsonSchemaDialect` or `$schema` naming a dialect other than an OpenAPI one or JSON Schema 2020-12.
+const CODE_UNRECOGNIZED_DIALECT: &str = "OASTS2206";
 /// A narrowing schema keyword the emitted TypeScript cannot apply. Unlike `CODE_UNSUPPORTED`, the
 /// leaf does not widen to `unknown` — the sibling type survives exactly as declared and only the
 /// narrowing is lost, so the emitted type is wider than the document. Reported rather than dropped
@@ -329,6 +331,8 @@ struct Parser<'graph, 'sink> {
     /// what validates the rest of the object, and a schema that admits nothing can still be written
     /// in a document that is malformed elsewhere.
     admits_no_instance: bool,
+    /// The first warning for each unrecognized schema dialect, keyed by the dialect as written, so each is reported once per compile however many schemas declare it. Held apart from the sink until `parse_ir` finishes, because a parser forked for parallel parsing cannot see what its siblings already reported.
+    dialect_warnings: Vec<(String, Diagnostic)>,
 }
 
 #[derive(Clone, Debug)]
@@ -615,6 +619,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             entry_defs_referenced: false,
             held_diagnostics: Vec::new(),
             admits_no_instance: false,
+            dialect_warnings: Vec::new(),
         }
     }
 
@@ -650,6 +655,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 value,
             })
         });
+        self.diagnose_document_dialects();
         let mut security_schemes = self.parse_security_schemes(&root);
         let mut webhooks = self.parse_webhooks(&root);
         let mut operations = self.parse_operations(root.clone());
@@ -670,6 +676,11 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
         let mut schemas = self.parse_named_schemas(root);
         self.materialize_external_schemas(&mut schemas, &operations, &webhooks);
         self.report_held_diagnostics();
+        self.sink.extend(
+            std::mem::take(&mut self.dialect_warnings)
+                .into_iter()
+                .map(|(_, warning)| warning),
+        );
         Ir {
             operations,
             webhooks,
@@ -836,14 +847,21 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 let mut parser = Parser::new(self.graph, self.version, &mut sink);
                 let schema = parser.parse_named_schema(root.doc_id, pointer, name, value);
                 let entry_defs_referenced = parser.entry_defs_referenced;
-                (schema, sink.into_vec(), entry_defs_referenced)
+                let dialect_warnings = std::mem::take(&mut parser.dialect_warnings);
+                (
+                    schema,
+                    sink.into_vec(),
+                    entry_defs_referenced,
+                    dialect_warnings,
+                )
             })
             .collect::<Vec<_>>();
         let mut schemas = Vec::with_capacity(parsed.len());
-        for (schema, diagnostics, entry_defs_referenced) in parsed {
+        for (schema, diagnostics, entry_defs_referenced, dialect_warnings) in parsed {
             schemas.push(schema);
             self.sink.extend(diagnostics);
             self.entry_defs_referenced |= entry_defs_referenced;
+            self.adopt_dialect_warnings(dialect_warnings);
         }
         schemas
     }
@@ -897,20 +915,30 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 let operations = parser.parse_path_operations(root.doc_id, path, raw_path_item);
                 let entry_defs_referenced = parser.entry_defs_referenced;
                 let held_diagnostics = std::mem::take(&mut parser.held_diagnostics);
+                let dialect_warnings = std::mem::take(&mut parser.dialect_warnings);
                 (
                     operations,
                     sink.into_vec(),
                     entry_defs_referenced,
                     held_diagnostics,
+                    dialect_warnings,
                 )
             })
             .collect::<Vec<_>>();
         let mut operations = Vec::new();
-        for (mut path_operations, diagnostics, entry_defs_referenced, held_diagnostics) in parsed {
+        for (
+            mut path_operations,
+            diagnostics,
+            entry_defs_referenced,
+            held_diagnostics,
+            dialect_warnings,
+        ) in parsed
+        {
             operations.append(&mut path_operations);
             self.sink.extend(diagnostics);
             self.entry_defs_referenced |= entry_defs_referenced;
             self.held_diagnostics.extend(held_diagnostics);
+            self.adopt_dialect_warnings(dialect_warnings);
         }
         operations
     }
@@ -2358,6 +2386,63 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
         }
     }
 
+    /// Reports each OpenAPI document's `jsonSchemaDialect`, which OpenAPI 3.0 does not define and which, from 3.1, sets the dialect of every schema in that document.
+    fn diagnose_document_dialects(&mut self) {
+        let graph = self.graph;
+        for document in graph.documents() {
+            let Some(dialect) = document
+                .value
+                .get("jsonSchemaDialect")
+                .filter(|_| document.oas_version.is_some())
+            else {
+                continue;
+            };
+            if self.version < OasVersion::V3_1 {
+                self.sink.push(self.unsupported_diagnostic(
+                    document.id,
+                    "/jsonSchemaDialect",
+                    "'jsonSchemaDialect' requires OpenAPI 3.1 and is ignored",
+                ));
+            } else {
+                self.diagnose_dialect(document.id, "/jsonSchemaDialect", dialect);
+            }
+        }
+    }
+
+    /// Reports a schema dialect the compiler does not read as its own, the first time one is seen.
+    ///
+    /// Nothing changes for any dialect: an unrecognized one is still read as JSON Schema 2020-12 with the OpenAPI vocabulary, and the warning says so.
+    fn diagnose_dialect(&mut self, doc_id: DocId, pointer: &str, dialect: &Value) {
+        if dialect.as_str().is_some_and(is_recognized_dialect) {
+            return;
+        }
+        let written = dialect
+            .as_str()
+            .map_or_else(|| compact_json(dialect), str::to_owned);
+        let warning = self.warning_diagnostic(
+            CODE_UNRECOGNIZED_DIALECT,
+            doc_id,
+            pointer,
+            format!(
+                "schema dialect '{written}' is not one the compiler recognises; its keywords are read as JSON Schema 2020-12 with the OpenAPI vocabulary"
+            ),
+        );
+        self.adopt_dialect_warnings(vec![(written, warning)]);
+    }
+
+    /// Keeps each warning whose dialect has not been reported yet, in the order given.
+    fn adopt_dialect_warnings(&mut self, warnings: Vec<(String, Diagnostic)>) {
+        for (dialect, warning) in warnings {
+            if !self
+                .dialect_warnings
+                .iter()
+                .any(|(reported, _)| *reported == dialect)
+            {
+                self.dialect_warnings.push((dialect, warning));
+            }
+        }
+    }
+
     /// Reads a Media Type Object's examples, the shorthand `example` first and then each named one, `$ref` entries resolved.
     fn media_type_examples(
         &mut self,
@@ -3338,6 +3423,15 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
     /// successfully and exit 0 where the same document without the `not` is a fatal `OASTS2102`.
     /// A keyword that says "no instance is valid" says nothing about whether the document is valid.
     fn parse_schema(&mut self, node: NodeView<'graph>) -> SchemaNode {
+        if self.version >= OasVersion::V3_1
+            && let Some(dialect) = node.value.get("$schema")
+        {
+            self.diagnose_dialect(
+                node.doc_id,
+                &append_pointer(&node.pointer, "$schema"),
+                dialect,
+            );
+        }
         let outer = std::mem::replace(&mut self.admits_no_instance, false);
         let lowered = self.parse_schema_dispatch(node);
         let admits_no_instance = std::mem::replace(&mut self.admits_no_instance, outer);
@@ -5858,6 +5952,19 @@ fn render_exclusive_bound(bound: &ExclusiveBound) -> String {
         ExclusiveBound::Boolean(value) => value.to_string(),
         ExclusiveBound::Number(value) => value.to_string(),
     }
+}
+
+/// Whether `uri` names a dialect the compiler reads as its own: an OpenAPI 3.1 or 3.2 dialect, or plain JSON Schema 2020-12.
+fn is_recognized_dialect(uri: &str) -> bool {
+    const OPENAPI_DIALECTS: [&str; 2] = [
+        "https://spec.openapis.org/oas/3.1/dialect/",
+        "https://spec.openapis.org/oas/3.2/dialect/",
+    ];
+    const JSON_SCHEMA_2020_12: &str = "https://json-schema.org/draft/2020-12/schema";
+    OPENAPI_DIALECTS.iter().any(|prefix| {
+        uri.strip_prefix(prefix)
+            .is_some_and(|name| !name.is_empty() && !name.contains(['/', '?', '#']))
+    }) || uri.strip_suffix('#').unwrap_or(uri) == JSON_SCHEMA_2020_12
 }
 
 fn is_consumed_format(ty: &str, format: &str) -> bool {
@@ -14914,5 +15021,95 @@ mod tests {
                 "{version}"
             );
         }
+    }
+
+    fn dialect_document(version: &str, root_dialect: &str, schemas: Value) -> Value {
+        json!({
+            "openapi": version,
+            "jsonSchemaDialect": root_dialect,
+            "paths": {},
+            "components": { "schemas": schemas }
+        })
+    }
+
+    #[test]
+    fn openapi_and_json_schema_2020_12_dialects_are_recognised() {
+        let (_temp, _ir, sink) = parse_value(&dialect_document(
+            "3.1.0",
+            "https://spec.openapis.org/oas/3.1/dialect/base",
+            json!({
+                "Plain": { "$schema": "https://json-schema.org/draft/2020-12/schema" },
+                "Fragment": { "$schema": "https://json-schema.org/draft/2020-12/schema#" },
+                "Dated": { "$schema": "https://spec.openapis.org/oas/3.1/dialect/2024-11-10" },
+                "Next": { "$schema": "https://spec.openapis.org/oas/3.2/dialect/2025-09-17" }
+            }),
+        ));
+        assert_eq!(diagnostic_sites(&sink), []);
+    }
+
+    /// Each unrecognized dialect is reported once, at its first appearance, however many schemas declare it — on the sequential path and on the forked one alike.
+    #[test]
+    fn each_unrecognized_dialect_is_reported_once() {
+        let mut schemas = Map::new();
+        for (name, dialect) in [
+            ("Draft7", json!("http://json-schema.org/draft-07/schema#")),
+            (
+                "Draft7Again",
+                json!("http://json-schema.org/draft-07/schema#"),
+            ),
+            ("SameAsRoot", json!("https://example.com/dialect")),
+            ("NotAString", json!(7)),
+            (
+                "NoName",
+                json!("https://spec.openapis.org/oas/3.1/dialect/"),
+            ),
+            (
+                "Nested",
+                json!("https://spec.openapis.org/oas/3.2/dialect/base/extra"),
+            ),
+            (
+                "Draft2019",
+                json!("https://json-schema.org/draft/2019-09/schema"),
+            ),
+        ] {
+            schemas.insert(name.to_owned(), json!({ "$schema": dialect }));
+        }
+        let expected = [
+            "/jsonSchemaDialect",
+            "/components/schemas/Draft7/$schema",
+            "/components/schemas/NotAString/$schema",
+            "/components/schemas/NoName/$schema",
+            "/components/schemas/Nested/$schema",
+            "/components/schemas/Draft2019/$schema",
+        ]
+        .map(|pointer| (CODE_UNRECOGNIZED_DIALECT, Severity::Warning, pointer));
+        for padding in [0, PARALLEL_PARSE_MIN_ITEMS] {
+            let mut schemas = schemas.clone();
+            for index in 0..padding {
+                schemas.insert(
+                    format!("Padding{index}"),
+                    json!({ "$schema": "http://json-schema.org/draft-07/schema#" }),
+                );
+            }
+            let (_temp, _ir, sink) = parse_value(&dialect_document(
+                "3.2.0",
+                "https://example.com/dialect",
+                Value::Object(schemas),
+            ));
+            assert_eq!(diagnostic_sites(&sink), expected, "{padding}");
+        }
+    }
+
+    #[test]
+    fn json_schema_dialect_is_reported_and_ignored_in_3_0() {
+        let (_temp, _ir, sink) = parse_value(&dialect_document(
+            "3.0.4",
+            "https://example.com/dialect",
+            json!({ "Draft7": { "$schema": "http://json-schema.org/draft-07/schema#" } }),
+        ));
+        assert_eq!(
+            diagnostic_sites(&sink),
+            [(CODE_UNSUPPORTED, Severity::Warning, "/jsonSchemaDialect")]
+        );
     }
 }
