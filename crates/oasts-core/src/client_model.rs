@@ -4181,6 +4181,8 @@ mod tests {
                     discriminator: Some(Box::new(Discriminator {
                         property_name: "kind".to_owned(),
                         mapping: Vec::new(),
+                        default_mapping: None,
+                        parent_requires: false,
                         source: SourceRef::new("schema.yaml", "/oneOf/discriminator"),
                     })),
                     meta: SchemaMeta {
@@ -4193,6 +4195,8 @@ mod tests {
                     discriminator: Some(Box::new(Discriminator {
                         property_name: "kind".to_owned(),
                         mapping: Vec::new(),
+                        default_mapping: None,
+                        parent_requires: false,
                         source: SourceRef::new("schema.yaml", "/anyOf/discriminator"),
                     })),
                     meta: SchemaMeta {

@@ -102,6 +102,9 @@ const CODE_DISCRIMINATOR_PROOF: &str = "OASTS4205";
 /// A discriminator whose proof can select branches but whose emitted TypeScript union does not
 /// carry required unit-literal tags on every branch, so consumers cannot narrow it exhaustively.
 const CODE_DISCRIMINATOR_NARROWING: &str = "OASTS4207";
+/// An OpenAPI 3.2 discriminator whose property some branch leaves optional, with no `defaultMapping`
+/// to say which schema a payload without it selects. OAS 3.2 §4.25.1 requires one.
+const CODE_DISCRIMINATOR_DEFAULT_REQUIRED: &str = "OASTS4208";
 /// A union whose branches convert date/time values differently, where no JSON value kind and no
 /// declared discriminator tells them apart. Applying either branch's conversion to the other's value
 /// would corrupt it silently, and ordered try-each-branch decoding cannot detect the mistake — a
@@ -1323,6 +1326,41 @@ impl<'model, 'input> Emitter<'model, 'input> {
                 &discriminator.source,
             ));
         }
+        let default = self.default_branch(branches, discriminator);
+        if let Some(target) = discriminator.default_mapping.as_deref()
+            && default.is_none()
+        {
+            diagnostics.push(warning_diagnostic(
+                CODE_MAPPING_TARGET,
+                format!(
+                    "discriminator defaultMapping '{target}' names no branch of this union; it selects nothing"
+                ),
+                &discriminator.source,
+            ));
+        }
+        let property = discriminator.property_name.as_str();
+        if self.model.analyzed.ir.version >= crate::ir::OasVersion::V3_2
+            && default.is_none()
+            && !discriminator.parent_requires
+            && branches.iter().any(|branch| {
+                !matches!(
+                    self.resolve_ref(branch, &mut HashSet::new()),
+                    Some(SchemaNode::Never { .. })
+                ) && !self
+                    .merged_object_property_finite(branch, property, &mut HashSet::new())
+                    .required
+            })
+        {
+            // The narrowing analysis below would only restate this as a warning.
+            diagnostics.push(source_diagnostic(
+                CODE_DISCRIMINATOR_DEFAULT_REQUIRED,
+                format!(
+                    "discriminator property '{property}' is optional in at least one branch, so OpenAPI 3.2 requires a defaultMapping naming the schema a payload without it selects"
+                ),
+                &discriminator.source,
+            ));
+            return;
+        }
         match self.prove_discriminator_tags(branches, discriminator, &mapping_targets) {
             Err((code, message)) => {
                 diagnostics.push(warning_diagnostic(code, message, &discriminator.source));
@@ -1354,6 +1392,9 @@ impl<'model, 'input> Emitter<'model, 'input> {
         tagged_projection: bool,
     ) -> Option<String> {
         let property = discriminator.property_name.as_str();
+        // The default branch is selected by the absence of a tag, so it carries none to prove.
+        let default = self.default_branch(branches, discriminator);
+        let tagged = |index: usize| Some(index) != default;
         let facts = branches
             .iter()
             .map(|branch| self.merged_object_property_finite(branch, property, &mut HashSet::new()))
@@ -1370,7 +1411,7 @@ impl<'model, 'input> Emitter<'model, 'input> {
             ));
         }
 
-        if self.discriminator_branches_fix_a_literal(branches, property) {
+        if self.discriminator_branches_fix_a_literal(branches, property, default) {
             return None;
         }
 
@@ -1380,9 +1421,9 @@ impl<'model, 'input> Emitter<'model, 'input> {
                 TypePosition::Request,
                 TypePosition::Response,
             ] {
-                if let Err(literal) = self
-                    .projected_discriminator_values_by_branch(branches, property, position, tags)
-                {
+                if let Err(literal) = self.projected_discriminator_values_by_branch(
+                    branches, property, position, tags, default,
+                ) {
                     return Some(format!(
                         "discriminator tags for property '{property}' collapse to TypeScript literal {literal} after scalar projection, so the tagged union would not discriminate its branches; emitting a structural union"
                     ));
@@ -1390,8 +1431,9 @@ impl<'model, 'input> Emitter<'model, 'input> {
             }
         }
 
-        if facts.iter().any(|facts| {
-            !facts.required
+        if facts.iter().enumerate().any(|(index, facts)| {
+            tagged(index)
+                && !facts.required
                 && facts
                     .values
                     .as_deref()
@@ -1403,15 +1445,22 @@ impl<'model, 'input> Emitter<'model, 'input> {
         }
 
         let projects_in = |position: TypePosition| {
-            branches.iter().zip(tags).all(|(branch, tags)| {
-                self.discriminator_branches_fix_a_literal_in_position(
-                    std::slice::from_ref(branch),
-                    property,
-                    position,
-                ) || self
-                    .projected_discriminator_values(branch, property, position, tags)
-                    .is_some()
-            })
+            branches
+                .iter()
+                .zip(tags)
+                .enumerate()
+                .all(|(index, (branch, tags))| {
+                    !tagged(index)
+                        || self.discriminator_branches_fix_a_literal_in_position(
+                            std::slice::from_ref(branch),
+                            property,
+                            position,
+                            None,
+                        )
+                        || self
+                            .projected_discriminator_values(branch, property, position, tags)
+                            .is_some()
+                })
         };
         let neutral = projects_in(TypePosition::Neutral);
 
@@ -1432,12 +1481,18 @@ impl<'model, 'input> Emitter<'model, 'input> {
             ]
             .into_iter()
             .any(|position| {
-                branches.iter().zip(tags).any(|(branch, tags)| {
-                    self.branch_accepts_discriminator_projection(branch, property, position)
-                        && self
-                            .projected_discriminator_values(branch, property, position, tags)
-                            .is_none()
-                })
+                branches
+                    .iter()
+                    .zip(tags)
+                    .enumerate()
+                    .any(|(index, (branch, tags))| {
+                        tagged(index)
+                            && self
+                                .branch_accepts_discriminator_projection(branch, property, position)
+                            && self
+                                .projected_discriminator_values(branch, property, position, tags)
+                                .is_none()
+                    })
             })
         {
             return Some(format!(
@@ -1592,6 +1647,20 @@ impl<'model, 'input> Emitter<'model, 'input> {
         Ok(proven)
     }
 
+    /// The index of the branch OpenAPI 3.2 `defaultMapping` selects, resolved the way a `mapping`
+    /// value is. `None` without a `defaultMapping`, or when it names no branch of this union.
+    pub(super) fn default_branch(
+        &self,
+        branches: &[SchemaNode],
+        discriminator: &Discriminator,
+    ) -> Option<usize> {
+        let target = discriminator.default_mapping.as_deref()?;
+        let index = self.resolve_mapping_target(discriminator, target)?;
+        branches
+            .iter()
+            .position(|branch| self.branch_target_index(branch) == Some(index))
+    }
+
     /// The allocated component index a branch's `$ref` resolves to, or `None` for a non-`$ref`
     /// branch (inline objects carry no reference identity to match a mapping target against).
     fn branch_target_index(&self, branch: &SchemaNode) -> Option<usize> {
@@ -1643,15 +1712,19 @@ impl<'model, 'input> Emitter<'model, 'input> {
     /// A branch also has to *require* the property. TypeScript does narrow an optional literal on an
     /// equality check, but a payload that omits the tag falls through every arm, so the dispatch is
     /// not exhaustive and its fallback cannot be `never`.
+    ///
+    /// The `default` branch is exempt: a payload reaches it by carrying no matching tag.
     pub(super) fn discriminator_branches_fix_a_literal(
         &self,
         branches: &[SchemaNode],
         property: &str,
+        default: Option<usize>,
     ) -> bool {
         self.discriminator_branches_fix_a_literal_in_position(
             branches,
             property,
             TypePosition::Neutral,
+            default,
         )
     }
 
@@ -1660,20 +1733,23 @@ impl<'model, 'input> Emitter<'model, 'input> {
         branches: &[SchemaNode],
         property: &str,
         position: TypePosition,
+        default: Option<usize>,
     ) -> bool {
-        branches.iter().all(|branch| {
-            matches!(
-                self.resolve_ref(branch, &mut HashSet::new()),
-                Some(SchemaNode::Never { .. })
-            ) || {
-                let facts = self.merged_object_property_finite_in_position(
-                    branch,
-                    property,
-                    position,
-                    &mut HashSet::new(),
-                );
-                facts.required && facts.values.is_some_and(|values| !values.is_empty())
-            }
+        branches.iter().enumerate().all(|(index, branch)| {
+            Some(index) == default
+                || matches!(
+                    self.resolve_ref(branch, &mut HashSet::new()),
+                    Some(SchemaNode::Never { .. })
+                )
+                || {
+                    let facts = self.merged_object_property_finite_in_position(
+                        branch,
+                        property,
+                        position,
+                        &mut HashSet::new(),
+                    );
+                    facts.required && facts.values.is_some_and(|values| !values.is_empty())
+                }
         })
     }
 
@@ -1683,7 +1759,11 @@ impl<'model, 'input> Emitter<'model, 'input> {
         discriminator: &Discriminator,
     ) -> Option<Vec<Vec<String>>> {
         if self.model.config.types.discriminated_unions != DiscriminatedUnions::Tagged
-            || self.discriminator_branches_fix_a_literal(branches, &discriminator.property_name)
+            || self.discriminator_branches_fix_a_literal(
+                branches,
+                &discriminator.property_name,
+                self.default_branch(branches, discriminator),
+            )
         {
             return None;
         }
@@ -1724,17 +1804,24 @@ impl<'model, 'input> Emitter<'model, 'input> {
             .collect()
     }
 
+    /// `default` is the branch a payload without a matching tag selects: it stays a plain member of
+    /// the union, never intersected with tag literals.
     fn projected_discriminator_values_by_branch(
         &self,
         branches: &[SchemaNode],
         property: &str,
         position: TypePosition,
         tags: &[Vec<String>],
+        default: Option<usize>,
     ) -> Result<Vec<Option<Vec<Value>>>, String> {
         debug_assert_eq!(branches.len(), tags.len());
         let mut owners = BTreeMap::<String, usize>::new();
         let mut projected = Vec::with_capacity(branches.len());
         for (index, (branch, tags)) in branches.iter().zip(tags).enumerate() {
+            if Some(index) == default {
+                projected.push(None);
+                continue;
+            }
             let fixed = self
                 .merged_object_property_finite_in_position(
                     branch,
@@ -2525,6 +2612,7 @@ impl<'model, 'input> Emitter<'model, 'input> {
                                     &discriminator.property_name,
                                     position,
                                     &tags,
+                                    self.default_branch(branches, discriminator),
                                 )
                                 .ok()
                             })
@@ -6331,6 +6419,8 @@ mod tests {
                     discriminator: Some(Box::new(Discriminator {
                         property_name: "kind".to_owned(),
                         mapping: Vec::new(),
+                        default_mapping: None,
+                        parent_requires: false,
                         source: source("/discriminator"),
                     })),
                     meta: meta("/union"),
@@ -6359,6 +6449,8 @@ mod tests {
             discriminator: Some(Box::new(Discriminator {
                 property_name: "kind".to_owned(),
                 mapping: Vec::new(),
+                default_mapping: None,
+                parent_requires: false,
                 source: source("/unique-discriminator"),
             })),
             meta: meta("/unique"),
@@ -10727,6 +10819,223 @@ mod tests {
             !generated_body(silent).contains("Responses"),
             "{}",
             generated_body(silent)
+        );
+    }
+
+    /// A `Pet` union over `Cat`, `Dog` and `OtherPet` discriminated by `petType`, where `Cat` and
+    /// `Dog` take `cat_tag`/`dog_tag` as their required `petType` schema and `OtherPet` leaves it an
+    /// optional string. `discriminator` and `pet` patch the discriminator and the `Pet` schema.
+    fn pet_union_document(version: &str, tag: Value, discriminator: Value, pet: Value) -> Value {
+        let tagged = |name: &str| {
+            json!({
+                "type": "object",
+                "required": ["petType", "name"],
+                "properties": { "petType": tag.clone(), "name": { "type": "string" } },
+                "title": name
+            })
+        };
+        let mut pet_schema = json!({
+            "oneOf": [
+                { "$ref": "#/components/schemas/Cat" },
+                { "$ref": "#/components/schemas/Dog" },
+                { "$ref": "#/components/schemas/OtherPet" }
+            ],
+            "discriminator": discriminator
+        });
+        pet_schema
+            .as_object_mut()
+            .expect("Pet is an object")
+            .extend(pet.as_object().expect("patch is an object").clone());
+        let mut cat = tagged("Cat");
+        let mut dog = tagged("Dog");
+        if tag.get("type").is_none() {
+            cat["properties"]["petType"] = json!({ "const": "cat" });
+            dog["properties"]["petType"] = json!({ "const": "dog" });
+        }
+        json!({
+            "openapi": version,
+            "info": { "title": "test", "version": "1" },
+            "paths": { "/pets": { "get": { "operationId": "listPets", "responses": {
+                "200": { "description": "ok", "content": { "application/json": {
+                    "schema": { "$ref": "#/components/schemas/Pet" } } } } } } } },
+            "components": { "schemas": {
+                "Pet": pet_schema,
+                "Cat": cat,
+                "Dog": dog,
+                "OtherPet": {
+                    "type": "object",
+                    "required": ["name"],
+                    "properties": { "petType": { "type": "string" }, "name": { "type": "string" } }
+                }
+            } }
+        })
+    }
+
+    fn pet_mapping() -> Value {
+        json!({ "cat": "#/components/schemas/Cat", "dog": "#/components/schemas/Dog" })
+    }
+
+    fn diagnostic_codes(diagnostics: &[Diagnostic]) -> Vec<(&'static str, Severity)> {
+        diagnostics
+            .iter()
+            .map(|diagnostic| (diagnostic.code, diagnostic.severity))
+            .collect()
+    }
+
+    fn pet_declaration(files: &[GeneratedFile]) -> &str {
+        let pet = files
+            .iter()
+            .find(|file| file.relative_path.ends_with("components/pet.ts"))
+            .expect("Pet component");
+        generated_body(pet)
+            .lines()
+            .find(|line| line.starts_with("export type Pet ="))
+            .expect("Pet declaration")
+    }
+
+    #[test]
+    fn a_default_mapping_branch_needs_no_tag_of_its_own() {
+        let (files, diagnostics) = compile(
+            pet_union_document(
+                "3.2.0",
+                json!(null),
+                json!({ "propertyName": "petType", "mapping": pet_mapping(), "defaultMapping": "OtherPet" }),
+                json!({}),
+            ),
+            json!({}),
+        );
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        assert_eq!(
+            pet_declaration(&files),
+            "export type Pet = Cat | Dog | OtherPet;"
+        );
+    }
+
+    #[test]
+    fn tagged_projection_leaves_the_default_mapping_branch_untagged() {
+        let (files, diagnostics) = compile(
+            pet_union_document(
+                "3.2.0",
+                json!({ "type": "string" }),
+                json!({ "propertyName": "petType", "mapping": pet_mapping(), "defaultMapping": "OtherPet" }),
+                json!({}),
+            ),
+            json!({ "types": { "discriminatedUnions": "tagged" } }),
+        );
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        assert_eq!(
+            pet_declaration(&files),
+            "export type Pet = (Cat & { petType: \"cat\" }) | (Dog & { petType: \"dog\" }) | OtherPet;"
+        );
+        // A default branch that fixes its own optional tag is still exempt from requiring it.
+        let mut document = pet_union_document(
+            "3.2.0",
+            json!({ "type": "string" }),
+            json!({ "propertyName": "petType", "mapping": pet_mapping(), "defaultMapping": "OtherPet" }),
+            json!({}),
+        );
+        document["components"]["schemas"]["OtherPet"]["properties"]["petType"] =
+            json!({ "type": "string", "enum": ["other"] });
+        let (_files, diagnostics) = compile(
+            document,
+            json!({ "types": { "discriminatedUnions": "tagged" } }),
+        );
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        // Nor is a default branch that requires an open tag given its component name as one.
+        let mut document = pet_union_document(
+            "3.2.0",
+            json!({ "type": "string" }),
+            json!({ "propertyName": "petType", "mapping": pet_mapping(), "defaultMapping": "OtherPet" }),
+            json!({}),
+        );
+        document["components"]["schemas"]["OtherPet"]["required"] = json!(["petType", "name"]);
+        let (files, diagnostics) = compile(
+            document,
+            json!({ "types": { "discriminatedUnions": "tagged" } }),
+        );
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        assert_eq!(
+            pet_declaration(&files),
+            "export type Pet = (Cat & { petType: \"cat\" }) | (Dog & { petType: \"dog\" }) | OtherPet;"
+        );
+    }
+
+    #[test]
+    fn a_3_2_optional_discriminator_without_default_mapping_is_an_error() {
+        let discriminator = json!({ "propertyName": "petType", "mapping": pet_mapping() });
+        let (_files, diagnostics) = compile(
+            pet_union_document("3.2.0", json!(null), discriminator.clone(), json!({})),
+            json!({}),
+        );
+        assert_eq!(
+            diagnostic_codes(&diagnostics),
+            [(CODE_DISCRIMINATOR_DEFAULT_REQUIRED, Severity::Error)]
+        );
+        // A `required` beside the discriminator makes the property required for every branch.
+        let (_files, diagnostics) = compile(
+            pet_union_document(
+                "3.2.0",
+                json!(null),
+                discriminator.clone(),
+                json!({ "required": ["petType"] }),
+            ),
+            json!({}),
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .all(|diagnostic| diagnostic.code != CODE_DISCRIMINATOR_DEFAULT_REQUIRED),
+            "{diagnostics:#?}"
+        );
+        // A `defaultMapping` naming no branch selects nothing, so the requirement still stands.
+        let (_files, diagnostics) = compile(
+            pet_union_document(
+                "3.2.0",
+                json!(null),
+                json!({ "propertyName": "petType", "mapping": pet_mapping(), "defaultMapping": "Ghost" }),
+                json!({}),
+            ),
+            json!({}),
+        );
+        assert_eq!(
+            diagnostic_codes(&diagnostics),
+            [
+                (CODE_MAPPING_TARGET, Severity::Warning),
+                (CODE_DISCRIMINATOR_DEFAULT_REQUIRED, Severity::Error)
+            ]
+        );
+        // OpenAPI 3.1 keeps its narrowing warning.
+        let (_files, diagnostics) = compile(
+            pet_union_document("3.1.1", json!(null), discriminator, json!({})),
+            json!({}),
+        );
+        assert_eq!(
+            diagnostic_codes(&diagnostics),
+            [(CODE_DISCRIMINATOR_NARROWING, Severity::Warning)]
+        );
+    }
+
+    #[test]
+    fn a_3_1_default_mapping_is_reported_and_ignored() {
+        let (files, diagnostics) = compile(
+            pet_union_document(
+                "3.1.1",
+                json!(null),
+                json!({ "propertyName": "petType", "mapping": pet_mapping(), "defaultMapping": "OtherPet" }),
+                json!({}),
+            ),
+            json!({}),
+        );
+        assert_eq!(
+            diagnostic_codes(&diagnostics),
+            [
+                ("OASTS2201", Severity::Warning),
+                (CODE_DISCRIMINATOR_NARROWING, Severity::Warning)
+            ]
+        );
+        assert_eq!(
+            pet_declaration(&files),
+            "export type Pet = Cat | Dog | OtherPet;"
         );
     }
 

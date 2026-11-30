@@ -1614,6 +1614,29 @@ mod tests {
     }
 
     #[test]
+    fn a_discriminator_default_mapping_target_is_a_reachability_root() {
+        let (_temp, ir) = ir_from(json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": { "/pets": { "get": { "operationId": "listPets", "responses": {
+                "200": { "description": "ok", "content": { "application/json": {
+                    "schema": { "$ref": "#/components/schemas/Pet" } } } } } } } },
+            "components": { "schemas": {
+                "Pet": {
+                    "oneOf": [{ "$ref": "#/components/schemas/Dog" }],
+                    "discriminator": { "propertyName": "kind", "defaultMapping": "Other" }
+                },
+                "Dog": { "type": "object" },
+                "Other": { "type": "object" },
+                "Unused": { "type": "object" }
+            } }
+        }));
+        let mut sink = DiagnosticSink::new();
+        let pruned = apply(ir, None, std::path::Path::new("oasts.yaml"), &mut sink);
+        assert_eq!(schema_names(&pruned), vec!["Pet", "Dog", "Other"]);
+    }
+
+    #[test]
     fn a_bare_mapping_name_resolves_like_a_component_reference() {
         let (_temp, ir) = ir_from(json!({
             "openapi": "3.1.0",

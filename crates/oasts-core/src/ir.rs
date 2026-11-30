@@ -866,6 +866,11 @@ pub enum TupleRest {
 pub struct Discriminator {
     pub property_name: String,
     pub mapping: Vec<(String, String)>,
+    /// OpenAPI 3.2 `defaultMapping`: the schema a payload selects when its discriminating value is
+    /// absent or matches no mapping. Always `None` for an earlier document.
+    pub default_mapping: Option<String>,
+    /// Whether the schema declaring the discriminator lists its property in its own `required`.
+    pub parent_requires: bool,
     pub source: SourceRef,
 }
 
@@ -1115,7 +1120,7 @@ mod tests {
         assert_eq!(size_of::<SchemaDocs>(), 200);
         assert_eq!(size_of::<EnumExtensionData>(), 288);
         assert_eq!(size_of::<NumericConstraints>(), 120);
-        assert_eq!(size_of::<Discriminator>(), 112);
+        assert_eq!(size_of::<Discriminator>(), 144);
         assert_eq!(size_of::<SourceRef>(), 64);
     }
 

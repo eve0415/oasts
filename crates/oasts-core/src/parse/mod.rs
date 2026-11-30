@@ -2841,9 +2841,41 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 }
             }
         }
+        let default_mapping = match object.get("defaultMapping") {
+            None => None,
+            Some(_) if self.version < OasVersion::V3_2 => {
+                self.sink.push(self.unsupported_diagnostic(
+                    parent.doc_id,
+                    &append_pointer(&pointer, "defaultMapping"),
+                    "discriminator 'defaultMapping' requires OpenAPI 3.2 and is ignored",
+                ));
+                None
+            }
+            Some(Value::String(target)) => Some(target.clone()),
+            Some(_) => {
+                self.sink.push(self.warning_diagnostic(
+                    CODE_MAPPING_VALUE_SHAPE,
+                    parent.doc_id,
+                    &append_pointer(&pointer, "defaultMapping"),
+                    "discriminator defaultMapping is not a string; it is dropped and selects no schema",
+                ));
+                None
+            }
+        };
+        let parent_requires = parent
+            .value
+            .get("required")
+            .and_then(Value::as_array)
+            .is_some_and(|required| {
+                required
+                    .iter()
+                    .any(|name| name.as_str() == Some(property_name.as_str()))
+            });
         Some(Discriminator {
             property_name,
             mapping,
+            default_mapping,
+            parent_requires,
             source: self.source(parent.doc_id, &pointer),
         })
     }
@@ -3934,7 +3966,12 @@ pub(crate) fn collect_schema_refs(schema: &SchemaNode, out: &mut Vec<(SchemaRef,
             // A discriminator mapping names a component the branches need not `$ref` — it is a
             // reference in every sense that matters here, even though it is not spelled `$ref`.
             if let Some(discriminator) = discriminator {
-                for (_, target) in &discriminator.mapping {
+                for target in discriminator
+                    .mapping
+                    .iter()
+                    .map(|(_, target)| target)
+                    .chain(&discriminator.default_mapping)
+                {
                     out.push((
                         mapping_schema_ref(&discriminator.source, target),
                         RefOrigin::DiscriminatorMapping,
@@ -11562,5 +11599,57 @@ mod tests {
         assert!(codes("3.2.0", "https://{region}.example.test/{zone}").is_empty());
         assert!(codes("3.2.0", "https://{region}.example.test/{").is_empty());
         assert!(codes("3.1.1", repeated).is_empty());
+    }
+
+    #[test]
+    fn a_discriminator_default_mapping_is_read_from_3_2_only() {
+        let document = |version: &str, default_mapping: Value| {
+            json!({
+                "openapi": version,
+                "paths": {},
+                "components": { "schemas": {
+                    "Pet": {
+                        "oneOf": [{ "$ref": "#/components/schemas/Cat" }],
+                        "discriminator": { "propertyName": "kind", "defaultMapping": default_mapping }
+                    },
+                    "Cat": { "type": "object" }
+                } }
+            })
+        };
+        let parsed = |version: &str, default_mapping: Value| {
+            let (_temp, ir, sink) = parse_value(&document(version, default_mapping));
+            let SchemaNode::OneOf {
+                discriminator: Some(discriminator),
+                ..
+            } = &ir.schemas[0].schema
+            else {
+                panic!("discriminated oneOf");
+            };
+            (
+                discriminator.default_mapping.clone(),
+                codes_at(
+                    &sink,
+                    "/components/schemas/Pet/discriminator/defaultMapping",
+                )
+                .into_iter()
+                .map(|(code, severity)| (code.to_owned(), severity))
+                .collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(
+            parsed("3.2.0", json!("Cat")),
+            (Some("Cat".to_owned()), Vec::new())
+        );
+        assert_eq!(
+            parsed("3.2.0", json!(["Cat"])),
+            (
+                None,
+                vec![(CODE_MAPPING_VALUE_SHAPE.to_owned(), Severity::Warning)]
+            )
+        );
+        assert_eq!(
+            parsed("3.1.1", json!("Cat")),
+            (None, vec![(CODE_UNSUPPORTED.to_owned(), Severity::Warning)])
+        );
     }
 }
