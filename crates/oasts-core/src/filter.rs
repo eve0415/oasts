@@ -255,7 +255,12 @@ fn report_unmatched_patterns(
         .chain(ir.webhooks.iter().flat_map(|webhook| &webhook.operations))
     {
         selectable.record_operation(filters, operation);
-        loosely.record_operation_with(filters, operation, Pattern::matches_loosely);
+        loosely.record_operation_with(
+            filters,
+            operation,
+            Pattern::matches_loosely,
+            Pattern::matches_loosely,
+        );
     }
 
     // Callback operations are matched separately because they are never filtered independently
@@ -371,17 +376,26 @@ impl UnmatchedPatterns {
         Self { matched }
     }
 
-    /// Records everything one operation matches, across all four axes.
+    /// Records everything one operation matches, across all four axes, with the matchers selection
+    /// itself uses — so a methods pattern that selects an operation regardless of case is never
+    /// also reported as matching nothing.
     fn record_operation(&mut self, filters: &Filters, operation: &Operation) {
-        self.record_operation_with(filters, operation, Pattern::matches);
+        self.record_operation_with(
+            filters,
+            operation,
+            Pattern::matches,
+            Pattern::matches_ignoring_ascii_case,
+        );
     }
 
-    /// As `record_operation`, with the matcher supplied.
+    /// As `record_operation`, with the matchers supplied: one for the methods axis, one for the
+    /// rest.
     fn record_operation_with(
         &mut self,
         filters: &Filters,
         operation: &Operation,
         matches: fn(&Pattern, &str) -> bool,
+        method_matches: fn(&Pattern, &str) -> bool,
     ) {
         self.record(
             filters.tags.as_ref(),
@@ -405,7 +419,7 @@ impl UnmatchedPatterns {
             filters.methods.as_ref(),
             Axis::Methods,
             Some(std::slice::from_ref(&operation.method)),
-            matches,
+            method_matches,
         );
     }
 
@@ -1231,6 +1245,47 @@ mod tests {
             codes(&diagnostics),
             [CODE_FILTER_UNMATCHED],
             "the typo is reported, not the empty result it caused"
+        );
+    }
+
+    #[test]
+    fn the_methods_axis_matches_query_and_additional_methods_ignoring_case() {
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": {
+                "/items": {
+                    "get": { "operationId": "listItems", "responses": { "204": { "description": "ok" } } },
+                    "query": { "operationId": "searchItems", "responses": { "204": { "description": "ok" } } },
+                    "additionalOperations": {
+                        "X-PURGE": { "operationId": "purgeItems", "responses": { "204": { "description": "ok" } } }
+                    }
+                }
+            }
+        });
+        let survivors = |filters: Value| {
+            let (_temp, ir) = ir_from(document.clone());
+            let mut sink = DiagnosticSink::new();
+            let filtered = apply(
+                ir,
+                Some(&filters_from(filters)),
+                std::path::Path::new("oasts.yaml"),
+                &mut sink,
+            );
+            assert!(sink.as_slice().is_empty(), "{:#?}", sink.as_slice());
+            filtered
+                .operations
+                .iter()
+                .filter_map(|operation| operation.operation_id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            survivors(json!({ "methods": { "include": ["QUERY", "x-purge"] } })),
+            ["searchItems", "purgeItems"]
+        );
+        assert_eq!(
+            survivors(json!({ "methods": { "exclude": ["/x-.*/i"] } })),
+            ["listItems", "searchItems"]
         );
     }
 
