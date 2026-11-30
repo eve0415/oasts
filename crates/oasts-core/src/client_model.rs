@@ -4837,6 +4837,7 @@ mod tests {
             examples: Vec::new(),
             encodings: Vec::new(),
             streaming_marked,
+            sequence: None,
             oas_version: OasVersion::V3_1,
             source: SourceRef::new("openapi.json", "/media"),
         }

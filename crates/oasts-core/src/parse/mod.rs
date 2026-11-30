@@ -1935,6 +1935,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                     .get("x-oasts-streaming")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
+                sequence: None,
                 oas_version: self.version,
                 source: self.source(node.doc_id, &pointer),
             }));

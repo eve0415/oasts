@@ -821,6 +821,7 @@ mod tests {
             examples: Vec::new(),
             encodings,
             streaming_marked: false,
+            sequence: None,
             oas_version: OasVersion::V3_1,
             source: meta(pointer).source,
         }

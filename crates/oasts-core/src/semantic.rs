@@ -3320,6 +3320,7 @@ mod tests {
                 examples: Vec::new(),
                 encodings: Vec::new(),
                 streaming_marked: false,
+                sequence: None,
                 oas_version: crate::ir::OasVersion::V3_2,
                 source: source("/paths/~1target/get/parameters/1/content/application~1json"),
             },
