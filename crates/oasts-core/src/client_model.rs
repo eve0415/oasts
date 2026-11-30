@@ -32,6 +32,9 @@ use crate::semantic::Analyzed;
 
 const CODE_DEEP_OBJECT_FALSE_EXPLODE: &str = "OASTS5005";
 const CODE_CONTENT_CALLER_SERIALIZED: &str = "OASTS5006";
+/// An `in: cookie` parameter declaring `explode: false`. A non-exploded form value joins with `,`,
+/// which a Cookie header cannot carry unencoded, so OAS 3.2 §4.12.2.2 makes the combination invalid.
+const CODE_COOKIE_FALSE_EXPLODE: &str = "OASTS5007";
 const CODE_FORM_SCHEMA_PROPERTIES: &str = "OASTS5106";
 const CODE_URLENCODED_CONTENT_TYPE_IGNORED: &str = "OASTS5109";
 const CODE_MULTIPART_30_STYLE_IGNORED: &str = "OASTS5111";
@@ -1727,6 +1730,21 @@ fn plan_parameters(
                     "explode: false with deepObject is undefined in OAS; treating as deepObject",
                     &parameter.source,
                     Severity::Warning,
+                ));
+            }
+            if version >= OasVersion::V3_2
+                && plan.resolved.location == ParamLocation::Cookie
+                && plan.resolved.style == ParamStyle::Form
+                && parameter.explode == Some(false)
+            {
+                sink.push(source_diagnostic(
+                    CODE_COOKIE_FALSE_EXPLODE,
+                    format!(
+                        "cookie parameter '{}' declares explode: false, which OpenAPI 3.2 makes invalid for cookies because the non-exploded form joins values with ',', a character a Cookie header cannot carry unencoded",
+                        parameter.name
+                    ),
+                    &parameter.source,
+                    Severity::Error,
                 ));
             }
             let projection = projector.project(&parameter.schema);
@@ -7033,6 +7051,35 @@ mod tests {
                 (false, HelperId::HeaderSimple),
             ]
         );
+    }
+
+    #[test]
+    fn a_3_2_cookie_parameter_rejects_an_explicit_false_explode() {
+        let cookie = |explode: Value| {
+            let mut parameter =
+                json!({ "name": "prefs", "in": "cookie", "schema": { "type": "string" } });
+            if !explode.is_null() {
+                parameter["explode"] = explode;
+            }
+            json!([
+                { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } },
+                parameter
+            ])
+        };
+        let codes = |version: &str, explode: Value| {
+            let (_model, sink) = parameter_model(version, cookie(explode));
+            sink.as_slice()
+                .iter()
+                .map(|diagnostic| (diagnostic.code, diagnostic.severity))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            codes("3.2.0", json!(false)),
+            [("OASTS5007", Severity::Error)]
+        );
+        assert!(codes("3.2.0", json!(true)).is_empty());
+        assert!(codes("3.2.0", Value::Null).is_empty());
+        assert!(codes("3.1.1", json!(false)).is_empty());
     }
 
     fn content_param_model(
