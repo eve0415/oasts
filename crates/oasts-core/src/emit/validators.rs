@@ -1357,7 +1357,13 @@ impl<'scope, 'model, 'input> FnBody<'scope, 'model, 'input> {
             evaluated_properties,
         ) {
             if annotation_sources_complete {
-                self.gen_unevaluated_properties(schema, evaluated, val, path, iss, evaluation);
+                // `gen_schema_inline` installs a property recorder whenever the schema carries
+                // `unevaluatedProperties`, which is what made `evaluated_properties` present.
+                let record = evaluation
+                    .property
+                    .as_deref()
+                    .expect("unevaluatedProperties installs its own property recorder");
+                self.gen_unevaluated_properties(schema, evaluated, record, val, path, iss);
             } else {
                 self.scope
                     .record_incomplete_applicator("unevaluatedProperties", &schema.meta().source);
@@ -1367,7 +1373,12 @@ impl<'scope, 'model, 'input> FnBody<'scope, 'model, 'input> {
             (applicators.unevaluated_items.as_deref(), evaluated_items)
         {
             if annotation_sources_complete {
-                self.gen_unevaluated_items(schema, evaluated, val, path, iss, evaluation);
+                // As above: `unevaluatedItems` made `gen_schema_inline` install an item recorder.
+                let record = evaluation
+                    .item
+                    .as_deref()
+                    .expect("unevaluatedItems installs its own item recorder");
+                self.gen_unevaluated_items(schema, evaluated, record, val, path, iss);
             } else {
                 self.scope
                     .record_incomplete_applicator("unevaluatedItems", &schema.meta().source);
@@ -1919,10 +1930,10 @@ impl<'scope, 'model, 'input> FnBody<'scope, 'model, 'input> {
         &mut self,
         schema: &SchemaNode,
         evaluated: &str,
+        record: &str,
         val: &str,
         path: &str,
         iss: &str,
-        evaluation: &EvaluationCallbacks,
     ) {
         let out_len = self.out.len();
         let helpers_len = self.helpers.len();
@@ -1956,9 +1967,7 @@ impl<'scope, 'model, 'input> FnBody<'scope, 'model, 'input> {
                 .record_incomplete_applicator("unevaluatedProperties", &schema.meta().source);
             return;
         }
-        if let Some(callback) = &evaluation.property {
-            self.line(&format!("{callback}?.(key);"));
-        }
+        self.line(&format!("{record}?.(key);"));
         self.close("}");
         self.close("}");
         self.close("}");
@@ -1968,10 +1977,10 @@ impl<'scope, 'model, 'input> FnBody<'scope, 'model, 'input> {
         &mut self,
         schema: &SchemaNode,
         evaluated: &str,
+        record: &str,
         val: &str,
         path: &str,
         iss: &str,
-        evaluation: &EvaluationCallbacks,
     ) {
         let out_len = self.out.len();
         let helpers_len = self.helpers.len();
@@ -2005,9 +2014,7 @@ impl<'scope, 'model, 'input> FnBody<'scope, 'model, 'input> {
                 .record_incomplete_applicator("unevaluatedItems", &schema.meta().source);
             return;
         }
-        if let Some(callback) = &evaluation.item {
-            self.line(&format!("{callback}?.(index);"));
-        }
+        self.line(&format!("{record}?.(index);"));
         self.close("}");
         self.close("}");
         self.close("}");
@@ -4578,13 +4585,12 @@ mod tests {
             1,
             "{content}"
         );
-        let mut warned = false;
-        for diagnostic in &diagnostics {
-            if diagnostic.code == "OASTS4104" {
-                warned = true;
-            }
-        }
-        assert!(warned, "{diagnostics:#?}");
+        assert!(
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "OASTS4104"),
+            "{diagnostics:#?}"
+        );
     }
 
     #[test]
@@ -4625,12 +4631,11 @@ mod tests {
             }),
         );
 
-        let mut fatal = Vec::new();
-        for diagnostic in &diagnostics {
-            if diagnostic.code == "OASTS4105" {
-                fatal.push(diagnostic.message.as_str());
-            }
-        }
+        let fatal = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == "OASTS4105")
+            .map(|diagnostic| diagnostic.message.as_str())
+            .collect::<Vec<_>>();
         assert_eq!(fatal.len(), 1, "{diagnostics:#?}");
         assert!(fatal[0].contains("ReadQueryAWireValue"), "{fatal:?}");
     }
@@ -6345,6 +6350,50 @@ mod tests {
         }
     }
 
+    /// A `readOnly` property gives the component a Request validator beside the Neutral one, so the
+    /// same incomplete `not` is emitted, and recorded, once per variant. It is still one defect at
+    /// one location and is reported once.
+    #[test]
+    fn an_incomplete_applicator_shared_by_position_variants_is_reported_once() {
+        let (files, diagnostics) = compile(doc_31(json!({
+            "Incomplete": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "readOnly": true },
+                    "email": { "not": { "type": "string", "format": "idn-email" } }
+                }
+            }
+        })));
+        let content = component(&files, "incomplete");
+        assert!(content.contains("export function validateIncompleteRequest("));
+        let incomplete = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == CODE_INCOMPLETE_APPLICATOR)
+            .map(|diagnostic| diagnostic.json_pointer.as_deref())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            incomplete,
+            [Some("/components/schemas/Incomplete/properties/email/not")]
+        );
+    }
+
+    /// Under 3.0 `exclusiveMinimum: true` only makes `minimum` strict. With no `minimum` there is no
+    /// threshold to strengthen, so no lower bound is emitted.
+    #[test]
+    fn a_boolean_exclusive_bound_without_its_inclusive_bound_emits_no_check() {
+        let (files, diagnostics) = compile(doc_30(json!({
+            "Unbounded": { "type": "number", "exclusiveMinimum": true, "maximum": 5 }
+        })));
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let content = component(&files, "unbounded");
+        assert!(
+            content.contains(
+                "  if (typeof value === \"number\" && Number.isFinite(value)) {\n    if (value > 5) {\n      issues.push(issue(path, \"greater than maximum 5\"));\n    }\n  } else {\n"
+            ),
+            "{content}"
+        );
+    }
+
     #[test]
     fn incomplete_not_follows_refs_with_the_real_emitter() {
         let (files, diagnostics) = compile(doc_31(json!({
@@ -6500,6 +6549,12 @@ mod tests {
                 "type": "array",
                 "minContains": 2,
                 "maxContains": 3
+            },
+            "PropertyContains": {
+                "type": "object",
+                "properties": {
+                    "tags": { "type": "array", "contains": { "type": "integer" } }
+                }
             }
         })));
         assert!(
@@ -6523,6 +6578,15 @@ mod tests {
         assert!(!standalone_bounds.contains("matches"));
         assert!(!standalone_bounds.contains("minContains"));
         assert!(!standalone_bounds.contains("maxContains"));
+        // A `contains` below a property has no evaluation callback to report matches to.
+        let property = component(&files, "propertycontains");
+        assert!(
+            property.contains(
+                "          if (issues2.length === 0) {\n            matches1 += 1;\n          }\n"
+            ),
+            "{property}"
+        );
+        assert!(!property.contains("evaluatedItem?.("), "{property}");
     }
 
     #[test]
@@ -8535,7 +8599,7 @@ mod tests {
             "Thing": {
                 "type": "object",
                 "required": ["meta"],
-                "properties": { "meta": {} }
+                "properties": { "meta": {}, "extra": {} }
             }
         })));
         assert_clean(&diagnostics);
@@ -8544,6 +8608,15 @@ mod tests {
         assert!(content.contains("issues.push(issue(path, \"missing required property meta\"));"));
         assert!(!content.contains("value[\"meta\"]"));
         assert!(!content.contains("const value0"));
+        // The optional no-op property contributes no check at all: the required presence test is
+        // followed directly by the evaluation-annotation block.
+        assert!(
+            content.contains(
+                "  if (isRecord(value)) {\n    if (!Object.hasOwn(value, \"meta\")) {\n      issues.push(issue(path, \"missing required property meta\"));\n    }\n    if (evaluatedProperty !== undefined) {\n"
+            ),
+            "{content}"
+        );
+        assert!(!content.contains("value[\"extra\"]"));
     }
 
     #[test]
