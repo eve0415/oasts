@@ -40,8 +40,7 @@ pub enum HelperId {
     ContentJsonPath,
     ContentJsonQuery,
     ContentJsonHeader,
-    /// A `form` cookie value under OpenAPI 3.2 `allowReserved`: the reserved characters a Cookie
-    /// header admits pass raw, while `,` and `;` stay encoded because they would end the pair.
+    /// A `form` cookie value under OpenAPI 3.2 `allowReserved`: the reserved characters a Cookie header admits pass raw, while `,` and `;` stay encoded because they would end the pair.
     CookieForm,
 }
 
@@ -73,8 +72,7 @@ impl HelperId {
         Self::CookieForm,
     ];
 
-    /// The `serialize.ts` helper region that defines this serializer, which is also the name the
-    /// MSW kernel looks the serializer's inverse up by.
+    /// The `serialize.ts` helper region that defines this serializer, which is also the name the MSW kernel looks the serializer's inverse up by.
     #[must_use]
     pub(crate) fn region_id(self) -> &'static str {
         match self {
@@ -169,9 +167,7 @@ pub(crate) fn resolve_parameter_serialization(
     let explode = parameter
         .explode
         .unwrap_or(matches!(style, ParamStyle::Form | ParamStyle::DeepObject));
-    // OAS 3.1 §4.8.12 applies allowReserved to `in: query` only. OAS 3.2 §4.12.2.2 widens it to
-    // every location that percent-encodes: path, query, and a `form` cookie. A header never
-    // percent-encodes, so the flag never reaches its serializer.
+    // OAS 3.1 §4.8.12 applies allowReserved to `in: query` only. OAS 3.2 §4.12.2.2 widens it to every location that percent-encodes: path, query, and a `form` cookie. A header never percent-encodes, so the flag never reaches its serializer.
     let allow_reserved = parameter.allow_reserved
         && match parameter.location {
             ParamLocation::Query => true,
@@ -180,9 +176,7 @@ pub(crate) fn resolve_parameter_serialization(
             ParamLocation::Header => false,
         };
     let helper = match classify_param_content(parameter, schema_is_string_only) {
-        // The query serializer would pass `,` and `;` raw under allowReserved, and either one
-        // ends a cookie-pair in the joined Cookie header (RFC 6265 §4.2.1), so a reserved-expanding
-        // cookie takes its own serializer.
+        // The query serializer would pass `,` and `;` raw under allowReserved, and either one ends a cookie-pair in the joined Cookie header (RFC 6265 §4.2.1), so a reserved-expanding cookie takes its own serializer.
         ParamContentClass::SchemaStyle
             if parameter.location == ParamLocation::Cookie && allow_reserved =>
         {

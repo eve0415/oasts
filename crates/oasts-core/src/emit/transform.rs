@@ -93,10 +93,7 @@ pub(crate) fn resolve_dispatch(
     let mut open_default = None;
     if let Some(discriminator) = discriminator {
         let (mapping_targets, _dangling) = emitter.mapping_targets(discriminator);
-        // The OpenAPI 3.2 `defaultMapping` branch converts whatever no tag selects, and it need not
-        // require the tag. It must still fix the tag to literals: the dispatch narrows each tagged
-        // arm by equality, and a default branch whose tag admits any string stays in every arm's
-        // narrowed type, so the tagged conversions would not typecheck.
+        // The OpenAPI 3.2 `defaultMapping` branch converts whatever no tag selects, and it need not require the tag. It must still fix the tag to literals: the dispatch narrows each tagged arm by equality, and a default branch whose tag admits any string stays in every arm's narrowed type, so the tagged conversions would not typecheck.
         let (default, open) = match emitter.default_branch(branches, discriminator) {
             Some(index)
                 if emitter
@@ -110,8 +107,7 @@ pub(crate) fn resolve_dispatch(
             {
                 (Some(index), None)
             }
-            // The default branch is named as the cause only when it is the one branch that keeps
-            // the dispatch from narrowing.
+            // The default branch is named as the cause only when it is the one branch that keeps the dispatch from narrowing.
             open => (
                 None,
                 open.filter(|&index| {
@@ -2968,10 +2964,7 @@ impl<'a, 'model, 'input> PairBuilder<'a, 'model, 'input> {
         kind_test(kinds, value)
     }
 
-    /// Chains one ternary per converting branch, falling through to the value itself — or, with a
-    /// `fallback` branch that converts, to that branch's conversion. A fallback makes every other
-    /// arm significant, so a non-converting arm then stays as `test ? value` rather than letting its
-    /// values reach the fallback. Emitted in declared branch order, so the bytes follow the document.
+    /// Chains one ternary per converting branch, falling through to the value itself — or, with a `fallback` branch that converts, to that branch's conversion. A fallback makes every other arm significant, so a non-converting arm then stays as `test ? value` rather than letting its values reach the fallback. Emitted in declared branch order, so the bytes follow the document.
     fn dispatch_arms(
         &mut self,
         Arms { arms, fallback }: Arms,
@@ -3007,8 +3000,7 @@ impl<'a, 'model, 'input> PairBuilder<'a, 'model, 'input> {
     }
 }
 
-/// The ternary arms of one union dispatch, as `(test, branch index)` in emission order, and the
-/// branch converting whatever no arm selects.
+/// The ternary arms of one union dispatch, as `(test, branch index)` in emission order, and the branch converting whatever no arm selects.
 struct Arms {
     arms: Vec<(String, usize)>,
     fallback: Option<usize>,
@@ -3775,9 +3767,7 @@ mod tests {
         );
     }
 
-    /// A 3.2 `Notice` over `Scheduled` and `Cancelled` (each requiring a literal `kind`) and an
-    /// `Other` default branch; `other_kind` is `Other`'s optional `kind` schema and `cancelled_on`
-    /// the schema of `Cancelled.on`.
+    /// A 3.2 `Notice` over `Scheduled` and `Cancelled` (each requiring a literal `kind`) and an `Other` default branch; `other_kind` is `Other`'s optional `kind` schema and `cancelled_on` the schema of `Cancelled.on`.
     fn default_notice_document(other_kind: Value, cancelled_on: Value) -> Value {
         let mut document = notice_document(json!({
             "Scheduled": {

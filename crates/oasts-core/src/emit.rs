@@ -102,8 +102,7 @@ const CODE_DISCRIMINATOR_PROOF: &str = "OASTS4205";
 /// A discriminator whose proof can select branches but whose emitted TypeScript union does not
 /// carry required unit-literal tags on every branch, so consumers cannot narrow it exhaustively.
 const CODE_DISCRIMINATOR_NARROWING: &str = "OASTS4207";
-/// An OpenAPI 3.2 discriminator whose property some branch leaves optional, with no `defaultMapping`
-/// to say which schema a payload without it selects. OAS 3.2 §4.25.1 requires one.
+/// An OpenAPI 3.2 discriminator whose property some branch leaves optional, with no `defaultMapping` to say which schema a payload without it selects. OAS 3.2 §4.25.1 requires one.
 const CODE_DISCRIMINATOR_DEFAULT_REQUIRED: &str = "OASTS4208";
 /// A union whose branches convert date/time values differently, where no JSON value kind and no
 /// declared discriminator tells them apart. Applying either branch's conversion to the other's value
@@ -1207,9 +1206,7 @@ impl<'model, 'input> Emitter<'model, 'input> {
         diagnostics
     }
 
-    /// `conjoined` collects the discriminators an `allOf` sibling makes required, keyed by the
-    /// discriminator's source; the walk visits a conjunction before its branches, so an entry is
-    /// in place by the time its union is validated.
+    /// `conjoined` collects the discriminators an `allOf` sibling makes required, keyed by the discriminator's source; the walk visits a conjunction before its branches, so an entry is in place by the time its union is validated.
     fn validate_schema(
         &self,
         schema: &SchemaNode,
@@ -1260,8 +1257,7 @@ impl<'model, 'input> Emitter<'model, 'input> {
                 );
             }
             SchemaNode::AllOf { branches, .. } => {
-                // `{allOf: [Base], oneOf: [...], discriminator}` lowers to a conjunction whose union
-                // branch cannot see that `Base` requires the property.
+                // `{allOf: [Base], oneOf: [...], discriminator}` lowers to a conjunction whose union branch cannot see that `Base` requires the property.
                 for (index, branch) in branches.iter().enumerate() {
                     if let SchemaNode::OneOf {
                         discriminator: Some(discriminator),
@@ -1291,8 +1287,7 @@ impl<'model, 'input> Emitter<'model, 'input> {
         });
     }
 
-    /// Whether every payload `schema` admits carries `property`: an object declaring it required,
-    /// a conjunction any of whose constituents does, or a union all of whose branches do.
+    /// Whether every payload `schema` admits carries `property`: an object declaring it required, a conjunction any of whose constituents does, or a union all of whose branches do.
     fn property_required<'a>(
         &'a self,
         schema: &'a SchemaNode,
@@ -1734,8 +1729,7 @@ impl<'model, 'input> Emitter<'model, 'input> {
                 self.implicit_tag(branch).into_iter().collect()
             };
 
-            // The default branch is selected by the absence of a matching tag, so an inline one,
-            // which has no component name to stand in for a tag, proves none and needs none.
+            // The default branch is selected by the absence of a matching tag, so an inline one, which has no component name to stand in for a tag, proves none and needs none.
             if effective.is_empty() && Some(index) != default {
                 return Err((
                     CODE_DISCRIMINATOR,
@@ -1759,9 +1753,7 @@ impl<'model, 'input> Emitter<'model, 'input> {
         Ok(proven)
     }
 
-    /// The index of the branch OpenAPI 3.2 `defaultMapping` selects, resolved the way a `mapping`
-    /// value is: a component the branch `$ref`s, or, as a URI reference may also name, the inline
-    /// branch itself. `None` without a `defaultMapping`, or when it names no branch of this union.
+    /// The index of the branch OpenAPI 3.2 `defaultMapping` selects, resolved the way a `mapping` value is: a component the branch `$ref`s, or, as a URI reference may also name, the inline branch itself. `None` without a `defaultMapping`, or when it names no branch of this union.
     pub(super) fn default_branch(
         &self,
         branches: &[SchemaNode],
@@ -1814,24 +1806,11 @@ impl<'model, 'input> Emitter<'model, 'input> {
         target.json_pointer.rsplit('/').next().map(str::to_owned)
     }
 
-    /// The finite value set a branch fixes its tag property to, seen through the `$ref`+allOf idiom:
-    /// a `$ref` resolves and recurses; an object reads the property's own `const`/`enum`; an allOf
-    /// intersects the finite sets its sub-branches prove (the merge that lets the common
-    /// parent+allOf discriminated-union spelling prove). `None` means no finite proof; `Some(empty)`
-    /// means the sub-branches fix the property to disjoint values — an uninhabitable branch. Cycles
-    /// are guarded by a visited set keyed on the resolved `(source_id, json_pointer)`.
-    /// Whether every branch fixes the discriminator property to at least one literal in its **own**
-    /// declared type.
+    /// The finite value set a branch fixes its tag property to, seen through the `$ref`+allOf idiom: a `$ref` resolves and recurses; an object reads the property's own `const`/`enum`; an allOf intersects the finite sets its sub-branches prove (the merge that lets the common parent+allOf discriminated-union spelling prove). `None` means no finite proof; `Some(empty)` means the sub-branches fix the property to disjoint values — an uninhabitable branch. Cycles are guarded by a visited set keyed on the resolved `(source_id, json_pointer)`.
+    /// Whether every branch fixes the discriminator property to at least one literal in its **own** declared type.
     ///
-    /// `prove_discriminator_tags` also accepts a branch whose only proof is a mapping entry. That is
-    /// enough to *choose* a codec, because the mapping says which branch a wire value routes to. It
-    /// is not enough to *emit* the choice: the emitted dispatch narrows with
-    /// `value.<property> === "<tag>"`, and TypeScript narrows on that only where the branch's type
-    /// declares the literal. Under a mapping-only proof every arm still declares `<property>` as
-    /// `string`, and the emitted ternary compiles to a type error rather than a dispatch.
-    /// A branch also has to *require* the property. TypeScript does narrow an optional literal on an
-    /// equality check, but a payload that omits the tag falls through every arm, so the dispatch is
-    /// not exhaustive and its fallback cannot be `never`.
+    /// `prove_discriminator_tags` also accepts a branch whose only proof is a mapping entry. That is enough to *choose* a codec, because the mapping says which branch a wire value routes to. It is not enough to *emit* the choice: the emitted dispatch narrows with `value.<property> === "<tag>"`, and TypeScript narrows on that only where the branch's type declares the literal. Under a mapping-only proof every arm still declares `<property>` as `string`, and the emitted ternary compiles to a type error rather than a dispatch.
+    /// A branch also has to *require* the property. TypeScript does narrow an optional literal on an equality check, but a payload that omits the tag falls through every arm, so the dispatch is not exhaustive and its fallback cannot be `never`.
     ///
     /// The `default` branch is exempt: a payload reaches it by carrying no matching tag.
     pub(super) fn discriminator_branches_fix_a_literal(
@@ -1924,8 +1903,7 @@ impl<'model, 'input> Emitter<'model, 'input> {
             .collect()
     }
 
-    /// `default` is the branch a payload without a matching tag selects: it stays a plain member of
-    /// the union, never intersected with tag literals.
+    /// `default` is the branch a payload without a matching tag selects: it stays a plain member of the union, never intersected with tag literals.
     fn projected_discriminator_values_by_branch(
         &self,
         branches: &[SchemaNode],
@@ -10946,9 +10924,7 @@ mod tests {
         );
     }
 
-    /// A `Pet` union over `Cat`, `Dog` and `OtherPet` discriminated by `petType`, where `Cat` and
-    /// `Dog` take `cat_tag`/`dog_tag` as their required `petType` schema and `OtherPet` leaves it an
-    /// optional string. `discriminator` and `pet` patch the discriminator and the `Pet` schema.
+    /// A `Pet` union over `Cat`, `Dog` and `OtherPet` discriminated by `petType`, where `Cat` and `Dog` take `cat_tag`/`dog_tag` as their required `petType` schema and `OtherPet` leaves it an optional string. `discriminator` and `pet` patch the discriminator and the `Pet` schema.
     fn pet_union_document(version: &str, tag: Value, discriminator: Value, pet: Value) -> Value {
         let tagged = |name: &str| {
             json!({

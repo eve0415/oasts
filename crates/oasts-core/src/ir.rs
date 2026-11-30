@@ -866,8 +866,7 @@ pub enum TupleRest {
 pub struct Discriminator {
     pub property_name: String,
     pub mapping: Vec<(String, String)>,
-    /// OpenAPI 3.2 `defaultMapping`: the schema a payload selects when its discriminating value is
-    /// absent or matches no mapping. Always `None` for an earlier document.
+    /// OpenAPI 3.2 `defaultMapping`: the schema a payload selects when its discriminating value is absent or matches no mapping. Always `None` for an earlier document.
     pub default_mapping: Option<String>,
     /// Whether the schema declaring the discriminator lists its property in its own `required`.
     pub parent_requires: bool,

@@ -8,8 +8,7 @@ export type ParamValue =
   | readonly ParamPrimitive[]
   | Readonly<Record<string, ParamPrimitive>>;
 
-// The reserved characters a component leaves raw: none (`false`), every RFC 3986 reserved
-// character (`true`), or the subset a location admits.
+// The reserved characters a component leaves raw: none (`false`), every RFC 3986 reserved character (`true`), or the subset a location admits.
 type ReservedPolicy = boolean | string;
 // `null` passes the text through unencoded.
 type ComponentPolicy = ReservedPolicy | null;
@@ -327,8 +326,7 @@ export function serializeCookieForm(
   value: ParamValue,
   allowReserved: boolean,
 ): string {
-  // The values' own commas are already encoded, so any left are the form style's list separators,
-  // which a cookie-octet excludes just the same (OAS 3.2 Appendix D).
+  // The values' own commas are already encoded, so any left are the form style's list separators, which a cookie-octet excludes just the same (OAS 3.2 Appendix D).
   return serializeQueryFormValue(
     name,
     value,
@@ -1155,8 +1153,7 @@ function serializeMatrixValue(
 //#endregion
 
 //#region oxs:helper:path-reserved
-// RFC 3986 `pchar`'s reserved members: OAS 3.2 §4.12.2.2 keeps `/`, `?` and `#` out of a path
-// value, and `[` and `]` are not legal in a path segment at all.
+// RFC 3986 `pchar`'s reserved members: OAS 3.2 §4.12.2.2 keeps `/`, `?` and `#` out of a path value, and `[` and `]` are not legal in a path segment at all.
 const PATH_RESERVED = ":@!$&'()*+,;=";
 
 // A path value under OAS 3.2 `allowReserved` keeps every reserved character a path segment admits.

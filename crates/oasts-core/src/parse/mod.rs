@@ -1255,8 +1255,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                     summary,
                     media_types: response.get("content").map_or_else(Vec::new, |content| {
                         let content_pointer = append_pointer(&response_node.pointer, "content");
-                        // OpenAPI 3.2 extends the Encoding Object to multipart and urlencoded
-                        // responses; through 3.1 it applies to request bodies only.
+                        // OpenAPI 3.2 extends the Encoding Object to multipart and urlencoded responses; through 3.1 it applies to request bodies only.
                         self.parse_media_types(
                             NodeView {
                                 doc_id: response_node.doc_id,
@@ -1286,8 +1285,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             .collect()
     }
 
-    /// The Response Object `summary` OpenAPI 3.2 added. An earlier document does not define the
-    /// field, so it is reported and ignored rather than read under a later version's meaning.
+    /// The Response Object `summary` OpenAPI 3.2 added. An earlier document does not define the field, so it is reported and ignored rather than read under a later version's meaning.
     fn parse_response_summary(
         &mut self,
         response_node: &NodeView<'graph>,
@@ -1772,9 +1770,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             .collect()
     }
 
-    /// Reports each variable a server URL template names more than once. The template grammar
-    /// (`server-variable = "{" server-variable-name "}"`, where a name is anything but a brace)
-    /// makes every brace pair one variable expression.
+    /// Reports each variable a server URL template names more than once. The template grammar (`server-variable = "{" server-variable-name "}"`, where a name is anything but a brace) makes every brace pair one variable expression.
     fn diagnose_repeated_server_variables(&mut self, doc_id: DocId, pointer: &str, url: &str) {
         let mut seen: Vec<&str> = Vec::new();
         let mut reported: Vec<&str> = Vec::new();

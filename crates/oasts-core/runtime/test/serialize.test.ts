@@ -105,9 +105,7 @@ describe("parameter styles", () => {
   }
 });
 
-// OpenAPI 3.2 §4.12.2.2 widens `allowReserved` to path and `form` cookie values, each keeping the
-// reserved characters its destination cannot carry encoded. Every RFC 3986 reserved character goes
-// in, so each expected string names exactly which ones pass raw.
+// OpenAPI 3.2 §4.12.2.2 widens `allowReserved` to path and `form` cookie values, each keeping the reserved characters its destination cannot carry encoded. Every RFC 3986 reserved character goes in, so each expected string names exactly which ones pass raw.
 describe("allowReserved outside the query", () => {
   const RESERVED = ":/?#[]@!$&'()*+,;=";
 

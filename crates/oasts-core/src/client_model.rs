@@ -32,8 +32,7 @@ use crate::semantic::Analyzed;
 
 const CODE_DEEP_OBJECT_FALSE_EXPLODE: &str = "OASTS5005";
 const CODE_CONTENT_CALLER_SERIALIZED: &str = "OASTS5006";
-/// An `in: cookie` parameter declaring `explode: false`. A non-exploded form value joins with `,`,
-/// which a Cookie header cannot carry unencoded, so OAS 3.2 §4.12.2.2 makes the combination invalid.
+/// An `in: cookie` parameter declaring `explode: false`. A non-exploded form value joins with `,`, which a Cookie header cannot carry unencoded, so OAS 3.2 §4.12.2.2 makes the combination invalid.
 const CODE_COOKIE_FALSE_EXPLODE: &str = "OASTS5007";
 const CODE_FORM_SCHEMA_PROPERTIES: &str = "OASTS5106";
 const CODE_URLENCODED_CONTENT_TYPE_IGNORED: &str = "OASTS5109";
@@ -1377,8 +1376,7 @@ fn default_part_media(
     default_part_media_impl(schema, version, encoding, false, projector, visited)
 }
 
-// `encoding` is the part's effective `contentEncoding`, resolved once through `$ref`/conjunction
-// branches so it reaches the shape branch even when `split_for_conjunction` moved it to a sibling.
+// `encoding` is the part's effective `contentEncoding`, resolved once through `$ref`/conjunction branches so it reaches the shape branch even when `split_for_conjunction` moved it to a sibling.
 // `nested` says the schema is already an array's item: the value one part carries.
 fn default_part_media_impl(
     schema: &SchemaNode,
@@ -1410,9 +1408,7 @@ fn default_part_media_impl(
             ("application/octet-stream", false)
         }
         SchemaNode::Object { .. } | SchemaNode::Tuple { .. } => ("application/json", false),
-        // OAS 3.2 §4.15.1.1: a top-level array's parts each carry one item, so only an array inside
-        // that item meets the table's `array` row, which defaults to JSON. Earlier versions give
-        // no such row and keep classifying by the innermost items.
+        // OAS 3.2 §4.15.1.1: a top-level array's parts each carry one item, so only an array inside that item meets the table's `array` row, which defaults to JSON. Earlier versions give no such row and keep classifying by the innermost items.
         SchemaNode::Array { .. } if nested && version >= OasVersion::V3_2 => {
             ("application/json", false)
         }
@@ -1451,10 +1447,7 @@ fn default_part_media_impl(
 
 /// Plans how each property of a `multipart/form-data` response object decodes.
 ///
-/// The declared object's `properties` become the named parts and its `additionalProperties` becomes
-/// the rule for a part naming none of them. A schema that is not object-shaped at all (an absent
-/// `schema` keyword, `type: string`, a broken `$ref`) declares no property to map onto, so every
-/// part falls to the open fallback and the emitted type is a bare index signature.
+/// The declared object's `properties` become the named parts and its `additionalProperties` becomes the rule for a part naming none of them. A schema that is not object-shaped at all (an absent `schema` keyword, `type: string`, a broken `$ref`) declares no property to map onto, so every part falls to the open fallback and the emitted type is a bare index signature.
 ///
 /// `encodings` are the Media Type Object's Encoding Objects, which OpenAPI 3.2 extends to responses (parse leaves them empty for an earlier document).
 /// A part's declared `contentType` replaces the schema-derived decoding wherever decoding by it still yields a value the schema admits, and a `text/*` value refused for that reason is reported (`declared_response_payload`).
@@ -1492,8 +1485,7 @@ fn multipart_response_plan(
     let parts = properties
         .iter()
         .map(|(name, property, meta)| {
-            // As on the request side, an RFC 6570 field on a multipart Encoding Object means its
-            // `contentType` is ignored (OAS 3.2 §4.15.1.2).
+            // As on the request side, an RFC 6570 field on a multipart Encoding Object means its `contentType` is ignored (OAS 3.2 §4.15.1.2).
             let encoding = encodings
                 .iter()
                 .find(|(encoded, _)| encoded == name)
@@ -1780,8 +1772,7 @@ fn plan_parameters(
                 ));
             }
             if plan.resolved.style == ParamStyle::DeepObject && parameter.explode == Some(false) {
-                // OAS 3.2 §4.12.2.2 settles what earlier versions left undefined: for deepObject,
-                // `explode` has no effect.
+                // OAS 3.2 §4.12.2.2 settles what earlier versions left undefined: for deepObject, `explode` has no effect.
                 sink.push(source_diagnostic(
                     CODE_DEEP_OBJECT_FALSE_EXPLODE,
                     if version >= OasVersion::V3_2 {
@@ -3399,9 +3390,7 @@ mod tests {
         Vec<(String, MultipartResponsePayload)>,
     );
 
-    /// For a multipart request and response that both carry `matrix` (an array of integer arrays)
-    /// and `flat` (an integer array), the request's default part media per field and the
-    /// response's decoded payload per part.
+    /// For a multipart request and response that both carry `matrix` (an array of integer arrays) and `flat` (an integer array), the request's default part media per field and the response's decoded payload per part.
     fn nested_array_part_media(version: &str) -> PartMediaByField {
         let schema = json!({
             "type": "object",
