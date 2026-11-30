@@ -11041,6 +11041,42 @@ mod tests {
         assert!(!generated_body(&flags_off[0]).contains("/**"));
     }
 
+    /// A media type's serialized example reaches the operation's TSDoc as written, not as a JSON string.
+    #[test]
+    fn media_serialized_examples_render_as_written() {
+        let (files, diagnostics) = compile(
+            json!({
+                "openapi": "3.2.0",
+                "info": { "title": "test", "version": "1" },
+                "paths": { "/r": { "post": {
+                    "operationId": "send",
+                    "requestBody": { "content": { "text/plain": {
+                        "schema": { "type": "string" },
+                        "examples": { "raw": { "serializedValue": "a \"b\"" } }
+                    } } },
+                    "responses": { "204": { "description": "sent" } }
+                } } }
+            }),
+            json!({}),
+        );
+        assert_eq!(diagnostics, []);
+        let operation = files
+            .iter()
+            .find(|file| file.relative_path == "types/operations/send.ts")
+            .expect("operation module");
+        assert!(
+            operation.content.contains(concat!(
+                " * Source: request body raw (text/plain)\n",
+                " * \n",
+                " * ```text\n",
+                " * a \"b\"\n",
+                " * ```\n",
+            )),
+            "{}",
+            operation.content
+        );
+    }
+
     #[test]
     fn annotated_default_and_example_markers_render() {
         let document = serde_json::from_str::<Value>(
