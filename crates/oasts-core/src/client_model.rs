@@ -40,6 +40,8 @@ const CODE_URLENCODED_CONTENT_TYPE_IGNORED: &str = "OASTS5109";
 const CODE_MULTIPART_30_STYLE_IGNORED: &str = "OASTS5111";
 const CODE_MULTIPART_STYLE_UNDEFINED: &str = "OASTS5112";
 const CODE_FORM_SCHEMA_UNCONSTRAINED: &str = "OASTS5113";
+/// A multipart response part whose Encoding Object declares a `text/*` contentType although its schema admits no string, so the part keeps the decoding its schema implies.
+const CODE_RESPONSE_PART_CONTENT_TYPE_IGNORED: &str = "OASTS5114";
 const CODE_OAUTH2_EMPTY_FLOWS: &str = "OASTS5403";
 const CODE_OAUTH2_FLOW_REQUIRED_URL: &str = "OASTS5404";
 const CODE_OAUTH2_FLOW_URL: &str = "OASTS5405";
@@ -521,7 +523,7 @@ pub fn build_client_model(
                 .request_body
                 .as_ref()
                 .and_then(|body| build_body_plan(&body.media_types, &projector));
-            let response_table = response_table(operation, oas_version, &projector);
+            let response_table = response_table(operation, oas_version, &projector, sink);
             let accept = build_accept(operation.responses.iter().flat_map(|response| {
                 response
                     .media_types
@@ -1454,18 +1456,16 @@ fn default_part_media_impl(
 /// `schema` keyword, `type: string`, a broken `$ref`) declares no property to map onto, so every
 /// part falls to the open fallback and the emitted type is a bare index signature.
 ///
-/// `encodings` are the Media Type Object's Encoding Objects, which OpenAPI 3.2 extends to responses
-/// (parse leaves them empty for an earlier document). A part's declared `contentType` replaces the
-/// schema-derived default media its payload is classified by. Only named properties can carry one:
-/// an Encoding Object is keyed by property name, and an `additionalProperties` part has none. The
-/// Encoding Object's `headers` describe part headers the decoder never surfaces, and its RFC 6570
-/// fields apply to urlencoded bodies, which the response decoder reads as text, so neither changes
-/// how a part decodes.
+/// `encodings` are the Media Type Object's Encoding Objects, which OpenAPI 3.2 extends to responses (parse leaves them empty for an earlier document).
+/// A part's declared `contentType` replaces the schema-derived decoding wherever decoding by it still yields a value the schema admits, and a `text/*` value refused for that reason is reported (`declared_response_payload`).
+/// Only named properties can carry one: an Encoding Object is keyed by property name, and an `additionalProperties` part has none.
+/// The Encoding Object's `headers` describe part headers the decoder never surfaces, and its RFC 6570 fields apply to urlencoded bodies, which the response decoder reads as text, so neither changes how a part decodes.
 fn multipart_response_plan(
     schema: &SchemaNode,
     encodings: &[(String, EncodingObject)],
     version: OasVersion,
     projector: &PrimitiveDomainProjector<'_>,
+    sink: &mut DiagnosticSink,
 ) -> MultipartResponsePlan {
     // Nothing constrains the part, so the property renders as `unknown` and the wire classifies it.
     // The node is synthesized rather than borrowed from the object: the object's own schema would
@@ -1494,26 +1494,39 @@ fn multipart_response_plan(
         .map(|(name, property, meta)| {
             // As on the request side, an RFC 6570 field on a multipart Encoding Object means its
             // `contentType` is ignored (OAS 3.2 §4.15.1.2).
-            let declared = encodings
+            let encoding = encodings
                 .iter()
                 .find(|(encoded, _)| encoded == name)
-                .filter(|(_, encoding)| {
+                .map(|(_, encoding)| encoding)
+                .filter(|encoding| {
                     encoding.style.is_none()
                         && encoding.explode.is_none()
                         && !encoding.allow_reserved_explicit
-                })
-                .and_then(|(_, encoding)| encoding.content_type.as_deref());
+                });
+            let declared = encoding.and_then(|encoding| encoding.content_type.as_deref());
+            let (shape, refused) = multipart_response_shape(property, declared, version, projector);
+            if let (Some(encoding), Some(refused)) = (encoding, refused) {
+                sink.push(source_diagnostic(
+                    CODE_RESPONSE_PART_CONTENT_TYPE_IGNORED,
+                    format!(
+                        "multipart response part '{name}' declares contentType {refused:?}, but its schema admits no string, so the part decodes as {} instead",
+                        shape.payload.as_str()
+                    ),
+                    &encoding.source,
+                    Severity::Warning,
+                ));
+            }
             MultipartResponsePartPlan {
                 name: name.clone(),
                 required: meta.required,
-                shape: multipart_response_shape(property, declared, version, projector),
+                shape,
             }
         })
         .collect();
     let (additional, open) = match additional_properties {
         AdditionalProperties::Schema(additional)
         | AdditionalProperties::Allowed(Some(additional)) => (
-            multipart_response_shape(additional, None, version, projector),
+            multipart_response_shape(additional, None, version, projector).0,
             true,
         ),
         AdditionalProperties::Allowed(None) => (open_fallback(schema), true),
@@ -1534,56 +1547,74 @@ fn multipart_response_shape(
     declared: Option<&[String]>,
     version: OasVersion,
     projector: &PrimitiveDomainProjector<'_>,
-) -> MultipartResponseShape {
+) -> (MultipartResponseShape, Option<String>) {
     let mut visited = HashSet::new();
-    let repeated = matches!(
-        projector.resolve_schema(schema).unwrap_or(schema),
-        SchemaNode::Array { .. }
-    );
-    let payload = declared
-        .and_then(|declared| declared_response_payload(schema, declared, projector))
-        .unwrap_or_else(|| {
-            multipart_response_payload(schema, version, false, projector, &mut visited)
-        });
-    MultipartResponseShape {
+    let resolved = projector.resolve_schema(schema).unwrap_or(schema);
+    let repeated = matches!(resolved, SchemaNode::Array { .. });
+    let derived = multipart_response_payload(schema, version, false, projector, &mut visited);
+    let (payload, refused) = declared.map_or((derived, None), |declared| {
+        declared_response_payload(resolved, declared, derived, projector)
+    });
+    let shape = MultipartResponseShape {
         payload,
         repeated,
         schema: schema.clone(),
-    }
+    };
+    (shape, refused)
 }
 
-/// The payload a part's declared `contentType` decodes to, classified exactly as the request encoder
-/// classifies a declared media (`content_payload_kind`), so both directions agree on the part.
+/// The payload a part decodes to under its declared `contentType`, and the first declared value that had to be refused.
 ///
-/// `None` keeps the schema-derived classification in two cases. An unconstrained schema stays
-/// `Wire`: its type is `unknown`, so the part's own `Content-Type` can pick the decoding without
-/// contradicting a declared shape. And a list whose alternatives classify differently cannot fix one
-/// decoding at generation time, while every one of them was declared acceptable.
+/// A declared media type is honoured only when decoding by it can produce a value the part's schema admits: a JSON media type decodes as JSON, and a `text/*` one decodes as text only when the part's item schema admits a string.
+/// Any other media type says nothing the decoder can act on, so the schema-derived `derived` stands for it.
+/// A `text/*` value the schema refuses is reported only when the schema-derived decoding differs from text, because otherwise the part decodes exactly as declared anyway.
+///
+/// The schema-derived decoding also stands in two more cases.
+/// An unconstrained schema stays `Wire`: its type is `unknown`, so the part's own `Content-Type` can pick the decoding without contradicting a declared shape.
+/// And a list whose alternatives decode differently cannot fix one decoding at generation time, while every one of them was declared acceptable.
 fn declared_response_payload(
-    schema: &SchemaNode,
+    resolved: &SchemaNode,
     declared: &[String],
+    derived: MultipartResponsePayload,
     projector: &PrimitiveDomainProjector<'_>,
-) -> Option<MultipartResponsePayload> {
-    let resolved = projector.resolve_schema(schema).unwrap_or(schema);
+) -> (MultipartResponsePayload, Option<String>) {
     if matches!(
         resolved,
         SchemaNode::Any { .. } | SchemaNode::Unknown { .. }
     ) {
-        return None;
+        return (derived, None);
     }
-    let mut kinds = declared.iter().map(|value| {
+    // A part carries one element of a repeated property, so the element is what has to admit the text.
+    let item = match resolved {
+        SchemaNode::Array { items, .. } => items.as_ref(),
+        _ => resolved,
+    };
+    let admits_text = !projection_excludes_string(projector.project(item));
+    let mut refused = None;
+    let mut payload = None;
+    let mut mixed = false;
+    for value in declared {
         let media = crate::media::canonical_encoding_content_type(value)
             .map_or_else(|()| value.clone(), |parsed| parsed.full);
-        content_payload_kind(resolved, &media, projector, &mut HashSet::new())
-    });
-    let first = kinds.next()?;
-    if kinds.any(|kind| kind != first) {
-        return None;
+        let kind = if is_json(&media) {
+            MultipartResponsePayload::Json
+        } else if !media_essence(&media).starts_with("text/") {
+            derived
+        } else if admits_text {
+            MultipartResponsePayload::Text
+        } else {
+            if derived != MultipartResponsePayload::Text {
+                refused.get_or_insert_with(|| value.clone());
+            }
+            derived
+        };
+        match payload {
+            None => payload = Some(kind),
+            Some(first) => mixed |= first != kind,
+        }
     }
-    Some(match first {
-        PayloadKind::Json => MultipartResponsePayload::Json,
-        PayloadKind::Text | PayloadKind::Binary => MultipartResponsePayload::Text,
-    })
+    let payload = payload.filter(|_| !mixed).unwrap_or(derived);
+    (payload, refused)
 }
 
 /// Classifies one part's payload, descending through `$ref` and array `items` exactly as the
@@ -1636,6 +1667,7 @@ fn response_table(
     operation: &crate::ir::Operation,
     oas_version: OasVersion,
     projector: &PrimitiveDomainProjector<'_>,
+    sink: &mut DiagnosticSink,
 ) -> Vec<ResponsePlan> {
     let mut responses = operation.responses.iter().collect::<Vec<_>>();
     responses.sort_by(|left, right| {
@@ -1667,6 +1699,7 @@ fn response_table(
                                 &media.encodings,
                                 oas_version,
                                 projector,
+                                sink,
                             )
                         }),
                         schema: media.schema.clone(),
@@ -3241,9 +3274,10 @@ mod tests {
         plan.parts[0].shape.payload
     }
 
-    /// The payload kinds of `object`, `integer`, `unconstrained`, `mixed`, `unparsable` and `extra`, planned from
-    /// one multipart response whose Encoding Object declares a `contentType` for each.
-    fn declared_part_payloads(version: &str) -> Vec<(String, MultipartResponsePayload)> {
+    /// Every property's payload kind (`extra` standing for an undeclared part), planned from one multipart response whose Encoding Object declares a `contentType` for each, and the JSON pointers of the warnings the plan reported.
+    fn declared_part_payloads(
+        version: &str,
+    ) -> (Vec<(String, MultipartResponsePayload)>, Vec<String>) {
         let document = json!({
             "openapi": version,
             "info": { "title": "t", "version": "1" },
@@ -3258,7 +3292,10 @@ mod tests {
                             "unconstrained": {},
                             "mixed": { "type": "integer" },
                             "unparsable": { "type": "object" },
-                            "styled": { "type": "integer" }
+                            "styled": { "type": "integer" },
+                            "tags": { "type": "array", "items": { "type": "string" } },
+                            "octet": { "type": "object" },
+                            "either": { "type": "object" }
                         },
                         "additionalProperties": { "type": "integer" }
                     },
@@ -3269,46 +3306,90 @@ mod tests {
                         "mixed": { "contentType": "application/json, text/plain" },
                         "unparsable": { "contentType": "text/" },
                         "styled": { "contentType": "application/json", "style": "form" },
+                        "tags": { "contentType": "text/plain" },
+                        "octet": { "contentType": "application/octet-stream" },
+                        "either": { "contentType": "text/plain, application/json" },
                         "extra": { "contentType": "application/json" }
                     }
                 } } } }
             } } }
         });
-        let plan = response_media_plan(&document)
+        let (_temp, analyzed, config) = analyzed(
+            &document,
+            json!({ "authEnforcement": "types", "baseUrl": { "source": "runtime" } }),
+        );
+        let mut sink = DiagnosticSink::new();
+        let model = build_client_model(&analyzed, &config, &mut sink);
+        assert!(!sink.has_errors(), "{:#?}", sink.as_slice());
+        let plan = model.operations[0].response_table[0].media[0]
             .multipart
+            .clone()
             .expect("multipart plan");
-        plan.parts
+        let payloads = plan
+            .parts
             .iter()
             .map(|part| (part.name.clone(), part.shape.payload))
             .chain([("extra".to_owned(), plan.additional.payload)])
-            .collect()
+            .collect();
+        let warnings = sink
+            .as_slice()
+            .iter()
+            .filter(|diagnostic| diagnostic.code == CODE_RESPONSE_PART_CONTENT_TYPE_IGNORED)
+            .map(|diagnostic| {
+                assert_eq!(diagnostic.severity, Severity::Warning);
+                diagnostic
+                    .json_pointer
+                    .as_deref()
+                    .unwrap_or_default()
+                    .to_owned()
+            })
+            .collect();
+        (payloads, warnings)
     }
 
     #[test]
     fn a_3_2_response_part_decodes_by_its_declared_content_type() {
+        // A text contentType is honoured only where the part's item schema admits a string, so `object`, `unparsable` and `either` keep the JSON decoding their object schema implies, and each part with a refused text value is reported once.
+        let pointer = |name: &str| {
+            format!(
+                "/paths/~1bundle/get/responses/200/content/multipart~1form-data/encoding/{name}"
+            )
+        };
         assert_eq!(
             declared_part_payloads("3.2.0"),
-            [
-                ("object".to_owned(), MultipartResponsePayload::Text),
-                ("integer".to_owned(), MultipartResponsePayload::Json),
-                ("unconstrained".to_owned(), MultipartResponsePayload::Wire),
-                ("mixed".to_owned(), MultipartResponsePayload::Text),
-                ("unparsable".to_owned(), MultipartResponsePayload::Text),
-                ("styled".to_owned(), MultipartResponsePayload::Text),
-                ("extra".to_owned(), MultipartResponsePayload::Text),
-            ]
+            (
+                vec![
+                    ("object".to_owned(), MultipartResponsePayload::Json),
+                    ("integer".to_owned(), MultipartResponsePayload::Json),
+                    ("unconstrained".to_owned(), MultipartResponsePayload::Wire),
+                    ("mixed".to_owned(), MultipartResponsePayload::Text),
+                    ("unparsable".to_owned(), MultipartResponsePayload::Json),
+                    ("styled".to_owned(), MultipartResponsePayload::Text),
+                    ("tags".to_owned(), MultipartResponsePayload::Text),
+                    ("octet".to_owned(), MultipartResponsePayload::Json),
+                    ("either".to_owned(), MultipartResponsePayload::Json),
+                    ("extra".to_owned(), MultipartResponsePayload::Text),
+                ],
+                vec![pointer("object"), pointer("unparsable"), pointer("either")],
+            )
         );
         assert_eq!(
             declared_part_payloads("3.1.1"),
-            [
-                ("object".to_owned(), MultipartResponsePayload::Json),
-                ("integer".to_owned(), MultipartResponsePayload::Text),
-                ("unconstrained".to_owned(), MultipartResponsePayload::Wire),
-                ("mixed".to_owned(), MultipartResponsePayload::Text),
-                ("unparsable".to_owned(), MultipartResponsePayload::Json),
-                ("styled".to_owned(), MultipartResponsePayload::Text),
-                ("extra".to_owned(), MultipartResponsePayload::Text),
-            ]
+            (
+                vec![
+                    ("object".to_owned(), MultipartResponsePayload::Json),
+                    ("integer".to_owned(), MultipartResponsePayload::Text),
+                    ("unconstrained".to_owned(), MultipartResponsePayload::Wire),
+                    ("mixed".to_owned(), MultipartResponsePayload::Text),
+                    ("unparsable".to_owned(), MultipartResponsePayload::Json),
+                    ("styled".to_owned(), MultipartResponsePayload::Text),
+                    ("tags".to_owned(), MultipartResponsePayload::Text),
+                    ("octet".to_owned(), MultipartResponsePayload::Json),
+                    ("either".to_owned(), MultipartResponsePayload::Json),
+                    ("extra".to_owned(), MultipartResponsePayload::Text),
+                ],
+                Vec::new(),
+            )
         );
     }
 

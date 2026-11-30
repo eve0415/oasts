@@ -148,6 +148,7 @@ Each has a remedy in `naming.overrides`, and the run prints a ready-made block o
 | Code | Severity | Meaning |
 | --- | --- | --- |
 | `OASTS5007` | error | An OpenAPI 3.2 cookie parameter declaring `explode: false`, which joins values with a comma the Cookie header cannot carry |
+| `OASTS5114` | warning | An OpenAPI 3.2 multipart response part whose Encoding Object declares a `text/*` `contentType` although its schema admits no string. The part keeps the decoding its schema implies, so the decoded value still has its declared type |
 
 ### Artifact projections
 
