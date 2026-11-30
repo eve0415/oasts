@@ -538,12 +538,9 @@ impl DocumentGraph {
     ) -> Result<DynamicResolution, Diagnostic> {
         let base = self.schema_base_at(base_doc, json_pointer)?;
         let resource = resource_base_uri(&base);
-        // No `$id` governs this position when the base names no resource, or names a document
-        // through its `$self`; either way the resource is the whole document. In an OpenAPI
-        // document that root is the OpenAPI Object — a known non-schema, which §9.4.2 leaves as
-        // undefined behaviour rather than a resolvable target. `schema_base_at` above already
-        // indexed this document, and a registered resource names a loaded one, so both IDs are
-        // known good.
+        // No `$id` governs this position when the base names no resource, or names a document through its `$self`; either way the resource is the whole document.
+        // In an OpenAPI document that root is the OpenAPI Object — a known non-schema, which §9.4.2 leaves as undefined behaviour rather than a resolvable target.
+        // `schema_base_at` above already indexed this document, and a registered resource names a loaded one, so both IDs are known good.
         let root = self
             .identifiers
             .resources
@@ -2269,9 +2266,8 @@ fn claim_resource(
         pointer,
         claims,
     } = claim;
-    // The configuration says that URI has particular bytes; the document says it *is* that
-    // URI. Resolving that in the document's favour is what would let any document in the graph
-    // stand in for a pinned one, unrequested and unhashed, so it is refused instead.
+    // The configuration says that URI has particular bytes; the document says it *is* that URI.
+    // Resolving that in the document's favour is what would let any document in the graph stand in for a pinned one, unrequested and unhashed, so it is refused instead.
     if claims.pinned.contains_key(&resource) && claims.own_uri != Some(resource.as_str()) {
         return Err(input_error(
             CODE_ID_CLAIMS_PINNED,
@@ -2282,8 +2278,7 @@ fn claim_resource(
             Some(pointer),
         ));
     }
-    // A document that arrived over the network does not get to choose which local files are read,
-    // and naming itself as one would replace that file for every reference to it, read or not.
+    // A document that arrived over the network does not get to choose which local files are read, and naming itself as one would replace that file for every reference to it, read or not.
     if claims.own_uri.is_some() && resource.starts_with("file:") {
         return Err(input_error(
             CODE_LOCAL_FROM_RETRIEVED,
@@ -2294,9 +2289,8 @@ fn claim_resource(
             Some(pointer),
         ));
     }
-    // A document already read from that URI is the resource it names. A claim answered from the
-    // registry instead would hand every reference to it, its own fragment references included, to
-    // the claimant.
+    // A document already read from that URI is the resource it names.
+    // A claim answered from the registry instead would hand every reference to it, its own fragment references included, to the claimant.
     let names_loaded_document = Url::parse(&resource).is_ok_and(|url| match url.scheme() {
         "file" => {
             file_path_from_url(&url).is_some_and(|path| claims.loaded_files.contains_key(&path))
@@ -2313,8 +2307,7 @@ fn claim_resource(
             Some(pointer),
         ));
     }
-    // A second claim on one URI is refused rather than dropped: whichever arrived first would
-    // silently answer every reference to it, and which one that is depends on load order.
+    // A second claim on one URI is refused rather than dropped: whichever arrived first would silently answer every reference to it, and which one that is depends on load order.
     match identifiers.resources.entry(resource) {
         std::collections::btree_map::Entry::Vacant(slot) => {
             slot.insert(location);
