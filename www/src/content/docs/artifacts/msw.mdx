@@ -100,7 +100,7 @@ MSW compares methods case-insensitively, and the client sends an `additionalOper
 The client still has a function for each, which returns a `request-encode` failure without sending anything.
 Methods of one path item that differ only by case get no handler either, each with an `OASTS6208` warning naming the group: MSW matches methods case-insensitively, so one handler would answer both.
 Such a group is two `additionalOperations` keys, such as `LOCK` and `lock`, or a key such as `patch` beside the fixed `patch` field, which the client sends as `PATCH`; then the fixed operation loses its handler too.
-The compiler refuses, with `OASTS2109`, a key that is a fixed method's uppercase name (`PATCH`), which OpenAPI 3.2 forbids, and any spelling of a method Fetch uppercases itself (`post`, `Get`), since that request would go out as the fixed method.
+The compiler refuses, with `OASTS2109`, a key that is a fixed method's uppercase name (`PATCH`), which OpenAPI 3.2 forbids, any spelling of a method Fetch uppercases itself (`post`, `Get`), and any spelling of `query` (`Query`), which runtimes such as Node uppercase although Fetch does not, since each request would go out as the fixed method.
 The group is the one the document declares, so a filter that excludes some of its members does not give the others a handler: the server still tells the spellings apart, and a handler for one would answer requests meant for the rest.
 
 ## When an operation cannot be mocked
