@@ -5,12 +5,17 @@
 
 import type { Notice } from "../generated/types/components/notice.js";
 import type { Tick, TickWire } from "../generated/types/components/tick.js";
+import type { TickEventResponse } from "../generated/types/components/tickevent.js";
 import type { SseEvent } from "../generated/types/stream.js";
 import type { Tick as MswTick } from "../generated-msw/types/components/tick.js";
 import type { SseEvent as MswSseEvent } from "../generated-msw/types/stream.js";
 import type { ExportTicksResponse200 } from "../generated/types/operations/exportticks.js";
 import type { PublishTicksRequest } from "../generated/types/operations/publishticks.js";
 import type { UploadTicksRequest } from "../generated/types/operations/uploadticks.js";
+import type {
+  WatchEnvelopedTicksResponse200,
+  WatchEnvelopedTicksResponse200Envelope,
+} from "../generated/types/operations/watchenvelopedticks.js";
 import type { WatchFeedResponse200 } from "../generated/types/operations/watchfeed.js";
 import type { WatchLegacyFeedResponse200 } from "../generated/types/operations/watchlegacyfeed.js";
 import type { WatchMessagesResponse200 } from "../generated/types/operations/watchmessages.js";
@@ -39,6 +44,11 @@ type AssertReferencedResponse = Expect<Equal<ExportTicksResponse200, AsyncIterab
 
 // 2. A JSON-data event stream yields events whose `data` is the decoded `contentSchema`; a text-data one yields the event object its schema describes.
 type AssertSseJson = Expect<Equal<WatchTicksResponse200, AsyncIterable<SseEvent<Tick>>>>;
+// An event schema reached by `$ref` reads the same way, and is declared beside the stream in the response form its check uses.
+type AssertSseJsonReferenced = Expect<
+  Equal<WatchEnvelopedTicksResponse200, AsyncIterable<SseEvent<Tick>>>
+>;
+type AssertSseEnvelope = Expect<Equal<WatchEnvelopedTicksResponse200Envelope, TickEventResponse>>;
 type AssertSseText = Expect<
   Equal<WatchMessagesResponse200, AsyncIterable<{ data: string; event?: string }>>
 >;

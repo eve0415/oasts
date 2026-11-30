@@ -52,7 +52,8 @@ use crate::ir::{
 use crate::media::{is_json, is_xml};
 use crate::num::{first_number_outside_binary64, render_number_value};
 use crate::response_media::{
-    SequenceKind, StreamKind, media_carries_json_value, media_stream_kind,
+    SequenceKind, StreamKind, media_carries_json_value, media_has_validatable_schema,
+    media_stream_kind, sse_envelope,
 };
 use crate::semantic::{
     AllocatedCallbackName, AllocatedSchemaName, Analyzed, CallbackParent, EnumMember, ResolvedLink,
@@ -3633,6 +3634,14 @@ impl Emitter<'_, '_> {
                         TypeAxis::Application,
                         &mut imports,
                     );
+                    if let Some(envelope) = sse_envelope(media_type) {
+                        self.collect_operation_imports(
+                            envelope,
+                            TypePosition::Response,
+                            TypeAxis::Application,
+                            &mut imports,
+                        );
+                    }
                     continue;
                 }
                 self.collect_operation_imports(
@@ -3683,6 +3692,11 @@ impl Emitter<'_, '_> {
                 if !response.headers.is_empty() {
                     declared.insert(format!("{response_name}Headers"));
                 }
+                declared.extend(
+                    response_envelopes(response_name, response)
+                        .into_iter()
+                        .map(|(name, _, _)| name),
+                );
             }
             // A module naming `SseEvent` imports it from `../stream`, so a component of that name is aliased away from it.
             let mut reserved = representation_globals(&self.model.config.types);
@@ -3750,6 +3764,20 @@ impl Emitter<'_, '_> {
                     response,
                     TypeAxis::Application,
                 );
+            }
+            // The event schema each framed event of a JSON-data event stream is checked against, its `data` still text, under the name the validators and Zod artifacts give that check. Never converted, so it has one surface.
+            for (name, envelope, source) in response_envelopes(&response_name, response) {
+                write_source_metadata(&mut content, source, 0);
+                content.push_str("export type ");
+                content.push_str(&name);
+                content.push_str(" = ");
+                content.push_str(&self.render_type(
+                    envelope,
+                    TypePosition::Response,
+                    TypeAxis::Application,
+                    0,
+                ));
+                content.push_str(";\n\n");
             }
         }
         write_source_metadata(&mut content, &operation.source, 0);
@@ -5788,6 +5816,38 @@ pub(super) fn response_media_names<'media>(
             }
             claimed.insert(name.clone(), *media);
             ResponseMediaName { name, collision }
+        })
+        .collect()
+}
+
+/// The event schemas of a response's OpenAPI 3.2 JSON-data event streams, each with the name its check is declared under and the media entry it belongs to.
+/// Named over the response's checked entries exactly as the validators name their checks, so the types artifact declares each one under the same name.
+pub(super) fn response_envelopes<'response>(
+    response_name: &str,
+    response: &'response ResponseEntry,
+) -> Vec<(String, &'response SchemaNode, &'response SourceRef)> {
+    if response
+        .media_types
+        .iter()
+        .all(|media| sse_envelope(media).is_none())
+    {
+        return Vec::new();
+    }
+    let checked = response
+        .media_types
+        .iter()
+        .filter(|media| media_has_validatable_schema(media))
+        .collect::<Vec<_>>();
+    let media = checked
+        .iter()
+        .map(|media| media.full.as_str())
+        .collect::<Vec<_>>();
+    checked
+        .into_iter()
+        .zip(response_media_names(response_name, &media))
+        .filter_map(|(media, name)| {
+            sse_envelope(media)
+                .map(|envelope| (sse_envelope_name(&name.name), envelope, &media.source))
         })
         .collect()
 }
@@ -13671,6 +13731,59 @@ mod tests {
         assert!(
             publish.contains("AsyncIterable<SseEvent<SseEventBody>>"),
             "{publish}"
+        );
+    }
+
+    #[test]
+    fn a_json_data_event_stream_declares_its_event_schema_beside_the_decoded_data() {
+        let (files, diagnostics) = compile(
+            json!({
+                "openapi": "3.2.0",
+                "info": { "title": "t", "version": "1" },
+                "components": { "schemas": {
+                    "Tick": { "type": "object", "properties": { "seq": { "type": "integer" } } },
+                    "Meta": { "type": "object", "properties": {
+                        "origin": { "type": "string", "readOnly": true },
+                        "token": { "type": "string", "writeOnly": true }
+                    } },
+                    "TickEvent": {
+                        "type": "object",
+                        "required": ["data"],
+                        "properties": {
+                            "meta": { "$ref": "#/components/schemas/Meta" },
+                            "data": {
+                                "type": "string",
+                                "contentMediaType": "application/json",
+                                "contentSchema": { "$ref": "#/components/schemas/Tick" }
+                            }
+                        }
+                    }
+                } },
+                "paths": { "/ticks": { "get": {
+                    "operationId": "watchTicks",
+                    "responses": { "200": { "description": "ok", "content": {
+                        "text/event-stream": { "itemSchema": { "$ref": "#/components/schemas/TickEvent" } }
+                    } } }
+                } } }
+            }),
+            json!({}),
+        );
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        let ticks = &find_file(&files, "types/operations/watchticks.ts").content;
+        // Each yielded event is the decoded data, and the event schema is declared under the name its check takes in the validators, in the response position it is checked at.
+        assert!(
+            ticks.contains("export type WatchTicksResponse200 = AsyncIterable<SseEvent<Tick>>;\n"),
+            "{ticks}"
+        );
+        assert!(
+            ticks.contains("export type WatchTicksResponse200Envelope = TickEventResponse;\n"),
+            "{ticks}"
+        );
+        assert!(
+            ticks.contains(
+                "import type { TickEventResponse } from \"../components/tickevent.js\";\n"
+            ),
+            "{ticks}"
         );
     }
 

@@ -26,6 +26,31 @@ components:
       properties:
         reason:
           type: string
+    # The event schema of a JSON-data event stream, named as a component: each event's `data` is the JSON text of a Tick.
+    TickEvent:
+      type: object
+      required:
+        - data
+      properties:
+        event:
+          const: tick
+        meta:
+          $ref: '#/components/schemas/TickMeta'
+        data:
+          type: string
+          contentMediaType: application/json
+          contentSchema:
+            $ref: '#/components/schemas/Tick'
+    # Reached only through the event schema, and different in a response, where its `writeOnly` field is absent.
+    TickMeta:
+      type: object
+      properties:
+        origin:
+          type: string
+          readOnly: true
+        token:
+          type: string
+          writeOnly: true
   mediaTypes:
     # One Media Type Object shared by reference: a request body and a response both read it.
     TickLines:
@@ -91,6 +116,17 @@ paths:
                       $ref: '#/components/schemas/Tick'
                   id:
                     type: string
+  # The same events, their schema a component reached by `$ref`.
+  /ticks/enveloped:
+    get:
+      operationId: watchEnvelopedTicks
+      responses:
+        '200':
+          description: One tick per event.
+          content:
+            text/event-stream:
+              itemSchema:
+                $ref: '#/components/schemas/TickEvent'
   # Server-sent events described by an array `schema` alone: each event is the object its `items`
   # describe, and `data` stays the field text.
   /messages:
