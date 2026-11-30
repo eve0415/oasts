@@ -2,7 +2,7 @@ openapi: 3.2.1
 info:
   title: OpenAPI 3.2 HTTP methods
   version: 1.0.0
-  description: A QUERY beside a GET on the same path, a templated QUERY, additionalOperations keys in three spellings, a webhook and a callback declared with QUERY or a custom method, a link whose operationRef points into additionalOperations, operations named after the helpers a generated handler imports, and beside a TRACE a CONNECT key and two keys that differ only by case, which the client sends and MSW cannot mock.
+  description: A QUERY beside a GET on the same path, a templated QUERY, additionalOperations keys in three spellings, a webhook and a callback declared with QUERY or a custom method, a link whose operationRef points into additionalOperations, operations named after the helpers a generated handler imports, beside a TRACE a CONNECT key and two keys that differ only by case, which the client sends and MSW cannot mock, and a lowercase patch key beside the fixed patch field, a method of its own that the client sends as written.
 servers:
   - url: https://methods.example.test/v1
 components:
@@ -166,6 +166,16 @@ paths:
             application/json:
               schema:
                 type: string
+  /drafts:
+    patch:
+      responses:
+        '204':
+          description: patched, sent as PATCH
+    additionalOperations:
+      patch:
+        responses:
+          '204':
+            description: patched, sent as patch
   /locks:
     trace:
       responses:

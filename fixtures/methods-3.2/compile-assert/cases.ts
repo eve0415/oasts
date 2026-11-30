@@ -12,6 +12,8 @@ import type { SearchItemsInput } from "../generated/client/operations/searchitem
 import type { connectLocks } from "../generated/client/operations/connectlocks.js";
 import type { method4C4F434BLocks } from "../generated/client/operations/method4c4f434blocks.js";
 import type { method6C6F636BLocks } from "../generated/client/operations/method6c6f636blocks.js";
+import type { method7061746368Drafts } from "../generated/client/operations/method7061746368drafts.js";
+import type { patchDrafts } from "../generated/client/operations/patchdrafts.js";
 import { copyItemsHandler } from "../generated-msw/msw/handlers/copyitems.js";
 import { httpHandler, type HttpResponse } from "../generated-msw/msw/handlers/http.js";
 import { methodHandler } from "../generated-msw/msw/handlers/method.js";
@@ -32,6 +34,8 @@ import {
 } from "../generated-tanstack/tanstack/operations/searchitems.js";
 import { copyItemsMutation } from "../generated-tanstack/tanstack/operations/copyitems.js";
 import { xPurgeItemsByItemIdMutation } from "../generated-tanstack/tanstack/operations/xpurgeitemsbyitemid.js";
+import { method7061746368DraftsMutation } from "../generated-tanstack/tanstack/operations/method7061746368drafts.js";
+import { patchDraftsMutation } from "../generated-tanstack/tanstack/operations/patchdrafts.js";
 
 // Invariant type equality: true only when A and B are mutually assignable in both variance positions. One-way assignability would let a too-wide declared type pass silently.
 type Equal<A, B> =
@@ -45,6 +49,10 @@ type AssertItemMethods = Expect<
 >;
 type AssertLockMethods = Expect<
   Equal<keyof paths["/locks"], "trace" | "CONNECT" | "LOCK" | "lock">
+>;
+// A key spelled exactly like a fixed field is a method of its own, keyed apart from the fixed one so both keep a member.
+type AssertDraftMethods = Expect<
+  Equal<keyof paths["/drafts"], "patch" | "additionalOperations/patch">
 >;
 type AssertWebhookMethod = Expect<Equal<keyof Webhooks["itemChanged"], "NOTIFY">>;
 type AssertCallbackMethod = Expect<
@@ -125,10 +133,33 @@ type AssertNoCopyQuery = Expect<
   Equal<"queryKey" extends keyof ReturnType<typeof copyItemsMutation> ? true : false, false>
 >;
 
+// 8. A lowercase `patch` key beside the fixed `patch` field gets its own client function and mutation, under a spelled-out name that never takes the fixed method's; MSW gets no handler for either, since it matches methods case-insensitively.
+type AssertDraftClients = Expect<
+  Equal<
+    [
+      Awaited<ReturnType<typeof patchDrafts>>["ok"],
+      Awaited<ReturnType<typeof method7061746368Drafts>>["ok"],
+    ],
+    [boolean, boolean]
+  >
+>;
+type AssertDraftMutationKeys = Expect<
+  Equal<
+    [
+      ReturnType<typeof patchDraftsMutation>["mutationKey"],
+      ReturnType<typeof method7061746368DraftsMutation>["mutationKey"],
+    ],
+    [readonly ["api", "patchDrafts"], readonly ["api", "method7061746368Drafts"]]
+  >
+>;
+
 export type {
   AssertCallbackMethod,
   AssertCollectionMethods,
   AssertCopyMutationKey,
+  AssertDraftClients,
+  AssertDraftMethods,
+  AssertDraftMutationKeys,
   AssertHandlers,
   AssertItemMethods,
   AssertListKey,
