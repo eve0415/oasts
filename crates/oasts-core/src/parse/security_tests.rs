@@ -1119,6 +1119,7 @@ fn a_uri_key_reaching_a_schema_property_named_security_schemes_is_an_undeclared_
     let (_temp, files, sink) = compile_documents(&[("openapi.json", entry)]);
     assert!(files.is_none());
     assert_eq!(codes(&sink), [("OASTS5402", Severity::Error)]);
+    assert_eq!(sink.worst_exit_code(), 1);
 }
 
 #[test]
