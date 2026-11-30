@@ -395,7 +395,7 @@ fn drift_prefix(spec: &ResolvedSpec, workspace_root: &Path, is_workspace: bool) 
         return String::new();
     }
     let output = spec.config.output.as_path();
-    let relative = output.strip_prefix(workspace_root).unwrap_or(output);
+    let relative = output.trim_prefix(workspace_root);
     format!("{}/", relative.to_string_lossy().replace('\\', "/"))
 }
 

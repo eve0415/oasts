@@ -2253,7 +2253,7 @@ fn parse_yaml(raw: &[u8], source_id: &str) -> Result<Value, Diagnostic> {
             None,
         )
     })?;
-    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let source = source.trim_prefix('\u{feff}');
     parse_yaml_document_value(source).map_err(|error| {
         input_error(
             CODE_DOCUMENT_PARSE,

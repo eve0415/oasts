@@ -5544,7 +5544,7 @@ const TEMPORAL_REFERENCE_LINE: &str =
 /// off here too — otherwise one file keeps a directive every other file dropped.
 pub(super) fn strip_temporal_reference(asset: &str, consumer_provides_temporal: bool) -> &str {
     if consumer_provides_temporal {
-        asset.strip_prefix(TEMPORAL_REFERENCE_LINE).unwrap_or(asset)
+        asset.trim_prefix(TEMPORAL_REFERENCE_LINE)
     } else {
         asset
     }
@@ -5704,7 +5704,7 @@ mod tests {
                     .and_then(|(_, tail)| tail.split_once('}'))
                     .map_or("", |(names, _)| names);
                 for clause in names.split(',') {
-                    let clause = clause.trim().strip_prefix("type ").unwrap_or(clause.trim());
+                    let clause = clause.trim().trim_prefix("type ");
                     let name = clause.rsplit(" as ").next().unwrap_or(clause).trim();
                     if !name.is_empty() {
                         bound.insert(name);
@@ -5712,10 +5712,9 @@ mod tests {
                 }
                 continue;
             }
-            let declaration = line.strip_prefix("export ").unwrap_or(line);
+            let declaration = line.trim_prefix("export ");
             let declaration = declaration
-                .strip_prefix("declare ")
-                .unwrap_or(declaration)
+                .trim_prefix("declare ")
                 .strip_prefix("async ")
                 .unwrap_or(declaration);
             for keyword in [

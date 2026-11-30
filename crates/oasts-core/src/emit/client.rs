@@ -1559,7 +1559,7 @@ fn event_pipelines(
                     // an event entry is in both name spaces.
                     let base = match (&validator, &pair) {
                         (Some(validator), _) => validator.trim_start_matches("validate").to_owned(),
-                        (None, Some(pair)) => pair.strip_suffix("Event").unwrap_or(pair).to_owned(),
+                        (None, Some(pair)) => pair.trim_suffix("Event").to_owned(),
                         (None, None) => return None,
                     };
                     Some(EventCheck {

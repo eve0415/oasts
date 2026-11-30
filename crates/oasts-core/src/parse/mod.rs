@@ -3940,8 +3940,7 @@ fn external_schema_name(json_pointer: &str, document_stem: &str) -> String {
     }
 
     let segments = json_pointer
-        .strip_prefix('/')
-        .unwrap_or(json_pointer)
+        .trim_prefix('/')
         .split('/')
         .map(|segment| segment.replace("~1", "/").replace("~0", "~"))
         .collect::<Vec<_>>();
@@ -4009,8 +4008,7 @@ fn parse_path_template(path: &str) -> Vec<Segment> {
     if path == "/" {
         return Vec::new();
     }
-    path.strip_prefix('/')
-        .unwrap_or(path)
+    path.trim_prefix('/')
         .split('/')
         .map(|segment| {
             let mut parts = Vec::new();
@@ -4256,7 +4254,7 @@ fn collect_dependent_required(object: &Map<String, Value>) -> Vec<(String, Vec<S
 
 fn pattern_property_type_key(pattern: &str) -> Option<PatternPropertyKey> {
     let anchored_start = pattern.starts_with('^');
-    let without_start = pattern.strip_prefix('^').unwrap_or(pattern);
+    let without_start = pattern.trim_prefix('^');
     let anchored_end = without_start.ends_with('$') && !without_start.ends_with("\\$");
     // ECMAScript `$` also matches immediately before a final line terminator, so neither `foo$`
     // nor `^foo$` denotes a plain TypeScript suffix/exact key space. Keep those patterns on the

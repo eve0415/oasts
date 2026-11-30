@@ -563,7 +563,7 @@ fn parse_yaml_integer(value: &str) -> Option<Result<Number, String>> {
     } else {
         let (negative, unsigned) = match value.strip_prefix('-') {
             Some(rest) => (true, rest),
-            None => (false, value.strip_prefix('+').unwrap_or(value)),
+            None => (false, value.trim_prefix('+')),
         };
         if unsigned.is_empty() || !unsigned.bytes().all(|byte| byte.is_ascii_digit()) {
             return None;
@@ -613,7 +613,7 @@ fn parse_yaml_integer(value: &str) -> Option<Result<Number, String>> {
 fn normalize_yaml_integer_for_json(value: &str) -> String {
     let (sign, digits) = match value.strip_prefix('-') {
         Some(rest) => ("-", rest),
-        None => ("", value.strip_prefix('+').unwrap_or(value)),
+        None => ("", value.trim_prefix('+')),
     };
     let trimmed = digits.trim_start_matches('0');
     let digits = if trimmed.is_empty() { "0" } else { trimmed };
@@ -624,7 +624,7 @@ fn normalize_yaml_integer_for_json(value: &str) -> String {
 }
 
 fn normalize_yaml_float_for_json(value: &str) -> String {
-    let mut normalized = value.strip_prefix('+').unwrap_or(value).to_owned();
+    let mut normalized = value.trim_prefix('+').to_owned();
     let mantissa_start = usize::from(normalized.starts_with('-'));
     if normalized[mantissa_start..].starts_with('.') {
         normalized.insert(mantissa_start, '0');
@@ -637,12 +637,12 @@ fn normalize_yaml_float_for_json(value: &str) -> String {
 }
 
 fn is_yaml_non_finite(value: &str) -> bool {
-    let unsigned = value.strip_prefix(['+', '-']).unwrap_or(value);
+    let unsigned = value.trim_prefix(['+', '-']);
     matches!(unsigned, ".inf" | ".Inf" | ".INF") || matches!(value, ".nan" | ".NaN" | ".NAN")
 }
 
 fn is_yaml_float(value: &str) -> bool {
-    let unsigned = value.strip_prefix(['+', '-']).unwrap_or(value);
+    let unsigned = value.trim_prefix(['+', '-']);
     let mut exponent_parts = unsigned.split(['e', 'E']);
     // `split` always yields at least the original string, including for an empty input.
     let mantissa = exponent_parts.next().expect("split always yields one part");
@@ -651,7 +651,7 @@ fn is_yaml_float(value: &str) -> bool {
         return false;
     }
     if let Some(exponent) = exponent {
-        let digits = exponent.strip_prefix(['+', '-']).unwrap_or(exponent);
+        let digits = exponent.trim_prefix(['+', '-']);
         if !is_digit_group(digits) {
             return false;
         }
