@@ -799,13 +799,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
         }
         if let Some(value) = path_item.value.get(QUERY_METHOD) {
             let pointer = append_pointer(&path_item.pointer, QUERY_METHOD);
-            if self.version < OasVersion::V3_2 {
-                self.sink.push(self.unsupported_diagnostic(
-                    path_item.doc_id,
-                    &pointer,
-                    "path item 'query' requires OpenAPI 3.2 and is ignored",
-                ));
-            } else {
+            if self.reads_oas32_path_item_field(path_item.doc_id, &pointer, QUERY_METHOD) {
                 operations.extend(self.parse_path_item_operation(
                     QUERY_METHOD,
                     MethodKind::Fixed,
@@ -824,17 +818,25 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 pointer: append_pointer(&path_item.pointer, "additionalOperations"),
                 value,
             };
-            if self.version < OasVersion::V3_2 {
-                self.sink.push(self.unsupported_diagnostic(
-                    node.doc_id,
-                    &node.pointer,
-                    "path item 'additionalOperations' requires OpenAPI 3.2 and is ignored",
-                ));
-            } else {
+            if self.reads_oas32_path_item_field(node.doc_id, &node.pointer, "additionalOperations")
+            {
                 self.parse_additional_operations(&node, &context, &mut operations);
             }
         }
         operations
+    }
+
+    /// Whether a path item field OpenAPI 3.2 introduced is read: in an earlier document it is diagnosed and ignored instead.
+    fn reads_oas32_path_item_field(&mut self, doc_id: DocId, pointer: &str, field: &str) -> bool {
+        if self.version >= OasVersion::V3_2 {
+            return true;
+        }
+        self.sink.push(self.unsupported_diagnostic(
+            doc_id,
+            pointer,
+            format!("path item '{field}' requires OpenAPI 3.2 and is ignored"),
+        ));
+        false
     }
 
     /// Reads an OpenAPI 3.2 `additionalOperations` map. Each key is the method exactly as the request sends it, so a key is refused when no request could carry it: one that is not an RFC 9110 method token, one naming a method a fixed field already defines (which 3.2 forbids), one Fetch refuses to send, or one that differs from a sibling only by case — MSW matches methods case-insensitively and the two would derive the same operation name. Case-only siblings are all refused, so which one survives never depends on key order.
