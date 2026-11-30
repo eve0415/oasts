@@ -95,6 +95,7 @@ MSW compares methods case-insensitively, and the client sends an `additionalOper
 `TRACE`, `CONNECT` and `TRACK`, in any capitalization, get no handler and an `OASTS6202` warning: Fetch forbids sending them, so no fetch request can reach one.
 The client still has a function for each, which returns a `request-encode` failure without sending anything.
 `additionalOperations` keys of one path item that differ only by case, such as `LOCK` and `lock`, get no handler either, each with an `OASTS6208` warning naming the group: MSW matches methods case-insensitively, so one handler would answer both.
+The group is the one the document declares, so a filter that excludes some of its keys does not give the others a handler: the server still tells the spellings apart, and a handler for one would answer requests meant for the rest.
 
 ## When an operation cannot be mocked
 
