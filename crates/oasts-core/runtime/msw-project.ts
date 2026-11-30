@@ -1153,9 +1153,12 @@ export function projectQuerystring(request: Request, descriptor: QuerystringDesc
  */
 function decodeQuerystring(search: string, descriptor: QuerystringDescriptor): unknown {
   if (descriptor.kind === "urlencoded") {
-    const pairs = bodyQueryPairs(search.replaceAll("+", "%20")).filter(
-      (pair) => !descriptor.credentialNames.includes(pair.name),
-    );
+    // Split as `URLSearchParams` splits: an empty segment is skipped, and a segment without `=` is that name with an empty value, as for a query parameter.
+    const pairs = search
+      .replaceAll("+", "%20")
+      .split("&")
+      .flatMap((segment) => (segment === "" ? [] : [queryPair(segment)]))
+      .filter((pair) => !descriptor.credentialNames.includes(pair.name));
     if (pairs.length === 0 && !descriptor.required) {
       return undefined;
     }
@@ -1484,14 +1487,16 @@ function queryPairs(url: string): readonly QueryPair[] {
   if (query === "") {
     return [];
   }
-  return query.split("&").map((pair) => {
-    const equals = pair.indexOf("=");
-    const rawName = equals < 0 ? pair : pair.slice(0, equals);
-    return {
-      name: decodeComponent(rawName),
-      rawValue: equals < 0 ? "" : pair.slice(equals + 1),
-    };
-  });
+  return query.split("&").map(queryPair);
+}
+
+function queryPair(segment: string): QueryPair {
+  const equals = segment.indexOf("=");
+  const rawName = equals < 0 ? segment : segment.slice(0, equals);
+  return {
+    name: decodeComponent(rawName),
+    rawValue: equals < 0 ? "" : segment.slice(equals + 1),
+  };
 }
 
 function singleQueryValue(pairs: readonly QueryPair[], name: string): string | typeof MISSING {

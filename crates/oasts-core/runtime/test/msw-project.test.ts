@@ -1775,6 +1775,35 @@ describe("MSW querystring projection", () => {
     );
   });
 
+  test("a form skips an empty segment and reads a segment without = as an empty value", () => {
+    const withDebug = {
+      ...FORM_QUERYSTRING,
+      fields: [...FORM_QUERYSTRING.fields, formField("debug", STRING_SHAPE)],
+    } as const satisfies QuerystringDescriptor;
+    assert.deepEqual(projectQuerystring(searchRequest("?foo=x&"), FORM_QUERYSTRING), {
+      foo: "x",
+    });
+    assert.deepEqual(projectQuerystring(searchRequest("?&foo=x&&bar=true"), FORM_QUERYSTRING), {
+      foo: "x",
+      bar: true,
+    });
+    assert.deepEqual(projectQuerystring(searchRequest("?foo=x&debug"), withDebug), {
+      foo: "x",
+      debug: "",
+    });
+    // A segment without `=` is still a field, so an undeclared one is refused as any undeclared field is.
+    assert.throws(
+      () => projectQuerystring(searchRequest("?foo=x&debug"), FORM_QUERYSTRING),
+      (error: unknown) => {
+        assert.ok(error instanceof OastsHandlerError);
+        assert.equal(error.code, "parameter-decode");
+        assert.ok(error.cause instanceof Error);
+        assert.equal(error.cause.message, "form body carries an undeclared field");
+        return true;
+      },
+    );
+  });
+
   test("JSON is the whole query string, parsed and checked against its shape", () => {
     const value = { numbers: [1, 2], flag: null };
     assert.equal(jsonQuerystring(value), "%7B%22numbers%22%3A%5B1%2C2%5D%2C%22flag%22%3Anull%7D");
