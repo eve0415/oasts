@@ -1071,3 +1071,23 @@ fn a_metadata_url_carrying_whitespace_is_ignored() {
         ]
     );
 }
+
+#[test]
+fn a_uri_key_whose_reference_chain_ends_outside_a_scheme_is_an_undeclared_scheme() {
+    let entry = document(
+        "3.2.0",
+        json!({}),
+        operations(&[(
+            "chained",
+            json!([{ "./schemes.json#/components/securitySchemes/alias": [] }]),
+        )]),
+    );
+    let schemes = json!({
+        "components": { "securitySchemes": { "alias": { "$ref": "#/elsewhere" } } },
+        "elsewhere": { "description": "not a scheme" }
+    });
+    let (_temp, files, sink) =
+        compile_documents(&[("openapi.json", entry), ("schemes.json", schemes)]);
+    assert!(files.is_none());
+    assert_eq!(codes(&sink), [("OASTS5402", Severity::Error)]);
+}
