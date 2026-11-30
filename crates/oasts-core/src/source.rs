@@ -35,6 +35,11 @@ pub trait DocumentSource: Debug + Send + Sync {
     fn byte_len(&self, path: &Path) -> io::Result<u64>;
 
     fn read(&self, path: &Path) -> io::Result<Vec<u8>>;
+
+    /// Whether `path` holds a document, answered without opening it, so asking about a directory or a pipe reads nothing.
+    fn is_document(&self, path: &Path) -> bool {
+        self.byte_len(path).is_ok()
+    }
 }
 
 /// The real filesystem.
@@ -52,6 +57,10 @@ impl DocumentSource for FsSource {
 
     fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
         std::fs::read(path)
+    }
+
+    fn is_document(&self, path: &Path) -> bool {
+        std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file())
     }
 }
 
@@ -93,6 +102,10 @@ impl DocumentSource for SourceHandle {
 
     fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
         self.as_source().read(path)
+    }
+
+    fn is_document(&self, path: &Path) -> bool {
+        self.as_source().is_document(path)
     }
 }
 
@@ -269,6 +282,26 @@ impl DocumentSource for MemorySource {
 mod tests {
     use super::*;
     use std::fs;
+
+    /// Only a regular file holds a document; asking about a directory or a pipe opens nothing, so a pipe with no writer cannot block the answer.
+    #[test]
+    fn fs_source_recognises_only_a_regular_file_as_a_document() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let file = temp.path().join("openapi.yaml");
+        fs::write(&file, b"openapi: 3.1.1\n").expect("write document");
+        let pipe = temp.path().join("pipe.yaml");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .expect("mkfifo runs");
+        assert!(status.success());
+
+        let source = SourceHandle::Fs;
+        assert!(source.is_document(&file));
+        assert!(!source.is_document(temp.path()));
+        assert!(!source.is_document(&pipe));
+        assert!(!source.is_document(&temp.path().join("missing.yaml")));
+    }
 
     #[test]
     fn fs_source_round_trips_a_document() {

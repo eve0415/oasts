@@ -106,10 +106,13 @@ struct ResourceClaims<'a> {
     pinned: &'a BTreeMap<String, String>,
     /// The URI this document was itself retrieved from, which it may of course claim.
     own_uri: Option<&'a str>,
-    /// The documents already read from disk, none of which a later document may claim to be.
-    loaded_files: &'a HashMap<PathBuf, DocId>,
-    /// Where documents are read from, which spells a claimed file the way `loaded_files` keys it.
+    /// The canonical path this document was itself read from, which it may claim under any spelling.
+    own_file: Option<&'a Path>,
+    /// Where documents are read from, which says whether a claimed local file is one.
     source: &'a SourceHandle,
+    /// The roots a local file has to lie under to be read at all.
+    workspace_root: &'a Path,
+    allow_roots: &'a [AllowRoot],
     /// The documents already retrieved, none of which a later document may claim to be.
     loaded_uris: &'a HashMap<String, DocId>,
 }
@@ -264,40 +267,8 @@ struct IdentifierRegistry {
     recursive_anchors: BTreeMap<String, NodeLocation>,
     /// Resource base URI -> the schema resource root declared by `$id`.
     resources: BTreeMap<String, NodeLocation>,
-    /// The local file each `file:` claim in `resources` names, keyed by its canonical path, so a document read from that file afterwards is refused however its location was spelled.
-    claimed_files: HashMap<PathBuf, FileClaim>,
-}
-
-/// Where a claim on a local file was written, which is where a document read from that file afterwards is reported.
-#[derive(Clone, Debug)]
-struct FileClaim {
-    keyword: &'static str,
-    resource: String,
-    source_id: String,
-    pointer: String,
-}
-
-impl FileClaim {
-    fn refusal(&self) -> Diagnostic {
-        claims_another_document(self.keyword, &self.resource, &self.source_id, &self.pointer)
-    }
-}
-
-/// A claim on the URI another document is located at: one URI names one resource, and which of the two answered a reference to it would otherwise depend on load order.
-fn claims_another_document(
-    keyword: &str,
-    resource: &str,
-    source_id: &str,
-    pointer: &str,
-) -> Diagnostic {
-    input_error(
-        CODE_DUPLICATE_RESOURCE,
-        format!(
-            "{keyword} '{resource}' names the location of another document; one URI names one resource"
-        ),
-        Some(source_id),
-        Some(pointer),
-    )
+    /// The local files claims have named since the builder last took them, whose appearing or disappearing changes whether those claims stand.
+    named_files: Vec<PathBuf>,
 }
 
 /// What a `$dynamicRef` or `$recursiveRef` can be lowered to, decided at load time.
@@ -1008,10 +979,6 @@ impl<'a> GraphBuilder<'a> {
         if let Some(id) = self.path_to_id.get(&canonical_path) {
             return Ok(*id);
         }
-        // Reached by a spelling the registry does not answer, such as a query or a symlink, so the claim has not already answered for it.
-        if let Some(claim) = self.identifiers.claimed_files.get(&canonical_path) {
-            return Err(LoadFailure::Content(claim.refusal()));
-        }
 
         self.reserve_document(&source_id)
             .map_err(LoadFailure::Retrieval)?;
@@ -1277,54 +1244,60 @@ impl<'a> GraphBuilder<'a> {
         let sha256 = Sha256::digest(raw).into();
         let id = DocId(self.documents.len());
         let self_uri = self.declared_self(&value, oas_version, &location, &source_id)?;
-        if let Some(self_uri) = &self_uri
-            && let Some(path) = location.as_path()
-        {
-            self.refuse_self_naming_another_file(self_uri, path, &source_id)?;
-        }
         let claims = ResourceClaims {
             pinned: &self.config.remote.integrity,
             own_uri: location.retrieved_from(),
-            loaded_files: &self.path_to_id,
+            own_file: location.as_path(),
             source: &self.source,
+            workspace_root: &self.workspace_root,
+            allow_roots: &self.allow_roots,
             loaded_uris: &self.uri_to_id,
         };
-        if let Some(self_uri) = &self_uri {
-            // Claimed before the schemas are scanned, so an `$id` repeating the document's own URI is the claim refused.
-            claim_resource(
-                &mut self.identifiers,
-                resource_base_uri(self_uri),
-                NodeLocation {
+        let identifiers = &mut self.identifiers;
+        let claimed = (|| -> Result<(), Diagnostic> {
+            if let Some(self_uri) = &self_uri {
+                // Claimed before the schemas are scanned, so an `$id` repeating the document's own URI is the claim refused.
+                claim_resource(
+                    identifiers,
+                    resource_base_uri(self_uri),
+                    NodeLocation {
+                        doc_id: id,
+                        json_pointer: String::new(),
+                    },
+                    ResourceClaim {
+                        keyword: "$self",
+                        source_id: &source_id,
+                        pointer: "/$self",
+                        claims,
+                    },
+                )?;
+            }
+            if contains_anchor {
+                let base = self_uri.clone().unwrap_or_else(|| {
+                    location
+                        .retrieval_url()
+                        .expect("a loaded document's location is representable as a retrieval URI")
+                });
+                let scan = AnchorScan {
                     doc_id: id,
-                    json_pointer: String::new(),
-                },
-                ResourceClaim {
-                    keyword: "$self",
                     source_id: &source_id,
-                    pointer: "/$self",
                     claims,
-                },
-            )?;
-        }
-        if contains_anchor {
-            let base = self_uri.clone().unwrap_or_else(|| {
-                location
-                    .retrieval_url()
-                    .expect("a loaded document's location is representable as a retrieval URI")
-            });
-            let scan = AnchorScan {
-                doc_id: id,
-                source_id: &source_id,
-                claims,
-                // The entry is admitted first, so a document admitted into an empty graph is the entry.
-                item_schema: reads_item_schema(
-                    self.documents
-                        .first()
-                        .map_or(oas_version, |entry| entry.oas_version),
-                ),
-            };
-            collect_anchors(&value, base, scan, &mut self.identifiers)?;
-        }
+                    // The entry is admitted first, so a document admitted into an empty graph is the entry.
+                    item_schema: reads_item_schema(
+                        self.documents
+                            .first()
+                            .map_or(oas_version, |entry| entry.oas_version),
+                    ),
+                };
+                collect_anchors(&value, base, scan, identifiers)?;
+            }
+            Ok(())
+        })();
+        // Whether a file a claim names exists decides whether the claim stands, so its appearing or disappearing is a reason to compile again, whichever way this compile went.
+        self.inputs
+            .record_all(self.identifiers.named_files.iter().map(PathBuf::as_path));
+        self.identifiers.named_files.clear();
+        claimed?;
         self.documents.push(Rc::new(Document {
             id,
             location,
@@ -1336,42 +1309,6 @@ impl<'a> GraphBuilder<'a> {
         }));
         self.total_bytes = next_total;
         Ok(id)
-    }
-
-    /// Refuses a local document's `$self` naming another file the compile could read.
-    ///
-    /// That file is a document of its own, and its own references resolve against where it is read from; a claim answered from the registry would hand them to the claimant, and refusing the claim only once the file has been read would make the outcome depend on which of the two was reached first.
-    /// A file outside every authorized root can never be read, so naming one takes nothing from it and says nothing about whether it exists.
-    fn refuse_self_naming_another_file(
-        &mut self,
-        self_uri: &Url,
-        own_path: &Path,
-        source_id: &str,
-    ) -> Result<(), Diagnostic> {
-        let Some(claimed) = file_path_from_url(self_uri) else {
-            return Ok(());
-        };
-        // Whether the file exists decides the outcome, so its appearing is a reason to compile again.
-        self.inputs.record(&claimed);
-        // A directory, or a file past the size limit, is no document the compile could read, so the claim takes nothing from it.
-        let names_another_file = self.source.canonicalize(&claimed).is_ok_and(|canonical| {
-            canonical != own_path
-                && authorize_path(&canonical, &self.workspace_root, &self.allow_roots).is_ok()
-                && self
-                    .source
-                    .byte_len(&canonical)
-                    .is_ok_and(|len| len <= self.config.limits.max_document_bytes)
-                && self.source.read(&canonical).is_ok()
-        });
-        if names_another_file {
-            return Err(claims_another_document(
-                "$self",
-                &resource_base_uri(self_uri),
-                source_id,
-                "/$self",
-            ));
-        }
-        Ok(())
     }
 
     /// Reads the `$self` of a document about to be admitted, resolved against the URI it was retrieved from.
@@ -2382,52 +2319,53 @@ fn claim_resource(
             Some(pointer),
         ));
     }
-    // A local file is named by its canonical path, the way the loader keys the documents it reads, so a symlink or a query does not spell a second file.
+    // Another document at that URI is the resource it names, and its own references resolve against it.
+    // A claim answered from the registry instead would hand every reference to it, its own fragment references included, to the claimant.
+    // A local file is that document whether or not it has been read yet, so the outcome cannot depend on which of the two was reached first; it is compared by canonical path, the way the loader keys what it reads, so a symlink or a query spells the same file.
+    // A file outside every authorized root can never be read, so naming one takes nothing from it, and a directory or a pipe is no document at all.
     let url = Url::parse(&resource).ok();
-    let claimed_file = url
+    let names_another_document = match url
         .as_ref()
         .filter(|url| url.scheme() == "file")
         .and_then(file_path_from_url)
-        .map(|path| claims.source.canonicalize(&path).unwrap_or(path));
-    // A document already read from that URI is the resource it names.
-    // A claim answered from the registry instead would hand every reference to it, its own fragment references included, to the claimant.
-    let names_loaded_document = match &claimed_file {
-        Some(path) => claims.loaded_files.contains_key(path),
+    {
+        Some(path) => {
+            let canonical = claims.source.canonicalize(&path);
+            identifiers.named_files.push(path);
+            canonical.is_ok_and(|canonical| {
+                claims.own_file != Some(canonical.as_path())
+                    && authorize_path(&canonical, claims.workspace_root, claims.allow_roots).is_ok()
+                    && claims.source.is_document(&canonical)
+            })
+        }
         None => url.is_some_and(|url| claims.loaded_uris.contains_key(url.as_str())),
     };
-    if names_loaded_document {
-        return Err(claims_another_document(
-            keyword, &resource, source_id, pointer,
-        ));
-    }
-    // A second claim on one URI is refused rather than dropped: whichever arrived first would silently answer every reference to it, and which one that is depends on load order.
-    let taken = identifiers.resources.contains_key(&resource)
-        || claimed_file
-            .as_ref()
-            .is_some_and(|path| identifiers.claimed_files.contains_key(path));
-    if taken {
+    if names_another_document {
         return Err(input_error(
             CODE_DUPLICATE_RESOURCE,
             format!(
-                "{keyword} '{resource}' is already declared as a resource; one URI names one resource"
+                "{keyword} '{resource}' names the location of another document; one URI names one resource"
             ),
             Some(source_id),
             Some(pointer),
         ));
     }
-    if let Some(path) = claimed_file {
-        identifiers.claimed_files.insert(
-            path,
-            FileClaim {
-                keyword,
-                resource: resource.clone(),
-                source_id: source_id.to_owned(),
-                pointer: pointer.to_owned(),
-            },
-        );
+    // A second claim on one URI is refused rather than dropped: whichever arrived first would silently answer every reference to it, and which one that is depends on load order.
+    match identifiers.resources.entry(resource) {
+        std::collections::btree_map::Entry::Vacant(slot) => {
+            slot.insert(location);
+            Ok(())
+        }
+        std::collections::btree_map::Entry::Occupied(taken) => Err(input_error(
+            CODE_DUPLICATE_RESOURCE,
+            format!(
+                "{keyword} '{}' is already declared as a resource; one URI names one resource",
+                taken.key()
+            ),
+            Some(source_id),
+            Some(pointer),
+        )),
     }
-    identifiers.resources.insert(resource, location);
-    Ok(())
 }
 
 fn valid_anchor_name(name: &str) -> bool {
@@ -6395,8 +6333,10 @@ mod tests {
             claims: ResourceClaims {
                 pinned: pins,
                 own_uri: None,
-                loaded_files: Box::leak(Box::default()),
+                own_file: None,
                 source: &SourceHandle::Fs,
+                workspace_root: Path::new("/"),
+                allow_roots: &[],
                 loaded_uris: Box::leak(Box::default()),
             },
             item_schema: true,
@@ -7983,6 +7923,7 @@ mod tests {
             (SELF_CLAIM, "b.yaml?v=1", self_refusal("b.yaml")),
             (SELF_CLAIM, "alias.yaml", self_refusal("b.yaml")),
             (SELF_ALIAS_CLAIM, "b.yaml", self_refusal("alias.yaml")),
+            (ID_CLAIM, "b.yaml", id_refusal("b.yaml")),
             (ID_CLAIM, "b.yaml?v=1", id_refusal("b.yaml")),
             (ID_CLAIM, "alias.yaml", id_refusal("b.yaml")),
             (ID_ALIAS_CLAIM, "b.yaml", id_refusal("alias.yaml")),
@@ -8002,36 +7943,70 @@ mod tests {
         }
     }
 
-    /// Two claims spelling one local file differently claim one resource, so the second is refused as a repeat.
+    /// A file a claim names decides whether the claim stands, so it is an input of the compile whether or not it exists, and whether the claim stood or was refused.
     #[test]
-    fn two_spellings_of_one_claimed_file_are_one_claim() {
+    fn a_file_a_claim_names_is_an_input() {
+        for (claimed, sibling_exists) in [("later.yaml", false), ("sibling.yaml", true)] {
+            let directory = TempDir::new().expect("tempdir should be created");
+            write(
+                directory.path(),
+                "workspace/entry.yaml",
+                &format!(
+                    "openapi: 3.2.0\ncomponents:\n  schemas:\n    Named:\n      $id: {claimed}\n      type: string\n"
+                ),
+            );
+            write(directory.path(), "workspace/sibling.yaml", "{}\n");
+            let config = resolved_config(directory.path(), "");
+            let mut inputs = InputRecorder::on();
+            let mut sink = DiagnosticSink::new();
+
+            let loaded = load_graph(&config, &mut inputs, &mut sink);
+
+            assert_eq!(loaded.is_none(), sibling_exists, "{claimed}");
+            let named = fs::canonicalize(directory.path().join("workspace"))
+                .expect("workspace exists")
+                .join(claimed);
+            assert!(
+                inputs.into_inputs().iter().any(
+                    |input| input.path == named && input.kind == crate::inputs::InputKind::File
+                ),
+                "{claimed}"
+            );
+        }
+    }
+
+    /// A claim naming no local file is a URI like any other, so a query or a trailing slash makes a different resource even though both spell the same path.
+    #[test]
+    fn claims_naming_no_file_are_distinct_by_uri() {
         let directory = TempDir::new().expect("tempdir should be created");
         write(
             directory.path(),
             "workspace/entry.yaml",
-            "openapi: 3.2.0\ncomponents:\n  schemas:\n    First:\n      $id: claimed.yaml\n      type: string\n    Second:\n      $id: claimed.yaml?v=2\n      type: string\n",
+            "openapi: 3.2.0\ncomponents:\n  schemas:\n    V1:\n      $id: thing.json?version=1\n      type: string\n    V2:\n      $id: thing.json?version=2\n      type: integer\n    Base:\n      $id: schemas/\n      type: boolean\n    Bare:\n      $id: schemas\n      type: number\n    UseV2:\n      $ref: thing.json?version=2\n",
         );
         let config = resolved_config(directory.path(), "");
 
-        let diagnostic = assert_load_code(&config, CODE_DUPLICATE_RESOURCE);
+        let graph = load_ok(&config);
 
         assert_eq!(
-            diagnostic.json_pointer.as_deref(),
-            Some("/components/schemas/Second/$id")
-        );
-        assert!(
-            diagnostic
-                .message
-                .ends_with("/workspace/claimed.yaml?v=2' is already declared as a resource; one URI names one resource"),
-            "{}",
-            diagnostic.message
+            edge_targets(&graph),
+            [(
+                "thing.json?version=2".to_owned(),
+                0,
+                "/components/schemas/V2".to_owned()
+            )]
         );
     }
 
-    /// A `$self` may name its own file under another spelling, and a path that is no readable document: a directory, or a file outside every authorized root.
+    /// A `$self` may name its own file under another spelling, a symlink to it included, and a path that is no readable document: a directory, or a file outside every authorized root.
     #[test]
     fn a_self_naming_no_other_readable_document_is_kept() {
-        for self_uri in ["./entry.yaml", "nested", "../outside.yaml"] {
+        for self_uri in [
+            "./entry.yaml",
+            "self-alias.yaml",
+            "nested",
+            "../outside.yaml",
+        ] {
             let directory = TempDir::new().expect("tempdir should be created");
             write(
                 directory.path(),
@@ -8042,6 +8017,11 @@ mod tests {
             );
             write(directory.path(), "workspace/nested/inner.yaml", "{}\n");
             write(directory.path(), "outside.yaml", "{}\n");
+            std::os::unix::fs::symlink(
+                directory.path().join("workspace/entry.yaml"),
+                directory.path().join("workspace/self-alias.yaml"),
+            )
+            .expect("fixture symlink should be created");
             let config = resolved_config(directory.path(), "");
 
             let graph = load_ok(&config);
