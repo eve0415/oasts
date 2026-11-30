@@ -20,6 +20,7 @@ The point is that the output has to compile in your project, not in ours.
 Any `3.0.x`, `3.1.x` or `3.2.x` patch release is accepted, and any other `openapi` value, `3.3.0` included, is rejected with `OASTS2101`.
 
 A 3.2 document is compiled under the same rules as a 3.1 one.
+What 3.2 adds or relaxes is not read yet: the `query` method, `in: querystring`, `itemSchema`, `$self` or a response without a `description` is reported or ignored exactly as it would be in a 3.1 document.
 Every document one compile reads is interpreted under the entry document's version, so a referenced document declaring a different one gets an `OASTS2108` warning saying so.
 
 A 3.0 document using a 3.1-only keyword is never silently reinterpreted.
