@@ -802,8 +802,8 @@ impl<'model, 'input> Emitter<'model, 'input> {
                 continue;
             }
             let operation = &self.model.analyzed.ir.operations[allocated.operation_index];
-            for parameter in &operation.parameters {
-                self.prewarm_all_of(&parameter.schema);
+            for schema in operation.parameter_schemas() {
+                self.prewarm_all_of(schema);
             }
             if let Some(body) = &operation.request_body {
                 for media_type in &body.media_types {
@@ -1179,8 +1179,8 @@ impl<'model, 'input> Emitter<'model, 'input> {
             self.validate_schema(&schema.schema, &mut conjoined, &mut diagnostics);
         }
         for operation in &self.model.analyzed.ir.operations {
-            for parameter in &operation.parameters {
-                self.validate_schema(&parameter.schema, &mut conjoined, &mut diagnostics);
+            for schema in operation.parameter_schemas() {
+                self.validate_schema(schema, &mut conjoined, &mut diagnostics);
             }
             if let Some(body) = &operation.request_body {
                 for media_type in &body.media_types {
@@ -3520,9 +3520,9 @@ impl Emitter<'_, '_> {
 
         let mut content = self.header();
         let mut imports = BTreeMap::<String, BTreeSet<String>>::new();
-        for parameter in &operation.parameters {
+        for schema in operation.parameter_schemas() {
             self.collect_operation_imports(
-                &parameter.schema,
+                schema,
                 TypePosition::Request,
                 TypeAxis::Application,
                 &mut imports,
@@ -3541,9 +3541,9 @@ impl Emitter<'_, '_> {
         }
         // The request twin names the wire form of every component its payload reaches.
         if self.request_transforms(operation) {
-            for parameter in &operation.parameters {
+            for schema in operation.parameter_schemas() {
                 self.collect_operation_imports(
-                    &parameter.schema,
+                    schema,
                     TypePosition::Request,
                     TypeAxis::Wire,
                     &mut imports,
@@ -3952,9 +3952,8 @@ impl Emitter<'_, '_> {
     /// Whether any request parameter or the selected JSON request body converts.
     pub(super) fn request_transforms(&self, operation: &Operation) -> bool {
         operation
-            .parameters
-            .iter()
-            .any(|parameter| self.model.transform_facts().reaches(&parameter.schema))
+            .parameter_schemas()
+            .any(|schema| self.model.transform_facts().reaches(schema))
             || operation
                 .request_body
                 .as_ref()
@@ -7691,6 +7690,7 @@ mod tests {
                 allow_reserved: false,
                 source: source("/parameter/filter"),
             }],
+            querystring: None,
             request_body: Some(Body {
                 required: false,
                 description: Some("Opaque body.".to_owned()),
@@ -7758,6 +7758,7 @@ mod tests {
             deprecated: false,
             external_docs: None,
             parameters: Vec::new(),
+            querystring: None,
             request_body: None,
             responses: Vec::new(),
             callbacks: Vec::new(),

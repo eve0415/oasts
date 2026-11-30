@@ -816,8 +816,8 @@ pub(crate) fn emit_transform_from_model(
             unconvertible_transform_diagnostics(emitter.model, plan, &mut refusals);
         }
         for operation in &ir.operations {
-            for parameter in &operation.parameters {
-                collect_union_refusals(&emitter, facts, &parameter.schema, &mut refusals);
+            for schema in operation.parameter_schemas() {
+                collect_union_refusals(&emitter, facts, schema, &mut refusals);
             }
             for media in operation
                 .request_body

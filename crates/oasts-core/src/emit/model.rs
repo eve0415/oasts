@@ -486,8 +486,8 @@ impl<'input> EmissionModel<'input> {
         let mut request = vec![false; count];
         let mut response = vec![false; count];
         for operation in self.every_operation() {
-            for parameter in &operation.parameters {
-                self.seed_position(&parameter.schema, TypePosition::Request, &mut request);
+            for schema in operation.parameter_schemas() {
+                self.seed_position(schema, TypePosition::Request, &mut request);
             }
             if let Some(body) = &operation.request_body {
                 for media in &body.media_types {

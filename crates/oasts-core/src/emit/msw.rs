@@ -586,9 +586,9 @@ fn emit_operation(
                 );
             }
         }
-        for parameter in &operation.parameters {
+        for schema in operation.parameter_schemas() {
             renderer.collect_operation_imports(
-                &parameter.schema,
+                schema,
                 TypePosition::Request,
                 TypeAxis::Application,
                 &mut component_imports,

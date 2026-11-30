@@ -88,8 +88,8 @@ pub(super) fn collect_operation_rejects(
     diagnostic: RejectDiagnostic,
     out: &mut Vec<Diagnostic>,
 ) {
-    for parameter in &operation.parameters {
-        collect_rejects(emitter, &parameter.schema, diagnostic, out);
+    for schema in operation.parameter_schemas() {
+        collect_rejects(emitter, schema, diagnostic, out);
     }
     if let Some(body) = &operation.request_body {
         for media in &body.media_types {

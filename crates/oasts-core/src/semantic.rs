@@ -338,8 +338,8 @@ fn analyze_with_options_and_config_path(
         analyze_schema_enums(&schema.schema, &mut enum_analysis);
     }
     for operation in &ir.operations {
-        for parameter in &operation.parameters {
-            analyze_schema_enums(&parameter.schema, &mut enum_analysis);
+        for schema in operation.parameter_schemas() {
+            analyze_schema_enums(schema, &mut enum_analysis);
         }
         if let Some(body) = &operation.request_body {
             for media_type in &body.media_types {
@@ -3026,6 +3026,7 @@ mod tests {
             deprecated: false,
             external_docs: None,
             parameters: Vec::new(),
+            querystring: None,
             request_body: None,
             responses: Vec::new(),
             callbacks: Vec::new(),

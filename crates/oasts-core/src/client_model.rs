@@ -6096,6 +6096,7 @@ mod tests {
             deprecated: false,
             external_docs: None,
             parameters: Vec::new(),
+            querystring: None,
             request_body: None,
             responses: Vec::new(),
             callbacks: Vec::new(),
