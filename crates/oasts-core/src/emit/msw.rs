@@ -105,6 +105,10 @@ const HTTP_RESPONSE_BINDING: &str = "HttpResponseType";
 const METHOD_HANDLER_BINDING: &str = "matchMethod";
 /// The binding a handler module gives the runtime's `pathTemplateHandler` (see [`HANDLER_MODULE_IMPORTS`]).
 const PATH_TEMPLATE_HANDLER_BINDING: &str = "matchPathTemplate";
+/// The import specifier binding `methodHandler` as [`METHOD_HANDLER_BINDING`], spelled out so emitting it allocates nothing.
+const METHOD_HANDLER_IMPORT: &str = "methodHandler as matchMethod";
+/// The import specifier binding `pathTemplateHandler` as [`PATH_TEMPLATE_HANDLER_BINDING`], spelled out so emitting it allocates nothing.
+const PATH_TEMPLATE_HANDLER_IMPORT: &str = "pathTemplateHandler as matchPathTemplate";
 
 /// Every name a handler module imports from `msw`, `../runtime` or `../project`, as the module binds it.
 ///
@@ -664,12 +668,9 @@ fn emit_operation(
     output.push_str(&render_ts_string(&format!("../runtime{extension}")));
     output.push_str(";\n");
     let has_projected_body = projected_body.is_some();
-    let method_handler_import = format!("methodHandler as {METHOD_HANDLER_BINDING}");
-    let path_template_handler_import =
-        format!("pathTemplateHandler as {PATH_TEMPLATE_HANDLER_BINDING}");
     let project_imports: Vec<&str> = [
-        (uses_method_handler, method_handler_import.as_str()),
-        (has_path_parameters, path_template_handler_import.as_str()),
+        (uses_method_handler, METHOD_HANDLER_IMPORT),
+        (has_path_parameters, PATH_TEMPLATE_HANDLER_IMPORT),
         (has_projected_parameters, "projectParameter"),
         (has_projected_body, "projectRequestBody"),
         (has_projected_parameters, "type Projected"),
@@ -4779,6 +4780,18 @@ paths:
         assert_eq!(
             bound,
             BTreeSet::from(HANDLER_MODULE_IMPORTS.map(str::to_owned))
+        );
+    }
+
+    #[test]
+    fn the_spelled_out_helper_specifiers_bind_the_listed_names() {
+        assert_eq!(
+            METHOD_HANDLER_IMPORT,
+            format!("methodHandler as {METHOD_HANDLER_BINDING}")
+        );
+        assert_eq!(
+            PATH_TEMPLATE_HANDLER_IMPORT,
+            format!("pathTemplateHandler as {PATH_TEMPLATE_HANDLER_BINDING}")
         );
     }
 
