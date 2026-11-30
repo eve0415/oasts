@@ -1115,7 +1115,9 @@ impl<'model, 'input> Emitter<'model, 'input> {
         if readonly {
             body.push_str("readonly ");
         }
-        body.push_str(method);
+        // A fixed method is a bare lowercase key; an `additionalOperations` key is any method
+        // token, so `X-PURGE` has to be quoted.
+        body.push_str(&render_property_key(method));
         body.push_str(": { ");
         if readonly {
             body.push_str("readonly ");
@@ -12588,6 +12590,66 @@ mod tests {
             delete
                 .content
                 .contains("export type PetEventsDeleteResponse =")
+        );
+    }
+
+    #[test]
+    fn webhook_descriptor_quotes_an_additional_method_key() {
+        let (files, diagnostics) = compile(
+            json!({
+                "openapi": "3.2.0",
+                "info": { "title": "Methods", "version": "1.0.0" },
+                "paths": {},
+                "webhooks": {
+                    "audit": {
+                        "post": {
+                            "parameters": [
+                                { "name": "id", "in": "query", "schema": { "type": "string" } }
+                            ],
+                            "responses": { "204": { "description": "ok" } }
+                        },
+                        "additionalOperations": {
+                            "X-PURGE": {
+                                "parameters": [
+                                    { "name": "id", "in": "query", "schema": { "type": "string" } }
+                                ],
+                                "responses": { "204": { "description": "ok" } }
+                            },
+                            "__proto__": {
+                                "parameters": [
+                                    { "name": "id", "in": "query", "schema": { "type": "string" } }
+                                ],
+                                "responses": { "204": { "description": "ok" } }
+                            }
+                        }
+                    }
+                }
+            }),
+            json!({}),
+        );
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let index = find_file(&files, "types/webhooks/index.ts");
+        // A fixed method stays a bare lowercase key; a custom one is quoted only when it has to be.
+        assert!(
+            index
+                .content
+                .contains("    post: { request: AuditPostRequest; "),
+            "{}",
+            index.content
+        );
+        assert!(
+            index
+                .content
+                .contains("    \"X-PURGE\": { request: AuditXPurgeRequest; "),
+            "{}",
+            index.content
+        );
+        assert!(
+            index
+                .content
+                .contains("    __proto__: { request: AuditProtoRequest; "),
+            "{}",
+            index.content
         );
     }
 

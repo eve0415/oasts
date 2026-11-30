@@ -4354,6 +4354,53 @@ mod tests {
 
     /// Compiles an OpenAPI document with the validators artifact enabled, returning the emitted
     /// files and the sorted diagnostics. Mirrors the pipeline stages so the reject walk runs.
+    #[test]
+    fn request_descriptor_index_keys_an_additional_method_as_an_own_property() {
+        let (files, diagnostics) = compile(json!({
+            "openapi": "3.2.0",
+            "info": { "title": "Methods", "version": "1.0.0" },
+            "paths": {},
+            "webhooks": {
+                "audit": {
+                    "post": {
+                        "parameters": [
+                            { "name": "id", "in": "query", "schema": { "type": "string" } }
+                        ],
+                        "responses": { "204": { "description": "ok" } }
+                    },
+                    "additionalOperations": {
+                        "X-PURGE": {
+                            "parameters": [
+                                { "name": "id", "in": "query", "schema": { "type": "string" } }
+                            ],
+                            "responses": { "204": { "description": "ok" } }
+                        },
+                        "__proto__": {
+                            "parameters": [
+                                { "name": "id", "in": "query", "schema": { "type": "string" } }
+                            ],
+                            "responses": { "204": { "description": "ok" } }
+                        }
+                    }
+                }
+            }
+        }));
+        assert_clean(&diagnostics);
+        let webhooks = files
+            .iter()
+            .find(|file| file.relative_path == "validators/webhooks/index.ts")
+            .expect("webhooks descriptor")
+            .content
+            .as_str();
+        assert!(webhooks.contains("\n    post: {\n"), "{webhooks}");
+        assert!(webhooks.contains("\n    \"X-PURGE\": {\n"), "{webhooks}");
+        // In a value literal `__proto__: {}` would set the prototype rather than add the method.
+        assert!(
+            webhooks.contains("\n    [\"__proto__\"]: {\n"),
+            "{webhooks}"
+        );
+    }
+
     fn compile(document: Value) -> (Vec<GeneratedFile>, Vec<Diagnostic>) {
         compile_with_config(
             document,
