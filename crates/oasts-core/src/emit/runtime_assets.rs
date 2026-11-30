@@ -289,6 +289,17 @@ const SERIALIZE_PRIVATE_HELPERS: &[(&str, &[&str])] = &[
     ("path-label-value", &["path-label", "path-label-explode"]),
     ("path-matrix-value", &["path-matrix", "path-matrix-explode"]),
     (
+        "path-reserved",
+        &[
+            "path-label",
+            "path-label-explode",
+            "path-matrix",
+            "path-matrix-explode",
+            "path-simple",
+            "path-simple-explode",
+        ],
+    ),
+    (
         "query-delimited-object-value",
         &[
             "query-pipe-delimited-object",

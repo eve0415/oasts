@@ -16,11 +16,6 @@ type ComponentPolicy = ReservedPolicy | null;
 
 const UNRESERVED = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~";
 const RESERVED = ":/?#[]@!$&'()*+,;=";
-// RFC 3986 `pchar`'s reserved members: OAS 3.2 §4.12.2.2 keeps `/`, `?` and `#` out of a path
-// value, and `[` and `]` are not legal in a path segment at all.
-const PATH_RESERVED = ":@!$&'()*+,;=";
-// RFC 6265 §4.2.1 `cookie-octet`'s reserved members: `,` and `;` would end the cookie-pair.
-const COOKIE_RESERVED = ":/?#[]@!$&'()*+=";
 const TCHAR = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!#$%&'*+-.^_`|~";
 const TOKEN_PATTERN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/u;
 const QDTEXT_PATTERN = /^[\t\x20\x21\x23-\x5b\x5d-\x7e\u0080-\u00ff]$/u;
@@ -80,10 +75,6 @@ function renderName(name: string): string {
   return encodeComponent(name, false);
 }
 
-// A path value under OAS 3.2 `allowReserved` keeps every reserved character a path segment admits.
-function pathPolicy(allowReserved: boolean): ReservedPolicy {
-  return allowReserved ? PATH_RESERVED : false;
-}
 
 function serializeSimpleValue(
   value: ParamValue,
@@ -328,6 +319,9 @@ function contentJsonString(value: unknown): string {
 //#endregion
 
 //#region oxs:helper:cookie-form
+// RFC 6265 §4.2.1 `cookie-octet`'s reserved members: `,` and `;` would end the cookie-pair.
+const COOKIE_RESERVED = ":/?#[]@!$&'()*+=";
+
 export function serializeCookieForm(
   name: string,
   value: ParamValue,
@@ -1155,6 +1149,17 @@ function serializeMatrixValue(
       .join("");
   }
   return serializeMatrixParameter(encodedName, renderPrimitive(value, policy));
+}
+//#endregion
+
+//#region oxs:helper:path-reserved
+// RFC 3986 `pchar`'s reserved members: OAS 3.2 §4.12.2.2 keeps `/`, `?` and `#` out of a path
+// value, and `[` and `]` are not legal in a path segment at all.
+const PATH_RESERVED = ":@!$&'()*+,;=";
+
+// A path value under OAS 3.2 `allowReserved` keeps every reserved character a path segment admits.
+function pathPolicy(allowReserved: boolean): ReservedPolicy {
+  return allowReserved ? PATH_RESERVED : false;
 }
 //#endregion
 
