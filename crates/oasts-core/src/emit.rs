@@ -543,9 +543,7 @@ impl ConjoinedRequirements {
     }
 
     fn insert(&mut self, source: &SourceRef) {
-        if !self.0.contains(source) {
-            self.0.insert(source.clone());
-        }
+        self.0.insert(source.clone());
     }
 
     fn contains(&self, source: &SourceRef) -> bool {
