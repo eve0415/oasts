@@ -183,12 +183,6 @@ pub enum MethodKind {
     Additional(AdditionalMethod),
 }
 
-impl Default for MethodKind {
-    fn default() -> Self {
-        Self::Fixed(FixedMethod::Plain)
-    }
-}
-
 impl MethodKind {
     /// Whether derived names spell the method out as `method` plus its bytes in hex instead of tokenizing it.
     #[must_use]
@@ -212,10 +206,9 @@ impl MethodKind {
 }
 
 /// How a fixed method stands among the `additionalOperations` keys of the path item, webhook or callback expression that declares it, decided while parsing like [`AdditionalMethod`].
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FixedMethod {
     /// No `additionalOperations` key differs from the method as a request sends it only by case.
-    #[default]
     Plain,
     /// `additionalOperations` keys differ from the method as a request sends it only by case (`patch` beside the fixed `patch`, which is sent as `PATCH`): every spelling in the group, this method's uppercase one included, sorted.
     /// Derived names keep the fixed method's own fragment, but a mock that matches methods case-insensitively cannot tell the group apart.
