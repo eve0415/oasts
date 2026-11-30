@@ -1492,9 +1492,16 @@ fn multipart_response_plan(
     let parts = properties
         .iter()
         .map(|(name, property, meta)| {
+            // As on the request side, an RFC 6570 field on a multipart Encoding Object means its
+            // `contentType` is ignored (OAS 3.2 §4.15.1.2).
             let declared = encodings
                 .iter()
                 .find(|(encoded, _)| encoded == name)
+                .filter(|(_, encoding)| {
+                    encoding.style.is_none()
+                        && encoding.explode.is_none()
+                        && !encoding.allow_reserved_explicit
+                })
                 .and_then(|(_, encoding)| encoding.content_type.as_deref());
             MultipartResponsePartPlan {
                 name: name.clone(),
@@ -3250,7 +3257,8 @@ mod tests {
                             "integer": { "type": "integer" },
                             "unconstrained": {},
                             "mixed": { "type": "integer" },
-                            "unparsable": { "type": "object" }
+                            "unparsable": { "type": "object" },
+                            "styled": { "type": "integer" }
                         },
                         "additionalProperties": { "type": "integer" }
                     },
@@ -3260,6 +3268,7 @@ mod tests {
                         "unconstrained": { "contentType": "application/json" },
                         "mixed": { "contentType": "application/json, text/plain" },
                         "unparsable": { "contentType": "text/" },
+                        "styled": { "contentType": "application/json", "style": "form" },
                         "extra": { "contentType": "application/json" }
                     }
                 } } } }
@@ -3285,6 +3294,7 @@ mod tests {
                 ("unconstrained".to_owned(), MultipartResponsePayload::Wire),
                 ("mixed".to_owned(), MultipartResponsePayload::Text),
                 ("unparsable".to_owned(), MultipartResponsePayload::Text),
+                ("styled".to_owned(), MultipartResponsePayload::Text),
                 ("extra".to_owned(), MultipartResponsePayload::Text),
             ]
         );
@@ -3296,6 +3306,7 @@ mod tests {
                 ("unconstrained".to_owned(), MultipartResponsePayload::Wire),
                 ("mixed".to_owned(), MultipartResponsePayload::Text),
                 ("unparsable".to_owned(), MultipartResponsePayload::Json),
+                ("styled".to_owned(), MultipartResponsePayload::Text),
                 ("extra".to_owned(), MultipartResponsePayload::Text),
             ]
         );
