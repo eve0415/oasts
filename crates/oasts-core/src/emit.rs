@@ -701,22 +701,31 @@ fn merge_emission(
     files.extend(emission.files);
 }
 
-/// The TypeScript globals a streaming payload type names: bytes are `ReadableStream<Uint8Array>`, a stream of items is `AsyncIterable<Item>`, and an OpenAPI 3.2 sequential body also takes `Iterable<Item>`.
-/// A module rendering a stream reserves all three, so a component of the same name is aliased away from the global instead of shadowing it.
-pub(super) const STREAM_GLOBALS: [&str; 3] = ["AsyncIterable", "Iterable", "ReadableStream"];
+/// The TypeScript globals the types and client artifacts name for a stream: bytes are `ReadableStream<Uint8Array>`, a response stream of items is `AsyncIterable<Item>`, and an OpenAPI 3.2 sequential request body takes all three, `ReadableStream<Uint8Array> | AsyncIterable<Item> | Iterable<Item>`.
+pub(super) fn stream_payload_globals(kind: StreamKind, request: bool) -> &'static [&'static str] {
+    match (kind, request) {
+        (StreamKind::Sequence(_), true) => &["AsyncIterable", "Iterable", "ReadableStream"],
+        (StreamKind::Sse | StreamKind::Raw, true) | (StreamKind::Raw, false) => &["ReadableStream"],
+        (StreamKind::Sse | StreamKind::Sequence(_), false) => &["AsyncIterable"],
+    }
+}
 
-/// Whether any request-body or response media of this operation is a stream, so a module rendering its payload types names [`STREAM_GLOBALS`].
-pub(super) fn operation_streams(operation: &Operation) -> bool {
-    let streams =
-        |media: &[MediaType]| media.iter().any(|media| media_stream_kind(media).is_some());
-    operation
-        .request_body
-        .as_ref()
-        .is_some_and(|body| streams(&body.media_types))
-        || operation
-            .responses
-            .iter()
-            .any(|response| streams(&response.media_types))
+/// Every TypeScript global the stream payload types of this operation name in the types and client artifacts, reserved in its modules so a component of the same name is aliased away from the global instead of shadowing it.
+/// Only the globals a module names are reserved, so a component that shadows none keeps its own name.
+pub(super) fn operation_stream_globals(operation: &Operation) -> BTreeSet<&'static str> {
+    let mut globals = BTreeSet::new();
+    let mut collect = |media: &[MediaType], request: bool| {
+        for kind in media.iter().filter_map(media_stream_kind) {
+            globals.extend(stream_payload_globals(kind, request));
+        }
+    };
+    if let Some(body) = &operation.request_body {
+        collect(&body.media_types, true);
+    }
+    for response in &operation.responses {
+        collect(&response.media_types, false);
+    }
+    globals
 }
 
 /// Whether this operation's rendered types name `SseEvent`: a response event stream whose item renders as an event, or an OpenAPI 3.2 event-stream request body, whose items are events the caller hands over. An OpenAPI 3.0/3.1 streaming request body renders as bytes and names nothing.
@@ -3704,9 +3713,7 @@ impl Emitter<'_, '_> {
             if operation_names_sse_event(operation) {
                 reserved.insert("SseEvent");
             }
-            if operation_streams(operation) {
-                reserved.extend(STREAM_GLOBALS);
-            }
+            reserved.extend(operation_stream_globals(operation));
             assign_import_aliases(&declared, &reserved, &imports, &operation.source)
         };
         self.set_import_aliases(aliases);
@@ -13731,6 +13738,43 @@ mod tests {
         assert!(
             publish.contains("AsyncIterable<SseEvent<SseEventBody>>"),
             "{publish}"
+        );
+    }
+
+    #[test]
+    fn a_stream_reserves_only_the_globals_its_payload_type_names() {
+        let (files, diagnostics) = compile(
+            json!({
+                "openapi": "3.1.0",
+                "info": { "title": "t", "version": "1" },
+                "components": { "schemas": {
+                    "Iterable": { "type": "object", "properties": { "b": { "type": "string" } } },
+                    "IterableBody": { "type": "object", "properties": { "d": { "type": "string" } } }
+                } },
+                "paths": { "/events": { "get": {
+                    "operationId": "events",
+                    "parameters": [{
+                        "name": "q",
+                        "in": "query",
+                        "schema": { "$ref": "#/components/schemas/IterableBody" }
+                    }],
+                    "responses": { "200": { "description": "ok", "content": {
+                        "text/event-stream": { "schema": { "$ref": "#/components/schemas/Iterable" } }
+                    } } }
+                } } }
+            }),
+            json!({}),
+        );
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        // An event-stream response names `AsyncIterable` and nothing else, so a component named `Iterable` keeps its own name.
+        let events = &find_file(&files, "types/operations/events.ts").content;
+        assert!(
+            events.contains("import type { Iterable } from \"../components/iterable.js\";\n"),
+            "{events}"
+        );
+        assert!(
+            events.contains("export type EventsResponse200 = AsyncIterable<SseEvent<Iterable>>;\n"),
+            "{events}"
         );
     }
 

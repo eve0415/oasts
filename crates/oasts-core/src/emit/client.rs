@@ -509,9 +509,7 @@ fn emit_operation(
             globals.extend(super::querystring_globals(model, operation));
             let extended;
             // A module writing `SseEvent` imports it from the runtime, so a component of that name is aliased away from it.
-            if super::operation_streams(operation) {
-                globals.extend(super::STREAM_GLOBALS);
-            }
+            globals.extend(super::operation_stream_globals(operation));
             let reserved = if globals.is_empty() && !uses_sse_event {
                 client_module_bindings()
             } else {

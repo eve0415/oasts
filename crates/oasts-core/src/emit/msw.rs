@@ -48,7 +48,7 @@ use crate::ir::{
 use crate::loader::HEX_DIGITS;
 use crate::response_media::{
     ResponseMediaKind, SequenceKind, StreamKind, classify_response_media,
-    diagnose_operation_response_media,
+    diagnose_operation_response_media, media_stream_kind,
 };
 use crate::semantic::AllocatedOperationName;
 use crate::transform::TransformKind;
@@ -360,8 +360,8 @@ fn emit_paths(
     if names_sse_event {
         reserved.insert(SSE_EVENT_BINDING);
     }
-    if operations.iter().any(super::operation_streams) {
-        reserved.extend(super::STREAM_GLOBALS);
+    for operation in &operations {
+        reserved.extend(handler_stream_globals(operation));
     }
     reserved.extend(super::representation_globals(&model.config.types));
     let (aliases, diagnostics) =
@@ -641,9 +641,7 @@ fn emit_operation(
         if responses_name_sse_event(operation, projector) {
             reserved.insert(SSE_EVENT_BINDING);
         }
-        if super::operation_streams(operation) {
-            reserved.extend(super::STREAM_GLOBALS);
-        }
+        reserved.extend(handler_stream_globals(operation));
         reserved.extend(super::representation_globals(&model.config.types));
         reserved.extend(super::querystring_globals(model, operation));
         let (aliases, diagnostics) =
@@ -2542,6 +2540,39 @@ fn response_body_type(
     } else {
         "Uint8Array".to_owned()
     }
+}
+
+/// The TypeScript globals this artifact names for an operation's streams, reserved in its modules so a component of the same name is aliased away from the global instead of shadowing it.
+/// A sequential response body is `ReadableStream<Uint8Array> | AsyncIterable<Item> | Iterable<Item>` and any other streaming one `ReadableStream<Uint8Array>`; a JSON Lines or JSON text sequence request body reaches the resolver as `AsyncIterable<Item>`, and every other streaming request body gets no handler.
+fn handler_stream_globals(operation: &Operation) -> BTreeSet<&'static str> {
+    let mut globals = BTreeSet::new();
+    for kind in operation
+        .responses
+        .iter()
+        .flat_map(|response| &response.media_types)
+        .filter_map(media_stream_kind)
+    {
+        globals.extend(match kind {
+            StreamKind::Sequence(_) => ["AsyncIterable", "Iterable", "ReadableStream"].as_slice(),
+            StreamKind::Sse | StreamKind::Raw => ["ReadableStream"].as_slice(),
+        });
+    }
+    let sequence_body = operation
+        .request_body
+        .iter()
+        .flat_map(|body| &body.media_types)
+        .any(|media| {
+            matches!(
+                media_stream_kind(media),
+                Some(StreamKind::Sequence(
+                    SequenceKind::JsonLines | SequenceKind::JsonSeq
+                ))
+            )
+        });
+    if sequence_body {
+        globals.insert("AsyncIterable");
+    }
+    globals
 }
 
 /// The surface a resolver supplies one response body on.
