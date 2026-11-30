@@ -1,0 +1,722 @@
+import assert from "node:assert/strict";
+import { describe, test } from "node:test";
+
+import type { SequenceStreamFailure } from "../result.ts";
+import {
+  createJsonLinesFramer,
+  createJsonSeqFramer,
+  decodeJsonSequence,
+  decodeSseStream,
+  encodeJsonLines,
+  encodeJsonSeq,
+  encodeSseEvents,
+  encodeSseTextEvents,
+  type SequenceFramer,
+} from "../serialize.ts";
+import {
+  createTransport,
+  execute,
+  iterableBody,
+  type BodyEncoder,
+  type ExecutionResult,
+  type OperationDescriptor,
+  type ResponseMediaDecoder,
+  type ResponsePlan,
+} from "../transport.ts";
+import { isDocumented } from "./result-narrowing.ts";
+import {
+  SEQUENCE_DECODE_VECTORS,
+  SEQUENCE_ENCODE_VECTORS,
+  type SequenceEncoding,
+  type SequenceFraming,
+} from "./vectors-sequential.ts";
+
+const ENCODER = new TextEncoder();
+
+function framerFor(framing: SequenceFraming): SequenceFramer {
+  return framing === "json-lines" ? createJsonLinesFramer() : createJsonSeqFramer();
+}
+
+function bodyOf(chunks: readonly (readonly number[] | string)[]): ReadableStream<Uint8Array> {
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const chunk of chunks) {
+        controller.enqueue(
+          typeof chunk === "string" ? ENCODER.encode(chunk) : Uint8Array.from(chunk),
+        );
+      }
+      controller.close();
+    },
+  });
+}
+
+async function collect(items: AsyncIterable<unknown>): Promise<unknown[]> {
+  const seen: unknown[] = [];
+  for await (const item of items) {
+    seen.push(item);
+  }
+  return seen;
+}
+
+const COMPLETED = Symbol("completed");
+
+async function rejectionOf(work: Promise<unknown>): Promise<unknown> {
+  try {
+    await work;
+  } catch (error: unknown) {
+    return error;
+  }
+  return COMPLETED;
+}
+
+function isSequenceFailure(value: unknown): value is SequenceStreamFailure {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "kind" in value &&
+    value.kind === "sequence" &&
+    "itemsYielded" in value &&
+    "cause" in value
+  );
+}
+
+describe("sequence framing vectors", () => {
+  for (const vector of SEQUENCE_DECODE_VECTORS) {
+    test(`${vector.cite}: ${vector.description}`, () => {
+      const framer = framerFor(vector.framing);
+      const frame = (): string[] => {
+        const records: string[] = [];
+        for (const chunk of vector.chunks) {
+          records.push(...framer.push(Uint8Array.from(chunk)));
+        }
+        records.push(...framer.finish());
+        return records;
+      };
+      if (vector.outcome.kind === "framing-error") {
+        assert.throws(frame, SyntaxError);
+        return;
+      }
+      assert.deepEqual(frame(), vector.outcome.records);
+    });
+  }
+});
+
+describe("decodeJsonSequence vectors", () => {
+  for (const vector of SEQUENCE_DECODE_VECTORS) {
+    test(`${vector.cite}: ${vector.description}`, async () => {
+      const items = decodeJsonSequence(
+        bodyOf(vector.chunks),
+        new AbortController().signal,
+        vector.framing,
+        null,
+      );
+      if (vector.outcome.kind === "items") {
+        assert.deepEqual(await collect(items), vector.outcome.items);
+        return;
+      }
+      const failure = await rejectionOf(collect(items));
+      assert.ok(isSequenceFailure(failure));
+      assert.equal(failure.itemsYielded, vector.outcome.itemsYielded);
+      assert.ok(failure.cause instanceof SyntaxError);
+    });
+  }
+});
+
+// A source whose chunks, failure and end are driven from the test.
+type ControlledSource = {
+  readonly stream: ReadableStream<Uint8Array>;
+  readonly push: (chunk: string) => void;
+  readonly fail: (cause: unknown) => void;
+  readonly cancelledWith: () => unknown;
+};
+
+const NOT_CANCELLED = Symbol("not cancelled");
+
+function controlledSource(): ControlledSource {
+  let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
+  let cancelled: unknown = NOT_CANCELLED;
+  const stream = new ReadableStream<Uint8Array>({
+    start(source) {
+      controller = source;
+    },
+    cancel(reason: unknown) {
+      cancelled = reason;
+    },
+  });
+  const opened = (): ReadableStreamDefaultController<Uint8Array> => {
+    assert.ok(controller !== null, "the source controller is captured during start");
+    return controller;
+  };
+  return {
+    stream,
+    push: (chunk) => {
+      opened().enqueue(ENCODER.encode(chunk));
+    },
+    fail: (cause) => {
+      opened().error(cause);
+    },
+    cancelledWith: () => cancelled,
+  };
+}
+
+/** Yields once the microtask queue has drained, so a pending read has really parked. */
+async function settle(): Promise<void> {
+  for (let turn = 0; turn < 4; turn += 1) {
+    await Promise.resolve();
+  }
+}
+
+describe("decodeJsonSequence", () => {
+  test("runs the per-item pipeline on each decoded item and yields what it returns", async () => {
+    const seen: unknown[] = [];
+    const items = decodeJsonSequence(
+      bodyOf(['{"n":1}\n{"n":2}\n']),
+      new AbortController().signal,
+      "json-lines",
+      (item: unknown) => {
+        seen.push(item);
+        return { checked: item };
+      },
+    );
+
+    assert.deepEqual(await collect(items), [{ checked: { n: 1 } }, { checked: { n: 2 } }]);
+    assert.deepEqual(seen, [{ n: 1 }, { n: 2 }]);
+  });
+
+  test("a per-item pipeline failure reports the items already yielded and its own cause", async () => {
+    const cause = new TypeError("item 3 is not acceptable");
+    const items = decodeJsonSequence(
+      bodyOf(["\u001e1\n\u001e2\n\u001e3\n"]),
+      new AbortController().signal,
+      "json-seq",
+      (item: unknown) => {
+        if (item === 3) {
+          throw cause;
+        }
+        return item;
+      },
+    );
+
+    const failure = await rejectionOf(collect(items));
+    assert.ok(isSequenceFailure(failure));
+    assert.equal(failure.itemsYielded, 2);
+    assert.equal(failure.cause, cause);
+  });
+
+  test("an upstream read failure is a sequence failure carrying the progress", async () => {
+    const source = controlledSource();
+    const items = decodeJsonSequence(
+      source.stream,
+      new AbortController().signal,
+      "json-lines",
+      null,
+    );
+    source.push("1\n2\n");
+    const pending = rejectionOf(collect(items));
+    await settle();
+    const cause = new Error("upstream died");
+    source.fail(cause);
+
+    const failure = await pending;
+    assert.ok(isSequenceFailure(failure));
+    assert.equal(failure.itemsYielded, 2);
+    assert.equal(failure.cause, cause);
+  });
+
+  test("caller cancellation rejects with the signal's own reason and cancels the body", async () => {
+    const source = controlledSource();
+    const controller = new AbortController();
+    const items = decodeJsonSequence(source.stream, controller.signal, "json-lines", null);
+    const pending = rejectionOf(collect(items));
+    await settle();
+    const reason = new Error("caller went away");
+    controller.abort(reason);
+
+    assert.equal(await pending, reason);
+    assert.equal(source.cancelledWith(), reason);
+  });
+
+  test("an already-aborted signal rejects with its reason", async () => {
+    const source = controlledSource();
+    const reason = new Error("aborted before iteration");
+    const items = decodeJsonSequence(source.stream, AbortSignal.abort(reason), "json-seq", null);
+
+    assert.equal(await rejectionOf(collect(items)), reason);
+  });
+
+  test("a read rejected while the signal is aborted is the abort reason, not a failure", async () => {
+    const controller = new AbortController();
+    const body = new ReadableStream<Uint8Array>({
+      start(source) {
+        source.enqueue(ENCODER.encode("1\n"));
+      },
+      pull(source) {
+        source.error(new Error("upstream broke"));
+      },
+    });
+    const iterator = decodeJsonSequence(body, controller.signal, "json-lines", null)[
+      Symbol.asyncIterator
+    ]();
+    assert.deepEqual(await iterator.next(), { done: false, value: 1 });
+    controller.abort("caller stopped");
+
+    assert.equal(await rejectionOf(iterator.next()), "caller stopped");
+  });
+
+  test("a caller that aborts mid-chunk stops receiving items already framed from it", async () => {
+    const controller = new AbortController();
+    const seen: unknown[] = [];
+    const outcome = await rejectionOf(
+      (async () => {
+        for await (const item of decodeJsonSequence(
+          bodyOf(["1\n2\n3\n"]),
+          controller.signal,
+          "json-lines",
+          null,
+        )) {
+          seen.push(item);
+          controller.abort("caller stop");
+        }
+      })(),
+    );
+
+    assert.deepEqual(seen, [1]);
+    assert.equal(outcome, "caller stop");
+  });
+
+  test("the iterable is single-consumer", async () => {
+    const items = decodeJsonSequence(
+      bodyOf(["1\n"]),
+      new AbortController().signal,
+      "json-lines",
+      null,
+    );
+    assert.deepEqual(await collect(items), [1]);
+
+    assert.throws(() => items[Symbol.asyncIterator](), /consumed once/u);
+  });
+
+  test("breaking out of a for-await cancels the underlying reader", async () => {
+    const source = controlledSource();
+    source.push("1\n2\n");
+    for await (const item of decodeJsonSequence(
+      source.stream,
+      new AbortController().signal,
+      "json-lines",
+      null,
+    )) {
+      assert.equal(item, 1);
+      break;
+    }
+
+    assert.equal(source.cancelledWith(), undefined);
+  });
+});
+
+async function readAll(stream: ReadableStream<Uint8Array>): Promise<string> {
+  const decoder = new TextDecoder();
+  let text = "";
+  for await (const chunk of stream) {
+    text += decoder.decode(chunk, { stream: true });
+  }
+  return text + decoder.decode();
+}
+
+const ENCODERS = {
+  "json-lines": encodeJsonLines,
+  "json-seq": encodeJsonSeq,
+  "sse-json": encodeSseEvents,
+  "sse-text": encodeSseTextEvents,
+} as const satisfies Record<SequenceEncoding, (items: never) => ReadableStream<Uint8Array>>;
+
+function encodeWith(
+  encoding: SequenceEncoding,
+  items: AsyncIterable<unknown> | Iterable<unknown>,
+): ReadableStream<Uint8Array> {
+  // `encodeSseEvents` names its item type, and the vectors' items are untyped data, so it is reached through the same bivariant encoder type `iterableBody` takes.
+  return iterableEncoder(ENCODERS[encoding])(items);
+}
+
+type EncoderHost = {
+  encode(items: AsyncIterable<unknown> | Iterable<unknown>): ReadableStream<Uint8Array>;
+};
+
+function iterableEncoder(encode: EncoderHost["encode"]): EncoderHost["encode"] {
+  return encode;
+}
+
+async function* fromArray(items: readonly unknown[]): AsyncGenerator {
+  yield* items;
+}
+
+describe("sequence encode vectors", () => {
+  for (const vector of SEQUENCE_ENCODE_VECTORS) {
+    for (const [spelling, source] of [
+      ["a synchronous iterable", (): Iterable<unknown> => vector.items],
+      ["an asynchronous iterable", (): AsyncIterable<unknown> => fromArray(vector.items)],
+    ] as const) {
+      test(`${vector.cite}: ${vector.description} (${spelling})`, async () => {
+        const stream = encodeWith(vector.encoding, source());
+        if (vector.outcome.kind === "bytes") {
+          assert.equal(await readAll(stream), vector.outcome.text);
+          return;
+        }
+        await assert.rejects(readAll(stream), vector.outcome.message);
+      });
+    }
+  }
+});
+
+type ClosableSource = {
+  readonly iterable: AsyncIterable<unknown> | Iterable<unknown>;
+  readonly returned: () => unknown;
+};
+
+const NOT_RETURNED = Symbol("not returned");
+
+/** A source yielding `value` forever, which records what its `return` was called with. */
+function closableSource(kind: "sync" | "async", value: unknown): ClosableSource {
+  let returned: unknown = NOT_RETURNED;
+  const iterable =
+    kind === "async"
+      ? {
+          [Symbol.asyncIterator]: (): AsyncIterator<unknown> => ({
+            next: () => Promise.resolve({ done: false, value }),
+            return: (reason: unknown) => {
+              returned = reason;
+              return Promise.resolve({ done: true, value: undefined });
+            },
+          }),
+        }
+      : {
+          [Symbol.iterator]: (): Iterator<unknown> => ({
+            next: () => ({ done: false, value }),
+            return: (reason: unknown) => {
+              returned = reason;
+              return { done: true, value: undefined };
+            },
+          }),
+        };
+  return { iterable, returned: () => returned };
+}
+
+describe("sequence encoder teardown", () => {
+  for (const encoding of ["json-lines", "json-seq"] as const) {
+    for (const kind of ["sync", "async"] as const) {
+      test(`${encoding}: cancelling the stream returns a ${kind} source`, async () => {
+        const source = closableSource(kind, 1);
+        const reader = encodeWith(encoding, source.iterable).getReader();
+        await reader.read();
+        await reader.cancel("done reading");
+
+        assert.equal(source.returned(), "done reading");
+      });
+
+      test(`${encoding}: an item that cannot be encoded still closes a ${kind} source`, async () => {
+        const source = closableSource(kind, undefined);
+        await assert.rejects(
+          readAll(encodeWith(encoding, source.iterable)),
+          /not JSON-serializable/u,
+        );
+
+        assert.notEqual(source.returned(), NOT_RETURNED);
+      });
+    }
+  }
+
+  test("a source that throws while closing does not replace the failure being reported", async () => {
+    const items: AsyncIterable<unknown> = {
+      [Symbol.asyncIterator]: () => ({
+        next: () => Promise.resolve({ done: false, value: undefined }),
+        return: () => Promise.reject(new Error("cleanup exploded")),
+      }),
+    };
+
+    await assert.rejects(readAll(encodeJsonLines(items)), /not JSON-serializable/u);
+  });
+
+  // Each value is one its encoder cannot write: an item JSON cannot represent, and an event whose data JSON cannot represent.
+  for (const [encoding, value] of [
+    ["json-lines", undefined],
+    ["sse-json", { data: undefined }],
+  ] as const) {
+    test(`${encoding}: a source whose return throws synchronously does not replace the failure`, async () => {
+      const items: AsyncIterable<unknown> = {
+        [Symbol.asyncIterator]: () => ({
+          next: () => Promise.resolve({ done: false, value }),
+          return: () => {
+            throw new Error("cleanup exploded synchronously");
+          },
+        }),
+      };
+
+      await assert.rejects(readAll(encodeWith(encoding, items)), /not JSON-serializable/u);
+    });
+  }
+
+  test("a source with no return method is neither closed on failure nor on cancel", async () => {
+    const items: AsyncIterable<unknown> = {
+      [Symbol.asyncIterator]: () => ({
+        next: () => Promise.resolve({ done: false, value: undefined }),
+      }),
+    };
+    await assert.rejects(readAll(encodeJsonSeq(items)), /not JSON-serializable/u);
+
+    const endless: AsyncIterable<unknown> = {
+      [Symbol.asyncIterator]: () => ({ next: () => Promise.resolve({ done: false, value: 1 }) }),
+    };
+    const reader = encodeJsonSeq(endless).getReader();
+    await reader.read();
+    await reader.cancel("done reading");
+  });
+});
+
+describe("iterableBody", () => {
+  test("frames an iterable with the given encoder and pairs it with duplex", async () => {
+    const serialized = await iterableBody("application/jsonl", encodeJsonLines)([{ a: 1 }, 2]);
+    assert.equal(serialized.contentType, "application/jsonl");
+    assert.equal(serialized.duplex, "half");
+    assert.ok(serialized.body instanceof ReadableStream);
+    assert.equal(await readAll(serialized.body), '{"a":1}\n2\n');
+  });
+
+  test("passes a ReadableStream through untouched as pre-framed bytes", async () => {
+    const stream = bodyOf(["already framed"]);
+    const serialized = await iterableBody("application/json-seq", encodeJsonSeq)(stream);
+    assert.equal(serialized.body, stream);
+    assert.equal(serialized.duplex, "half");
+  });
+
+  test("accepts an asynchronous iterable", async () => {
+    const serialized = await iterableBody(
+      "text/event-stream",
+      encodeSseTextEvents,
+    )(fromArray([{ data: "hi" }]));
+    assert.ok(serialized.body instanceof ReadableStream);
+    assert.equal(await readAll(serialized.body), "data: hi\n\n");
+  });
+
+  for (const [label, input] of [
+    ["a string", "1\n2\n"],
+    ["a number", 1],
+    ["null", null],
+    ["a plain object", { data: "x" }],
+    ["an object whose iterator key is not a function", { [Symbol.iterator]: 1 }],
+    ["an object whose async iterator key is not a function", { [Symbol.asyncIterator]: 1 }],
+    [
+      "an object whose async iterator key is undefined beside a sync iterator",
+      { [Symbol.asyncIterator]: undefined, [Symbol.iterator]: [][Symbol.iterator] },
+    ],
+  ] as const) {
+    test(`${label} is refused`, () => {
+      assert.throws(
+        () => iterableBody("application/jsonl", encodeJsonLines)(input),
+        /must be an iterable of items or a ReadableStream/u,
+      );
+    });
+  }
+});
+
+function responsePlan(media: ResponsePlan["media"]): ResponsePlan {
+  return {
+    match: "200",
+    kind: "exact",
+    status: 200,
+    bodyless: false,
+    media,
+    hasContentTypeDiscriminant: false,
+  };
+}
+
+function operation(overrides: Partial<OperationDescriptor>): OperationDescriptor {
+  return {
+    operationId: "sequenceOperation",
+    method: "GET",
+    path: [[{ kind: "literal", text: "/items" }]],
+    params: [],
+    body: null,
+    accept: null,
+    credentialHeaders: [],
+    security: null,
+    responses: [],
+    baseUrl: { kind: "literal", value: "https://example.com/api" },
+    fetchDefaults: {},
+    ...overrides,
+  };
+}
+
+async function callWith(
+  response: Response,
+  media: ResponsePlan["media"],
+): Promise<ExecutionResult> {
+  return execute(
+    createTransport({ fetch: async () => response }),
+    operation({ responses: [responsePlan(media)] }),
+    {},
+  );
+}
+
+function assertItems(value: unknown): asserts value is AsyncIterable<unknown> {
+  assert.ok(typeof value === "object" && value !== null && Symbol.asyncIterator in value);
+}
+
+describe("sequential response branches", () => {
+  test("a JSON Lines branch resolves with the decoded items in data", async () => {
+    const result = await callWith(
+      new Response('{"n":1}\n{"n":2}\n', { headers: { "Content-Type": "application/jsonl" } }),
+      [
+        [
+          "application/jsonl",
+          {
+            sequence: decodeJsonSequence,
+            framing: "json-lines",
+            onItem: (item: unknown) => ({ item }),
+          },
+        ],
+      ],
+    );
+
+    assert.ok(isDocumented(result));
+    assert.ok(result.ok);
+    assertItems(result.data);
+    assert.deepEqual(await collect(result.data), [{ item: { n: 1 } }, { item: { n: 2 } }]);
+  });
+
+  test("a JSON text sequence branch frames with the descriptor's own framing", async () => {
+    const result = await callWith(
+      new Response("\u001e1\n\u001e2\n", { headers: { "Content-Type": "application/json-seq" } }),
+      [
+        [
+          "application/json-seq",
+          { sequence: decodeJsonSequence, framing: "json-seq", onItem: null },
+        ],
+      ],
+    );
+
+    assert.ok(isDocumented(result));
+    assert.ok(result.ok);
+    assertItems(result.data);
+    assert.deepEqual(await collect(result.data), [1, 2]);
+  });
+
+  test("a text-data event-stream branch hands the hook the whole framed event", async () => {
+    const result = await callWith(
+      new Response("event: tick\ndata: [1, 2]\n\n", {
+        headers: { "Content-Type": "text/event-stream" },
+      }),
+      [
+        [
+          "text/event-stream",
+          { sse: decodeSseStream, onEvent: (event: unknown) => ({ event }), data: "text" },
+        ],
+      ],
+    );
+
+    assert.ok(isDocumented(result));
+    assert.ok(result.ok);
+    assertItems(result.data);
+    assert.deepEqual(await collect(result.data), [{ event: { event: "tick", data: "[1, 2]" } }]);
+  });
+
+  test("a JSON-data event-stream branch runs the envelope check before decoding", async () => {
+    const frames: unknown[] = [];
+    const result = await callWith(
+      new Response("event: tick\ndata: [1, 2]\n\n", {
+        headers: { "Content-Type": "text/event-stream" },
+      }),
+      [
+        [
+          "text/event-stream",
+          {
+            sse: decodeSseStream,
+            onEvent: null,
+            onFrame: (event: unknown) => {
+              frames.push(event);
+            },
+          },
+        ],
+      ],
+    );
+
+    assert.ok(isDocumented(result));
+    assert.ok(result.ok);
+    assertItems(result.data);
+    assert.deepEqual(await collect(result.data), [{ event: "tick", data: [1, 2] }]);
+    assert.deepEqual(frames, [{ event: "tick", data: "[1, 2]" }]);
+  });
+});
+
+describe("a sequential request body reaches fetch framed", () => {
+  test("an iterable body is framed by its encoder and sent with its content type", async () => {
+    let sent: Request | undefined;
+    await execute(
+      createTransport({
+        fetch: async (request: Request) => {
+          sent = request;
+          return new Response(null, { status: 204 });
+        },
+      }),
+      operation({
+        method: "POST",
+        body: iterableBody("application/json-seq", encodeJsonSeq),
+        responses: [{ ...responsePlan([]), match: "204", status: 204, bodyless: true }],
+      }),
+      { body: [{ a: 1 }, "b"] },
+    );
+
+    assert.ok(sent !== undefined);
+    assert.equal(sent.headers.get("Content-Type"), "application/json-seq");
+    assert.equal(await sent.text(), '\u001e{"a":1}\n\u001e"b"\n');
+  });
+
+  test("a body that is not iterable is a request-encode failure", async () => {
+    const result = await execute(
+      createTransport({ fetch: async () => new Response(null, { status: 204 }) }),
+      operation({
+        method: "POST",
+        body: iterableBody("application/jsonl", encodeJsonLines),
+        responses: [{ ...responsePlan([]), match: "204", status: 204, bodyless: true }],
+      }),
+      { body: 42 },
+    );
+
+    assert.equal(result.ok, false);
+    assert.ok("outcome" in result && result.outcome === "request-encode");
+  });
+});
+
+// Type-level contract: the generated call sites take these exact spellings, so each must assign with no cast.
+// Typed hooks name the wire type their schema declares, which only the bivariant hook parameters admit.
+const GENERATED_BODY_ENCODERS = [
+  iterableBody("application/jsonl", encodeJsonLines),
+  iterableBody("application/json-seq", encodeJsonSeq),
+  iterableBody("text/event-stream", encodeSseEvents),
+  iterableBody("text/event-stream", encodeSseTextEvents),
+] satisfies BodyEncoder[];
+
+const GENERATED_RESPONSE_DECODERS = [
+  { sequence: decodeJsonSequence, framing: "json-lines", onItem: null },
+  {
+    sequence: decodeJsonSequence,
+    framing: "json-seq",
+    onItem: (item: { readonly n: number }) => item.n,
+  },
+  { sse: decodeSseStream, onEvent: null, data: "text" },
+  {
+    sse: decodeSseStream,
+    onEvent: (event: { readonly data: string }) => event.data,
+    data: "text",
+  },
+  {
+    sse: decodeSseStream,
+    onEvent: (data: { readonly n: number }) => data.n,
+    onFrame: (event: { readonly data: string }) => event.data.length,
+  },
+] satisfies ResponseMediaDecoder[];
+
+describe("generated call-site spellings", () => {
+  test("every body encoder and response decoder spelling is a value the transport accepts", () => {
+    assert.equal(GENERATED_BODY_ENCODERS.length, 4);
+    assert.equal(GENERATED_RESPONSE_DECODERS.length, 5);
+  });
+});

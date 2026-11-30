@@ -4,7 +4,6 @@ import {
   type RequestPhaseFailure,
   type ResponseMeta,
   type ResponsePhaseFailure,
-  type SseEvent,
   type SuccessEnvelope,
   type UnknownHttpError,
 } from './result.ts';
@@ -227,14 +226,34 @@ type SseEventHookHost = {
 export type SseEventHook = SseEventHookHost['hook'];
 
 export type SseResponseDecoder = {
+  // In text mode the parser yields whatever the hook returns for the whole event, so the item type is not an event in general.
   readonly sse: (
     body: ReadableStream<Uint8Array>,
     signal: AbortSignal,
     onEvent: SseEventHook | null,
-  ) => AsyncIterable<SseEvent<unknown>>;
+    data: 'json' | 'text',
+    onFrame: SseEventHook | null,
+  ) => AsyncIterable<unknown>;
   // The generated per-event validate-then-convert pipeline, or null when the operation declares
   // neither. It rides the descriptor because the parser knows nothing of schemas.
   readonly onEvent: SseEventHook | null;
+  // Present when each event's data is the raw field text rather than a JSON document; absent means JSON.
+  readonly data?: 'text';
+  // The check of each framed event's envelope, run before its data is decoded; absent means none, and its return value is ignored.
+  readonly onFrame?: SseEventHook | null;
+};
+
+// A JSON Lines or JSON text sequence response, shipped as its decoder for the reason an SSE one is.
+// `sequence` is always `decodeJsonSequence`, and `onItem` is the per-item hook, compared bivariantly like the SSE one.
+export type SequenceResponseDecoder = {
+  readonly sequence: (
+    body: ReadableStream<Uint8Array>,
+    signal: AbortSignal,
+    framing: 'json-lines' | 'json-seq',
+    onItem: SseEventHook | null,
+  ) => AsyncIterable<unknown>;
+  readonly framing: 'json-lines' | 'json-seq';
+  readonly onItem: SseEventHook | null;
 };
 
 export type RawResponseDecoder = {
@@ -265,6 +284,7 @@ export type ResponseMediaDecoder =
   | LosslessJsonResponseDecoder
   | MultipartResponseDecoder
   | SseResponseDecoder
+  | SequenceResponseDecoder
   | RawResponseDecoder;
 
 // The decoders that need the whole body in hand. Naming the complement as its own type is what lets
@@ -278,8 +298,10 @@ type BufferedResponseDecoder =
 
 function isStreamingResponseDecoder(
   decoder: ResponseMediaDecoder,
-): decoder is SseResponseDecoder | RawResponseDecoder {
-  return typeof decoder !== 'string' && ('sse' in decoder || 'raw' in decoder);
+): decoder is SseResponseDecoder | SequenceResponseDecoder | RawResponseDecoder {
+  return (
+    typeof decoder !== 'string' && ('sse' in decoder || 'sequence' in decoder || 'raw' in decoder)
+  );
 }
 
 export type ResponsePlan = {
@@ -1504,10 +1526,9 @@ export function textBody(contentType: string): BodyEncoder {
   };
 }
 
-// The bytes are passed to fetch untouched: a streaming body is never validated and never
-// transformed, because both are whole-value operations over a value that does not exist yet at
-// dispatch time, and a per-chunk check would have no branch to report into once the request has
-// been sent. A stream that errors mid-flight surfaces as fetch's own rejection.
+// The bytes are passed to fetch untouched: a streaming body is never validated and never transformed, because both are whole-value operations over a value that does not exist yet at dispatch time, and a per-chunk check would have no branch to report into once the request has been sent.
+// A stream that errors mid-flight surfaces as fetch's own rejection.
+// This is the raw byte stream of an OpenAPI 3.0/3.1 event stream or a marked streaming media; an OpenAPI 3.2 sequential body is framed from an iterable by `iterableBody` below instead.
 /** A streaming request body under the declared media type. */
 export function streamBody(contentType: string): BodyEncoder {
   return (input) => {
@@ -1515,6 +1536,41 @@ export function streamBody(contentType: string): BodyEncoder {
       throw new TypeError('streaming body must be a ReadableStream');
     }
     return Promise.resolve({ body: input, contentType, duplex: 'half' });
+  };
+}
+
+// The encoder's declaration lives on a method, so its parameter is compared bivariantly: the body arrives here as any iterable, while an encoder such as `encodeSseEvents` names the item type it frames.
+type SequenceBodyEncoderHost = {
+  encode(items: AsyncIterable<unknown> | Iterable<unknown>): ReadableStream<Uint8Array>;
+};
+
+export type SequenceBodyEncoder = SequenceBodyEncoderHost['encode'];
+
+function isItemIterable(value: unknown): value is AsyncIterable<unknown> | Iterable<unknown> {
+  // `typeof` excludes a string, which is iterable but is never a sequence of items.
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    // The encoders take the asynchronous iterator whenever the key is present, so the check follows the same choice.
+    (Symbol.asyncIterator in value
+      ? typeof value[Symbol.asyncIterator] === 'function'
+      : Symbol.iterator in value && typeof value[Symbol.iterator] === 'function')
+  );
+}
+
+// Each item is framed as the stream is read, after dispatch, so like `streamBody` no per-item validation or transform runs here.
+// A framing failure therefore errors the body fetch is already sending, and surfaces as fetch's own rejection, which the result reports as a network failure.
+// A `ReadableStream` is taken as bytes the caller already framed, which is checked first because a stream is itself async-iterable.
+/** A sequential request body (JSON Lines, JSON text sequence or event stream) under the declared media type. */
+export function iterableBody(contentType: string, encode: SequenceBodyEncoder): BodyEncoder {
+  return (input) => {
+    if (input instanceof ReadableStream) {
+      return Promise.resolve({ body: input, contentType, duplex: 'half' });
+    }
+    if (!isItemIterable(input)) {
+      throw new TypeError('sequential body must be an iterable of items or a ReadableStream');
+    }
+    return Promise.resolve({ body: encode(input), contentType, duplex: 'half' });
   };
 }
 
@@ -1989,8 +2045,16 @@ async function assembleResponse(
           plan,
           response.status,
           'sse' in decoder
-            ? decoder.sse(response.body, signal, decoder.onEvent)
-            : decoder.raw(response.body, signal),
+            ? decoder.sse(
+                response.body,
+                signal,
+                decoder.onEvent,
+                decoder.data ?? 'json',
+                decoder.onFrame ?? null,
+              )
+            : 'sequence' in decoder
+              ? decoder.sequence(response.body, signal, decoder.framing, decoder.onItem)
+              : decoder.raw(response.body, signal),
           selected.entry[0],
           responseMeta(provenanceUrl, response),
         );
