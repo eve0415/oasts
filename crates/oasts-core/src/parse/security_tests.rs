@@ -372,6 +372,7 @@ fn an_undeclared_key_in_3_2_stays_an_undeclared_scheme() {
                 json!([{ "./schemes.json#/components/securitySchemes/nope": [] }]),
             ),
             ("notAScheme", json!([{ "#/info": [] }])),
+            ("notAnObject", json!([{ "#/openapi": [] }])),
         ]),
     );
     let schemes = json!({ "components": { "securitySchemes": {} } });
@@ -379,7 +380,7 @@ fn an_undeclared_key_in_3_2_stays_an_undeclared_scheme() {
         compile_documents(&[("openapi.json", entry), ("schemes.json", schemes)]);
     assert!(files.is_none());
     let undeclared = only(&sink, "OASTS5402");
-    assert_eq!(undeclared.len(), 2, "{:?}", sink.as_slice());
+    assert_eq!(undeclared.len(), 4, "{:?}", sink.as_slice());
     assert!(undeclared[0].message.contains(
         "'bearerAuht', which is neither declared in components.securitySchemes nor a URI reference that resolves to a Security Scheme Object"
     ));
@@ -388,15 +389,9 @@ fn an_undeclared_key_in_3_2_stays_an_undeclared_scheme() {
             .message
             .contains("'./schemes.json#/components/securitySchemes/nope'")
     );
-    // `#/info` resolves to an object that is not a Security Scheme Object, which is the same refusal a malformed component gets.
-    assert_eq!(
-        codes(&sink),
-        [
-            ("OASTS5402", Severity::Error),
-            ("OASTS5402", Severity::Error),
-            ("OASTS5401", Severity::Error)
-        ]
-    );
+    assert!(undeclared[2].message.contains("'#/info'"));
+    assert!(undeclared[3].message.contains("'#/openapi'"));
+    assert_eq!(sink.as_slice().len(), 4, "{:?}", sink.as_slice());
 }
 
 #[test]
@@ -440,16 +435,89 @@ fn uri_keys_before_3_2_are_undeclared_schemes_and_load_nothing() {
 }
 
 #[test]
-fn security_requirements_inside_extensions_load_nothing() {
-    let mut entry = document("3.2.0", json!({}), json!({}));
-    entry["x-sample"] = json!({
-        "get": { "security": [{ "./schemes.json#/components/securitySchemes/partner": [] }] }
-    });
+fn a_path_item_kept_under_an_extension_resolves_uri_keys() {
+    let mut entry = document(
+        "3.2.0",
+        json!({}),
+        json!({ "/a": { "$ref": "#/x-pathItems/A" } }),
+    );
+    entry["x-pathItems"] = json!({ "A": { "get": {
+        "operationId": "kept",
+        "security": [{ "./schemes.json#/components/securitySchemes/partner": [] }],
+        "responses": { "204": { "description": "ok" } }
+    } } });
     let schemes =
         json!({ "components": { "securitySchemes": { "partner": header_key("X-Partner") } } });
-    let temp = workspace(&[("openapi.json", entry), ("schemes.json", schemes)]);
-    let (graph, _sink) = graph(&temp);
+    let (_temp, graph, ir, sink) =
+        parse_documents(&[("openapi.json", entry), ("schemes.json", schemes)]);
+    assert!(sink.as_slice().is_empty(), "{:?}", sink.as_slice());
+    assert_eq!(graph.documents().len(), 2);
+    assert_eq!(
+        operation_security(&ir, "kept"),
+        [requirement(&[("partner", &[])])]
+    );
+}
+
+#[test]
+fn a_bare_key_is_never_retrieved_as_a_document() {
+    let entry = document(
+        "3.2.0",
+        json!({}),
+        operations(&[
+            ("file", json!([{ "schemes.json": [] }])),
+            ("directory", json!([{ "nested": [] }])),
+        ]),
+    );
+    let documents = [
+        ("openapi.json", entry),
+        ("schemes.json", header_key("X-Whole")),
+    ];
+    let temp = workspace(&documents);
+    std::fs::create_dir(temp.path().join("nested")).expect("directory");
+    let (graph, sink) = graph(&temp);
+    assert!(sink.as_slice().is_empty(), "{:?}", sink.as_slice());
     assert_eq!(graph.expect("graph").documents().len(), 1);
+    let (_temp, files, sink) = compile_documents(&documents);
+    assert!(files.is_none());
+    assert_eq!(
+        codes(&sink),
+        [
+            ("OASTS5402", Severity::Error),
+            ("OASTS5402", Severity::Error)
+        ]
+    );
+}
+
+#[test]
+fn a_key_naming_a_component_by_pointer_is_that_component() {
+    let entry = document(
+        "3.2.0",
+        json!({
+            "alias": { "$ref": "#/components/securitySchemes/target" },
+            "target": header_key("X-Target")
+        }),
+        operations(&[
+            (
+                "byPointer",
+                json!([{ "#/components/securitySchemes/target": [] }]),
+            ),
+            (
+                "byAlias",
+                json!([{ "#/components/securitySchemes/alias": [] }]),
+            ),
+        ]),
+    );
+    let (_temp, _graph, ir, sink) = parse_documents(&[("openapi.json", entry)]);
+    assert!(sink.as_slice().is_empty(), "{:?}", sink.as_slice());
+    assert_eq!(scheme_names(&ir), ["alias", "target"]);
+    assert_eq!(
+        operation_security(&ir, "byPointer"),
+        [requirement(&[("target", &[])])]
+    );
+    assert_eq!(
+        operation_security(&ir, "byAlias"),
+        [requirement(&[("alias", &[])])]
+    );
 }
 
 #[test]
@@ -804,4 +872,105 @@ fn the_auth_provider_documents_metadata_and_deprecation() {
         body,
         "export interface DocumentAuthProviders {\n  /**\n   * @remarks\n   * Authorization server metadata: https://auth.example.test/meta\n   * \n   * @deprecated This security scheme is deprecated.\n   */\n  oauth: AuthProvider<\"device\">;\n  /**\n   * @remarks\n   * Bearer token format: JWT\n   * \n   * @deprecated This security scheme is deprecated.\n   */\n  bearer: AuthProvider;\n  /**\n   * @deprecated This security scheme is deprecated.\n   */\n  key: AuthProvider;\n  current: AuthProvider;\n}\n"
     );
+}
+
+#[test]
+fn webhook_and_callback_operations_resolve_uri_keys() {
+    let key = "./schemes.json#/components/securitySchemes/partner";
+    let mut entry = document(
+        "3.2.0",
+        json!({}),
+        json!({
+            "/subscribe": { "post": {
+                "operationId": "subscribe",
+                "callbacks": { "onEvent": { "{$request.body#/url}": { "post": {
+                    "operationId": "onEvent",
+                    "security": [{ key: [] }],
+                    "responses": { "204": { "description": "ok" } }
+                } } } },
+                "responses": { "204": { "description": "ok" } }
+            } }
+        }),
+    );
+    entry["webhooks"] = json!({ "ping": { "post": {
+        "operationId": "ping",
+        "security": [{ key: [] }],
+        "responses": { "204": { "description": "ok" } }
+    } } });
+    let schemes =
+        json!({ "components": { "securitySchemes": { "partner": header_key("X-Partner") } } });
+    let (_temp, _graph, ir, sink) =
+        parse_documents(&[("openapi.json", entry), ("schemes.json", schemes)]);
+    assert!(sink.as_slice().is_empty(), "{:?}", sink.as_slice());
+    assert_eq!(scheme_names(&ir), ["partner"]);
+    let callback = &ir.operations[0].callbacks[0].expressions[0].operations[0];
+    assert_eq!(
+        callback.security.as_deref(),
+        Some(&[requirement(&[("partner", &[])])][..])
+    );
+    assert_eq!(
+        ir.webhooks[0].operations[0].security.as_deref(),
+        Some(&[requirement(&[("partner", &[])])][..])
+    );
+}
+
+#[test]
+fn schemes_outside_components_are_named_by_pointer_or_file() {
+    let entry = document(
+        "3.2.0",
+        json!({}),
+        operations(&[
+            ("whole", json!([{ "./whole.json": [] }])),
+            ("nested", json!([{ "./more.json#/nested/thing": [] }])),
+            ("unnamed", json!([{ "./more.json#/": [] }])),
+        ]),
+    );
+    let more = json!({ "nested": { "thing": header_key("X-Thing") }, "": header_key("X-Empty") });
+    let (_temp, _graph, ir, sink) = parse_documents(&[
+        ("openapi.json", entry),
+        ("whole.json", header_key("X-Whole")),
+        ("more.json", more),
+    ]);
+    assert!(sink.as_slice().is_empty(), "{:?}", sink.as_slice());
+    assert_eq!(scheme_names(&ir), ["whole", "thing", "securityScheme"]);
+}
+
+#[test]
+fn keys_naming_no_retrievable_scheme_load_nothing() {
+    let mut entry = document(
+        "3.2.0",
+        json!({}),
+        operations(&[(
+            "odd",
+            json!([{
+                "urn:example:scheme": [],
+                "#not-a-pointer": [],
+                "#anchored": [],
+                "https://ids.example.test/schema": [],
+                "http://[": []
+            }]),
+        )]),
+    );
+    entry["components"]["schemas"] = json!({
+        "Identified": { "$id": "https://ids.example.test/schema", "type": "object" },
+        "Anchored": { "$anchor": "anchored", "type": "object" }
+    });
+    let temp = workspace(&[("openapi.json", entry)]);
+    let (graph, sink) = graph(&temp);
+    assert!(sink.as_slice().is_empty(), "{:?}", sink.as_slice());
+    assert_eq!(graph.expect("graph").documents().len(), 1);
+}
+
+#[test]
+fn a_uri_key_naming_a_malformed_document_fails_like_a_reference() {
+    let entry = document(
+        "3.2.0",
+        json!({}),
+        operations(&[("broken", json!([{ "./broken.json#/x": [] }]))]),
+    );
+    let temp = workspace(&[("openapi.json", entry)]);
+    std::fs::write(temp.path().join("broken.json"), b"{ not json").expect("write");
+    let (graph, sink) = graph(&temp);
+    assert!(graph.is_none());
+    assert_eq!(codes(&sink), [("OASTS2003", Severity::Error)]);
 }

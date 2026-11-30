@@ -21,7 +21,9 @@ use crate::config::{INTEGRITY_PREFIX, ResolvedConfig, without_credentials};
 use crate::diag::{Diagnostic, DiagnosticSink, Severity};
 use crate::inputs::InputRecorder;
 use crate::ir::{FIXED_METHODS, OasVersion, QUERY_METHOD};
-use crate::parse::{detect_version, unsupported_version, version_mismatch};
+use crate::parse::{
+    detect_version, looks_like_uri_reference, unsupported_version, version_mismatch,
+};
 use crate::source::{
     DocumentSource, FetchPolicy, FetchStep, FetcherHandle, RemoteFetcher, SourceHandle, is_rooted,
 };
@@ -661,7 +663,8 @@ pub fn load_graph_with_host(
 }
 
 /// The `type` values a Security Scheme Object may declare.
-const SECURITY_SCHEME_TYPES: [&str; 5] = ["apiKey", "http", "mutualTLS", "oauth2", "openIdConnect"];
+pub(crate) const SECURITY_SCHEME_TYPES: [&str; 5] =
+    ["apiKey", "http", "mutualTLS", "oauth2", "openIdConnect"];
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum WalkContext {
@@ -1560,15 +1563,14 @@ impl<'a> GraphBuilder<'a> {
         result
     }
 
-    /// Whether the object at `json_pointer` holds security requirements whose keys OpenAPI 3.2 may write as URI references: the entry document's root, or an operation, outside any specification extension.
+    /// Whether the object at `json_pointer` holds security requirements whose keys OpenAPI 3.2 may write as URI references: the entry document's root, or an operation.
+    ///
+    /// The position is read from the pointer alone, because a path item reached through a `$ref` can sit anywhere in its document, under an extension included.
     fn reads_security_requirement_uris(&self, doc_id: DocId, json_pointer: &str) -> bool {
         let Some(entry) = self.documents.first() else {
             return false;
         };
         if entry.oas_version < Some(OasVersion::V3_2) {
-            return false;
-        }
-        if json_pointer.split('/').any(|token| token.starts_with("x-")) {
             return false;
         }
         let mut reversed = json_pointer.rsplit('/');
@@ -1581,7 +1583,7 @@ impl<'a> GraphBuilder<'a> {
 
     /// Loads the Security Scheme Objects that the keys of `requirements` name as URI references, so the parser can resolve them.
     ///
-    /// A key equal to an entry-document component name is that component, so it is never read as a reference.
+    /// A key equal to an entry-document component name is that component, so it is never read as a reference, and neither is a bare name (see [`looks_like_uri_reference`]), so a misspelled component name is never retrieved as a document beside this one.
     /// A key that names nothing loadable is left alone: a local document that does not exist, a fragment that does not resolve, or a target that is not a Security Scheme Object stays an undeclared scheme for the client model to report.
     /// A document that does exist is retrieved exactly as a `$ref` to it would be, under the same authorization, pinning and limits, and fails the same way.
     fn follow_security_requirement_uris(
@@ -1598,7 +1600,7 @@ impl<'a> GraphBuilder<'a> {
                 continue;
             };
             for key in requirement.keys() {
-                if self.names_entry_security_scheme(key) {
+                if !looks_like_uri_reference(key) || self.names_entry_security_scheme(key) {
                     continue;
                 }
                 let key_pointer =

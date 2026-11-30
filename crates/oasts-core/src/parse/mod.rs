@@ -19,7 +19,8 @@ use crate::ir::{
     mapping_schema_ref,
 };
 use crate::loader::{
-    DocId, DocumentGraph, DynamicResolution, append_pointer, append_pointer_index,
+    DocId, DocumentGraph, DynamicResolution, SECURITY_SCHEME_TYPES, append_pointer,
+    append_pointer_index,
 };
 use crate::media::canonical_content_key;
 use crate::semantic::CODE_ENUM_RULE_14;
@@ -86,6 +87,20 @@ const CODE_SECURITY_FLOWS_SHAPE: &str = "OASTS5406";
 
 /// Where a list of security requirements is written: the document and the pointer whose base its URI keys resolve against.
 type SecuritySite<'ir> = (DocId, String, &'ir mut Vec<SecurityRequirement>);
+
+/// A security requirement key's URI target, and the Security Scheme Object it reaches past any Reference Object.
+#[derive(Clone)]
+struct ReachedScheme<'graph> {
+    target: NodeView<'graph>,
+    scheme: NodeView<'graph>,
+}
+
+/// The names a scheme reached through a URI may not take: the entry document's component names, and the keys left unresolved, which the client model still looks up by name.
+struct ReservedSchemeNames<'names> {
+    entry: DocId,
+    component_names: &'names HashSet<&'names str>,
+    unresolved: &'names HashSet<String>,
+}
 
 /// Collects the security requirements every operation in `operations` overrides, and those of its callbacks' operations, in source order.
 fn collect_security_sites<'ir>(
@@ -2454,9 +2469,9 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
     /// Reads the OpenAPI 3.2 security requirement keys that name no entry-document component as URI references to Security Scheme Objects, and renames each to the scheme it reaches.
     ///
     /// A key equal to a component name of the entry document is that component (OAS 3.2 §4.30), so it is never resolved.
-    /// Every other key is resolved against the base of the document its requirement is written in.
-    /// A key reaching an entry component's scheme takes that component's name; any other scheme is appended to `schemes` once, under the component name it has in its own document (or the last pointer token, or the document's file stem), suffixed `_1`, `_2`, … when that name is already an entry component's, another reached scheme's, or a key left unresolved.
-    /// A key that resolves to nothing stays as written, so the client model reports it as an undeclared scheme.
+    /// A key that reads as a URI reference (see [`looks_like_uri_reference`]) is resolved against the base of the document its requirement is written in; a bare name is not, so a misspelled component name is never retrieved as a relative document.
+    /// A key reaching an entry component takes that component's name; any other scheme is appended to `schemes` once, under the component name it has in its own document (or the last pointer token, or the document's file stem), suffixed `_1`, `_2`, … when that name is already an entry component's, another reached scheme's, or a key left unresolved.
+    /// A key that reaches no Security Scheme Object stays as written, so the client model reports it as an undeclared scheme.
     /// It runs once over the finished requirements rather than inside operation parsing, which may run in parallel, so names are assigned in one source order.
     fn resolve_security_requirement_uris(
         &mut self,
@@ -2471,25 +2486,19 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             .and_then(Value::as_object)
             .map(|object| object.keys().map(String::as_str).collect())
             .unwrap_or_default();
-        let mut resolved: HashMap<(DocId, String), Option<NodeView<'graph>>> = HashMap::new();
+        // Each key's target and the scheme it reaches past any Reference Object, resolved once per document and key, and once per target.
+        let mut resolved: HashMap<(DocId, String), Option<ReachedScheme<'graph>>> = HashMap::new();
+        let mut chained: HashMap<(DocId, String), Option<NodeView<'graph>>> = HashMap::new();
         let mut unresolved: HashSet<String> = HashSet::new();
         for (doc_id, pointer, requirements) in sites.iter() {
             for (key, _) in requirements.iter().flatten() {
                 if component_names.contains(key.as_str()) {
                     continue;
                 }
-                let target = resolved
-                    .entry((*doc_id, key.clone()))
-                    .or_insert_with(|| {
-                        let node = self.graph.resolve_from(*doc_id, pointer, key).ok()?;
-                        node.value.is_object().then_some(NodeView {
-                            doc_id: node.doc_id,
-                            pointer: node.json_pointer,
-                            value: node.value,
-                        })
-                    })
-                    .clone();
-                if target.is_none() {
+                let reached = resolved.entry((*doc_id, key.clone())).or_insert_with(|| {
+                    self.reach_security_scheme(*doc_id, pointer, key, &mut chained)
+                });
+                if reached.is_none() {
                     unresolved.insert(key.clone());
                 }
             }
@@ -2500,40 +2509,25 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 .entry(scheme.source.clone())
                 .or_insert_with(|| scheme.name.clone());
         }
-        let mut chained: HashMap<(DocId, String), Option<NodeView<'graph>>> = HashMap::new();
+        let taken = ReservedSchemeNames {
+            entry: root.doc_id,
+            component_names: &component_names,
+            unresolved: &unresolved,
+        };
         for (doc_id, _, requirements) in sites.iter_mut() {
             for requirement in requirements.iter_mut() {
                 let mut renamed: SecurityRequirement = Vec::with_capacity(requirement.len());
                 for (key, scopes) in requirement.drain(..) {
-                    let name = if component_names.contains(key.as_str()) {
+                    let reached = if component_names.contains(key.as_str()) {
                         None
                     } else {
-                        resolved
-                            .get(&(*doc_id, key.clone()))
-                            .cloned()
-                            .flatten()
-                            .and_then(|target| {
-                                let identity = (target.doc_id, target.pointer.clone());
-                                let scheme = chained
-                                    .entry(identity)
-                                    .or_insert_with(|| {
-                                        self.resolve_object(target.clone(), "security scheme")
-                                    })
-                                    .clone()?;
-                                Some((target, scheme))
-                            })
-                            .and_then(|(target, scheme)| {
-                                self.name_reached_scheme(
-                                    &target,
-                                    &scheme,
-                                    &component_names,
-                                    &unresolved,
-                                    &mut names,
-                                    schemes,
-                                )
-                            })
+                        resolved.get(&(*doc_id, key.clone())).cloned().flatten()
                     };
-                    let name = name.unwrap_or(key);
+                    let name = reached
+                        .and_then(|reached| {
+                            self.name_reached_scheme(&reached, &taken, &mut names, schemes)
+                        })
+                        .unwrap_or(key);
                     if let Some((_, merged)) = renamed.iter_mut().find(|(seen, _)| *seen == name) {
                         for scope in scopes {
                             if !merged.contains(&scope) {
@@ -2549,29 +2543,67 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
         }
     }
 
-    /// The name a security requirement key whose URI names `target` takes, where `scheme` is the Security Scheme Object `target` reaches past any Reference Object, parsing the scheme the first time it is reached.
+    /// The Security Scheme Object a URI-shaped requirement key written at `pointer` reaches, or `None` when the key is a bare name, resolves to nothing, or reaches something that declares no security scheme `type`.
+    fn reach_security_scheme(
+        &mut self,
+        doc_id: DocId,
+        pointer: &str,
+        key: &str,
+        chained: &mut HashMap<(DocId, String), Option<NodeView<'graph>>>,
+    ) -> Option<ReachedScheme<'graph>> {
+        if !looks_like_uri_reference(key) {
+            return None;
+        }
+        let node = self.graph.resolve_from(doc_id, pointer, key).ok()?;
+        node.value.as_object()?;
+        let target = NodeView {
+            doc_id: node.doc_id,
+            pointer: node.json_pointer,
+            value: node.value,
+        };
+        let scheme = chained
+            .entry((target.doc_id, target.pointer.clone()))
+            .or_insert_with(|| self.resolve_object(target.clone(), "security scheme"))
+            .clone()
+            .filter(|scheme| {
+                scheme
+                    .value
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|kind| SECURITY_SCHEME_TYPES.contains(&kind))
+            })?;
+        Some(ReachedScheme { target, scheme })
+    }
+
+    /// The name a security requirement key reaching `reached` takes, parsing the scheme the first time it is reached.
     fn name_reached_scheme(
         &mut self,
-        target: &NodeView<'graph>,
-        scheme: &NodeView<'graph>,
-        component_names: &HashSet<&str>,
-        unresolved: &HashSet<String>,
+        reached: &ReachedScheme<'graph>,
+        taken: &ReservedSchemeNames<'_>,
         names: &mut HashMap<SourceRef, String>,
         schemes: &mut Vec<NamedSecurityScheme>,
     ) -> Option<String> {
+        let ReachedScheme { target, scheme } = reached;
+        let base = self.reached_scheme_base_name(target);
+        // A key naming an entry component by its own pointer is that component, even when an earlier component is a Reference Object to the same scheme.
+        if target.doc_id == taken.entry
+            && target.pointer == append_pointer("/components/securitySchemes", &base)
+            && taken.component_names.contains(base.as_str())
+        {
+            return Some(base);
+        }
         let identity = self.source(scheme.doc_id, &scheme.pointer);
         if let Some(name) = names.get(&identity) {
             return Some(name.clone());
         }
-        let base = self.reached_scheme_base_name(target);
-        let taken = |candidate: &str| {
-            component_names.contains(candidate)
-                || unresolved.contains(candidate)
+        let is_taken = |candidate: &str| {
+            taken.component_names.contains(candidate)
+                || taken.unresolved.contains(candidate)
                 || names.values().any(|name| name == candidate)
         };
         let mut name = base.clone();
         let mut suffix = 1_u64;
-        while taken(&name) {
+        while is_taken(&name) {
             name = format!("{base}_{suffix}");
             suffix += 1;
         }
@@ -5305,8 +5337,8 @@ fn compact_json(value: &Value) -> String {
     serde_json::to_string(value).expect("serializing a JSON value cannot fail")
 }
 
-/// Whether a component name reads as a URI reference rather than a plain name: it carries a scheme or path delimiter, or starts a fragment or a dot segment.
-fn looks_like_uri_reference(name: &str) -> bool {
+/// Whether a component name or a security requirement key reads as a URI reference rather than a plain name: it carries a scheme or path delimiter, or starts a fragment or a dot segment.
+pub(crate) fn looks_like_uri_reference(name: &str) -> bool {
     name.contains([':', '/']) || name.starts_with(['#', '.'])
 }
 
