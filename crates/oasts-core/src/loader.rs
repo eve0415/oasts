@@ -1167,16 +1167,19 @@ impl<'a> GraphBuilder<'a> {
     /// unsupported version the parser reports. Under a supported entry, any later OpenAPI document
     /// must declare a supported line too, and one declaring a different line is read under the
     /// entry's. Under an unsupported entry nothing is checked, so the entry's own error is the one
-    /// the compile stops on. A root whose `openapi` member is not a string declares no line.
+    /// the compile stops on. A root whose `openapi` member is a schema declares no line.
     fn declared_version(
         &mut self,
         value: &Value,
         source_id: &str,
     ) -> Result<Option<OasVersion>, Diagnostic> {
-        let Some(field) = value.get("openapi").and_then(Value::as_str) else {
+        let Some(field) = value
+            .get("openapi")
+            .filter(|field| !is_schema_shaped(field))
+        else {
             return Ok(None);
         };
-        let declared = detect_version(field);
+        let declared = field.as_str().and_then(detect_version);
         let Some(entry_version) = self.documents.first().and_then(|entry| entry.oas_version) else {
             return Ok(declared);
         };
@@ -1750,16 +1753,21 @@ fn collect_dynamic_identifiers(
 
 /// Whether `value`, the root of document `doc_id`, is an OpenAPI Object rather than a schema.
 ///
-/// An OpenAPI Object's `openapi` field is a string, so a referenced root whose `openapi` member is
-/// anything else — a schema map with an entry of that name — is a schema resource. The entry is
-/// meant to be an OpenAPI document whatever it declares, so any `openapi` member keeps it one and
-/// the parser reports the value it cannot read.
+/// A referenced root whose `openapi` member is a schema — an object or a boolean, as in a schema
+/// map with an entry of that name — is a schema resource. Any other `openapi` value, a number
+/// included, can only be an OpenAPI version, read or refused as one. The entry is meant to be an
+/// OpenAPI document whatever it declares, so the parser reports a value it cannot read.
 fn is_openapi_root(doc_id: DocId, value: &Value) -> bool {
     match value.get("openapi") {
-        Some(Value::String(_)) => true,
-        Some(_) => doc_id == DocId::ENTRY,
+        Some(field) if is_schema_shaped(field) => doc_id == DocId::ENTRY,
+        Some(_) => true,
         None => false,
     }
+}
+
+/// Whether `value` could be a JSON Schema, which is always an object or a boolean.
+const fn is_schema_shaped(value: &Value) -> bool {
+    matches!(value, Value::Object(_) | Value::Bool(_))
 }
 
 fn collect_anchors(
@@ -3609,6 +3617,10 @@ mod tests {
                 "'3.1'",
                 "unsupported OpenAPI version '3.1'; expected 3.0.x, 3.1.x or 3.2.x",
             ),
+            (
+                "3.1",
+                "unsupported OpenAPI version 3.1; expected 3.0.x, 3.1.x or 3.2.x",
+            ),
         ] {
             let directory = TempDir::new().expect("tempdir should be created");
             let config = referencing_graph(
@@ -3629,12 +3641,12 @@ mod tests {
         }
     }
 
-    /// An OpenAPI Object's `openapi` field is a string, so a referenced root whose `openapi` member
-    /// is anything else — a schema map with an entry of that name, or an unquoted YAML number — is
-    /// an ordinary schema resource: its `$anchor`s and `$id`s count, and its version is not read.
+    /// A referenced root whose `openapi` member is itself a schema — a schema map with an entry of
+    /// that name — is an ordinary schema resource: its `$anchor`s and `$id`s count, and its version
+    /// is not read.
     #[test]
-    fn a_referenced_root_whose_openapi_member_is_not_a_string_is_a_schema_resource() {
-        for openapi in ["{ type: string }", "3.1"] {
+    fn a_referenced_root_whose_openapi_member_is_a_schema_is_a_schema_resource() {
+        for openapi in ["{ type: string }", "true"] {
             let directory = TempDir::new().expect("tempdir should be created");
             write(
                 directory.path(),
