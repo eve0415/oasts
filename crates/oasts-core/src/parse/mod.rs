@@ -307,6 +307,8 @@ struct Parser<'graph, 'sink> {
     version: OasVersion,
     sink: &'sink mut DiagnosticSink,
     entry_defs_referenced: bool,
+    /// Diagnostics from parsing the per-item schemas of sequential media types. Those subtrees are often parsed elsewhere too, as the enclosing array schema, a named schema, or another use of the same component, so these are reported at the end of parsing, each only if no other parse reported it.
+    item_diagnostics: Vec<Diagnostic>,
     /// Set by a dispatch branch that has proven the schema it is parsing admits no instance, and
     /// read by `parse_schema` once the dispatch returns. It is a one-schema channel: `parse_schema`
     /// saves and restores it around the call, so a nested subschema's emptiness cannot escape into
@@ -575,6 +577,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             version,
             sink,
             entry_defs_referenced: false,
+            item_diagnostics: Vec::new(),
             admits_no_instance: false,
         }
     }
@@ -630,6 +633,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
         }
         let mut schemas = self.parse_named_schemas(root);
         self.materialize_external_schemas(&mut schemas, &operations, &webhooks);
+        self.report_item_diagnostics();
         Ir {
             operations,
             webhooks,
@@ -856,14 +860,21 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 let mut parser = Parser::new(self.graph, self.version, &mut sink);
                 let operations = parser.parse_path_operations(root.doc_id, path, raw_path_item);
                 let entry_defs_referenced = parser.entry_defs_referenced;
-                (operations, sink.into_vec(), entry_defs_referenced)
+                let item_diagnostics = std::mem::take(&mut parser.item_diagnostics);
+                (
+                    operations,
+                    sink.into_vec(),
+                    entry_defs_referenced,
+                    item_diagnostics,
+                )
             })
             .collect::<Vec<_>>();
         let mut operations = Vec::new();
-        for (mut path_operations, diagnostics, entry_defs_referenced) in parsed {
+        for (mut path_operations, diagnostics, entry_defs_referenced, item_diagnostics) in parsed {
             operations.append(&mut path_operations);
             self.sink.extend(diagnostics);
             self.entry_defs_referenced |= entry_defs_referenced;
+            self.item_diagnostics.extend(item_diagnostics);
         }
         operations
     }
@@ -2107,7 +2118,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                     pointer: append_pointer(&media.pointer, "itemSchema"),
                     value,
                 };
-                Some((node.clone(), self.parse_schema(node)))
+                Some((node.clone(), self.parse_item_schema(node)))
             }
             (None, Some(whole)) => self.array_schema_items(&whole, essence),
             (None, None) => None,
@@ -2123,7 +2134,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                         envelope: Box::new(envelope.clone()),
                     }));
                     return match content_schema {
-                        Some(node) => (self.parse_schema(node), true, sequence),
+                        Some(node) => (self.parse_item_schema(node), true, sequence),
                         None => (self.any_at(media.doc_id, &schema_pointer), false, sequence),
                     };
                 }
@@ -2146,11 +2157,9 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
         whole: &NodeView<'graph>,
         essence: &str,
     ) -> Option<(NodeView<'graph>, SchemaNode)> {
-        let shaped = self.follow_schema_refs(whole, declares_array_shape);
-        let Some((array, followed)) =
-            shaped.filter(|(array, _)| array.value.as_object().is_some_and(is_array_schema))
-        else {
-            let permissive = match whole.value {
+        let array = self.follow_schema_refs(whole, declares_array_shape)?;
+        if !array.value.as_object().is_some_and(is_array_schema) {
+            let permissive = match array.value {
                 Value::Bool(admits) => *admits,
                 Value::Object(object) => object.is_empty(),
                 _ => false,
@@ -2166,7 +2175,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 ));
             }
             return None;
-        };
+        }
         // `prefixItems` types positions rather than every item alike, so no one schema describes each item.
         if array.value.get("prefixItems").is_some() {
             return None;
@@ -2176,25 +2185,44 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             pointer: append_pointer(&array.pointer, "items"),
             value: array.value.get("items")?,
         };
-        // An inline array was just parsed with its `items`, and an entry-document root component is parsed as a named schema, so parsing those `items` again here would report their diagnostics twice.
-        let reported_elsewhere = !followed
-            || (array.doc_id == self.graph.entry().id && is_root_component_pointer(&array.pointer));
-        let schema = if reported_elsewhere {
-            let reported = std::mem::take(&mut *self.sink);
-            let schema = self.parse_schema(node.clone());
-            *self.sink = reported;
-            schema
-        } else {
-            self.parse_schema(node.clone())
+        Some((node.clone(), self.parse_item_schema(node)))
+    }
+
+    /// Parses a per-item schema, holding its diagnostics back for `report_item_diagnostics`.
+    fn parse_item_schema(&mut self, node: NodeView<'graph>) -> SchemaNode {
+        let reported = std::mem::take(&mut *self.sink);
+        let schema = self.parse_schema(node);
+        let item = std::mem::replace(&mut *self.sink, reported);
+        self.item_diagnostics.extend(item.into_vec());
+        schema
+    }
+
+    /// Reports each held-back per-item schema diagnostic that no other parse reported.
+    fn report_item_diagnostics(&mut self) {
+        let held = std::mem::take(&mut self.item_diagnostics);
+        let fresh = {
+            let mut seen = self
+                .sink
+                .as_slice()
+                .iter()
+                .map(diagnostic_identity)
+                .collect::<HashSet<_>>();
+            held.iter()
+                .map(|diagnostic| seen.insert(diagnostic_identity(diagnostic)))
+                .collect::<Vec<_>>()
         };
-        Some((node, schema))
+        self.sink.extend(
+            held.into_iter()
+                .zip(fresh)
+                .filter_map(|(diagnostic, fresh)| fresh.then_some(diagnostic)),
+        );
     }
 
     /// How a server-sent event schema's `data` is read: JSON-decoded when its `properties.data` declares a JSON `contentMediaType` and no `contentEncoding`, described by that `data`'s `contentSchema` if any, and the raw field text otherwise.
     fn sse_data_schema(&self, item: &NodeView<'graph>) -> SseDataSchema<'graph> {
         let data = self
             .follow_schema_refs(item, |object| object.contains_key("properties"))
-            .and_then(|(event, _)| {
+            .and_then(|event| {
                 let value = event.value.get("properties")?.get("data")?;
                 Some(NodeView {
                     doc_id: event.doc_id,
@@ -2220,22 +2248,25 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
         }))
     }
 
-    /// Follows a schema's `$ref` chain over the raw documents to the first object `found` accepts, and says whether a reference was followed to reach it. A dangling, cyclic or too-deep chain yields `None` without a diagnostic, because parsing the schema reports it.
+    /// Follows a schema's `$ref` chain over the raw documents until `found` accepts an object or the chain ends, at a node that is not an object or carries no `$ref`. A dangling, cyclic or too-deep chain yields `None` without a diagnostic, because parsing the schema reports it.
     fn follow_schema_refs(
         &self,
         node: &NodeView<'graph>,
         found: impl Fn(&Map<String, Value>) -> bool,
-    ) -> Option<(NodeView<'graph>, bool)> {
+    ) -> Option<NodeView<'graph>> {
         let mut current = node.clone();
-        let mut followed = false;
         let mut budget = self.graph.max_ref_depth();
         loop {
-            let object = current.value.as_object()?;
-            if found(object) {
-                return Some((current, followed));
-            }
+            let Some(reference) = current
+                .value
+                .as_object()
+                .filter(|object| !found(object))
+                .and_then(|object| object.get("$ref"))
+                .and_then(Value::as_str)
+            else {
+                return Some(current);
+            };
             budget = budget.checked_sub(1)?;
-            let reference = object.get("$ref").and_then(Value::as_str)?;
             let target = self
                 .graph
                 .resolve_from(current.doc_id, &current.pointer, reference)
@@ -2245,7 +2276,6 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 pointer: target.json_pointer,
                 value: target.value,
             };
-            followed = true;
         }
     }
 
@@ -5665,6 +5695,16 @@ fn render_exclusive_bound(bound: &ExclusiveBound) -> String {
         ExclusiveBound::Boolean(value) => value.to_string(),
         ExclusiveBound::Number(value) => value.to_string(),
     }
+}
+
+/// What makes two diagnostics the same report: one code, at one place, saying one thing.
+fn diagnostic_identity(diagnostic: &Diagnostic) -> (&str, Option<&str>, Option<&str>, &str) {
+    (
+        diagnostic.code,
+        diagnostic.source_id.as_deref(),
+        diagnostic.json_pointer.as_deref(),
+        diagnostic.message.as_str(),
+    )
 }
 
 fn media_type_examples(value: &Value) -> Vec<(String, Value)> {
@@ -14304,6 +14344,154 @@ mod tests {
                 "String @/paths/~1events/post/requestBody/content/application~1jsonl/itemSchema"
                     .to_owned()
             )
+        );
+    }
+
+    /// Parses an entry document `openapi.json` together with the other documents it references.
+    fn parse_documents(documents: &[(&str, Value)]) -> (TempDir, Ir, DiagnosticSink) {
+        let temp = TempDir::new().expect("temp directory");
+        std::fs::write(
+            temp.path().join("oasts.json"),
+            serde_json::to_vec(&json!({
+                "schemaVersion": 1,
+                "input": { "path": "openapi.json" },
+                "output": "generated"
+            }))
+            .expect("config json"),
+        )
+        .expect("write config");
+        for (name, document) in documents {
+            std::fs::write(
+                temp.path().join(name),
+                serde_json::to_vec(document).expect("document json"),
+            )
+            .expect("write document");
+        }
+        let resolved =
+            load_single(Some(Path::new("oasts.json")), temp.path()).expect("resolved config");
+        let mut sink = DiagnosticSink::new();
+        let graph = load_graph(&resolved, &mut InputRecorder::off(), &mut sink).expect("graph");
+        assert!(!sink.has_errors(), "{:#?}", sink.as_slice());
+        let mut sink = DiagnosticSink::new();
+        let ir = parse(&graph, &mut sink).expect("supported OpenAPI version");
+        (temp, ir, sink)
+    }
+
+    #[test]
+    fn an_external_array_component_reports_its_items_once() {
+        let narrowed = json!({ "type": "object", "propertyNames": { "pattern": "^a" } });
+        let library = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "lib", "version": "1" },
+            "components": { "schemas": { "Arr": { "type": "array", "items": narrowed } } }
+        });
+        let arr = json!({ "schema": { "$ref": "lib.json#/components/schemas/Arr" } });
+        for content in [
+            json!({ "application/jsonl": arr.clone() }),
+            json!({ "application/jsonl": arr.clone(), "application/json": arr.clone() }),
+        ] {
+            let (_temp, _ir, sink) = parse_documents(&[
+                (
+                    "openapi.json",
+                    streamed_response_document("3.2.0", content.clone(), json!({})),
+                ),
+                ("lib.json", library.clone()),
+            ]);
+            assert_eq!(
+                diagnostic_sites(&sink),
+                [(
+                    CODE_UNAPPLIED_NARROWING,
+                    Severity::Warning,
+                    "/components/schemas/Arr/items/propertyNames"
+                )],
+                "{content}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_shared_event_content_schema_reports_its_diagnostics_once() {
+        let event = json!({ "itemSchema": { "$ref": "#/components/schemas/Event" } });
+        let (_temp, ir, sink) = parse_value(&json!({
+            "openapi": "3.2.0",
+            "paths": { "/events": { "get": { "responses": {
+                "200": { "description": "ok", "content": { "text/event-stream": event.clone() } },
+                "201": { "description": "ok", "content": { "text/event-stream": event.clone() } }
+            } } } },
+            "components": { "schemas": { "Event": {
+                "type": "object",
+                "properties": { "data": {
+                    "type": "string",
+                    "contentMediaType": "application/json",
+                    "contentSchema": { "type": "object", "propertyNames": { "pattern": "^a" } }
+                } }
+            } } }
+        }));
+        assert_eq!(
+            diagnostic_sites(&sink),
+            [(
+                CODE_UNAPPLIED_NARROWING,
+                Severity::Warning,
+                "/components/schemas/Event/properties/data/contentSchema/propertyNames"
+            )]
+        );
+        assert_eq!(
+            ir.operations[0].responses[1]
+                .media_types
+                .iter()
+                .map(|media| schema_shape(&media.schema))
+                .collect::<Vec<_>>(),
+            ["object @/components/schemas/Event/properties/data/contentSchema"]
+        );
+    }
+
+    #[test]
+    fn a_reference_to_a_schema_admitting_everything_is_not_reported() {
+        for target in ["Empty", "True"] {
+            let (actual, diagnostics) = streamed_response(
+                "3.2.0",
+                json!({ "application/jsonl": { "schema": { "$ref": format!("#/components/schemas/{target}") } } }),
+                json!({ "Empty": {}, "True": true }),
+            );
+            assert!(diagnostics.is_empty(), "{target}: {diagnostics:#?}");
+            assert_eq!(
+                actual,
+                (
+                    "json-lines".to_owned(),
+                    format!("any @{EVENTS}/application~1jsonl/schema"),
+                    false
+                ),
+                "{target}"
+            );
+        }
+    }
+
+    #[test]
+    fn item_schema_identifiers_claim_nothing_before_3_2() {
+        let document = |version: &str| {
+            streamed_response_document(
+                version,
+                json!({ "application/jsonl": { "itemSchema": { "$anchor": "Item", "type": "object" } } }),
+                json!({ "T": { "$anchor": "Item", "type": "string" } }),
+            )
+        };
+        let (_temp, _ir, sink) = parse_value(&document("3.1.1"));
+        assert_eq!(
+            diagnostic_sites(&sink),
+            [(
+                CODE_UNSUPPORTED,
+                Severity::Warning,
+                "/paths/~1events/get/responses/200/content/application~1jsonl/itemSchema"
+            )]
+        );
+        let (loaded, sink) = load_diagnostics(&document("3.2.0"));
+        assert!(!loaded);
+        assert_eq!(
+            sink.as_slice()
+                .iter()
+                .map(|diagnostic| (diagnostic.code, diagnostic.severity))
+                .collect::<Vec<_>>(),
+            [("OASTS2004", Severity::Error)]
         );
     }
 }
