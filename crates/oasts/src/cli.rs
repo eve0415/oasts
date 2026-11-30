@@ -310,7 +310,7 @@ mod tests {
 
     #[test]
     fn fixtures_generate_deterministically_and_report_all_drift_states() {
-        for fixture in ["petstore-3.0", "tictactoe-3.1"] {
+        for fixture in ["petstore-3.0", "tictactoe-3.1", "petstore-3.2"] {
             let temp = copy_fixture(fixture);
             let output = temp.path().join("generated");
             let (code, stdout, stderr) = invoke(&["oasts", "generate"], temp.path());
