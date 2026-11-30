@@ -2572,7 +2572,6 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                     };
                     if let Some(name) =
                         self.name_reached_scheme(&reached, &taken, &mut names, schemes)
-                        && name != *key
                     {
                         *key = name;
                         renamed = true;
