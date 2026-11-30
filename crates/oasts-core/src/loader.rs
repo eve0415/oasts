@@ -3872,6 +3872,36 @@ mod tests {
         }
     }
 
+    /// The `$ref` a failure is reported at is the one in the document that wrote it, not the entry's.
+    #[test]
+    fn a_failure_past_the_first_reference_is_reported_at_the_reference_that_reached_it() {
+        let directory = TempDir::new().expect("tempdir should be created");
+        write(
+            directory.path(),
+            "workspace/entry.yaml",
+            "openapi: 3.1.0\ncomponents:\n  schemas:\n    Pet:\n      $ref: ./pet.yaml#/Pet\n",
+        );
+        write(
+            directory.path(),
+            "workspace/pet.yaml",
+            "Pet:\n  properties:\n    owner:\n      $ref: ./missing.yaml\n",
+        );
+        let config = resolved_config(directory.path(), "");
+        let diagnostic = reported_error(&config, FetcherHandle::None);
+        assert_eq!(
+            (
+                diagnostic.code,
+                diagnostic.source_id.as_deref(),
+                diagnostic.json_pointer.as_deref()
+            ),
+            (
+                "OASTS1003",
+                Some("workspace/pet.yaml"),
+                Some("/Pet/properties/owner/$ref")
+            )
+        );
+    }
+
     #[test]
     fn graph_resolve_reuses_the_loaded_document_for_fragment_only_references() {
         let directory = TempDir::new().expect("tempdir should be created");
@@ -5949,6 +5979,7 @@ mod tests {
                 "OASTS2013",
                 AT_REF,
             ),
+            // A retriever that enforces the transfer cap fails the request instead, as an `OASTS2024` at the `$ref`; this is the core's own check, for one that does not.
             (
                 Some(body(&oversized)),
                 Some(oversized.as_str()),
