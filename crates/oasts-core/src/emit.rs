@@ -534,13 +534,6 @@ pub(super) enum TypeAxis {
     Wire,
 }
 
-/// What a conjunction proves about a discriminator property: the literals it fixes the property to,
-/// and whether any constituent requires it.
-///
-/// The two travel together because they come from one walk, but they merge differently — an `allOf`
-/// *intersects* the values its constituents fix and *unions* the ones that require the property. The
-/// base-plus-subtype spelling is exactly that split: the base requires the tag as a plain string and
-/// the subtype fixes its literal without repeating `required`.
 /// The discriminators, by source, whose property an `allOf` sibling of their union requires.
 struct ConjoinedRequirements(HashSet<(String, String)>);
 
@@ -563,6 +556,13 @@ impl ConjoinedRequirements {
     }
 }
 
+/// What a conjunction proves about a discriminator property: the literals it fixes the property to,
+/// and whether any constituent requires it.
+///
+/// The two travel together because they come from one walk, but they merge differently — an `allOf`
+/// *intersects* the values its constituents fix and *unions* the ones that require the property. The
+/// base-plus-subtype spelling is exactly that split: the base requires the tag as a plain string and
+/// the subtype fixes its literal without repeating `required`.
 #[derive(Default)]
 struct TagFacts {
     values: Option<Vec<Value>>,
