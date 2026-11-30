@@ -109,12 +109,22 @@ describe("querystring parameters", () => {
   });
 
   test("a text querystring keeps what a query can hold and encodes the rest", () => {
-    assert.equal(textQuerystring("a=1&b=x/y?z:@!$'()*+,;"), "a=1&b=x/y?z:@!$'()*+,;");
+    assert.equal(textQuerystring("a=1&b=x/y?z:@!$()*+,;"), "a=1&b=x/y?z:@!$()*+,;");
+    // The URL setter percent-encodes `'` in an http(s) query (WHATWG URL, special-query percent-encode set), so the encoder does it first.
+    assert.equal(textQuerystring("it's"), "it%27s");
     assert.equal(textQuerystring("a b#c[d]"), "a%20b%23c%5Bd%5D");
     // A percent-encoded triple passes through; a bare `%` does not start one.
     assert.equal(textQuerystring("%20%2b%zz%"), "%20%2b%25zz%25");
     assert.equal(textQuerystring("é"), "%C3%A9");
     assert.throws(() => textQuerystring(42), TypeError);
+  });
+
+  test("a text querystring is sent exactly as the encoder writes it", async () => {
+    const text = "a=1&b=x/y?z:@!$'()*+,;&c=%41";
+    const encoded = "a=1&b=x/y?z:@!$%27()*+,;&c=%41";
+    assert.equal(textQuerystring(text), encoded);
+    const { url } = await sentUrl(operation(textQuerystring), { querystring: text });
+    assert.equal(url, `${BASE}/items?${encoded}`);
   });
 
   test("a text querystring that starts with ? keeps it", async () => {

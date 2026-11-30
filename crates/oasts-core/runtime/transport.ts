@@ -1102,8 +1102,8 @@ function querystringString(value: unknown): string {
   return value;
 }
 
-// RFC 3986 §3.4: a query holds pchar, `/` and `?`, which leaves `#`, `[`, `]`, and a `%` that does not start a percent-encoded triple as the reserved characters it cannot hold.
-const QUERY_RESERVED = "!$&'()*+,;=:@/?";
+// RFC 3986 §3.4: a query holds pchar, `/` and `?`, which leaves `#`, `[`, `]`, and a `%` that does not start a percent-encoded triple as the reserved characters it cannot hold. `'` is encoded as well, because the URL setter encodes it in an http(s) query (WHATWG URL, special-query percent-encode set), so what this returns is what is sent.
+const QUERY_RESERVED = "!$&()*+,;=:@/?";
 const PERCENT_TRIPLE = /%[0-9A-Fa-f]{2}/gu;
 
 /**
