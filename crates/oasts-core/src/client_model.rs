@@ -742,7 +742,7 @@ pub(crate) fn parameter_plan(
             parameter,
             schema_is_object_only,
             schema_is_string_only,
-            projector.admits_collection(&parameter.schema),
+            projector.may_admit_collection(&parameter.schema),
             deep_object,
             version,
         ),
@@ -1799,7 +1799,7 @@ fn plan_parameters(
                 && parameter.allow_reserved
                 && plan.resolved.location == ParamLocation::Cookie
                 && plan.resolved.style == ParamStyle::Form
-                && projector.admits_collection(&parameter.schema)
+                && projector.may_admit_collection(&parameter.schema)
             {
                 sink.push(source_diagnostic(
                     CODE_COOKIE_COLLECTION_ALLOW_RESERVED_IGNORED,
@@ -2962,6 +2962,15 @@ impl<'ir> PrimitiveDomainProjector<'ir> {
 
     fn project(&self, schema: &SchemaNode) -> Projection {
         project_schema(schema, &self.indices, &self.domains)
+    }
+
+    /// Whether the value may be an array or an object: true unless the schema is proven to admit only scalars, so a schema the projection cannot read counts as one that may.
+    pub(crate) fn may_admit_collection(&self, schema: &SchemaNode) -> bool {
+        !matches!(
+            self.project(schema),
+            Projection::Known(domain)
+                if !domain.contains(Domain::ARRAY) && !domain.contains(Domain::OBJECT)
+        )
     }
 
     pub(crate) fn admits_collection(&self, schema: &SchemaNode) -> bool {
@@ -7309,7 +7318,8 @@ mod tests {
             { "name": "tags", "in": "cookie", "allowReserved": true, "schema": { "type": "array", "items": { "type": "string" } } },
             { "name": "prefs", "in": "cookie", "allowReserved": true, "schema": { "type": "object", "additionalProperties": { "type": "string" } } },
             { "name": "session", "in": "cookie", "allowReserved": true, "schema": { "type": "string" } },
-            { "name": "plain", "in": "cookie", "schema": { "type": "array", "items": { "type": "string" } } }
+            { "name": "plain", "in": "cookie", "schema": { "type": "array", "items": { "type": "string" } } },
+            { "name": "mixed", "in": "cookie", "allowReserved": true, "schema": { "type": ["string", "array"], "items": { "type": "string" } } }
         ]);
         let outcome = |version: &str| {
             let (model, sink) = parameter_model(version, parameters.clone());
@@ -7346,6 +7356,7 @@ mod tests {
                 ("prefs".to_owned(), false, HelperId::QueryForm),
                 ("session".to_owned(), true, HelperId::CookieForm),
                 ("plain".to_owned(), false, HelperId::QueryForm),
+                ("mixed".to_owned(), false, HelperId::QueryForm),
             ]
         );
         assert_eq!(
@@ -7360,6 +7371,11 @@ mod tests {
                     "OASTS5008",
                     Severity::Warning,
                     "cookie parameter 'prefs' ignores allowReserved: true because its schema admits an array or an object, and the Cookie header cannot carry the ',' that separates the members; it is serialized as without allowReserved".to_owned()
+                ),
+                (
+                    "OASTS5008",
+                    Severity::Warning,
+                    "cookie parameter 'mixed' ignores allowReserved: true because its schema admits an array or an object, and the Cookie header cannot carry the ',' that separates the members; it is serialized as without allowReserved".to_owned()
                 ),
             ]
         );
