@@ -19,9 +19,9 @@ use crate::diag::{
     Diagnostic, DiagnosticSink, NamingOverrideNamespace, NamingOverrideSuggestion, Severity,
 };
 use crate::ir::{
-    AdditionalProperties, Callback, ExclusiveBound, Ir, LinkTarget, NamedSchema, OasVersion,
-    Operation, ParamLocation, SchemaMeta, SchemaNode, SegmentPart, SourceRef, TupleRest, Webhook,
-    finite_parts, is_root_component_pointer,
+    AdditionalProperties, Callback, ExclusiveBound, Ir, LinkTarget, MethodKind, NamedSchema,
+    OasVersion, Operation, ParamLocation, SchemaMeta, SchemaNode, SegmentPart, SourceRef,
+    TupleRest, Webhook, finite_parts, is_root_component_pointer,
 };
 use crate::num::{finite_binary64, first_number_outside_binary64, render_number};
 
@@ -512,21 +512,25 @@ fn link_parameter_is_declared(operation: &Operation, key: &str) -> bool {
 }
 
 /// Allocates one operation name from an explicit ID or its method/path fallback.
+///
+/// The operation is taken on its own: no sibling on its path item shares its method's fragment, so the method is never spelled out (see [`spelled_out_methods`]).
 pub fn derive_operation_name(
     operation: &Operation,
     case: TargetCase,
 ) -> Result<String, NormalizeError> {
-    derive_operation_name_allocation(operation, case).map(|allocation| allocation.name)
+    derive_operation_name_allocation(operation, false, case).map(|allocation| allocation.name)
 }
 
 fn derive_operation_name_allocation(
     operation: &Operation,
+    method_spelled_out: bool,
     case: TargetCase,
 ) -> Result<NameAllocation, NormalizeError> {
     if let Some(operation_id) = &operation.operation_id {
         return normalize_identifier_allocation(operation_id, case);
     }
-    let mut candidate = method_name_fragment(&operation.method, TargetCase::Camel);
+    let mut candidate =
+        method_name_fragment(&operation.method, method_spelled_out, TargetCase::Camel);
     for segment in &operation.path_template {
         for part in &segment.parts {
             match part {
@@ -560,6 +564,7 @@ fn allocate_operation_names(
         OperationCase::Preserve => TargetCase::Preserve,
     };
     let mut pending = Vec::new();
+    let spelled_out = spelled_out_path_methods(&ir.operations);
     for (operation_index, operation) in ir.operations.iter().enumerate() {
         // An override keyed on operationId supplies the final name verbatim: the case transform
         // does not run on it and it must still validate and collide like any derived name.
@@ -574,7 +579,12 @@ fn allocate_operation_names(
                     escaped_reserved_word: None,
                 })
                 .map_err(|error| (name.clone(), error)),
-            None => derive_operation_name_allocation(operation, case).map_err(|error| {
+            None => derive_operation_name_allocation(
+                operation,
+                spelled_out.get(operation_index).copied().unwrap_or(false),
+                case,
+            )
+            .map_err(|error| {
                 (
                     operation
                         .operation_id
@@ -728,6 +738,7 @@ fn operation_collision_diagnostic(
 struct PendingWebhookName<'ir> {
     allocated: AllocatedWebhookName,
     raw_name: &'ir str,
+    method_spelled_out: bool,
 }
 
 /// Allocates one name stem per webhook operation, in a collision scope entirely separate from
@@ -747,8 +758,10 @@ fn allocate_webhook_names(
     let mut seen: HashMap<String, usize> = HashMap::new();
     let mut collisions = Vec::new();
     for (webhook_index, webhook) in ir.webhooks.iter().enumerate() {
+        let spelled_out = spelled_out_methods(webhook.operations.iter());
         for (operation_index, operation) in webhook.operations.iter().enumerate() {
-            match derive_webhook_stem(webhook, operation, naming) {
+            let method_spelled_out = spelled_out.get(operation_index).copied().unwrap_or(false);
+            match derive_webhook_stem(webhook, operation, method_spelled_out, naming) {
                 Ok(stem) => {
                     let index = names.len();
                     if let Some(previous_index) = seen.get(&stem) {
@@ -764,6 +777,7 @@ fn allocate_webhook_names(
                             source: operation.source.clone(),
                         },
                         raw_name: &webhook.name,
+                        method_spelled_out,
                     });
                 }
                 Err((input, error)) => push_name_error(
@@ -792,6 +806,7 @@ fn allocate_webhook_names(
                         &ir.webhooks[name.allocated.webhook_index].operations
                             [name.allocated.operation_index]
                             .method,
+                        name.method_spelled_out,
                         TargetCase::Pascal,
                     ),
                 })
@@ -822,19 +837,19 @@ fn allocate_webhook_names(
 /// else the normalized webhook name plus the method. The override intentionally wins over the
 /// `operationId`: an explicit user instruction outranks a derived name.
 ///
-/// The method contributes through [`method_name_fragment`]: an OpenAPI 3.2 `additionalOperations`
-/// key is document-supplied and may carry punctuation (`X-PURGE`, `m.copy`), so it is tokenized
-/// like any other name fragment.
+/// The method contributes through [`method_name_fragment`]: an OpenAPI 3.2 `additionalOperations` key is document-supplied and may carry punctuation (`X-PURGE`, `m.copy`), so it is tokenized like any other name fragment.
+/// `method_spelled_out` is the operation's flag from [`spelled_out_methods`] over its webhook.
 fn derive_webhook_stem(
     webhook: &Webhook,
     operation: &Operation,
+    method_spelled_out: bool,
     naming: &NamingConfig,
 ) -> Result<String, (String, NormalizeError)> {
     if let Some(name_stem) = naming.overrides.webhooks.get(&webhook.name) {
         validate_final_identifier(name_stem).map_err(|error| (name_stem.clone(), error))?;
         return Ok(format!(
             "{name_stem}{}",
-            method_name_fragment(&operation.method, TargetCase::Pascal)
+            method_name_fragment(&operation.method, method_spelled_out, TargetCase::Pascal)
         ));
     }
     if let Some(operation_id) = &operation.operation_id {
@@ -845,7 +860,7 @@ fn derive_webhook_stem(
         .map_err(|error| (webhook.name.clone(), error))?;
     Ok(format!(
         "{name_stem}{}",
-        method_name_fragment(&operation.method, TargetCase::Pascal)
+        method_name_fragment(&operation.method, method_spelled_out, TargetCase::Pascal)
     ))
 }
 
@@ -853,6 +868,7 @@ struct PendingCallbackName<'ir> {
     allocated: AllocatedCallbackName,
     raw_name: &'ir str,
     method: &'ir str,
+    method_spelled_out: bool,
     disambiguate: bool,
 }
 
@@ -940,7 +956,11 @@ fn allocate_callback_names(
                         } else {
                             String::new()
                         },
-                        method_name_fragment(name.method, TargetCase::Pascal)
+                        method_name_fragment(
+                            name.method,
+                            name.method_spelled_out,
+                            TargetCase::Pascal
+                        )
                     ),
                 })
                 .collect(),
@@ -982,15 +1002,21 @@ fn allocate_operation_callbacks<'ir>(
         // same callback; a single-expression callback needs none.
         let disambiguate = callback.expressions.len() > 1;
         for (expression_index, expression) in callback.expressions.iter().enumerate() {
+            let spelled_out = spelled_out_methods(expression.operations.iter());
             for (operation_index_within_expression, expression_operation) in
                 expression.operations.iter().enumerate()
             {
+                let method_spelled_out = spelled_out
+                    .get(operation_index_within_expression)
+                    .copied()
+                    .unwrap_or(false);
                 let allocation = derive_callback_stem(
                     parent_stem,
                     callback,
                     expression_index,
                     disambiguate,
                     expression_operation,
+                    method_spelled_out,
                     naming,
                 );
                 match allocation {
@@ -1013,6 +1039,7 @@ fn allocate_operation_callbacks<'ir>(
                             },
                             raw_name: &callback.name,
                             method: &expression_operation.method,
+                            method_spelled_out,
                             disambiguate,
                         });
                         allocate_operation_callbacks(
@@ -1045,14 +1072,14 @@ fn allocate_operation_callbacks<'ir>(
 /// contributes to the identifier — it is preserved verbatim only for later use as a quoted
 /// string key in descriptor emission.
 ///
-/// As in `derive_webhook_stem`, the method contributes through [`method_name_fragment`], since an
-/// `additionalOperations` key is document-supplied.
+/// As in `derive_webhook_stem`, the method contributes through [`method_name_fragment`], since an `additionalOperations` key is document-supplied, and `method_spelled_out` is the operation's flag from [`spelled_out_methods`] over its callback expression.
 fn derive_callback_stem(
     parent_stem: &str,
     callback: &Callback,
     expression_index: usize,
     disambiguate: bool,
     operation: &Operation,
+    method_spelled_out: bool,
     naming: &NamingConfig,
 ) -> Result<String, (String, NormalizeError)> {
     let callback_name_stem = match naming.overrides.callbacks.get(&callback.name) {
@@ -1070,29 +1097,108 @@ fn derive_callback_stem(
     };
     Ok(format!(
         "{parent_stem}{callback_name_stem}{disambiguator}{}",
-        method_name_fragment(&operation.method, TargetCase::Pascal)
+        method_name_fragment(&operation.method, method_spelled_out, TargetCase::Pascal)
     ))
 }
 
 /// The name fragment an HTTP method contributes to a derived identifier, in `case`.
 ///
-/// A fixed method is one lowercase word, so this is exactly `get` or `Get`. An OpenAPI 3.2
-/// `additionalOperations` key is any RFC 9110 token, so it is tokenized like every other name
-/// fragment — `X-PURGE` gives `xPurge`. Lowercasing first keeps a shouted key (`COPY`) reading as
-/// one word rather than one capital per letter. A key with no letter or digit at all (`*`) still
-/// needs a fragment, because a callback stem and a webhook override never consult `operationId`,
-/// so it is spelled `method` plus its bytes in hex (`method2A`): distinct for every such key, and
-/// never empty. Reserved words are not escaped here because the fragment is never a whole
-/// identifier.
-fn method_name_fragment(method: &str, case: TargetCase) -> String {
-    match identifier_tokens(&method.to_ascii_lowercase()) {
-        Ok(tokens) if !tokens.is_empty() => transform_tokens(&tokens, case),
-        _ => {
-            let mut spelled = vec!["method".to_owned()];
-            spelled.extend(method.bytes().map(|byte| format!("{byte:02X}")));
-            transform_tokens(&spelled, case)
+/// A fixed method is one lowercase word, so this is exactly `get` or `Get`.
+/// An OpenAPI 3.2 `additionalOperations` key is any RFC 9110 token, so it is tokenized like every other name fragment — `X-PURGE` gives `xPurge`.
+/// Lowercasing first keeps a shouted key (`COPY`) reading as one word rather than one capital per letter.
+/// The key is spelled out as `method` plus its bytes in hex (`method2A`) when `spelled_out` is set (see [`spelled_out_methods`]), and also when it has no letter or digit at all (`*`), since a callback stem and a webhook override never consult `operationId` and so still need a fragment.
+/// The spelled-out form is distinct for every key and never empty.
+/// Reserved words are not escaped here because the fragment is never a whole identifier.
+fn method_name_fragment(method: &str, spelled_out: bool, case: TargetCase) -> String {
+    let tokens = if spelled_out {
+        Vec::new()
+    } else {
+        identifier_tokens(&method.to_ascii_lowercase()).unwrap_or_default()
+    };
+    if !tokens.is_empty() {
+        return transform_tokens(&tokens, case);
+    }
+    let mut spelled = vec!["method".to_owned()];
+    spelled.extend(method.bytes().map(|byte| format!("{byte:02X}")));
+    transform_tokens(&spelled, case)
+}
+
+/// Which of the operations of one path item, webhook or callback expression spell their method out in derived names, as one flag per operation in order.
+///
+/// Two `additionalOperations` keys can tokenize to the same fragment (`X-PURGE` and `X_PURGE` both give `XPurge`), and so can a key and a fixed method (`GET-` and `get`).
+/// A webhook or callback naming override never consults `operationId`, so such a pair would collide in a way no configuration resolves.
+/// Every additional key that shares its fragment with a sibling is spelled out instead, so which key keeps the plain fragment never depends on key order; a fixed method always keeps its own.
+/// Fragments are compared ignoring ASCII case, because emitted file names fold case and two names differing only by case would still share a file.
+/// A spelled-out fragment can in turn equal another key's plain one (`method.58.2d.50.55.52.47.45` and a spelled-out `X-PURGE` are both `Method582D5055524745`), so the pass repeats until no fragment is shared.
+/// It ends because each further round spells out another key, and the spelled-out fragments of distinct keys differ even ignoring case.
+/// The decision reads only the method keys, never `operationId` or a naming override, so adding either never renames a sibling.
+/// A group with no additional operation spells nothing out and gets an empty result, without allocating.
+fn spelled_out_methods<'ir>(operations: impl Iterator<Item = &'ir Operation> + Clone) -> Vec<bool> {
+    if !operations
+        .clone()
+        .any(|operation| operation.method_kind == MethodKind::Additional)
+    {
+        return Vec::new();
+    }
+    let mut spelled_out = vec![false; operations.clone().count()];
+    loop {
+        let fragments = operations
+            .clone()
+            .zip(&spelled_out)
+            .map(|(operation, spelled_out)| {
+                let mut fragment =
+                    method_name_fragment(&operation.method, *spelled_out, TargetCase::Pascal);
+                fragment.make_ascii_lowercase();
+                fragment
+            })
+            .collect::<Vec<_>>();
+        let mut counts = HashMap::<&str, usize>::with_capacity(fragments.len());
+        for fragment in &fragments {
+            *counts.entry(fragment.as_str()).or_default() += 1;
+        }
+        let mut changed = false;
+        for ((operation, spelled_out), fragment) in
+            operations.clone().zip(&mut spelled_out).zip(&fragments)
+        {
+            if operation.method_kind == MethodKind::Additional
+                && !*spelled_out
+                && counts
+                    .get(fragment.as_str())
+                    .is_some_and(|count| *count > 1)
+            {
+                *spelled_out = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            return spelled_out;
         }
     }
+}
+
+/// [`spelled_out_methods`] over each path item in `operations`, as one flag per operation in order, empty when no path operation is additional.
+/// Operations sharing a `path` came from one path item, because `paths` keys are unique; an operation with no `path` is a group of its own.
+fn spelled_out_path_methods(operations: &[Operation]) -> Vec<bool> {
+    if !operations
+        .iter()
+        .any(|operation| operation.method_kind == MethodKind::Additional)
+    {
+        return Vec::new();
+    }
+    let mut path_items = HashMap::<&str, Vec<usize>>::new();
+    for (index, operation) in operations.iter().enumerate() {
+        if let Some(path) = &operation.path {
+            path_items.entry(path).or_default().push(index);
+        }
+    }
+    let mut flags = vec![false; operations.len()];
+    for indices in path_items.values() {
+        let spelled_out = spelled_out_methods(indices.iter().map(|index| &operations[*index]));
+        for (index, spelled_out) in indices.iter().zip(spelled_out) {
+            flags[*index] = spelled_out;
+        }
+    }
+    flags
 }
 
 /// Whether a schema has a stable raw name that can key `naming.overrides.schemas`.
@@ -6584,6 +6690,271 @@ mod tests {
                     identifier: "DeliveryStatus_3".to_owned(),
                 },
             ])
+        );
+    }
+
+    fn webhook_with_methods(name: &str, methods: &[&str]) -> Webhook {
+        Webhook {
+            name: name.to_owned(),
+            operations: methods
+                .iter()
+                .map(|method| {
+                    additional_operation(
+                        method,
+                        Vec::new(),
+                        &format!("/webhooks/{name}/additionalOperations/{method}"),
+                    )
+                })
+                .collect(),
+            source: source(&format!("/webhooks/{name}")),
+        }
+    }
+
+    fn webhook_stems_for(
+        webhooks: Vec<Webhook>,
+        naming: &NamingConfig,
+    ) -> (Vec<String>, Vec<&'static str>) {
+        let mut sink = DiagnosticSink::new();
+        let analyzed = analyze_with_options(
+            Ir {
+                webhooks,
+                ..Ir::default()
+            },
+            naming,
+            &TypesConfig::default(),
+            &mut sink,
+        );
+        let codes = sink
+            .as_slice()
+            .iter()
+            .map(|diagnostic| diagnostic.code)
+            .collect();
+        (
+            analyzed
+                .webhook_names
+                .into_iter()
+                .map(|allocated| allocated.stem)
+                .collect(),
+            codes,
+        )
+    }
+
+    #[test]
+    fn additional_methods_sharing_a_fragment_are_spelled_out_under_a_webhook_override() {
+        let naming = webhook_overrides(&[("audit", "Hook")]);
+        assert_eq!(
+            webhook_stems_for(
+                vec![webhook_with_methods(
+                    "audit",
+                    &["X-PURGE", "X_PURGE", "m.copy"]
+                )],
+                &naming,
+            ),
+            (
+                vec![
+                    "HookMethod582D5055524745".to_owned(),
+                    "HookMethod585F5055524745".to_owned(),
+                    "HookMCopy".to_owned(),
+                ],
+                Vec::new(),
+            )
+        );
+        assert_eq!(
+            webhook_stems_for(
+                vec![webhook_with_methods(
+                    "audit",
+                    &["m.copy", "X_PURGE", "X-PURGE"]
+                )],
+                &naming,
+            ),
+            (
+                vec![
+                    "HookMCopy".to_owned(),
+                    "HookMethod585F5055524745".to_owned(),
+                    "HookMethod582D5055524745".to_owned(),
+                ],
+                Vec::new(),
+            )
+        );
+    }
+
+    #[test]
+    fn additional_methods_differing_only_by_case_once_tokenized_are_spelled_out() {
+        assert_eq!(
+            webhook_stems_for(
+                vec![webhook_with_methods("audit", &["ab-c", "a-bc", "m.copy"])],
+                &NamingConfig::default(),
+            ),
+            (
+                vec![
+                    "AuditMethod61622D63".to_owned(),
+                    "AuditMethod612D6263".to_owned(),
+                    "AuditMCopy".to_owned(),
+                ],
+                Vec::new(),
+            )
+        );
+    }
+
+    #[test]
+    fn additional_methods_sharing_a_fragment_are_spelled_out_on_a_path_without_operation_ids() {
+        let path_operation = |method: &str, path: &str, fixed: bool| {
+            let template = vec![segment(vec![SegmentPart::Literal(
+                path.trim_start_matches('/').to_owned(),
+            )])];
+            let pointer = format!("/paths/{}/{method}", path.replace('/', "~1"));
+            let mut operation = if fixed {
+                let mut operation = operation(template);
+                operation.method = method.to_owned();
+                operation.source = source(&pointer);
+                operation
+            } else {
+                additional_operation(method, template, &pointer)
+            };
+            operation.path = Some(path.to_owned());
+            operation
+        };
+        let names = |operations: Vec<Operation>| {
+            let mut sink = DiagnosticSink::new();
+            let analyzed = analyze_with_options(
+                Ir {
+                    operations,
+                    ..Ir::default()
+                },
+                &NamingConfig::default(),
+                &TypesConfig::default(),
+                &mut sink,
+            );
+            (
+                analyzed
+                    .operation_names
+                    .into_iter()
+                    .map(|allocated| allocated.name)
+                    .collect::<Vec<_>>(),
+                diagnostic_codes(&sink).len(),
+            )
+        };
+        assert_eq!(
+            names(vec![
+                path_operation("get", "/items", true),
+                path_operation("GET-", "/items", false),
+                path_operation("X-PURGE", "/items", false),
+                path_operation("X_PURGE", "/items", false),
+                path_operation("m.copy", "/items", false),
+                path_operation("X-PURGE", "/other", false),
+            ]),
+            (
+                vec![
+                    "getItems".to_owned(),
+                    "method4745542DItems".to_owned(),
+                    "method582D5055524745Items".to_owned(),
+                    "method585F5055524745Items".to_owned(),
+                    "mCopyItems".to_owned(),
+                    "xPurgeOther".to_owned(),
+                ],
+                0,
+            )
+        );
+        assert_eq!(
+            names(vec![
+                path_operation("X-PURGE", "/other", false),
+                path_operation("m.copy", "/items", false),
+                path_operation("X_PURGE", "/items", false),
+                path_operation("X-PURGE", "/items", false),
+                path_operation("GET-", "/items", false),
+                path_operation("get", "/items", true),
+            ]),
+            (
+                vec![
+                    "xPurgeOther".to_owned(),
+                    "mCopyItems".to_owned(),
+                    "method585F5055524745Items".to_owned(),
+                    "method582D5055524745Items".to_owned(),
+                    "method4745542DItems".to_owned(),
+                    "getItems".to_owned(),
+                ],
+                0,
+            )
+        );
+    }
+
+    #[test]
+    fn a_spelled_out_method_that_meets_another_keys_fragment_spells_that_key_out_too() {
+        // `A-` spelled out is `Method412D`, which is also the plain fragment of `method-41-2d`.
+        let mut parent = operation(Vec::new());
+        parent.operation_id = Some("subscribe".to_owned());
+        parent.source = source("/paths/~1subscribe/post");
+        parent.callbacks.push(Callback {
+            name: "onEvent".to_owned(),
+            expressions: vec![CallbackExpression {
+                expression: "{$request.body#/url}".to_owned(),
+                operations: ["A-", "A_", "method-41-2d"]
+                    .iter()
+                    .map(|method| {
+                        additional_operation(method, Vec::new(), &format!("/cb/{method}"))
+                    })
+                    .collect(),
+                source: source("/cb"),
+            }],
+            source: source("/cb"),
+        });
+        let mut sink = DiagnosticSink::new();
+        let analyzed = analyze_with_options(
+            Ir {
+                operations: vec![parent],
+                ..Ir::default()
+            },
+            &NamingConfig::default(),
+            &TypesConfig::default(),
+            &mut sink,
+        );
+        assert_eq!(
+            analyzed
+                .callback_names
+                .iter()
+                .map(|allocated| allocated.stem.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "SubscribeOnEventMethod412D",
+                "SubscribeOnEventMethod415F",
+                "SubscribeOnEventMethod6D6574686F642D34312D3264",
+            ]
+        );
+        assert_eq!(diagnostic_codes(&sink), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn override_suggestions_compose_with_the_spelled_out_method() {
+        let ir = Ir {
+            webhooks: vec![
+                webhook_with_methods("alpha", &["X-PURGE", "X_PURGE"]),
+                webhook_with_methods("beta", &["X-PURGE", "X_PURGE"]),
+                webhook_with_methods("seeded", &["X-PURGE", "X_PURGE"]),
+            ],
+            ..Ir::default()
+        };
+        let mut sink = DiagnosticSink::new();
+        let _analyzed = analyze_with_options(
+            ir,
+            &webhook_overrides(&[("alpha", "Hook"), ("beta", "Hook"), ("seeded", "Hook_1")]),
+            &TypesConfig::default(),
+            &mut sink,
+        );
+        let collision = sink
+            .as_slice()
+            .iter()
+            .find(|diagnostic| diagnostic.code == CODE_WEBHOOK_NAME)
+            .expect("webhook collision diagnostic");
+        // `Hook_1` is not offered for `alpha`: composed with its spelled-out methods it gives the stems `seeded` already holds.
+        assert_eq!(
+            collision
+                .naming_override_suggestions
+                .as_deref()
+                .into_iter()
+                .flatten()
+                .find(|suggestion| suggestion.source_name == "alpha")
+                .map(|suggestion| suggestion.identifier.as_str()),
+            Some("Hook_2")
         );
     }
 }
