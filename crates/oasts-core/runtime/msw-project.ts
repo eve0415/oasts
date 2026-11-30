@@ -256,10 +256,10 @@ export async function projectRequestBody(
   request: Request,
   descriptor: RequestBodyDescriptor,
 ): Promise<unknown> {
-  // msw 3 hands a request sent without a body to the resolver as a present, zero-byte stream where
-  // msw 2 handed it `null`, and keeps any Content-Type the request named — so a request with no
-  // body and one with an empty body look the same. A zero-byte body therefore counts as absent
-  // when nothing names its media type, or when the selected media cannot represent an empty value.
+  // msw 3 hands a request sent without a body to the resolver as a present, zero-byte stream where msw 2 handed it `null`, and keeps any Content-Type the request named.
+  // A request with no body and one with an empty body therefore look the same.
+  // A zero-byte body counts as absent when nothing names its media type, when the named media type is not one the operation declares, or when the selected media cannot represent an empty value.
+  // msw 2 checked for a missing body before it read the Content-Type, so an absent required body reports `body-missing` rather than a content-type mismatch.
   const content = await requestBodyContent(request);
   const contentType = request.headers.get("content-type");
   if (content === "none" || (content === "empty" && contentType === null)) {
@@ -270,6 +270,9 @@ export async function projectRequestBody(
   try {
     selected = selectRequestBodyMedia(contentType, descriptor.media);
   } catch (cause) {
+    if (content === "empty") {
+      return absentRequestBody(descriptor);
+    }
     throw bodyError("content-type-mismatch", descriptor.sourcePointer, null, cause);
   }
   if (content === "empty" && !EMPTY_BODY_REPRESENTABLE[selected.descriptor.kind]) {

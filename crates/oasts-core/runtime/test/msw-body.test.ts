@@ -497,6 +497,27 @@ describe("MSW request body projection round trips", () => {
     );
   });
 
+  // msw 2 handed such a request a `null` body and never read its Content-Type.
+  test("a zero-byte body naming an undeclared media type is absent", async () => {
+    const optional = bodyRequest("application/json", "");
+    assert.equal(
+      await projectRequestBody<unknown>(optional, { ...TEXT_DESCRIPTOR, required: false }),
+      undefined,
+    );
+    assert.equal(optional.bodyUsed, false);
+    await expectBlocked(
+      "body-missing",
+      () => projectRequestBody(bodyRequest("application/json", ""), TEXT_DESCRIPTOR),
+      null,
+    );
+    // One byte under the same header is still a mismatch.
+    await expectBlocked(
+      "content-type-mismatch",
+      () => projectRequestBody(bodyRequest("application/json", "x"), TEXT_DESCRIPTOR),
+      null,
+    );
+  });
+
   test("a zero-byte text or binary body is the empty value of its media", async () => {
     assert.equal(await projectRequestBody(bodyRequest("text/plain", ""), TEXT_DESCRIPTOR), "");
     assert.deepEqual(
