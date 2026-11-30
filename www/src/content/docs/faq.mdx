@@ -23,12 +23,11 @@ A 3.2 document is compiled under the 3.1 rules plus the rules 3.2 changes for ex
 The `query` method and `additionalOperations` generate operations in every artifact, and the `querystring` parameter location and the `cookie` parameter style are read.
 The `deviceAuthorization` OAuth flow, a security scheme's `oauth2MetadataUrl` and `deprecated`, and security requirements keyed by URI references are read too (see [Auth](/artifacts/client#auth)).
 Media Type Objects written as a `$ref` to `components.mediaTypes` are followed, and the sequential media types (JSON Lines, JSON text sequences and server-sent events) stream item by item, typed by `itemSchema`: see [Streaming](/guides/streaming#openapi-32-sequential-media-types).
+A document's `$self` is the base of its relative references and a name other documents can reference it by, an unrecognised `jsonSchemaDialect` or `$schema` is reported with `OASTS2206`, and an example's `dataValue` and `serializedValue` reach the generated documentation.
 What else 3.2 adds is not read yet.
 These are currently ignored, with no diagnostic:
 
-- `$self`
 - the positional `prefixEncoding` and `itemEncoding`
-- an example's `dataValue` and `serializedValue`
 
 Every document one compile reads is interpreted under the entry document's version, so a referenced document declaring a different one gets an `OASTS2108` warning saying so.
 
