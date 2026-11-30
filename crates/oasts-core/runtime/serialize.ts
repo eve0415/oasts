@@ -1405,8 +1405,8 @@ export function createJsonSeqFramer(): SequenceFramer {
 
   const complete = (records: string[]): void => {
     // Section 2.1: consecutive RS octets do not denote empty elements between them.
-    // Section 2.4: an element that may have been truncated MUST be dropped, and this runtime has no warning channel to report it through.
-    // Any other record that does not parse, a whitespace-only one included, fails the stream.
+    // Section 2.4: an element that may have been truncated MUST be dropped, and it is dropped here without being reported, since it is a value cut short rather than a record that failed to parse.
+    // Every other record is emitted, and the decoder skips and reports one that does not parse, a whitespace-only one included.
     if (record !== "" && !SEQUENCE_POSSIBLY_TRUNCATED.test(record)) {
       // Section 2.2: the LF that ends each JSON text belongs to the record, not to the value.
       records.push(record.endsWith(SEQUENCE_LINE_FEED) ? record.slice(0, -1) : record);
@@ -1457,11 +1457,33 @@ function sequenceStreamFailure(itemsYielded: number, cause: unknown): SequenceSt
   return { kind: "sequence", itemsYielded, cause };
 }
 
+// Distinct from every value `JSON.parse` returns, so a skipped record cannot be mistaken for an item.
+const SKIPPED_RECORD = Symbol("skipped record");
+
+// RFC 7464 sections 2.1 and 2.3: a JSON text sequence parser continues past a record that does not parse, and can report it, so such a record goes to `onSkip` and is passed over.
+// JSON Lines has no such rule, so a line that is not JSON still fails the stream.
+function parsedRecord(
+  record: string,
+  framing: "json-lines" | "json-seq",
+  onSkip: ((record: string, cause: unknown) => void) | null,
+): unknown {
+  if (framing === "json-lines") {
+    return JSON.parse(record);
+  }
+  try {
+    return JSON.parse(record);
+  } catch (cause) {
+    onSkip?.(record, cause);
+    return SKIPPED_RECORD;
+  }
+}
+
 async function* sequenceItems(
   body: ReadableStream<Uint8Array>,
   signal: AbortSignal,
   framing: "json-lines" | "json-seq",
   onItem: ((item: unknown) => unknown) | null,
+  onSkip: ((record: string, cause: unknown) => void) | null,
 ): AsyncGenerator {
   const framer = framing === "json-lines" ? createJsonLinesFramer() : createJsonSeqFramer();
   const reader = body.getReader();
@@ -1496,7 +1518,10 @@ async function* sequenceItems(
         }
         let item: unknown;
         try {
-          item = JSON.parse(record);
+          item = parsedRecord(record, framing, onSkip);
+          if (item === SKIPPED_RECORD) {
+            continue;
+          }
           if (onItem !== null) {
             item = onItem(item);
           }
@@ -1521,7 +1546,8 @@ async function* sequenceItems(
 /**
  * Decodes a JSON Lines or JSON text sequence body into its items.
  * `onItem` is the generated per-item validate-then-transform pipeline, which throws on failure; `null` means the operation declares no per-item checking.
- * Every read, framing, JSON or pipeline failure rejects with a `SequenceStreamFailure`, and caller cancellation rejects with the signal's own reason.
+ * A JSON text sequence record that does not parse is skipped, as RFC 7464 sections 2.1 and 2.3 recommend, and handed to `onSkip` with the parse error; `null` skips it unreported.
+ * Every read, framing or pipeline failure, an `onSkip` that throws and a JSON Lines line that is not JSON reject with a `SequenceStreamFailure`, and caller cancellation rejects with the signal's own reason.
  * The iterable is single-consumer: the body is read once and cannot be replayed.
  */
 export function decodeJsonSequence(
@@ -1529,6 +1555,7 @@ export function decodeJsonSequence(
   signal: AbortSignal,
   framing: "json-lines" | "json-seq",
   onItem: ((item: unknown) => unknown) | null,
+  onSkip: ((record: string, cause: unknown) => void) | null = null,
 ): AsyncIterable<unknown> {
   let consumed = false;
   return {
@@ -1537,7 +1564,7 @@ export function decodeJsonSequence(
         throw new TypeError("a sequential response body can only be consumed once");
       }
       consumed = true;
-      return sequenceItems(body, signal, framing, onItem);
+      return sequenceItems(body, signal, framing, onItem, onSkip);
     },
   };
 }

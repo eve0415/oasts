@@ -104,14 +104,20 @@ describe("sequence framing vectors", () => {
 describe("decodeJsonSequence vectors", () => {
   for (const vector of SEQUENCE_DECODE_VECTORS) {
     test(`${vector.cite}: ${vector.description}`, async () => {
+      const skipped: string[] = [];
       const items = decodeJsonSequence(
         bodyOf(vector.chunks),
         new AbortController().signal,
         vector.framing,
         null,
+        (record, cause) => {
+          assert.ok(cause instanceof SyntaxError);
+          skipped.push(record);
+        },
       );
       if (vector.outcome.kind === "items") {
         assert.deepEqual(await collect(items), vector.outcome.items);
+        assert.deepEqual(skipped, vector.outcome.skipped ?? []);
         return;
       }
       const failure = await rejectionOf(collect(items));
@@ -120,6 +126,61 @@ describe("decodeJsonSequence vectors", () => {
       assert.ok(failure.cause instanceof SyntaxError);
     });
   }
+});
+
+describe("decodeJsonSequence skipped records", () => {
+  const MALFORMED = "\u001e1\n\u001e{\n\u001e2\n";
+
+  test("are skipped unreported when no callback is given", async () => {
+    const items = decodeJsonSequence(
+      bodyOf([MALFORMED]),
+      new AbortController().signal,
+      "json-seq",
+      null,
+    );
+    assert.deepEqual(await collect(items), [1, 2]);
+  });
+
+  test("fail the stream when the callback throws", async () => {
+    const refusal = new Error("too many skipped");
+    const items = decodeJsonSequence(
+      bodyOf([MALFORMED]),
+      new AbortController().signal,
+      "json-seq",
+      null,
+      () => {
+        throw refusal;
+      },
+    );
+    const failure = await rejectionOf(collect(items));
+    assert.ok(isSequenceFailure(failure));
+    assert.equal(failure.itemsYielded, 1);
+    assert.equal(failure.cause, refusal);
+  });
+
+  test("exclude a record that parses but fails the item pipeline, which still fails the stream", async () => {
+    const refusal = new Error("not an item");
+    const skipped: string[] = [];
+    const items = decodeJsonSequence(
+      bodyOf(["\u001e1\n\u001e2\n"]),
+      new AbortController().signal,
+      "json-seq",
+      (item: unknown) => {
+        if (item === 2) {
+          throw refusal;
+        }
+        return item;
+      },
+      (record) => {
+        skipped.push(record);
+      },
+    );
+    const failure = await rejectionOf(collect(items));
+    assert.ok(isSequenceFailure(failure));
+    assert.equal(failure.itemsYielded, 1);
+    assert.equal(failure.cause, refusal);
+    assert.deepEqual(skipped, []);
+  });
 });
 
 // A source whose chunks, failure and end are driven from the test.

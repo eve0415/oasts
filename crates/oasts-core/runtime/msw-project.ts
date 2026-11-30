@@ -481,21 +481,44 @@ async function decodeRequestBody(
 /**
  * Decodes a JSON Lines or RFC 7464 JSON text sequence request body into its JSON-decoded items, read lazily as the resolver iterates.
  *
- * The items are read after the handler has handed the resolver its input, so a failure surfaces from the iteration itself: a read, UTF-8, framing or JSON failure rejects it with an `OastsHandlerError` of code `body-decode`.
+ * The items are read after the handler has handed the resolver its input, so a failure surfaces from the iteration itself: a read, UTF-8 or framing failure, an `onSkip` that throws and a JSON Lines line that is not JSON reject it with an `OastsHandlerError` of code `body-decode`.
+ * A JSON text sequence record that does not parse is skipped, as RFC 7464 sections 2.1 and 2.3 recommend, and handed to `onSkip` with the parse error; `null` skips it unreported.
  * A body that is `null` is a sequence of no items.
  */
 export function decodeSequenceBody(
   body: ReadableStream<Uint8Array> | null,
   framing: "json-lines" | "json-seq",
   sourcePointer: SourcePointer,
+  onSkip: ((record: string, cause: unknown) => void) | null = null,
 ): AsyncIterable<unknown> {
-  return sequenceBodyItems(body, framing, sourcePointer);
+  return sequenceBodyItems(body, framing, sourcePointer, onSkip);
+}
+
+// Distinct from every value `JSON.parse` returns, so a skipped record cannot be mistaken for an item.
+const SKIPPED_BODY_RECORD = Symbol("skipped record");
+
+// RFC 7464 sections 2.1 and 2.3: a JSON text sequence parser continues past a record that does not parse, and can report it; JSON Lines has no such rule.
+function parsedBodyRecord(
+  record: string,
+  framing: "json-lines" | "json-seq",
+  onSkip: ((record: string, cause: unknown) => void) | null,
+): unknown {
+  if (framing === "json-lines") {
+    return JSON.parse(record);
+  }
+  try {
+    return JSON.parse(record);
+  } catch (cause) {
+    onSkip?.(record, cause);
+    return SKIPPED_BODY_RECORD;
+  }
 }
 
 async function* sequenceBodyItems(
   body: ReadableStream<Uint8Array> | null,
   framing: "json-lines" | "json-seq",
   sourcePointer: SourcePointer,
+  onSkip: ((record: string, cause: unknown) => void) | null,
 ): AsyncGenerator {
   if (body === null) {
     return;
@@ -518,13 +541,16 @@ async function* sequenceBodyItems(
       } catch (cause) {
         throw bodyError("body-decode", sourcePointer, ["body"], cause);
       }
-      // Decoded one record at a time, so every item before a malformed one still reaches the resolver.
+      // Decoded one record at a time, so every item before a malformed line still reaches the resolver.
       for (const record of records) {
         let item: unknown;
         try {
-          item = JSON.parse(record);
+          item = parsedBodyRecord(record, framing, onSkip);
         } catch (cause) {
           throw bodyError("body-decode", sourcePointer, ["body"], cause);
+        }
+        if (item === SKIPPED_BODY_RECORD) {
+          continue;
         }
         yield item;
       }

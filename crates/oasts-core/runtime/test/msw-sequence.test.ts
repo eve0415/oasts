@@ -291,11 +291,21 @@ describe("decodeSequenceBody vectors", () => {
   // Driven through a stream whose chunks the test controls: a Request may re-chunk its body, which would leave the chunk-boundary vectors untested.
   for (const vector of SEQUENCE_DECODE_VECTORS) {
     test(`${vector.cite}: ${vector.description}`, async () => {
-      const items = decodeSequenceBody(chunkedBody(vector.chunks), vector.framing, MEDIA_SOURCE);
+      const skipped: string[] = [];
+      const items = decodeSequenceBody(
+        chunkedBody(vector.chunks),
+        vector.framing,
+        MEDIA_SOURCE,
+        (record, cause) => {
+          assert.ok(cause instanceof SyntaxError);
+          skipped.push(record);
+        },
+      );
       const { seen, failure } = await collectUntilFailure(items);
       if (vector.outcome.kind === "items") {
         assert.equal(failure, undefined);
         assert.deepEqual(seen, vector.outcome.items);
+        assert.deepEqual(skipped, vector.outcome.skipped ?? []);
         return;
       }
       assert.equal(seen.length, vector.outcome.itemsYielded);
@@ -305,6 +315,24 @@ describe("decodeSequenceBody vectors", () => {
 });
 
 describe("decodeSequenceBody", () => {
+  const MALFORMED = Array.from(ENCODER.encode("\u001e1\n\u001e{\n\u001e2\n"));
+
+  test("a JSON text sequence record that does not parse is skipped unreported when no callback is given", async () => {
+    const items = decodeSequenceBody(chunkedBody([MALFORMED]), "json-seq", MEDIA_SOURCE);
+    assert.deepEqual(await collect(items), [1, 2]);
+  });
+
+  test("a skip callback that throws fails the iteration with body-decode", async () => {
+    const refusal = new Error("too many skipped");
+    const { seen, failure } = await collectUntilFailure(
+      decodeSequenceBody(chunkedBody([MALFORMED]), "json-seq", MEDIA_SOURCE, () => {
+        throw refusal;
+      }),
+    );
+    assert.deepEqual(seen, [1]);
+    assertBodyDecodeFailure(failure, refusal);
+  });
+
   test("a null body is a sequence of no items", async () => {
     assert.deepEqual(await collect(decodeSequenceBody(null, "json-lines", MEDIA_SOURCE)), []);
   });

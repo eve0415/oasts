@@ -11,8 +11,10 @@
 //   RFC 7464 (JSON text sequences):
 //     Section 2.1: `JSON-sequence = *(1*RS possible-JSON)`, so every element starts with RS, and "Multiple consecutive RS octets do not denote empty sequence elements between them, and can be ignored."
 //     Section 2.2: each JSON text in a sequence is preceded by RS and followed by LF.
+//     Section 2.1: "If parsing of such an octet string as a UTF-8-encoded JSON text fails, the parser SHOULD nonetheless continue parsing the remainder of the sequence. The parser can report such failures to applications"
+//     Section 2.3: a parser that meets a malformed JSON text skips to the next RS rather than abandoning the sequence.
 //     Section 2.4: numbers, `true`, `false` and `null` are not self-delimited, and parsers "MUST drop" an element consisting of such a top-level value that is not followed by whitespace, since it may have been truncated.
-//   Oasts treats a record that does not parse as a decode failure that ends the stream, and content other than whitespace before the first RS as a decode failure too.
+//   Oasts skips a record that does not parse, a whitespace-only one included, and reports each one it skips; content other than whitespace before the first RS is still a decode failure.
 //
 //   OpenAPI 3.2.1 section 4.14.6.3 (Server-Sent Event Streams): the example event stream and the JSON Lines document the specification prints as its equivalent.
 //   The printed event stream ends with `data: {"foo": 42}` and its LF but no blank line, and the WHATWG HTML event-stream parser discards an event the stream ends inside ("If the file ends in the middle of an event, before the final empty line, the incomplete event is not dispatched").
@@ -29,13 +31,17 @@ const RS = "\u001e";
 export type SequenceFraming = "json-lines" | "json-seq";
 
 export type SequenceDecodeOutcome =
-  /** Every record parses: `records` is what the framer emits, `items` what the decoder yields. */
+  /**
+   * The stream ends normally: `records` is what the framer emits, `items` what the decoder yields.
+   * `skipped` is each JSON text sequence record that did not parse, in order, as the decoder reports it; absent means none.
+   */
   | {
       readonly kind: "items";
       readonly records: readonly string[];
       readonly items: readonly unknown[];
+      readonly skipped?: readonly string[];
     }
-  /** The framer emits `records`, and the record at index `itemsYielded` is not JSON. */
+  /** A JSON Lines stream: the framer emits `records`, and the record at index `itemsYielded` is not JSON. */
   | {
       readonly kind: "malformed-record";
       readonly records: readonly string[];
@@ -247,19 +253,38 @@ export const SEQUENCE_DECODE_VECTORS: readonly SequenceDecodeVector[] = [
     outcome: { kind: "framing-error", itemsYielded: 0 },
   },
   {
-    cite: "Oasts decision over RFC 7464 section 2.1",
-    description: "A record that does not parse fails the stream after the items before it.",
+    cite: "RFC 7464 sections 2.1 and 2.3",
+    description: "A record that does not parse is skipped, and the items after it still arrive.",
     framing: "json-seq",
     chunks: [u8(`${RS}1\n${RS}{"a":\n${RS}3\n`)],
-    outcome: { kind: "malformed-record", records: ["1", '{"a":', "3"], itemsYielded: 1 },
+    outcome: { kind: "items", records: ["1", '{"a":', "3"], items: [1, 3], skipped: ['{"a":'] },
   },
   {
-    cite: "Oasts decision over RFC 7464 section 2.1",
+    cite: "RFC 7464 sections 2.1 and 2.3",
+    description: "A record cut off by the next RS before its value closed is skipped.",
+    framing: "json-seq",
+    chunks: [u8(`${RS}{"a"${RS}{"b":1}\n`)],
+    outcome: { kind: "items", records: ['{"a"', '{"b":1}'], items: [{ b: 1 }], skipped: ['{"a"'] },
+  },
+  {
+    cite: "RFC 7464 sections 2.1 and 2.3",
     description:
-      "A whitespace-only record is an element that is not a JSON text: stripped of its LF it is empty, and fails to parse.",
+      "A whitespace-only record is an element that is not a JSON text: it fails to parse and is skipped.",
+    framing: "json-seq",
+    chunks: [u8(`${RS}{"a":1}\n${RS} \n${RS}{"b":2}\n`)],
+    outcome: {
+      kind: "items",
+      records: ['{"a":1}', " ", '{"b":2}'],
+      items: [{ a: 1 }, { b: 2 }],
+      skipped: [" "],
+    },
+  },
+  {
+    cite: "RFC 7464 sections 2.1 and 2.3",
+    description: "A record that is only its LF is empty once the LF is stripped, and is skipped.",
     framing: "json-seq",
     chunks: [u8(`${RS}\n${RS}1\n`)],
-    outcome: { kind: "malformed-record", records: ["", "1"], itemsYielded: 0 },
+    outcome: { kind: "items", records: ["", "1"], items: [1], skipped: [""] },
   },
   {
     cite: "RFC 7464 section 2.4",
@@ -272,18 +297,18 @@ export const SEQUENCE_DECODE_VECTORS: readonly SequenceDecodeVector[] = [
   {
     cite: "RFC 7464 section 2.4",
     description:
-      "Only a number or a literal can be truncated: a record that starts like no JSON value is malformed, not dropped, even with no whitespace after it.",
+      "Only a number or a literal can be truncated: a record that starts like no JSON value is malformed and reported as skipped, not silently dropped, even with no whitespace after it.",
     framing: "json-seq",
     chunks: [u8(`${RS}1\n${RS}bogus${RS}2\n`)],
-    outcome: { kind: "malformed-record", records: ["1", "bogus", "2"], itemsYielded: 1 },
+    outcome: { kind: "items", records: ["1", "bogus", "2"], items: [1, 2], skipped: ["bogus"] },
   },
   {
     cite: "RFC 7464 section 2.4",
     description:
-      "A record that is no prefix of true, false or null is malformed, not a truncated literal.",
+      "A record that is no prefix of true, false or null is malformed and reported as skipped, not a truncated literal.",
     framing: "json-seq",
     chunks: [u8(`${RS}nope`)],
-    outcome: { kind: "malformed-record", records: ["nope"], itemsYielded: 0 },
+    outcome: { kind: "items", records: ["nope"], items: [], skipped: ["nope"] },
   },
   {
     cite: "RFC 7464 section 2.4",
