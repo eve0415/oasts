@@ -6564,4 +6564,46 @@ paths:
             );
         }
     }
+
+    #[test]
+    fn a_json_sequence_request_body_whose_items_convert_gets_no_handler() {
+        let document = r#"
+openapi: 3.2.0
+info:
+  title: t
+  version: '1'
+paths:
+  /records:
+    post:
+      operationId: putRecords
+      requestBody:
+        required: true
+        content:
+          application/jsonl:
+            itemSchema:
+              type: string
+              format: date-time
+      responses:
+        '204':
+          description: stored
+"#;
+        let (files, diagnostics) = generate_with_config(document, |config| {
+            config.types.date_time = crate::config::DateTimeRepresentation::Date;
+        });
+        assert!(
+            !files
+                .iter()
+                .any(|file| file.relative_path == "msw/handlers/putrecords.ts")
+        );
+        let refused = diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.code == CODE_BODY_PROJECTION)
+            .expect("the converting items are refused");
+        assert!(
+            refused
+                .message
+                .contains("each item's application type applies"),
+            "{refused:?}"
+        );
+    }
 }

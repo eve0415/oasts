@@ -4272,15 +4272,10 @@ paths:
             ],
             "{diagnostics:#?}"
         );
-        assert!(
-            !files
-                .iter()
-                .any(|file| file.relative_path.starts_with("tanstack/operations/")),
-            "{:?}",
-            files
-                .iter()
-                .map(|file| &file.relative_path)
-                .collect::<Vec<_>>()
-        );
+        let descriptors = files
+            .iter()
+            .filter(|file| file.relative_path.starts_with("tanstack/operations/"))
+            .count();
+        assert_eq!(descriptors, 0);
     }
 }
