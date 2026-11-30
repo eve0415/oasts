@@ -60,7 +60,7 @@ export default defineConfig({
     // identity is functionally required (effect deps, worker lifecycle) —
     // React Compiler covers the remaining render-perf memoization on top of that.
     // Only the playground island is React; every docs page still ships zero React.
-    react({ babel: { plugins: ["babel-plugin-react-compiler"] } }),
+    react({ compiler: true }),
     nimbus(nimbusConfig, {
       // Authoring rules are opt-in by design — your repo, your taste. The
       // two below are the load-bearing pair: frontmatter has to validate
