@@ -3,7 +3,7 @@ info:
   title: OpenAPI 3.2 parameters
   version: 1.0.0
   description: >-
-    The querystring parameter location with form-urlencoded, JSON and text content, a query API key beside a querystring, and cookie parameters in the cookie style as a primitive, an exploded array and an exploded object.
+    The querystring parameter location with form-urlencoded, JSON and text content, text over a schema that also admits null, a query API key beside a querystring, and cookie parameters in the cookie style as a primitive, an exploded array and an exploded object.
 servers:
   - url: https://params.example.test/v1
 components:
@@ -42,6 +42,14 @@ components:
           type:
             - boolean
             - 'null'
+    Selector:
+      type:
+        - string
+        - 'null'
+      enum:
+        - name
+        - price
+        - null
     Rgb:
       type: object
       required:
@@ -113,6 +121,43 @@ paths:
               type: string
     get:
       operationId: searchByText
+      responses:
+        '200':
+          description: how many items matched
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Matches'
+  /nullable-text-search:
+    get:
+      operationId: searchByNullableText
+      parameters:
+        - name: selector
+          in: querystring
+          required: true
+          content:
+            text/plain:
+              schema:
+                type:
+                  - string
+                  - 'null'
+      responses:
+        '200':
+          description: how many items matched
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Matches'
+  /selector-search:
+    get:
+      operationId: searchBySelector
+      parameters:
+        - name: selector
+          in: querystring
+          content:
+            text/plain:
+              schema:
+                $ref: '#/components/schemas/Selector'
       responses:
         '200':
           description: how many items matched
