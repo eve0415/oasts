@@ -48,7 +48,7 @@ use crate::ir::{
 use crate::loader::HEX_DIGITS;
 use crate::response_media::{
     ResponseMediaKind, SequenceKind, StreamKind, classify_response_media,
-    diagnose_operation_response_media, media_stream_kind,
+    diagnose_operation_response_media, media_stream_kind, statically_bodyless,
 };
 use crate::semantic::AllocatedOperationName;
 use crate::transform::TransformKind;
@@ -2666,13 +2666,18 @@ fn response_payload_kind(
 }
 
 /// The first response content type an operation writes two different ways, as a refusal: the handler tells the kernel one payload kind per content type, so one of the two would be framed wrongly.
-/// OpenAPI 3.2 is where this arises, as JSON-data events under one status and text-data events under another, both `text/event-stream`.
+/// OpenAPI 3.2 JSON-data events under one status and text-data events under another, both `text/event-stream`, are the usual case, and a streaming-marked byte body beside a buffered one of the same content type is another.
 fn response_framing_conflict(
     operation: &Operation,
     projector: &PrimitiveDomainProjector<'_>,
 ) -> Option<Diagnostic> {
     let mut first = BTreeMap::new();
-    for response in &operation.responses {
+    // A status Fetch delivers with no body is never framed, so its declared media cannot conflict with a framing that is written.
+    for response in operation
+        .responses
+        .iter()
+        .filter(|response| !statically_bodyless(&operation.method, &response.status))
+    {
         for media in &response.media_types {
             let kind = response_payload_kind(media, projector);
             let (first_kind, first_status) = *first
@@ -2699,9 +2704,15 @@ fn response_framing_conflict(
 /// never has to classify a content type itself.
 fn response_payload_map(operation: &Operation, projector: &PrimitiveDomainProjector<'_>) -> String {
     let mut seen = BTreeMap::new();
-    for response in &operation.responses {
+    // Statuses that carry a body decide each content type's framing, which `response_framing_conflict` has already made unique; a status Fetch delivers bodyless only fills in a content type no other status declares.
+    let (bodyless, bodied): (Vec<_>, Vec<_>) = operation
+        .responses
+        .iter()
+        .partition(|response| statically_bodyless(&operation.method, &response.status));
+    for response in bodied.into_iter().chain(bodyless) {
         for media in &response.media_types {
-            seen.insert(media.full.clone(), response_payload_kind(media, projector));
+            seen.entry(media.full.clone())
+                .or_insert_with(|| response_payload_kind(media, projector));
         }
     }
     let entries = seen
@@ -6647,11 +6658,32 @@ paths:
           description: text-data events again
           content:
             text/event-stream: {}
+  /beats:
+    get:
+      operationId: watchBeats
+      responses:
+        '200':
+          description: JSON-data events
+          content:
+            text/event-stream:
+              itemSchema:
+                type: object
+                properties:
+                  data:
+                    type: string
+                    contentMediaType: application/json
+                    contentSchema:
+                      type: boolean
+        '204':
+          description: delivered without a body
+          content:
+            text/event-stream: {}
 "#;
         let (files, diagnostics) = generate_with_diagnostics(document, MSW_CONFIG);
         assert_eq!(
             diagnostics
                 .iter()
+                .filter(|diagnostic| diagnostic.code != "OASTS5204")
                 .map(|diagnostic| (
                     diagnostic.code,
                     diagnostic.message.as_str(),
@@ -6668,6 +6700,14 @@ paths:
             files
                 .iter()
                 .all(|file| file.relative_path != "msw/handlers/watchticks.ts")
+        );
+        // A 204 is delivered without a body, so its declared media never conflicts, and the status that carries a body decides the framing.
+        let beats = generated(&files, "msw/handlers/watchbeats.ts");
+        assert!(
+            beats.contains(
+                "const responsePayloads = { [\"text/event-stream\"]: \"sse-json\" } as const;"
+            ),
+            "{beats}"
         );
         // The same framing under two statuses is one payload kind, so that operation keeps its handler.
         let messages = generated(&files, "msw/handlers/watchmessages.ts");
