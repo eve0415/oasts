@@ -855,16 +855,16 @@ mod tests {
                 .expect("null domain")
                 .contains(&PrimitiveAtom::Null)
         );
-        let mut nullable = SchemaNode::Primitive {
+        let nullable = SchemaNode::Primitive {
             ty: PrimitiveType::String,
             format: None,
             enum_values: None,
             const_value: None,
-            meta: meta("/nullable"),
+            meta: SchemaMeta {
+                nullable: true,
+                ..meta("/nullable")
+            },
         };
-        if let SchemaNode::Primitive { meta, .. } = &mut nullable {
-            meta.nullable = true;
-        }
         assert!(
             analysis
                 .primitive_domain(&nullable, &mut HashSet::new())
@@ -933,6 +933,36 @@ mod tests {
             sink.as_slice()
                 .iter()
                 .any(|diagnostic| diagnostic.code == CODE_COMPOSITION)
+        );
+    }
+
+    /// A closed tuple has no rest schema to descend into; its prefix items are still lowered.
+    #[test]
+    fn lowering_reaches_the_prefix_items_of_a_closed_tuple() {
+        let tuple = |prefix| SchemaNode::Tuple {
+            prefix_items: vec![prefix],
+            rest: TupleRest::Forbidden,
+            finite: None,
+            meta: meta("/tuple"),
+        };
+        let mut schema = tuple(SchemaNode::AllOf {
+            branches: vec![any_schema("/tuple/prefixItems/0/allOf/0")],
+            meta: SchemaMeta {
+                nullable: true,
+                ..meta("/tuple/prefixItems/0")
+            },
+        });
+
+        lower_schema(
+            &mut schema,
+            &HashSet::from_iter([source_key(&meta("/tuple/prefixItems/0").source)]),
+        );
+
+        assert_eq!(
+            schema,
+            tuple(SchemaNode::Never {
+                meta: meta("/tuple/prefixItems/0")
+            })
         );
     }
 

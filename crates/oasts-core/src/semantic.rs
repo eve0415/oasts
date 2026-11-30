@@ -1981,14 +1981,13 @@ fn analyze_finite_values(
     }
 
     let selected = finite_intersection(enum_values, const_value);
+    // `finite_intersection` only fails when both an enum and a const are present and disjoint.
     let Some(selected) = selected else {
-        if enum_values.is_some() && const_value.is_some() {
-            enum_error(
-                meta,
-                "enum and const have an empty intersection",
-                analysis.sink,
-            );
-        }
+        enum_error(
+            meta,
+            "enum and const have an empty intersection",
+            analysis.sink,
+        );
         return;
     };
     if selected.is_empty() {
@@ -2478,10 +2477,10 @@ fn numeric_name_tokens(number: &Number) -> Result<Vec<String>, NormalizeError> {
     Ok(tokens)
 }
 
+/// `render_number` writes `-?D+(.D+)?(e[+-]D+)?`, so a digit run precedes every `.` and `e` and
+/// ends the rendering: each call has digits to push.
 fn push_digits(tokens: &mut Vec<String>, digits: &mut String) {
-    if !digits.is_empty() {
-        tokens.push(std::mem::take(digits));
-    }
+    tokens.push(std::mem::take(digits));
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -4703,6 +4702,51 @@ mod tests {
         assert!(rendered.contains("      'userId': 'UserId_2'\n"));
     }
 
+    /// `CON` and `con` get distinct identifiers but would share the file base `con`, which is a
+    /// Windows reserved device. A name with no usable file base cannot collide on a path, so the
+    /// remedy block suggests overrides only for the real identifier collision.
+    #[test]
+    fn names_without_a_file_base_get_no_latent_path_suggestion() {
+        let ir = Ir {
+            schemas: vec![
+                named_schema("Foo Bar"),
+                named_schema("FooBar"),
+                named_schema("CON"),
+                named_schema("con"),
+            ],
+            ..Ir::default()
+        };
+        let mut sink = DiagnosticSink::new();
+        let analyzed = analyze_with_options(
+            ir,
+            &NamingConfig::default(),
+            &TypesConfig::default(),
+            &mut sink,
+        );
+
+        assert_eq!(schema_names(&analyzed), ["FooBar", "FooBar", "CON", "Con"]);
+        let diagnostic = sink
+            .as_slice()
+            .iter()
+            .find(|diagnostic| diagnostic.code == CODE_TYPE_NAME)
+            .expect("schema collision");
+        assert_eq!(
+            diagnostic.naming_override_suggestions.as_deref(),
+            Some(&vec![
+                NamingOverrideSuggestion {
+                    namespace: NamingOverrideNamespace::Schemas,
+                    source_name: "Foo Bar".to_owned(),
+                    identifier: "FooBar_1".to_owned(),
+                },
+                NamingOverrideSuggestion {
+                    namespace: NamingOverrideNamespace::Schemas,
+                    source_name: "FooBar".to_owned(),
+                    identifier: "FooBar_2".to_owned(),
+                },
+            ])
+        );
+    }
+
     #[test]
     fn duplicate_raw_schema_name_has_no_unusable_map_suggestion() {
         let ir = Ir {
@@ -5415,24 +5459,48 @@ mod tests {
         extension: Option<Value>,
         pointer: &str,
     ) -> NamedSchema {
+        enum_schema_with(
+            values,
+            ty,
+            None,
+            enum_meta(
+                pointer,
+                crate::ir::EnumExtensionData {
+                    enum_varnames: extension,
+                    ..crate::ir::EnumExtensionData::default()
+                },
+            ),
+        )
+    }
+
+    /// An enum fixture whose `const` and meta are fixed at construction, so no test patches the
+    /// node it just built. The name and source come from `meta.source`.
+    fn enum_schema_with(
+        values: Vec<Value>,
+        ty: PrimitiveType,
+        const_value: Option<Value>,
+        meta: SchemaMeta,
+    ) -> NamedSchema {
+        let source = meta.source.clone();
         NamedSchema {
-            name: pointer.trim_start_matches('/').to_owned(),
+            name: source.json_pointer.trim_start_matches('/').to_owned(),
             schema: SchemaNode::Primitive {
                 ty,
                 format: None,
                 enum_values: Some(values),
-                const_value: None,
-                meta: SchemaMeta {
-                    docs: SchemaDocs::default(),
-                    enum_extensions: crate::ir::box_if_populated(crate::ir::EnumExtensionData {
-                        enum_varnames: extension,
-                        ..crate::ir::EnumExtensionData::default()
-                    }),
-                    source: source(pointer),
-                    ..SchemaMeta::default()
-                },
+                const_value,
+                meta,
             },
+            source,
+        }
+    }
+
+    fn enum_meta(pointer: &str, extensions: crate::ir::EnumExtensionData) -> SchemaMeta {
+        SchemaMeta {
+            docs: SchemaDocs::default(),
+            enum_extensions: crate::ir::box_if_populated(extensions),
             source: source(pointer),
+            ..SchemaMeta::default()
         }
     }
 
@@ -5498,34 +5566,34 @@ mod tests {
 
     #[test]
     fn enum_description_extensions_accept_documented_map_and_existing_array_forms() {
-        let mut mapped = enum_schema(
+        let mapped = enum_schema_with(
             vec![json!("ACTIVE"), json!("INACTIVE")],
             PrimitiveType::String,
             None,
-            "/mapped",
+            enum_meta(
+                "/mapped",
+                crate::ir::EnumExtensionData {
+                    enum_descriptions_camel: Some(json!({
+                        "INACTIVE": "disabled",
+                        "ACTIVE": "enabled",
+                        "MISSING": "ignored"
+                    })),
+                    ..Default::default()
+                },
+            ),
         );
-        if let SchemaNode::Primitive { meta, .. } = &mut mapped.schema {
-            meta.enum_extensions = crate::ir::box_if_populated(crate::ir::EnumExtensionData {
-                enum_descriptions_camel: Some(json!({
-                    "INACTIVE": "disabled",
-                    "ACTIVE": "enabled",
-                    "MISSING": "ignored"
-                })),
-                ..Default::default()
-            });
-        }
-        let mut array = enum_schema(
+        let array = enum_schema_with(
             vec![json!("ACTIVE"), json!("INACTIVE")],
             PrimitiveType::String,
             None,
-            "/array",
+            enum_meta(
+                "/array",
+                crate::ir::EnumExtensionData {
+                    enum_descriptions: Some(json!(["enabled", "disabled"])),
+                    ..Default::default()
+                },
+            ),
         );
-        if let SchemaNode::Primitive { meta, .. } = &mut array.schema {
-            meta.enum_extensions = crate::ir::box_if_populated(crate::ir::EnumExtensionData {
-                enum_descriptions: Some(json!(["enabled", "disabled"])),
-                ..Default::default()
-            });
-        }
         let mut sink = DiagnosticSink::new();
         let analyzed = analyze_with_options(
             Ir {
@@ -5605,19 +5673,19 @@ mod tests {
 
     #[test]
     fn competing_enum_description_spellings_keep_kebab_precedence() {
-        let mut schema = enum_schema(
+        let schema = enum_schema_with(
             vec![json!("ACTIVE")],
             PrimitiveType::String,
             None,
-            "/competing-descriptions",
+            enum_meta(
+                "/competing-descriptions",
+                crate::ir::EnumExtensionData {
+                    enum_descriptions: Some(json!(["kebab"])),
+                    enum_descriptions_camel: Some(json!({ "ACTIVE": "camel" })),
+                    ..Default::default()
+                },
+            ),
         );
-        if let SchemaNode::Primitive { meta, .. } = &mut schema.schema {
-            meta.enum_extensions = crate::ir::box_if_populated(crate::ir::EnumExtensionData {
-                enum_descriptions: Some(json!(["kebab"])),
-                enum_descriptions_camel: Some(json!({ "ACTIVE": "camel" })),
-                ..Default::default()
-            });
-        }
         let mut sink = DiagnosticSink::new();
         let analyzed = analyze_with_options(
             Ir {
@@ -5644,19 +5712,19 @@ mod tests {
 
     #[test]
     fn rejects_competing_enum_name_extensions_that_disagree() {
-        let mut schema = enum_schema(
+        let schema = enum_schema_with(
             vec![json!("a"), json!("b")],
             PrimitiveType::String,
-            Some(json!(["A", "B"])),
-            "/competing",
+            None,
+            enum_meta(
+                "/competing",
+                crate::ir::EnumExtensionData {
+                    enum_varnames: Some(json!(["A", "B"])),
+                    enum_names: Some(json!(["First", "Second"])),
+                    ..Default::default()
+                },
+            ),
         );
-        if let SchemaNode::Primitive { meta, .. } = &mut schema.schema {
-            meta.enum_extensions = crate::ir::box_if_populated(crate::ir::EnumExtensionData {
-                enum_varnames: Some(json!(["A", "B"])),
-                enum_names: Some(json!(["First", "Second"])),
-                ..Default::default()
-            });
-        }
         let mut sink = DiagnosticSink::new();
         let _analyzed = analyze_with_options(
             Ir {
@@ -5718,14 +5786,21 @@ mod tests {
 
     #[test]
     fn intersects_enum_const_and_nullable_domains() {
-        let mut mismatch = enum_schema(vec![json!("a")], PrimitiveType::String, None, "/mismatch");
-        if let SchemaNode::Primitive { const_value, .. } = &mut mismatch.schema {
-            *const_value = Some(json!("b"));
-        }
-        let mut nullable = enum_schema(vec![json!("a")], PrimitiveType::String, None, "/nullable");
-        if let SchemaNode::Primitive { meta, .. } = &mut nullable.schema {
-            meta.nullable = true;
-        }
+        let mismatch = enum_schema_with(
+            vec![json!("a")],
+            PrimitiveType::String,
+            Some(json!("b")),
+            enum_meta("/mismatch", crate::ir::EnumExtensionData::default()),
+        );
+        let nullable = enum_schema_with(
+            vec![json!("a")],
+            PrimitiveType::String,
+            None,
+            SchemaMeta {
+                nullable: true,
+                ..enum_meta("/nullable", crate::ir::EnumExtensionData::default())
+            },
+        );
         let mut sink = DiagnosticSink::new();
         let analyzed = analyze_with_options(
             Ir {
@@ -6064,31 +6139,30 @@ mod tests {
 
     #[test]
     fn finite_value_validation_covers_empty_names_and_descriptions() {
-        let mut empty = enum_schema(Vec::new(), PrimitiveType::String, None, "/empty");
-        let mut collision = enum_schema(
+        let empty = enum_schema_with(
+            Vec::new(),
+            PrimitiveType::String,
+            Some(json!("only")),
+            enum_meta("/empty", crate::ir::EnumExtensionData::default()),
+        );
+        let collision = enum_schema_with(
             vec![json!("a-b"), json!("a_b")],
             PrimitiveType::String,
             None,
-            "/collision",
+            enum_meta(
+                "/collision",
+                crate::ir::EnumExtensionData {
+                    enum_descriptions: Some(json!(["first", "second"])),
+                    ..Default::default()
+                },
+            ),
         );
-        if let SchemaNode::Primitive { meta, .. } = &mut collision.schema {
-            meta.enum_extensions = crate::ir::box_if_populated(crate::ir::EnumExtensionData {
-                enum_descriptions: Some(json!(["first", "second"])),
-                ..Default::default()
-            });
-        }
-        let mut contradiction = enum_schema(
+        let contradiction = enum_schema_with(
             vec![json!(1), Value::Null],
             PrimitiveType::String,
-            None,
-            "/contradiction",
+            Some(json!(1)),
+            enum_meta("/contradiction", crate::ir::EnumExtensionData::default()),
         );
-        if let SchemaNode::Primitive { const_value, .. } = &mut contradiction.schema {
-            *const_value = Some(json!(1));
-        }
-        if let SchemaNode::Primitive { const_value, .. } = &mut empty.schema {
-            *const_value = Some(json!("only"));
-        }
         let mut sink = DiagnosticSink::new();
         let analyzed = analyze_with_options(
             Ir {
