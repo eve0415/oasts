@@ -11342,7 +11342,7 @@ mod tests {
     #[test]
     fn official_fixtures_emit_deterministically() {
         let fixture_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
-        for name in ["petstore-3.0", "tictactoe-3.1"] {
+        for name in ["petstore-3.0", "tictactoe-3.1", "petstore-3.2"] {
             let directory = fixture_root.join(name);
             let config = load_single(Some(&directory.join("oasts.yaml")), &directory)
                 .expect("fixture config");
