@@ -1243,6 +1243,54 @@ mod tests {
         );
     }
 
+    /// `then` and `else` are each an edge of their own: with the `if` naming nothing, a conditional
+    /// carrying only one of them still reaches the referent through it.
+    #[test]
+    fn ref_transitivity_through_a_lone_then_or_else() {
+        let schemas = json!({
+            "ThenOnly": {
+                "if": { "type": "object" },
+                "then": { "$ref": "#/components/schemas/Pet" }
+            },
+            "ElseOnly": {
+                "if": { "type": "object" },
+                "else": { "$ref": "#/components/schemas/Pet" }
+            },
+            "Pet": {
+                "type": "object",
+                "properties": { "id": { "type": "string", "readOnly": true } }
+            }
+        });
+        assert_eq!(variant_flags(schemas.clone(), "ThenOnly"), (true, false));
+        assert_eq!(variant_flags(schemas, "ElseOnly"), (true, false));
+    }
+
+    /// A component whose name cannot become a file (`CON` is a Windows reserved device) gets no
+    /// target, so a `$ref` to it renders as `unknown` and carries none of its variance: `CON`'s
+    /// `readOnly` never reaches `Envelope`, while `Pet`'s `writeOnly` beside it still does.
+    #[test]
+    fn a_ref_to_a_fileless_component_is_no_variance_edge() {
+        let schemas = json!({
+            "Envelope": {
+                "type": "object",
+                "properties": {
+                    "con": { "$ref": "#/components/schemas/CON" },
+                    "pet": { "$ref": "#/components/schemas/Pet" }
+                }
+            },
+            "CON": {
+                "type": "object",
+                "required": ["id"],
+                "properties": { "id": { "type": "string", "readOnly": true } }
+            },
+            "Pet": {
+                "type": "object",
+                "properties": { "secret": { "type": "string", "writeOnly": true } }
+            }
+        });
+        assert_eq!(variant_flags(schemas, "Envelope"), (false, true));
+    }
+
     /// `additionalProperties: <schema>` from real input always parses to `AdditionalProperties::
     /// Schema` (see `parse::mod`'s `additionalProperties` handling); `Allowed(Some(schema))` is a
     /// construction-only variant no parser path ever emits, but `collect_ref_edges` treats it

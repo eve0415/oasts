@@ -3617,6 +3617,25 @@ paths:
             projection_finite_union(&finite_primitive),
             Some(vec![json!("a"), json!("b")])
         );
+        // A value two branches share joins the union once, in first-seen order.
+        let overlapping = SchemaNode::OneOf {
+            branches: vec![
+                finite_primitive.clone(),
+                SchemaNode::Primitive {
+                    ty: PrimitiveType::String,
+                    format: None,
+                    enum_values: Some(vec![json!("b"), json!("c")]),
+                    const_value: None,
+                    meta: SchemaMeta::default(),
+                },
+            ],
+            discriminator: None,
+            meta: SchemaMeta::default(),
+        };
+        assert_eq!(
+            projection_finite_union(&overlapping),
+            Some(vec![json!("a"), json!("b"), json!("c")])
+        );
         assert!(render_scalar_shape(PrimitiveType::String, Some(&[json!(1)]), false).is_err());
         let finite = SchemaNode::Finite {
             enum_values: Some(vec![json!(1), json!(true)]),

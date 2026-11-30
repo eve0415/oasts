@@ -5696,6 +5696,62 @@ mod tests {
     }
 
     #[test]
+    fn multipart_response_index_signature_names_each_member_type_once() {
+        // `title` renders as the fallback's own `string` and `cover` repeats `archive`'s
+        // `Uint8Array`, so neither may add a second copy of a type the union already has.
+        let document = multipart_response_document(json!({
+            "type": "object",
+            "additionalProperties": { "type": "string" },
+            "properties": {
+                "title": { "type": "string" },
+                "archive": { "type": "string", "format": "binary" },
+                "cover": { "type": "string", "format": "binary" }
+            }
+        }));
+        let (files, diagnostics) = emit_all_client_files(&document);
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let actual = operation_file(&files, "getbundle");
+
+        assert!(
+            actual.contains(
+                "data: {\n    title?: string;\n    archive?: Uint8Array;\n    cover?: Uint8Array;\n    [key: string]: string | Uint8Array;\n  }; meta: ResponseMeta"
+            ),
+            "{actual}"
+        );
+    }
+
+    #[test]
+    fn or_throw_collapses_success_arms_with_the_same_envelope() {
+        // 201 and 204 both carry no body, so both success arms resolve to the same envelope and
+        // `orThrow` names it once.
+        let document = json!({
+            "openapi": "3.0.3",
+            "info": { "title": "t", "version": "1" },
+            "paths": {
+                "/jobs": {
+                    "post": {
+                        "operationId": "startjob",
+                        "responses": {
+                            "201": { "description": "created" },
+                            "204": { "description": "already running" }
+                        }
+                    }
+                }
+            }
+        });
+        let (files, diagnostics) = emit_all_client_files(&document);
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let actual = operation_file(&files, "startjob");
+
+        assert!(
+            actual.contains(
+                "...args: StartjobCallArgs<S>): Promise<{ data: undefined; meta: ResponseMeta }> {\n"
+            ),
+            "{actual}"
+        );
+    }
+
+    #[test]
     fn multipart_response_without_an_object_schema_is_a_bare_index_signature() {
         let (files, diagnostics) = emit_all_client_files(&multipart_response_document(json!({})));
         assert!(diagnostics.is_empty(), "{diagnostics:#?}");
@@ -6719,11 +6775,12 @@ mod tests {
         });
         let (_temp, analyzed, config, _source_tuples) = analyzed(&document);
         let source_id = analyzed.ir.schemas[0].source.source_id.clone();
+        let items_target = SchemaRef {
+            source_id,
+            json_pointer: "/components/schemas/Items".to_owned(),
+        };
         let items_ref = SchemaNode::Ref {
-            target: SchemaRef {
-                source_id,
-                json_pointer: "/components/schemas/Items".to_owned(),
-            },
+            target: items_target.clone(),
             meta: SchemaMeta::default(),
         };
         let selected = content_field(
@@ -6813,16 +6870,9 @@ mod tests {
                 ..
             })
         ));
-        let mut visited: HashSet<_> = [(
-            items_ref.meta().source.source_id.clone(),
-            items_ref.meta().source.json_pointer.clone(),
-        )]
-        .into_iter()
-        .collect();
-        if let SchemaNode::Ref { target, .. } = &items_ref {
-            visited.clear();
-            visited.insert((target.source_id.clone(), target.json_pointer.clone()));
-        }
+        let mut visited: HashSet<_> = [(items_target.source_id, items_target.json_pointer)]
+            .into_iter()
+            .collect();
         assert!(schema_array_items(&model, &items_ref, &mut visited).is_none());
         assert!(
             schema_array_items(
