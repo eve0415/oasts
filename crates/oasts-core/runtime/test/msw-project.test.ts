@@ -1350,6 +1350,32 @@ describe("MSW path template matching", () => {
     );
   });
 
+  // Without a resolution base MSW falls back to the document location, and without either a relative pattern matches nothing.
+  test("a relative base URL resolves against the document location when MSW supplies no base", async () => {
+    const relative = { baseUrl: "v1" };
+    const url = "http://localhost:9090/app/v1/items/7";
+    assert.equal(await projected(url, ITEM_PATTERN, PATH_TEMPLATE, relative), null);
+    assert.equal(Reflect.get(globalThis, "location"), undefined);
+    Object.defineProperty(globalThis, "location", {
+      configurable: true,
+      value: { href: "http://localhost:9090/app/index.html" },
+    });
+    try {
+      assert.equal(await projected(url, ITEM_PATTERN, PATH_TEMPLATE, relative), "7");
+      assert.equal(await projected(`${url}/more`, ITEM_PATTERN, PATH_TEMPLATE, relative), null);
+      // A resolution base still wins over the location.
+      assert.equal(
+        await projected("http://localhost:9090/v1/items/7", ITEM_PATTERN, PATH_TEMPLATE, {
+          ...relative,
+          resolutionBase: "http://localhost:9090/",
+        }),
+        "7",
+      );
+    } finally {
+      Reflect.deleteProperty(globalThis, "location");
+    }
+  });
+
   test("a literal matches the percent-encoded form the URL parser sends", async () => {
     const template = [[{ literal: "a b\\é" }, { parameter: "p" }]] as const;
     // The URL constructor encodes the space and the é; a raw `\` would become a separator.

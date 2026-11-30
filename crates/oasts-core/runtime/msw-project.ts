@@ -1225,7 +1225,7 @@ function rawPathParameter(
 
 /**
  * The base URL the way MSW resolves the start of the handler's pattern, or `null` where MSW leaves the pattern relative.
- * MSW resolves a relative pattern against the resolution base it was given and otherwise leaves it relative, and in Node a relative pattern matches no absolute request URL.
+ * MSW resolves a relative pattern against the resolution base it was given, else against the document location, else not at all, and a relative pattern then matches no absolute request URL.
  * The trailing `/` makes the base resolve as the start of the whole pattern: resolved alone, `v1` would replace the last segment of the resolution base and `""` would keep its whole path, where MSW puts `""` followed by `/items/*` at the root.
  */
 function resolvedBaseUrl(baseUrl: string, resolutionBase: string | undefined): URL | null {
@@ -1233,8 +1233,19 @@ function resolvedBaseUrl(baseUrl: string, resolutionBase: string | undefined): U
   if (URL.canParse(base)) {
     return new URL(base);
   }
-  const origin = resolutionBase !== undefined && resolutionBase !== "" ? resolutionBase : undefined;
+  const origin =
+    resolutionBase !== undefined && resolutionBase !== "" ? resolutionBase : documentLocation();
   return origin !== undefined && URL.canParse(base, origin) ? new URL(base, origin) : null;
+}
+
+function documentLocation(): string | undefined {
+  const location: unknown = Reflect.get(globalThis, "location");
+  return typeof location === "object" &&
+    location !== null &&
+    "href" in location &&
+    typeof location.href === "string"
+    ? location.href
+    : undefined;
 }
 
 /** The template's raw parameter values by name when the request path is exactly `baseUrl` followed by the template. */
