@@ -1329,15 +1329,18 @@ impl<'model, 'input> Emitter<'model, 'input> {
                 enum_values,
                 const_value,
                 ..
-            } => enum_values
-                .iter()
-                .flatten()
-                .chain(const_value)
-                .all(|value| {
-                    value
-                        .as_object()
-                        .is_none_or(|object| object.contains_key(property))
-                }),
+            } => {
+                (enum_values.is_some() || const_value.is_some())
+                    && enum_values
+                        .iter()
+                        .flatten()
+                        .chain(const_value)
+                        .all(|value| {
+                            value
+                                .as_object()
+                                .is_none_or(|object| object.contains_key(property))
+                        })
+            }
             SchemaNode::Never { .. }
             | SchemaNode::Primitive { .. }
             | SchemaNode::Array { .. }
@@ -11280,6 +11283,8 @@ mod tests {
         for third in [
             json!({}),
             json!({ "enum": [{ "name": "Rex" }] }),
+            // A non-array `enum` records no value, so the schema constrains nothing.
+            json!({ "enum": "cat" }),
             json!({ "oneOf": [{ "type": "null" }, { "$ref": "#/components/schemas/OtherPet" }] }),
         ] {
             assert_eq!(
