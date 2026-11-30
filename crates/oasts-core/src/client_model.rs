@@ -733,10 +733,8 @@ fn diagnose_oauth_flow(
         return;
     };
     let source = oauth_flow_source(scheme, key);
-    // `refreshUrl` is never a required flow URL, so it carries a literal `false`; the others ask
-    // the caller's list. Both the missing-required and malformed-reference checks run per field — a
-    // field is never both (a missing URL cannot be malformed) so a single pass over one table emits
-    // the same diagnostics the two separate passes did.
+    // `refreshUrl` is never a required flow URL, so it carries a literal `false`; the others ask the caller's list.
+    // Both the missing-required and malformed-reference checks run per field — a field is never both (a missing URL cannot be malformed) so a single pass over one table emits the same diagnostics the two separate passes did.
     for (field, required, value) in [
         (
             "authorizationUrl",
