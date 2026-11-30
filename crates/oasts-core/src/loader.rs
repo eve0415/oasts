@@ -57,6 +57,9 @@ pub(crate) const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
 pub struct DocId(usize);
 
 impl DocId {
+    /// The entry document, which is always the first one admitted.
+    const ENTRY: Self = Self(0);
+
     /// Returns the graph-local numeric index.
     #[must_use]
     pub const fn index(self) -> usize {
@@ -189,7 +192,8 @@ pub struct Document {
     /// retained — everything downstream needs only the parsed value and this hash.
     pub sha256: [u8; 32],
     /// The OpenAPI line the root declares. `None` when the root is not an OpenAPI Object, and for
-    /// an entry document whose `openapi` field is unsupported, which the parser reports.
+    /// an entry document whose `openapi` field is missing, not a string or unsupported, which the
+    /// parser reports.
     pub oas_version: Option<OasVersion>,
 }
 
@@ -504,7 +508,7 @@ impl DocumentGraph {
                 // §9.4.2 leaves as undefined behaviour rather than a resolvable target.
                 // `schema_base_at` above already indexed this document, so the ID is known good.
                 let document = &self.documents[base_doc.0];
-                if document.value.get("openapi").is_some() {
+                if is_openapi_root(base_doc, &document.value) {
                     return Ok(DynamicResolution::NonSchemaRoot);
                 }
                 NodeLocation {
@@ -1163,16 +1167,16 @@ impl<'a> GraphBuilder<'a> {
     /// unsupported version the parser reports. Under a supported entry, any later OpenAPI document
     /// must declare a supported line too, and one declaring a different line is read under the
     /// entry's. Under an unsupported entry nothing is checked, so the entry's own error is the one
-    /// the compile stops on.
+    /// the compile stops on. A root whose `openapi` member is not a string declares no line.
     fn declared_version(
         &mut self,
         value: &Value,
         source_id: &str,
     ) -> Result<Option<OasVersion>, Diagnostic> {
-        let Some(field) = value.get("openapi") else {
+        let Some(field) = value.get("openapi").and_then(Value::as_str) else {
             return Ok(None);
         };
-        let declared = field.as_str().and_then(detect_version);
+        let declared = detect_version(field);
         let Some(entry_version) = self.documents.first().and_then(|entry| entry.oas_version) else {
             return Ok(declared);
         };
@@ -1573,7 +1577,7 @@ fn base_at_document(
 
     let mut value = &document.value;
     let mut pointer = String::new();
-    let mut context = if document.value.get("openapi").is_some() {
+    let mut context = if is_openapi_root(document.id, &document.value) {
         WalkContext::NonSchema
     } else {
         match expected_position {
@@ -1746,13 +1750,27 @@ fn collect_dynamic_identifiers(
     Ok(())
 }
 
+/// Whether `value`, the root of document `doc_id`, is an OpenAPI Object rather than a schema.
+///
+/// An OpenAPI Object's `openapi` field is a string, so a referenced root whose `openapi` member is
+/// anything else — a schema map with an entry of that name — is a schema resource. The entry is
+/// meant to be an OpenAPI document whatever it declares, so any `openapi` member keeps it one and
+/// the parser reports the value it cannot read.
+fn is_openapi_root(doc_id: DocId, value: &Value) -> bool {
+    match value.get("openapi") {
+        Some(Value::String(_)) => true,
+        Some(_) => doc_id == DocId::ENTRY,
+        None => false,
+    }
+}
+
 fn collect_anchors(
     value: &Value,
     base: Url,
     scan: AnchorScan<'_>,
     identifiers: &mut IdentifierRegistry,
 ) -> Result<(), Diagnostic> {
-    let context = if value.get("openapi").is_some() {
+    let context = if is_openapi_root(scan.doc_id, value) {
         WalkContext::NonSchema
     } else {
         WalkContext::Schema
@@ -3590,8 +3608,8 @@ mod tests {
                 "unsupported OpenAPI version '3.3.0'; expected 3.0.x, 3.1.x or 3.2.x",
             ),
             (
-                "3.1",
-                "unsupported OpenAPI version 3.1; expected 3.0.x, 3.1.x or 3.2.x",
+                "'3.1'",
+                "unsupported OpenAPI version '3.1'; expected 3.0.x, 3.1.x or 3.2.x",
             ),
         ] {
             let directory = TempDir::new().expect("tempdir should be created");
@@ -3610,6 +3628,130 @@ mod tests {
                 Some("workspace/other.yaml")
             );
             assert_eq!(diagnostic.json_pointer.as_deref(), Some("/openapi"));
+        }
+    }
+
+    /// An OpenAPI Object's `openapi` field is a string, so a referenced root whose `openapi` member
+    /// is anything else — a schema map with an entry of that name, or an unquoted YAML number — is
+    /// an ordinary schema resource: its `$anchor`s and `$id`s count, and its version is not read.
+    #[test]
+    fn a_referenced_root_whose_openapi_member_is_not_a_string_is_a_schema_resource() {
+        for openapi in ["{ type: string }", "3.1"] {
+            let directory = TempDir::new().expect("tempdir should be created");
+            write(
+                directory.path(),
+                "workspace/entry.yaml",
+                concat!(
+                    "openapi: 3.1.0\n",
+                    "components:\n",
+                    "  schemas:\n",
+                    "    Pet:\n",
+                    "      $ref: ./defs.yaml#/Pet\n",
+                    "    Tag:\n",
+                    "      $ref: ./defs.yaml#tag\n",
+                    "    Friend:\n",
+                    "      $ref: ./defs.yaml#/$defs/Group/$defs/Friend\n",
+                ),
+            );
+            write(
+                directory.path(),
+                "workspace/defs.yaml",
+                &format!(
+                    concat!(
+                        "openapi: {}\n",
+                        "Pet:\n",
+                        "  type: string\n",
+                        "$defs:\n",
+                        "  Tag:\n",
+                        "    $anchor: tag\n",
+                        "    type: string\n",
+                        "  Group:\n",
+                        "    $id: sub/group.yaml\n",
+                        "    $defs:\n",
+                        "      Friend:\n",
+                        "        $ref: friend.yaml\n",
+                        "  Node:\n",
+                        "    $recursiveRef: '#'\n",
+                    ),
+                    openapi
+                ),
+            );
+            write(
+                directory.path(),
+                "workspace/sub/friend.yaml",
+                "type: integer\n",
+            );
+            let config = resolved_config(directory.path(), "");
+            let graph = load_ok(&config);
+            let defs = graph
+                .documents()
+                .iter()
+                .find(|document| document.source_id == "workspace/defs.yaml")
+                .expect("the referenced document is loaded");
+            assert_eq!(defs.oas_version, None, "{openapi}");
+            assert!(
+                graph
+                    .documents()
+                    .iter()
+                    .any(|document| document.source_id == "workspace/sub/friend.yaml"),
+                "{openapi}"
+            );
+            assert_eq!(
+                graph
+                    .resolve_recursive_ref(defs.id, "/$defs/Node")
+                    .expect("the root is a schema"),
+                DynamicResolution::Plain,
+                "{openapi}"
+            );
+        }
+    }
+
+    /// The entry is meant to be an OpenAPI document, so a non-string `openapi` there does not turn
+    /// it into a schema: its anchors still register, and the load reaches the parser, which
+    /// reports the field.
+    #[test]
+    fn an_entry_whose_openapi_member_is_not_a_string_still_loads_as_an_openapi_document() {
+        for openapi in ["{ type: string }", "3.1"] {
+            let directory = TempDir::new().expect("tempdir should be created");
+            write(
+                directory.path(),
+                "workspace/entry.yaml",
+                &format!(
+                    "openapi: {openapi}\ncomponents:\n  schemas:\n    Tag:\n      $anchor: tag\n      type: string\n    Pet:\n      $ref: '#tag'\n"
+                ),
+            );
+            let config = resolved_config(directory.path(), "");
+            let graph = load_ok(&config);
+            assert_eq!(graph.entry().oas_version, None, "{openapi}");
+            assert_eq!(
+                graph
+                    .resolve_recursive_ref(graph.entry().id, "/components/schemas")
+                    .expect("the root is the OpenAPI Object"),
+                DynamicResolution::NonSchemaRoot,
+                "{openapi}"
+            );
+            let mut sink = DiagnosticSink::new();
+            assert!(crate::parse::parse(&graph, &mut sink).is_none());
+            let reported = sink
+                .as_slice()
+                .iter()
+                .map(|diagnostic| {
+                    (
+                        diagnostic.code,
+                        diagnostic.message.as_str(),
+                        diagnostic.json_pointer.as_deref(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                reported,
+                [(
+                    "OASTS2101",
+                    "entry document is missing a string 'openapi' field",
+                    Some("/openapi")
+                )],
+                "{openapi}"
+            );
         }
     }
 

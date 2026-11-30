@@ -106,13 +106,10 @@ pub fn detect_version(version: &str) -> Option<OasVersion> {
 }
 
 /// The error for an `openapi` field [`detect_version`] does not accept.
-pub(crate) fn unsupported_version(version: &Value, source_id: &str) -> Diagnostic {
-    let written = version
-        .as_str()
-        .map_or_else(|| version.to_string(), |text| format!("'{text}'"));
+pub(crate) fn unsupported_version(version: &str, source_id: &str) -> Diagnostic {
     Diagnostic::input(
         CODE_VERSION,
-        format!("unsupported OpenAPI version {written}; expected 3.0.x, 3.1.x or 3.2.x"),
+        format!("unsupported OpenAPI version '{version}'; expected 3.0.x, 3.1.x or 3.2.x"),
     )
     .with_source(source_id)
     .with_json_pointer("/openapi")
@@ -146,7 +143,7 @@ fn entry_version(graph: &DocumentGraph, sink: &mut DiagnosticSink) -> Option<Oas
         return document.oas_version;
     }
     sink.push(match document.value.get("openapi") {
-        Some(version @ Value::String(_)) => unsupported_version(version, &document.source_id),
+        Some(Value::String(version)) => unsupported_version(version, &document.source_id),
         _ => Diagnostic::input(
             CODE_VERSION,
             "entry document is missing a string 'openapi' field",
