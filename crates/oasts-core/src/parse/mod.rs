@@ -2549,9 +2549,8 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             newer
                 .filter(|_| value.is_some())
                 .map(|newer| (newer, "value")),
-            Some(("serializedValue", "externalValue"))
-                .filter(|_| object.contains_key("serializedValue"))
-                .filter(|_| object.contains_key("externalValue")),
+            (object.contains_key("serializedValue") && object.contains_key("externalValue"))
+                .then_some(("serializedValue", "externalValue")),
         ];
         for (first, second) in forbidden.into_iter().flatten() {
             let outcome = match shown {
