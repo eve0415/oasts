@@ -74,7 +74,6 @@ function renderName(name: string): string {
   return encodeComponent(name, false);
 }
 
-
 function serializeSimpleValue(
   value: ParamValue,
   explode: boolean,
