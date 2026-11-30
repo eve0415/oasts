@@ -526,7 +526,7 @@ fn derive_operation_name_allocation(
     if let Some(operation_id) = &operation.operation_id {
         return normalize_identifier_allocation(operation_id, case);
     }
-    let mut candidate = method_name_fragment(&operation.method, TargetCase::Camel)?;
+    let mut candidate = method_name_fragment(&operation.method, TargetCase::Camel);
     for segment in &operation.path_template {
         for part in &segment.parts {
             match part {
@@ -788,10 +788,11 @@ fn allocate_webhook_names(
                     stem: &name.allocated.stem,
                     source_name: name.raw_name,
                     prefix: "",
-                    composition_tail: suggestion_method_fragment(
+                    composition_tail: method_name_fragment(
                         &ir.webhooks[name.allocated.webhook_index].operations
                             [name.allocated.operation_index]
                             .method,
+                        TargetCase::Pascal,
                     ),
                 })
                 .collect(),
@@ -822,8 +823,8 @@ fn allocate_webhook_names(
 /// `operationId`: an explicit user instruction outranks a derived name.
 ///
 /// The method contributes through [`method_name_fragment`]: an OpenAPI 3.2 `additionalOperations`
-/// key is document-supplied and may carry punctuation (`X-PURGE`, `m.copy`), so it is normalized
-/// like any other name fragment and can fail to yield one.
+/// key is document-supplied and may carry punctuation (`X-PURGE`, `m.copy`), so it is tokenized
+/// like any other name fragment.
 fn derive_webhook_stem(
     webhook: &Webhook,
     operation: &Operation,
@@ -833,7 +834,7 @@ fn derive_webhook_stem(
         validate_final_identifier(name_stem).map_err(|error| (name_stem.clone(), error))?;
         return Ok(format!(
             "{name_stem}{}",
-            pascal_method_fragment(&operation.method)?
+            method_name_fragment(&operation.method, TargetCase::Pascal)
         ));
     }
     if let Some(operation_id) = &operation.operation_id {
@@ -844,7 +845,7 @@ fn derive_webhook_stem(
         .map_err(|error| (webhook.name.clone(), error))?;
     Ok(format!(
         "{name_stem}{}",
-        pascal_method_fragment(&operation.method)?
+        method_name_fragment(&operation.method, TargetCase::Pascal)
     ))
 }
 
@@ -939,7 +940,7 @@ fn allocate_callback_names(
                         } else {
                             String::new()
                         },
-                        suggestion_method_fragment(name.method)
+                        method_name_fragment(name.method, TargetCase::Pascal)
                     ),
                 })
                 .collect(),
@@ -1069,7 +1070,7 @@ fn derive_callback_stem(
     };
     Ok(format!(
         "{parent_stem}{callback_name_stem}{disambiguator}{}",
-        pascal_method_fragment(&operation.method)?
+        method_name_fragment(&operation.method, TargetCase::Pascal)
     ))
 }
 
@@ -1077,28 +1078,21 @@ fn derive_callback_stem(
 ///
 /// A fixed method is one lowercase word, so this is exactly `get` or `Get`. An OpenAPI 3.2
 /// `additionalOperations` key is any RFC 9110 token, so it is tokenized like every other name
-/// fragment — `X-PURGE` gives `xPurge` — and a key with no letter or digit at all (`!`) yields no
-/// fragment, which is reported like any other unnameable input. Lowercasing first keeps a shouted
-/// key (`COPY`) reading as one word rather than one capital per letter. Reserved words are not
-/// escaped here because the fragment is never a whole identifier.
-fn method_name_fragment(method: &str, case: TargetCase) -> Result<String, NormalizeError> {
-    let tokens = identifier_tokens(&method.to_ascii_lowercase())?;
-    if tokens.is_empty() {
-        return Err(NormalizeError::Empty);
+/// fragment — `X-PURGE` gives `xPurge`. Lowercasing first keeps a shouted key (`COPY`) reading as
+/// one word rather than one capital per letter. A key with no letter or digit at all (`*`) still
+/// needs a fragment, because a callback stem and a webhook override never consult `operationId`,
+/// so it is spelled `method` plus its bytes in hex (`method2A`): distinct for every such key, and
+/// never empty. Reserved words are not escaped here because the fragment is never a whole
+/// identifier.
+fn method_name_fragment(method: &str, case: TargetCase) -> String {
+    match identifier_tokens(&method.to_ascii_lowercase()) {
+        Ok(tokens) if !tokens.is_empty() => transform_tokens(&tokens, case),
+        _ => {
+            let mut spelled = vec!["method".to_owned()];
+            spelled.extend(method.bytes().map(|byte| format!("{byte:02X}")));
+            transform_tokens(&spelled, case)
+        }
     }
-    Ok(transform_tokens(&tokens, case))
-}
-
-/// [`method_name_fragment`] in Pascal case, failing with the method as the unnameable input.
-fn pascal_method_fragment(method: &str) -> Result<String, (String, NormalizeError)> {
-    method_name_fragment(method, TargetCase::Pascal).map_err(|error| (method.to_owned(), error))
-}
-
-/// The method's fragment for an override suggestion. A method that yields none only reaches a
-/// suggestion through an `operationId`, and then no override fragment can compose with it, so the
-/// suggestion keeps the fragment alone.
-fn suggestion_method_fragment(method: &str) -> String {
-    method_name_fragment(method, TargetCase::Pascal).unwrap_or_default()
 }
 
 /// Whether a schema has a stable raw name that can key `naming.overrides.schemas`.
@@ -6403,6 +6397,7 @@ mod tests {
             }],
             ..Ir::default()
         };
+        let ir_clone = ir.clone();
         let mut sink = DiagnosticSink::new();
         let analyzed = analyze_with_options(
             ir,
@@ -6421,15 +6416,19 @@ mod tests {
                 (1, "xPurgeItems"),
                 (2, "mCopyItems"),
                 (3, "copyItems"),
+                (4, "method21Items"),
             ]
         );
-        assert_eq!(
+        let webhook_stems = |analyzed: &Analyzed| {
             analyzed
                 .webhook_names
                 .iter()
-                .map(|allocated| allocated.stem.as_str())
-                .collect::<Vec<_>>(),
-            ["AuditXPurge", "AuditBang"]
+                .map(|allocated| allocated.stem.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            webhook_stems(&analyzed),
+            ["AuditXPurge", "AuditBang", "AuditMethod2A"]
         );
         assert_eq!(
             analyzed
@@ -6437,7 +6436,7 @@ mod tests {
                 .iter()
                 .map(|allocated| allocated.stem.as_str())
                 .collect::<Vec<_>>(),
-            ["PostItemsOnDoneXNotify"]
+            ["PostItemsOnDoneXNotify", "PostItemsOnDoneMethod7E"]
         );
         let errors = sink
             .as_slice()
@@ -6452,28 +6451,32 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             errors,
-            [
-                (
-                    CODE_OPERATION_NAME,
-                    "/paths/~1items/!",
-                    "invalid operation identifier 'derived name': normalization produced an empty identifier"
-                ),
-                (
-                    CODE_OPERATION_NAME,
-                    "/paths/~1items/2X",
-                    "invalid operation identifier 'derived name': identifier begins with a digit"
-                ),
-                (
-                    CODE_WEBHOOK_NAME,
-                    "/webhooks/audit/*",
-                    "invalid webhook identifier '*': normalization produced an empty identifier"
-                ),
-                (
-                    CODE_WEBHOOK_NAME,
-                    "/cb/~0",
-                    "invalid callback identifier '~': normalization produced an empty identifier"
-                ),
-            ]
+            [(
+                CODE_OPERATION_NAME,
+                "/paths/~1items/2X",
+                "invalid operation identifier 'derived name': identifier begins with a digit"
+            )]
+        );
+
+        // An override never consults `operationId`, so even the `!` operation that one named
+        // composes the override with its method's spelled-out fragment.
+        let mut sink = DiagnosticSink::new();
+        let overridden = analyze_with_options(
+            ir_clone,
+            &webhook_overrides(&[("audit", "Hook")]),
+            &TypesConfig::default(),
+            &mut sink,
+        );
+        assert!(
+            sink.as_slice()
+                .iter()
+                .all(|diagnostic| diagnostic.code != CODE_WEBHOOK_NAME),
+            "{:#?}",
+            sink.as_slice()
+        );
+        assert_eq!(
+            webhook_stems(&overridden),
+            ["HookXPurge", "HookMethod21", "HookMethod2A"]
         );
     }
 
