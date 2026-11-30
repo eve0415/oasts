@@ -1133,14 +1133,7 @@ export function projectQuerystring<
 >(request: Request, descriptor: D): ProjectedQuerystring<D> | undefined;
 export function projectQuerystring(request: Request, descriptor: QuerystringDescriptor): unknown {
   try {
-    const search = new URL(request.url).search.slice(1);
-    if (search === "") {
-      if (descriptor.required) {
-        throw new TypeError("required querystring parameter is absent");
-      }
-      return undefined;
-    }
-    return decodeQuerystring(search, descriptor);
+    return decodeQuerystring(new URL(request.url).search.slice(1), descriptor);
   } catch (cause) {
     throw new OastsHandlerError({
       code: "parameter-decode",
@@ -1154,13 +1147,23 @@ export function projectQuerystring(request: Request, descriptor: QuerystringDesc
 /**
  * A form reads as `URLSearchParams` does, so a raw `+` is a space while `%2B` stays a plus.
  * JSON and text are the whole query string as one percent-encoded component.
+ * The client sends no query string both for an absent querystring and for one that encodes to nothing (a form whose fields are all absent, an empty text), so nothing left is absent when the parameter is optional and that empty value when it is required.
  */
 function decodeQuerystring(search: string, descriptor: QuerystringDescriptor): unknown {
   if (descriptor.kind === "urlencoded") {
     const pairs = bodyQueryPairs(search.replaceAll("+", "%20")).filter(
       (pair) => !descriptor.credentialNames.includes(pair.name),
     );
+    if (pairs.length === 0 && !descriptor.required) {
+      return undefined;
+    }
     return decodeUrlencodedPairs(pairs, descriptor.fields);
+  }
+  if (search === "" && (!descriptor.required || descriptor.kind === "json")) {
+    if (descriptor.required) {
+      throw new TypeError("required querystring parameter is absent");
+    }
+    return undefined;
   }
   const text = decodeComponent(search);
   return descriptor.kind === "json"

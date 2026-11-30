@@ -1735,9 +1735,33 @@ describe("MSW querystring projection", () => {
     );
   });
 
-  test("an empty query string is an absent querystring", () => {
+  test("an empty query string is an absent querystring when optional and its empty value when required", () => {
     assert.equal(projectQuerystring(searchRequest(""), JSON_QUERYSTRING), undefined);
     assert.equal(projectQuerystring(searchRequest("?"), JSON_QUERYSTRING), undefined);
-    expectQuerystringError(() => projectQuerystring(searchRequest(""), FORM_QUERYSTRING));
+    expectQuerystringError(() =>
+      projectQuerystring(searchRequest(""), { ...JSON_QUERYSTRING, required: true }),
+    );
+    // The client sends no query string for a required form whose fields are all absent, or for a required empty text.
+    assert.deepEqual(projectQuerystring(searchRequest(""), FORM_QUERYSTRING), {});
+    assert.equal(projectQuerystring(searchRequest(""), TEXT_QUERYSTRING), "");
+    assert.equal(
+      projectQuerystring(searchRequest(""), { ...TEXT_QUERYSTRING, required: false }),
+      undefined,
+    );
+    expectQuerystringError(() =>
+      projectQuerystring(searchRequest(""), {
+        ...FORM_QUERYSTRING,
+        fields: [{ ...formField("foo", STRING_SHAPE), required: true }],
+      }),
+    );
+  });
+
+  test("an optional form carrying only a query API key is absent", () => {
+    const optional = { ...FORM_QUERYSTRING, required: false } as const;
+    assert.equal(projectQuerystring(searchRequest("?api_key=secret"), optional), undefined);
+    assert.equal(projectQuerystring(searchRequest(""), optional), undefined);
+    assert.deepEqual(projectQuerystring(searchRequest("?foo=x&api_key=secret"), optional), {
+      foo: "x",
+    });
   });
 });
