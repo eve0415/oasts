@@ -3297,7 +3297,9 @@ fn child_context(
                 WalkContext::Schema
             } else if name == "schemas" && pointer == "/components" {
                 WalkContext::SchemaMap
-            } else if matches!(name, "example" | "value" | "dataValue") {
+            } else if matches!(name, "example" | "value")
+                || (name == "dataValue" && names_an_example(pointer))
+            {
                 WalkContext::Skip
             } else {
                 WalkContext::NonSchema
@@ -3336,6 +3338,13 @@ fn child_context(
             }
         }
     }
+}
+
+/// Whether `pointer` is an entry of an `examples` map, where an Example Object lives.
+///
+/// `dataValue` is data only inside an Example Object; anywhere else, such as a header of that name, it is a name the document chose.
+fn names_an_example(pointer: &str) -> bool {
+    pointer.rsplit('/').nth(1) == Some("examples")
 }
 
 fn input_error(
@@ -7795,5 +7804,29 @@ mod tests {
 
         assert_eq!(diagnostic.source_id.as_deref(), Some(SHARED_URI));
         assert_eq!(diagnostic.json_pointer.as_deref(), Some("/$self"));
+    }
+
+    /// `dataValue` is data only inside an Example Object; a header of that name is a header like any other.
+    #[test]
+    fn only_an_example_objects_data_value_is_skipped() {
+        let directory = TempDir::new().expect("tempdir should be created");
+        write(
+            directory.path(),
+            "workspace/entry.yaml",
+            "openapi: 3.1.0\npaths:\n  /r:\n    get:\n      responses:\n        '200':\n          description: ok\n          headers:\n            dataValue:\n              $ref: header.yaml#/Header\n",
+        );
+        write(
+            directory.path(),
+            "workspace/header.yaml",
+            "Header:\n  schema:\n    type: string\n",
+        );
+        let config = resolved_config(directory.path(), "");
+
+        let graph = load_ok(&config);
+
+        assert_eq!(
+            edge_targets(&graph),
+            [("header.yaml#/Header".to_owned(), 1, "/Header".to_owned())]
+        );
     }
 }
