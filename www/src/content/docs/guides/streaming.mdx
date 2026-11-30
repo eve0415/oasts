@@ -325,8 +325,8 @@ In an OpenAPI 3.0 or 3.1 document the `$ref` gets an `OASTS2201` warning and is 
 
 <Aside type="caution" title="One framing per content type in an MSW handler">
   A handler frames the items it returns by content type, not by status.
-  An operation declaring one content type with two framings, such as `text/event-stream` with JSON `data` on one status and text `data` on another, cannot serve both from items in one handler, and no warning says so.
-  Return the framed bytes as a `ReadableStream<Uint8Array>` for one of them.
+  An operation declaring one content type with two framings, such as `text/event-stream` with JSON `data` on one status and text `data` on another, cannot serve both from one handler, so it gets no handler and an `OASTS6209` warning naming the content type and both statuses.
+  The rest of the document still generates handlers.
 </Aside>
 
 <Aside type="note">

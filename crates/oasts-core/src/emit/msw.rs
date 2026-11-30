@@ -79,6 +79,9 @@ const CODE_STREAMING_OPERATION: &str = "OASTS6206";
 /// body fields to project.
 const CODE_UNCONSTRAINED_FORM_BODY: &str = "OASTS6207";
 
+/// One response content type is written two different ways across an operation's statuses, and a handler frames each content type one way, so the artifact emits no handler for the operation.
+const CODE_CONFLICTING_RESPONSE_FRAMING: &str = "OASTS6209";
+
 const MAX_PARAMETER_SHAPE_DEPTH: usize = 10;
 
 /// How many shape nodes one parameter's projection descriptor may contain.
@@ -586,6 +589,10 @@ fn emit_operation(
         response_transform_diagnostics(model, operation, projector);
     if !response_transform_diagnostics.is_empty() {
         emission.diagnostics.extend(response_transform_diagnostics);
+        return;
+    }
+    if let Some(diagnostic) = response_framing_conflict(operation, projector) {
+        emission.diagnostics.push(diagnostic);
         return;
     }
 
@@ -2625,6 +2632,36 @@ fn response_payload_kind(
         | ResponseMediaKind::MultipartUnnamed
         | ResponseMediaKind::Binary => "binary",
     }
+}
+
+/// The first response content type an operation writes two different ways, as a refusal: the handler tells the kernel one payload kind per content type, so one of the two would be framed wrongly.
+/// OpenAPI 3.2 is where this arises, as JSON-data events under one status and text-data events under another, both `text/event-stream`.
+fn response_framing_conflict(
+    operation: &Operation,
+    projector: &PrimitiveDomainProjector<'_>,
+) -> Option<Diagnostic> {
+    let mut first = BTreeMap::new();
+    for response in &operation.responses {
+        for media in &response.media_types {
+            let kind = response_payload_kind(media, projector);
+            let (first_kind, first_status) = *first
+                .entry(media.full.as_str())
+                .or_insert((kind, &response.status));
+            if first_kind != kind {
+                return Some(warning_diagnostic(
+                    CODE_CONFLICTING_RESPONSE_FRAMING,
+                    format!(
+                        "response media '{}' is written as '{first_kind}' under response '{}' and as '{kind}' under response '{}', but a handler frames each content type one way, so no handler is emitted",
+                        media.full,
+                        response_status_key(first_status),
+                        response_status_key(&response.status)
+                    ),
+                    &media.source,
+                ));
+            }
+        }
+    }
+    None
 }
 
 /// The declared media-to-payload map an operation's handler passes to the kernel, so the kernel
@@ -6536,6 +6573,78 @@ paths:
         assert!(
             paths.contains("import type { StampWire } from \"../types/components/stamp.js\";\n"),
             "{paths}"
+        );
+    }
+
+    #[test]
+    fn one_content_type_framed_two_ways_across_statuses_gets_no_handler() {
+        let document = r#"
+openapi: 3.2.0
+info:
+  title: t
+  version: '1'
+paths:
+  /ticks:
+    get:
+      operationId: watchTicks
+      responses:
+        '200':
+          description: JSON-data events
+          content:
+            text/event-stream:
+              itemSchema:
+                type: object
+                properties:
+                  data:
+                    type: string
+                    contentMediaType: application/json
+                    contentSchema:
+                      type: boolean
+        '202':
+          description: text-data events
+          content:
+            text/event-stream: {}
+  /messages:
+    get:
+      operationId: watchMessages
+      responses:
+        '200':
+          description: text-data events
+          content:
+            text/event-stream: {}
+        '202':
+          description: text-data events again
+          content:
+            text/event-stream: {}
+"#;
+        let (files, diagnostics) = generate_with_diagnostics(document, MSW_CONFIG);
+        assert_eq!(
+            diagnostics
+                .iter()
+                .map(|diagnostic| (
+                    diagnostic.code,
+                    diagnostic.message.as_str(),
+                    diagnostic.json_pointer.as_deref()
+                ))
+                .collect::<Vec<_>>(),
+            [(
+                "OASTS6209",
+                "response media 'text/event-stream' is written as 'sse-json' under response '200' and as 'sse-text' under response '202', but a handler frames each content type one way, so no handler is emitted",
+                Some("/paths/~1ticks/get/responses/202/content/text~1event-stream"),
+            )]
+        );
+        assert!(
+            files
+                .iter()
+                .all(|file| file.relative_path != "msw/handlers/watchticks.ts")
+        );
+        // The same framing under two statuses is one payload kind, so that operation keeps its handler.
+        let messages = generated(&files, "msw/handlers/watchmessages.ts");
+        assert!(
+            messages.contains(
+                "const responsePayloads = { [\"text/event-stream\"]: \"sse-text\" } as const;"
+            ),
+            "{messages}"
         );
     }
 
