@@ -1256,7 +1256,10 @@ impl<'model, 'input> Emitter<'model, 'input> {
                     diagnostics,
                 );
             }
-            SchemaNode::AllOf { branches, .. } => {
+            // Only the OpenAPI 3.2 missing-`defaultMapping` check reads `conjoined`, so earlier documents skip the scan.
+            SchemaNode::AllOf { branches, .. }
+                if self.model.analyzed.ir.version >= crate::ir::OasVersion::V3_2 =>
+            {
                 // `{allOf: [Base], oneOf: [...], discriminator}` lowers to a conjunction whose union branch cannot see that `Base` requires the property.
                 for (index, branch) in branches.iter().enumerate() {
                     if let SchemaNode::OneOf {
