@@ -12,11 +12,11 @@ use crate::ir::{
     LinkTarget, MediaType, MethodKind, NamedSchema, NamedSecurityScheme, NumericConstraints,
     OAuthFlow, OAuthFlows, OasVersion, ObjectConstraints, Operation, Param, ParamLocation,
     ParamStyle, PatternProperty, PatternPropertyKey, PrimitiveType, PropMeta, QUERY_METHOD,
-    QuerystringParam,
-    RemovedDeclarations, ResponseEntry, ResponseHeader, ResponseStatus, SchemaDocs, SchemaMeta,
-    SchemaNode, SchemaRef, SecKind, SecurityRequirement, Segment, SegmentPart, ServerEntry,
-    ServerVariable, SourceRef, StringConstraints, TupleRest, ValidationApplicators, Webhook,
-    box_if_populated, is_root_component_pointer, mapping_schema_ref,
+    QuerystringParam, RemovedDeclarations, ResponseEntry, ResponseHeader, ResponseStatus,
+    SchemaDocs, SchemaMeta, SchemaNode, SchemaRef, SecKind, SecurityRequirement, Segment,
+    SegmentPart, ServerEntry, ServerVariable, SourceRef, StringConstraints, TupleRest,
+    ValidationApplicators, Webhook, box_if_populated, is_root_component_pointer,
+    mapping_schema_ref,
 };
 use crate::loader::{
     DocId, DocumentGraph, DynamicResolution, append_pointer, append_pointer_index,
