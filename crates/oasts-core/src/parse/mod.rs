@@ -2159,12 +2159,13 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
     ) -> Option<(NodeView<'graph>, SchemaNode)> {
         let array = self.follow_schema_refs(whole, declares_array_shape)?;
         if !array.value.as_object().is_some_and(is_array_schema) {
-            let permissive = match array.value {
-                Value::Bool(admits) => *admits,
-                Value::Object(object) => object.is_empty(),
+            let restrictive = match array.value {
+                Value::Bool(admits) => !*admits,
+                Value::Object(object) => !object.is_empty(),
+                // A value that is not a schema at all was already reported as such when the whole-sequence schema was parsed.
                 _ => false,
             };
-            if !permissive {
+            if restrictive {
                 self.sink.push(self.warning_diagnostic(
                     CODE_SEQUENCE_SCHEMA_NOT_ARRAY,
                     whole.doc_id,
@@ -14013,6 +14014,7 @@ mod tests {
                 json!({ "$ref": "#/components/schemas/Events", "type": "object" }),
                 "json-lines",
             ),
+            ("application/jsonl", json!(false), "json-lines"),
         ] {
             let escaped = essence.replace('/', "~1");
             let (actual, diagnostics) = streamed_response(
@@ -14039,6 +14041,35 @@ mod tests {
                     false
                 ),
                 "{essence} {schema}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_sequential_schema_that_is_not_a_schema_is_reported_once() {
+        for schema in [json!(5), json!("array")] {
+            let (actual, diagnostics) = streamed_response(
+                "3.2.0",
+                json!({ "application/jsonl": { "schema": schema.clone() } }),
+                json!({}),
+            );
+            assert_eq!(
+                diagnostics,
+                [owned(
+                    "OASTS2201",
+                    &format!("{EVENTS}/application~1jsonl/schema"),
+                    "unsupported schema construct: schema must be an object or a boolean schema (OpenAPI 3.1 or later); using unknown"
+                )],
+                "{schema}"
+            );
+            assert_eq!(
+                actual,
+                (
+                    "json-lines".to_owned(),
+                    format!("any @{EVENTS}/application~1jsonl/schema"),
+                    false
+                ),
+                "{schema}"
             );
         }
     }
