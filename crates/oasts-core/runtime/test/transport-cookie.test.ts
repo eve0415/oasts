@@ -238,6 +238,30 @@ describe("cookie parameter dispatch", () => {
     assert.equal(result.outcome, "request-encode");
   });
 
+  test("a style: cookie object key that names a cookie another parameter or an API key owns is an encode failure", async () => {
+    const seen: (string | null)[] = [];
+    const transport = createTransport({
+      fetch: async (request) => {
+        seen.push(request.headers.get("cookie"));
+        return new Response(null, { status: 204 });
+      },
+    });
+    const rgb: ParamPlan = { ...color, name: "rgb" };
+    const keyed = { ...cookieOperation([theme, color, rgb]), credentialCookies: ["sid"] };
+    const outcome = async (cookie: Record<string, unknown>) => {
+      const result = await execute(transport, keyed, { cookie });
+      return isRequestPhaseFailure(result) ? result.outcome : "sent";
+    };
+
+    assert.equal(await outcome({ rgb: { R: 1, sid: "forged" } }), "request-encode");
+    assert.equal(await outcome({ rgb: { R: 1, theme: "dark" } }), "request-encode");
+    // Absent from the request, `theme` is still the parameter's cookie.
+    assert.equal(await outcome({ theme: "light", rgb: { R: 1, theme: "dark" } }), "request-encode");
+    assert.equal(await outcome({ color: { R: 1 }, rgb: { R: 2 } }), "request-encode");
+    assert.equal(await outcome({ color: ["blue", "black"], rgb: { R: 1, rgb: 2 } }), "sent");
+    assert.deepEqual(seen, ["color=blue; color=black; R=1; rgb=2"]);
+  });
+
   test("layer 2 writes each pair of a style: cookie fragment on its own", async () => {
     installStrippingRequest();
     const jar = makeJar("");

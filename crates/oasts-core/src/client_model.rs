@@ -73,6 +73,8 @@ pub struct OperationPlan {
     /// alternative is the anonymous `{}` option and is preserved in place.
     pub auth_plan: Vec<AuthAlternative>,
     pub credential_headers: Vec<String>,
+    /// The cookie API keys the effective security reaches, listed only for an operation with a `style: cookie` parameter, whose object keys the transport keeps from naming one.
+    pub credential_cookies: Vec<String>,
 }
 
 /// One security OR alternative: the AND-set of scheme uses a caller satisfies together.
@@ -545,6 +547,13 @@ pub fn build_client_model(
                 .as_ref()
                 .map(|querystring| plan_querystring(querystring, &projector, deep_object, sink));
             diagnose_security(operation, &effective_security, &analyzed.ir, sink);
+            diagnose_cookie_object_security(
+                &param_plans,
+                &effective_security,
+                &analyzed.ir,
+                &projector,
+                sink,
+            );
             if let Some(querystring) = &querystring_plan {
                 diagnose_querystring_security(querystring, &effective_security, &analyzed.ir, sink);
             }
@@ -555,6 +564,17 @@ pub fn build_client_model(
                 oas_version,
                 sink,
             );
+            let credential_cookies = if param_plans
+                .iter()
+                .any(|plan| plan.resolved.helper == HelperId::CookieStyle)
+            {
+                reachable_api_key_names(&effective_security, &analyzed.ir, ParamLocation::Cookie)
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect()
+            } else {
+                Vec::new()
+            };
             diagnose_base_url(operation, &base_url, sink);
             if let Some(body) = &operation.request_body {
                 diagnose_request_media(&body.media_types, &projector, sink);
@@ -582,6 +602,7 @@ pub fn build_client_model(
                 accept,
                 base_url,
                 credential_headers: credential_headers(&effective_security, &analyzed.ir),
+                credential_cookies,
                 auth_plan,
             }
         })
@@ -2327,6 +2348,59 @@ pub(crate) fn reachable_api_key_names<'ir>(
             | SecKind::Other => None,
         })
         .collect()
+}
+
+/// An exploded `style: cookie` object sends each declared property as a cookie of that name, so a property named like a cookie API key would send that key's cookie a second time (`OASTS5003`, as for a cookie parameter of that name).
+fn diagnose_cookie_object_security(
+    plans: &[ParameterPlan],
+    security: &[SecurityRequirement],
+    ir: &Ir,
+    projector: &PrimitiveDomainProjector<'_>,
+    sink: &mut DiagnosticSink,
+) {
+    let mut objects = plans
+        .iter()
+        .filter(|plan| plan.resolved.helper == HelperId::CookieStyle)
+        .peekable();
+    if objects.peek().is_none() {
+        return;
+    }
+    let keys = reachable_schemes(security, ir)
+        .into_iter()
+        .filter_map(|scheme| match &scheme.kind {
+            SecKind::ApiKey {
+                location: ParamLocation::Cookie,
+                name,
+            } => Some((scheme, name.as_str())),
+            SecKind::ApiKey { .. }
+            | SecKind::Http { .. }
+            | SecKind::OAuth2 { .. }
+            | SecKind::OpenIdConnect { .. }
+            | SecKind::MutualTls
+            | SecKind::Other => None,
+        })
+        .collect::<Vec<_>>();
+    if keys.is_empty() {
+        return;
+    }
+    for plan in objects {
+        let Ok(properties) = collect_form_properties(&plan.schema, projector) else {
+            continue;
+        };
+        for property in properties {
+            for (scheme, _) in keys.iter().filter(|(_, key)| *key == property.name) {
+                sink.push(source_diagnostic(
+                    "OASTS5003",
+                    format!(
+                        "security scheme '{}' collides with property '{}' of cookie parameter '{}' at the same wire key",
+                        scheme.name, property.name, plan.name
+                    ),
+                    &scheme.source,
+                    Severity::Error,
+                ));
+            }
+        }
+    }
 }
 
 /// A query API key is appended to the query string the querystring produced. For a form-urlencoded querystring a field declared under the same name would reach the wire twice (`OASTS5003`, as for a query parameter), while a key only an open schema admits is never serialized, as in a form request body, so it cannot collide. Any other media type stops describing the query string once a pair is appended (`OASTS5009`).
@@ -10550,6 +10624,85 @@ mod tests {
             );
             assert!(querystring_plan(&model).caller_serialized(), "{content}");
         }
+    }
+
+    #[test]
+    fn a_cookie_api_key_named_like_a_property_of_an_exploded_cookie_object_collides() {
+        let collisions = |parameter: Value, security: Value| {
+            let document = json!({
+                "openapi": "3.2.0",
+                "components": {
+                    "securitySchemes": {
+                        "cookieKey": { "type": "apiKey", "in": "cookie", "name": "sid" },
+                        "headerKey": { "type": "apiKey", "in": "header", "name": "sid" }
+                    },
+                    "schemas": {
+                        "Session": { "type": "object", "properties": { "sid": { "type": "string" } } },
+                        "Rgb": {
+                            "allOf": [
+                                { "type": "object", "properties": { "R": { "type": "integer" } } },
+                                { "$ref": "#/components/schemas/Session" }
+                            ]
+                        }
+                    }
+                },
+                "paths": {
+                    "/preferences": {
+                        "get": {
+                            "operationId": "getPreferences",
+                            "security": security,
+                            "parameters": [parameter],
+                            "responses": { "204": { "description": "ok" } }
+                        }
+                    }
+                }
+            });
+            let (_temp, analyzed, config) = analyzed(
+                &document,
+                json!({ "authEnforcement": "types", "baseUrl": { "source": "runtime" } }),
+            );
+            let mut sink = DiagnosticSink::new();
+            build_client_model(&analyzed, &config, &mut sink);
+            sink.as_slice()
+                .iter()
+                .filter(|diagnostic| diagnostic.code == "OASTS5003")
+                .map(|diagnostic| (diagnostic.message.clone(), diagnostic.severity))
+                .collect::<Vec<_>>()
+        };
+        let object = |style: &str| {
+            json!({
+                "name": "rgb",
+                "in": "cookie",
+                "style": style,
+                "schema": { "$ref": "#/components/schemas/Rgb" }
+            })
+        };
+        assert_eq!(
+            collisions(object("cookie"), json!([{ "cookieKey": [] }])),
+            [(
+                "security scheme 'cookieKey' collides with property 'sid' of cookie parameter 'rgb' at the same wire key".to_owned(),
+                Severity::Error
+            )]
+        );
+        // A form cookie sends the whole object under its own name, and a header key shares no wire key with a cookie.
+        assert_eq!(collisions(object("form"), json!([{ "cookieKey": [] }])), []);
+        assert_eq!(
+            collisions(object("cookie"), json!([{ "headerKey": [] }])),
+            []
+        );
+        // An exploded array repeats its own name and declares no property names.
+        assert_eq!(
+            collisions(
+                json!({
+                    "name": "color",
+                    "in": "cookie",
+                    "style": "cookie",
+                    "schema": { "type": "array", "items": { "type": "string" } }
+                }),
+                json!([{ "cookieKey": [] }])
+            ),
+            []
+        );
     }
 
     #[test]

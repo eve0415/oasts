@@ -114,6 +114,7 @@ An OpenAPI 3.2 cookie parameter can declare `style: cookie`, which follows the C
 A value is one `name=value` pair, an array repeats the name (`color=blue; color=black; color=brown`), and an object names each pair after its property (`R=100; G=200; B=150`).
 Nothing is percent-encoded, so a value the Cookie header cannot carry has to be escaped before you pass it in.
 A name that is not a token, or a value outside RFC 6265's `cookie-value`, fails the call with `outcome: "request-encode"` rather than being escaped for you.
+So does an object key that would send a cookie the object does not own: one named like another cookie parameter of the operation, a cookie API key, or a cookie another parameter of the same call already sends. A declared property named like a cookie API key is refused at generation time (`OASTS5003`).
 In a browser the cookies go through `document.cookie`, which holds one value per name, so an array that repeats its name fails the call with `cookie-params-unsendable` there.
 
 ### Querystring parameters

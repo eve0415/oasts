@@ -3231,7 +3231,21 @@ fn write_descriptor(
             .collect::<Vec<_>>()
             .join(", "),
     );
-    output.push_str("],\n  security: ");
+    output.push(']');
+    // Only beside a `style: cookie` parameter, so every other descriptor keeps its bytes.
+    if !plan.credential_cookies.is_empty() {
+        output.push_str(",\n  credentialCookies: [");
+        output.push_str(
+            &plan
+                .credential_cookies
+                .iter()
+                .map(|name| render_ts_string(name))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        output.push(']');
+    }
+    output.push_str(",\n  security: ");
     output.push_str(&security_field(&plan.auth_plan));
     output.push_str(",\n  responses: [\n");
     for (response_index, response) in plan.response_table.iter().enumerate() {
@@ -6566,6 +6580,7 @@ mod tests {
             base_url: BaseUrlPlan::Runtime,
             auth_plan: Vec::new(),
             credential_headers: Vec::new(),
+            credential_cookies: Vec::new(),
         };
         let (_temporary, analyzed, config) = probe_analyzed();
         let mut sink = DiagnosticSink::new();
@@ -6895,6 +6910,7 @@ mod tests {
             base_url: BaseUrlPlan::Runtime,
             auth_plan: Vec::new(),
             credential_headers: Vec::new(),
+            credential_cookies: Vec::new(),
         };
         let (_temporary, analyzed, config) = probe_analyzed();
         let mut sink = DiagnosticSink::new();
@@ -9815,6 +9831,48 @@ mod tests {
         let from = content.find(start).expect("the block's first line");
         let to = from + content[from..].find(end).expect("the block's end") + end.len();
         &content[from..to]
+    }
+
+    #[test]
+    fn only_an_operation_with_a_cookie_style_parameter_lists_its_cookie_api_keys() {
+        let cookie = |style: &str| json!({ "name": "rgb", "in": "cookie", "style": style, "schema": { "type": "object", "properties": { "R": { "type": "integer" } } } });
+        let operation = |id: &str, parameter: Value, security: Value| {
+            json!({
+                "get": {
+                    "operationId": id,
+                    "security": security,
+                    "parameters": [parameter],
+                    "responses": { "204": { "description": "ok" } }
+                }
+            })
+        };
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "test", "version": "1" },
+            "components": {
+                "securitySchemes": {
+                    "cookieKey": { "type": "apiKey", "in": "cookie", "name": "sid" },
+                    "otherKey": { "type": "apiKey", "in": "cookie", "name": "csrf" },
+                    "queryKey": { "type": "apiKey", "in": "query", "name": "api_key" }
+                }
+            },
+            "paths": {
+                "/styled": operation("styled", cookie("cookie"), json!([{ "otherKey": [] }, { "cookieKey": [], "queryKey": [] }])),
+                "/form": operation("form", cookie("form"), json!([{ "cookieKey": [] }])),
+                "/keyless": operation("keyless", cookie("cookie"), json!([{ "queryKey": [] }]))
+            }
+        });
+        let (files, _) = emit_validated_files(&document, true, false);
+        assert!(
+            operation_file(&files, "styled")
+                .contains("\"],\n  credentialCookies: [\"csrf\", \"sid\"],\n  security: "),
+            "{}",
+            operation_file(&files, "styled")
+        );
+        for id in ["form", "keyless"] {
+            let content = operation_file(&files, id);
+            assert!(!content.contains("credentialCookies"), "{content}");
+        }
     }
 
     #[test]

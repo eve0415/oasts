@@ -9,6 +9,7 @@ import {
   type UnknownHttpError,
 } from './result.ts';
 import {
+  EncodeError,
   encodeComponent,
   encodeFormUrlencodedBody,
   encodeMultipart,
@@ -313,6 +314,8 @@ export type OperationDescriptor = {
   readonly body: BodyEncoder | null;
   readonly accept: string | null;
   readonly credentialHeaders: readonly string[];
+  // The cookie API keys the operation's security reaches, present only beside a `style: cookie` parameter, whose object keys could otherwise name one.
+  readonly credentialCookies?: readonly string[];
   readonly security: AuthResolver | null;
   readonly responses: readonly ResponsePlan[];
   readonly baseUrl:
@@ -2109,15 +2112,32 @@ function operationCookieParams(
   input: Readonly<Record<string, unknown>>,
 ): readonly CookieParam[] {
   const cookies: CookieParam[] = [];
+  const declared = descriptor.params.flatMap((plan) => (plan.location === 'cookie' ? [plan.name] : []));
+  const credentials = descriptor.credentialCookies ?? [];
+  const writers = new Map<string, string>();
   for (const plan of descriptor.params) {
     if (plan.location !== 'cookie') {
       continue;
     }
     const serialized = serializedParam(plan, input);
     // An empty exploded `style: cookie` array serializes to no pair at all.
-    if (serialized !== null && serialized.length !== 0) {
-      cookies.push({ name: plan.name, serialized });
+    if (serialized === null || serialized.length === 0) {
+      continue;
     }
+    // An exploded `style: cookie` object names a pair after each of its keys, so a key must not take over a cookie another parameter or a cookie API key owns, or one another parameter already wrote.
+    for (const pair of serialized.split('; ')) {
+      const name = pair.slice(0, pair.indexOf('='));
+      const writer = writers.get(name) ?? plan.name;
+      if (
+        credentials.includes(name) ||
+        writer !== plan.name ||
+        (name !== plan.name && declared.includes(name))
+      ) {
+        throw new EncodeError(`cookie parameter ${plan.name} would send cookie ${name}, which it does not own`);
+      }
+      writers.set(name, plan.name);
+    }
+    cookies.push({ name: plan.name, serialized });
   }
   return cookies;
 }
