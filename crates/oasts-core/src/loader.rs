@@ -20,7 +20,7 @@ use url::Url;
 use crate::config::{INTEGRITY_PREFIX, ResolvedConfig, without_credentials};
 use crate::diag::{Diagnostic, DiagnosticSink, Severity};
 use crate::inputs::InputRecorder;
-use crate::ir::OasVersion;
+use crate::ir::{FIXED_METHODS, OasVersion, QUERY_METHOD};
 use crate::parse::{detect_version, unsupported_version, version_mismatch};
 use crate::source::{
     DocumentSource, FetchPolicy, FetchStep, FetcherHandle, RemoteFetcher, SourceHandle, is_rooted,
@@ -659,6 +659,9 @@ pub fn load_graph_with_host(
         }
     }
 }
+
+/// The `type` values a Security Scheme Object may declare.
+const SECURITY_SCHEME_TYPES: [&str; 5] = ["apiKey", "http", "mutualTLS", "oauth2", "openIdConnect"];
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum WalkContext {
@@ -1343,6 +1346,21 @@ impl<'a> GraphBuilder<'a> {
                         state,
                     )?;
                 }
+                if context == WalkContext::NonSchema
+                    && let Some(Value::Array(requirements)) = object.get("security")
+                    && self.reads_security_requirement_uris(doc_id, json_pointer)
+                {
+                    self.follow_security_requirement_uris(
+                        WalkPointer {
+                            doc_id,
+                            json_pointer,
+                        },
+                        requirements,
+                        &effective_base,
+                        ref_depth,
+                        state,
+                    )?;
+                }
 
                 for (name, child) in object {
                     if matches!(context, WalkContext::Schema | WalkContext::NonSchema)
@@ -1540,6 +1558,143 @@ impl<'a> GraphBuilder<'a> {
         );
         state.active_references.pop();
         result
+    }
+
+    /// Whether the object at `json_pointer` holds security requirements whose keys OpenAPI 3.2 may write as URI references: the entry document's root, or an operation, outside any specification extension.
+    fn reads_security_requirement_uris(&self, doc_id: DocId, json_pointer: &str) -> bool {
+        let Some(entry) = self.documents.first() else {
+            return false;
+        };
+        if entry.oas_version < Some(OasVersion::V3_2) {
+            return false;
+        }
+        if json_pointer.split('/').any(|token| token.starts_with("x-")) {
+            return false;
+        }
+        let mut reversed = json_pointer.rsplit('/');
+        let last = reversed.next();
+        let parent = reversed.next();
+        (json_pointer.is_empty() && doc_id == entry.id)
+            || last.is_some_and(|last| FIXED_METHODS.contains(&last) || last == QUERY_METHOD)
+            || parent == Some("additionalOperations")
+    }
+
+    /// Loads the Security Scheme Objects that the keys of `requirements` name as URI references, so the parser can resolve them.
+    ///
+    /// A key equal to an entry-document component name is that component, so it is never read as a reference.
+    /// A key that names nothing loadable is left alone: a local document that does not exist, a fragment that does not resolve, or a target that is not a Security Scheme Object stays an undeclared scheme for the client model to report.
+    /// A document that does exist is retrieved exactly as a `$ref` to it would be, under the same authorization, pinning and limits, and fails the same way.
+    fn follow_security_requirement_uris(
+        &mut self,
+        from: WalkPointer<'_>,
+        requirements: &[Value],
+        base: &Url,
+        ref_depth: u64,
+        state: &mut TraversalState,
+    ) -> Result<(), Diagnostic> {
+        let security_pointer = append_pointer(from.json_pointer, "security");
+        for (index, requirement) in requirements.iter().enumerate() {
+            let Some(requirement) = requirement.as_object() else {
+                continue;
+            };
+            for key in requirement.keys() {
+                if self.names_entry_security_scheme(key) {
+                    continue;
+                }
+                let key_pointer =
+                    append_pointer(&append_pointer_index(&security_pointer, index), key);
+                self.follow_security_requirement_uri(
+                    from.doc_id,
+                    &key_pointer,
+                    base,
+                    key,
+                    ref_depth,
+                    state,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn names_entry_security_scheme(&self, key: &str) -> bool {
+        self.documents
+            .first()
+            .and_then(|entry| entry.value.get("components"))
+            .and_then(|components| components.get("securitySchemes"))
+            .and_then(Value::as_object)
+            .is_some_and(|schemes| schemes.contains_key(key))
+    }
+
+    fn follow_security_requirement_uri(
+        &mut self,
+        doc_id: DocId,
+        key_pointer: &str,
+        base: &Url,
+        key: &str,
+        ref_depth: u64,
+        state: &mut TraversalState,
+    ) -> Result<(), Diagnostic> {
+        let Ok(target_url) = base.join(key) else {
+            return Ok(());
+        };
+        // A schema resource or anchor is never a Security Scheme Object, and is already in the graph.
+        if registered_resource(&self.identifiers, &target_url).is_some()
+            || !matches!(
+                registered_anchor_location(&target_url, &self.identifiers.anchors, None, None),
+                Ok(None)
+            )
+        {
+            return Ok(());
+        }
+        let origin = self.documents[doc_id.0].location.origin();
+        let Ok(retrieval) = retrieval_from_url(&target_url, origin, None, None) else {
+            return Ok(());
+        };
+        let loaded = match retrieval {
+            Retrieval::File(path) => {
+                if self.source.canonicalize(&path).is_err() {
+                    // The document named here does not exist yet, and its appearance is what would make the key resolve.
+                    self.inputs.record(&path);
+                    return Ok(());
+                }
+                self.load_document(&path)
+            }
+            Retrieval::Remote(url) => self.load_remote_document(&url),
+        };
+        let target_id = loaded.map_err(|failure| match failure {
+            LoadFailure::Retrieval(diagnostic) => diagnostic
+                .with_source(self.documents[doc_id.0].source_id.as_str())
+                .with_json_pointer(key_pointer),
+            LoadFailure::Content(diagnostic) => diagnostic,
+        })?;
+        let Ok(json_pointer) = pointer_from_url(&target_url, None, None) else {
+            return Ok(());
+        };
+        let names_scheme = evaluate_pointer(&self.documents[target_id.0].value, &json_pointer)
+            .ok()
+            .and_then(Value::as_object)
+            .is_some_and(|object| {
+                object.get("$ref").is_some_and(Value::is_string)
+                    || object
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .is_some_and(|kind| SECURITY_SCHEME_TYPES.contains(&kind))
+            });
+        if !names_scheme {
+            return Ok(());
+        }
+        let target = NodeLocation {
+            doc_id: target_id,
+            json_pointer,
+        };
+        let target_base = Rc::new(self.base_at_target(&target, PositionKind::NonSchema)?);
+        self.walk_node(
+            target,
+            WalkContext::NonSchema,
+            target_base,
+            ref_depth.saturating_add(1),
+            state,
+        )
     }
 
     fn base_at_target(
