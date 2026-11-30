@@ -1807,7 +1807,7 @@ fn plan_parameters(
                 sink.push(source_diagnostic(
                     CODE_COOKIE_COLLECTION_ALLOW_RESERVED_IGNORED,
                     format!(
-                        "cookie parameter '{}' ignores allowReserved: true because its schema admits an array or an object, and the Cookie header cannot carry the ',' that separates the members; it is serialized as without allowReserved",
+                        "cookie parameter '{}' ignores allowReserved: true because its schema admits or may admit an array or an object, and the Cookie header cannot carry the ',' that separates the members; it is serialized as without allowReserved",
                         parameter.name
                     ),
                     &parameter.source,
@@ -7368,17 +7368,17 @@ mod tests {
                 (
                     "OASTS5008",
                     Severity::Warning,
-                    "cookie parameter 'tags' ignores allowReserved: true because its schema admits an array or an object, and the Cookie header cannot carry the ',' that separates the members; it is serialized as without allowReserved".to_owned()
+                    "cookie parameter 'tags' ignores allowReserved: true because its schema admits or may admit an array or an object, and the Cookie header cannot carry the ',' that separates the members; it is serialized as without allowReserved".to_owned()
                 ),
                 (
                     "OASTS5008",
                     Severity::Warning,
-                    "cookie parameter 'prefs' ignores allowReserved: true because its schema admits an array or an object, and the Cookie header cannot carry the ',' that separates the members; it is serialized as without allowReserved".to_owned()
+                    "cookie parameter 'prefs' ignores allowReserved: true because its schema admits or may admit an array or an object, and the Cookie header cannot carry the ',' that separates the members; it is serialized as without allowReserved".to_owned()
                 ),
                 (
                     "OASTS5008",
                     Severity::Warning,
-                    "cookie parameter 'mixed' ignores allowReserved: true because its schema admits an array or an object, and the Cookie header cannot carry the ',' that separates the members; it is serialized as without allowReserved".to_owned()
+                    "cookie parameter 'mixed' ignores allowReserved: true because its schema admits or may admit an array or an object, and the Cookie header cannot carry the ',' that separates the members; it is serialized as without allowReserved".to_owned()
                 ),
             ]
         );

@@ -104,7 +104,7 @@ Combinations OpenAPI leaves undefined are refused rather than guessed — `deepO
 `allowReserved` applies to query parameters, and in OpenAPI 3.2 documents also to path parameters and `form` cookie parameters.
 A path value still encodes `/`, `?`, `#`, `[` and `]`, and a cookie value still encodes `,`, `;` and every other character a Cookie header cannot carry.
 A percent-encoded triple in the value, such as `%2F`, passes through unchanged under `allowReserved`, and a `%` that begins none is still sent as `%25`.
-A cookie parameter whose schema admits an array or an object ignores `allowReserved` with a warning (`OASTS5008`) and is serialized exactly as without it, because the Cookie header cannot carry the comma that separates the members, and an encoded one could not be told apart from a member's own comma.
+A cookie parameter whose schema admits or may admit an array or an object ignores `allowReserved` with a warning (`OASTS5008`) and is serialized exactly as without it, because the Cookie header cannot carry the comma that separates the members, and an encoded one could not be told apart from a member's own comma.
 A 3.2 cookie parameter declaring `explode: false` is refused (`OASTS5007`), because the non-exploded form joins values with a comma.
 The [MSW artifact](/artifacts/msw) runs the same matrix backwards to decode request values.
 
