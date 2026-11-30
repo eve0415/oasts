@@ -37,13 +37,13 @@ use crate::client_model::{
     BodyPlan, FieldSerializationPlan, FormFieldPlan, FormPropertiesError, HelperId, ParameterPlan,
     PartMediaPlan, PayloadKind, PrimitiveDomainProjector, QuerystringMediaClass,
     body_plan_for_media, build_body_plan, classify_querystring_media, collect_form_properties,
-    form_fields, parameter_plan, reachable_schemes,
+    form_fields, parameter_plan, reachable_api_key_names,
 };
 use crate::composition::{finite_values, json_equal};
 use crate::diag::Diagnostic;
 use crate::ir::{
     AdditionalProperties, MethodKind, Operation, Param, ParamLocation, ParamStyle, PrimitiveType,
-    ResponseStatus, SchemaNode, SecKind, Segment, SegmentPart, ServerEntry, SourceRef,
+    ResponseStatus, SchemaNode, Segment, SegmentPart, ServerEntry, SourceRef,
 };
 use crate::loader::HEX_DIGITS;
 use crate::response_media::{
@@ -1051,28 +1051,32 @@ fn plan_projected_querystring(
         write_urlencoded_field_list(&mut descriptor, model, &fields, "          ")
             .map_err(|(source, reason)| vec![refuse(&source, &reason)])?;
         descriptor.push_str("        ],\n        credentialNames: [");
-        let security = operation
-            .security
-            .as_ref()
-            .unwrap_or(&model.analyzed.ir.root_security);
-        let credential_names = reachable_schemes(security, &model.analyzed.ir)
-            .into_iter()
-            .filter_map(|scheme| match &scheme.kind {
-                SecKind::ApiKey {
-                    location: ParamLocation::Query,
-                    name,
-                } => Some(render_ts_string(name)),
-                SecKind::ApiKey { .. }
-                | SecKind::Http { .. }
-                | SecKind::OAuth2 { .. }
-                | SecKind::OpenIdConnect { .. }
-                | SecKind::MutualTls
-                | SecKind::Other => None,
-            })
-            .collect::<BTreeSet<_>>();
-        descriptor.push_str(&credential_names.into_iter().collect::<Vec<_>>().join(", "));
+        descriptor.push_str(&render_name_list(operation_api_key_names(
+            model,
+            operation,
+            ParamLocation::Query,
+        )));
         descriptor.push_str("],\n");
     } else {
+        // The client appends a query API key after the whole JSON or text query string, and that text can hold the same `&` and `=` the appended pair adds, so nothing marks where the querystring ends.
+        if let Some(key) = operation_api_key_names(model, operation, ParamLocation::Query)
+            .into_iter()
+            .next()
+        {
+            return Err(vec![warning_diagnostic(
+                CODE_NONINVERTIBLE_PARAMETER,
+                format!(
+                    "querystring parameter '{}' is not invertible, so no handler is emitted: the client appends query API key '{key}' to its {} query string, and nothing marks where that value ends",
+                    querystring.name,
+                    if kind == QuerystringMediaClass::Json {
+                        "JSON"
+                    } else {
+                        "text"
+                    }
+                ),
+                &querystring.source,
+            )]);
+        }
         if let Some(transform) = unsupported_transform(model, &media.schema) {
             return Err(vec![refuse(
                 &querystring.source,
@@ -1099,6 +1103,29 @@ fn plan_projected_querystring(
         required: querystring.required,
         descriptor,
     }))
+}
+
+/// The wire names of the API keys the operation's effective security reaches in `location`.
+fn operation_api_key_names<'ir>(
+    model: &EmissionModel<'ir>,
+    operation: &Operation,
+    location: ParamLocation,
+) -> BTreeSet<&'ir str> {
+    let ir = &model.analyzed.ir;
+    reachable_api_key_names(
+        operation.security.as_ref().unwrap_or(&ir.root_security),
+        ir,
+        location,
+    )
+}
+
+/// Names as a comma-separated list of TypeScript string literals.
+fn render_name_list<'name>(names: impl IntoIterator<Item = &'name str>) -> String {
+    names
+        .into_iter()
+        .map(render_ts_string)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn inspect_body_projection(
@@ -2996,6 +3023,7 @@ paths:
   /json:
     get:
       operationId: searchJson
+      security: []
       parameters:
         - name: filter
           in: querystring
@@ -3006,6 +3034,7 @@ paths:
   /text:
     get:
       operationId: searchText
+      security: []
       parameters:
         - name: selector
           in: querystring
@@ -3205,6 +3234,83 @@ paths:
                 .iter()
                 .all(|file| !file.relative_path.starts_with("msw/handlers/"))
         );
+    }
+
+    #[test]
+    fn a_json_or_text_querystring_beside_a_query_api_key_gets_no_handler() {
+        let document = r#"
+openapi: 3.2.0
+info: { title: Keyed querystrings, version: 1.0.0 }
+security:
+  - queryKey: []
+components:
+  securitySchemes:
+    queryKey: { type: apiKey, in: query, name: api_key }
+    cookieKey: { type: apiKey, in: cookie, name: sid }
+paths:
+  /json:
+    get:
+      operationId: keyedJson
+      parameters:
+        - name: filter
+          in: querystring
+          content:
+            application/json:
+              schema: { type: object, properties: { n: { type: integer } } }
+      responses: { "204": { description: ok } }
+  /text:
+    get:
+      operationId: keyedText
+      parameters:
+        - name: selector
+          in: querystring
+          content:
+            text/plain:
+              schema: { type: string }
+      responses: { "204": { description: ok } }
+  /cookie-keyed:
+    get:
+      operationId: cookieKeyedText
+      security:
+        - cookieKey: []
+      parameters:
+        - name: selector
+          in: querystring
+          content:
+            text/plain:
+              schema: { type: string }
+      responses: { "204": { description: ok } }
+"#;
+        let (files, diagnostics) = generate_with_diagnostics(document, MSW_CONFIG);
+        let refusals = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == CODE_NONINVERTIBLE_PARAMETER)
+            .map(|diagnostic| {
+                (
+                    diagnostic.json_pointer.as_deref(),
+                    diagnostic.message.as_str(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            refusals,
+            [
+                (
+                    Some("/paths/~1json/get/parameters/0"),
+                    "querystring parameter 'filter' is not invertible, so no handler is emitted: the client appends query API key 'api_key' to its JSON query string, and nothing marks where that value ends"
+                ),
+                (
+                    Some("/paths/~1text/get/parameters/0"),
+                    "querystring parameter 'selector' is not invertible, so no handler is emitted: the client appends query API key 'api_key' to its text query string, and nothing marks where that value ends"
+                ),
+            ]
+        );
+        let handlers = files
+            .iter()
+            .filter(|file| file.relative_path.starts_with("msw/handlers/"))
+            .map(|file| file.relative_path.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(handlers, ["msw/handlers/cookiekeyedtext.ts"]);
     }
 
     #[test]

@@ -2306,6 +2306,29 @@ pub(crate) fn reachable_schemes<'ir>(
         .collect()
 }
 
+/// The wire names of the API keys `security` reaches in `location`, each once and in sorted order.
+pub(crate) fn reachable_api_key_names<'ir>(
+    security: &[SecurityRequirement],
+    ir: &'ir Ir,
+    location: ParamLocation,
+) -> BTreeSet<&'ir str> {
+    reachable_schemes(security, ir)
+        .into_iter()
+        .filter_map(|scheme| match &scheme.kind {
+            SecKind::ApiKey {
+                location: key_location,
+                name,
+            } if *key_location == location => Some(name.as_str()),
+            SecKind::ApiKey { .. }
+            | SecKind::Http { .. }
+            | SecKind::OAuth2 { .. }
+            | SecKind::OpenIdConnect { .. }
+            | SecKind::MutualTls
+            | SecKind::Other => None,
+        })
+        .collect()
+}
+
 /// A query API key is appended to the query string the querystring produced. For a form-urlencoded querystring a field declared under the same name would reach the wire twice (`OASTS5003`, as for a query parameter), while a key only an open schema admits is never serialized, as in a form request body, so it cannot collide. Any other media type stops describing the query string once a pair is appended (`OASTS5009`).
 fn diagnose_querystring_security(
     querystring: &QuerystringPlan,
