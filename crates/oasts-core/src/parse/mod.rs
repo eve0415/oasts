@@ -2616,16 +2616,19 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             pointer: node.json_pointer,
             value: node.value,
         };
-        let scheme = chained
+        let (scheme, object) = chained
             .entry((target.doc_id, target.pointer.clone()))
             .or_insert_with(|| self.resolve_object(target.clone(), "security scheme"))
-            .clone()?;
-        let object = scheme.value.as_object().filter(|object| {
-            object
-                .get("type")
-                .and_then(Value::as_str)
-                .is_some_and(|kind| SECURITY_SCHEME_TYPES.contains(&kind))
-        })?;
+            .clone()
+            .and_then(|scheme| {
+                let object = scheme.value.as_object().filter(|object| {
+                    object
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .is_some_and(|kind| SECURITY_SCHEME_TYPES.contains(&kind))
+                })?;
+                Some((scheme, object))
+            })?;
         Some(ReachedScheme {
             target,
             scheme,
