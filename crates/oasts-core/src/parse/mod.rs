@@ -385,6 +385,27 @@ fn is_array_schema(object: &Map<String, Value>) -> bool {
         }
 }
 
+/// Keywords that describe a value without constraining it: JSON Schema 2020-12's meta-data vocabulary, `$comment`, and OpenAPI's `example` and `externalDocs`.
+const ANNOTATION_KEYWORDS: [&str; 10] = [
+    "title",
+    "description",
+    "default",
+    "deprecated",
+    "readOnly",
+    "writeOnly",
+    "examples",
+    "example",
+    "$comment",
+    "externalDocs",
+];
+
+/// Whether a raw schema object carries nothing but annotations and `x-` extensions, and so admits every value as `{}` does.
+fn is_annotation_only(object: &Map<String, Value>) -> bool {
+    object
+        .keys()
+        .all(|key| key.starts_with("x-") || ANNOTATION_KEYWORDS.contains(&key.as_str()))
+}
+
 /// How a server-sent event's `data` is read, with the raw `contentSchema` of JSON data.
 enum SseDataSchema<'graph> {
     Json(Option<NodeView<'graph>>),
@@ -2177,7 +2198,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
         if !array.value.as_object().is_some_and(is_array_schema) {
             let restrictive = match array.value {
                 Value::Bool(admits) => !*admits,
-                Value::Object(object) => !object.is_empty(),
+                Value::Object(object) => !is_annotation_only(object),
                 // A value that is not a schema at all was already reported as such when it is written in place, but parsing a `$ref` does not parse its target, so one reached through a reference is reported here.
                 _ => !std::ptr::eq(array.value, whole.value),
             };
@@ -14582,6 +14603,56 @@ mod tests {
                 "{target}"
             );
         }
+    }
+
+    #[test]
+    fn a_sequential_schema_of_annotations_only_admits_every_value_and_is_not_reported() {
+        let annotations = json!({
+            "title": "Feed",
+            "description": "anything",
+            "default": [],
+            "deprecated": true,
+            "readOnly": true,
+            "writeOnly": false,
+            "examples": [[1]],
+            "example": [1],
+            "$comment": "untyped",
+            "externalDocs": { "url": "https://example.com" },
+            "x-note": 1
+        });
+        for schema in [
+            annotations.clone(),
+            json!({ "$ref": "#/components/schemas/Annotated" }),
+        ] {
+            let (actual, diagnostics) = streamed_response(
+                "3.2.0",
+                json!({ "application/jsonl": { "schema": schema.clone() } }),
+                json!({ "Annotated": annotations.clone() }),
+            );
+            assert!(diagnostics.is_empty(), "{schema}: {diagnostics:#?}");
+            assert_eq!(
+                actual,
+                (
+                    "json-lines".to_owned(),
+                    format!("any @{EVENTS}/application~1jsonl/schema"),
+                    false
+                ),
+                "{schema}"
+            );
+        }
+        // One constraint beside the annotations is enough to narrow what the schema admits.
+        let (_, diagnostics) = streamed_response(
+            "3.2.0",
+            json!({ "application/jsonl": { "schema": { "description": "text", "minLength": 1 } } }),
+            json!({}),
+        );
+        assert_eq!(
+            diagnostics
+                .iter()
+                .map(|(code, ..)| code.as_str())
+                .collect::<Vec<_>>(),
+            [CODE_SEQUENCE_SCHEMA_NOT_ARRAY]
+        );
     }
 
     #[test]
