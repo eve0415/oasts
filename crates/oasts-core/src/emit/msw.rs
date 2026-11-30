@@ -545,12 +545,14 @@ fn emit_operation(
             "HttpHandler",
             "HttpResponse",
             "NoPayloadGuard",
+            "PathTemplate",
             "ProjectionContext",
             "Record",
             "RequestBodyDescriptor",
             "SendableBody",
             "StrictRequest",
             "http",
+            "pathTemplateHandler",
             "projectParameter",
             "projectRequestBody",
             "requestBody",
@@ -590,7 +592,6 @@ fn emit_operation(
         .iter()
         .flat_map(|segment| &segment.parts)
         .any(|part| matches!(part, SegmentPart::Param(_)));
-    let has_path_template = has_projected_parameters || has_path_parameters;
     let has_projected_cookies = projected_parameters
         .iter()
         .any(|projected| operation.parameters[projected.index].location == ParamLocation::Cookie);
@@ -626,7 +627,10 @@ fn emit_operation(
     if has_projected_parameters {
         project_imports.push("type Projected");
     }
-    if has_path_template {
+    if has_path_parameters {
+        project_imports.push("type PathTemplate");
+    }
+    if has_projected_parameters {
         project_imports.push("type ProjectionContext");
     }
     if projected_body.is_some() {
@@ -732,8 +736,8 @@ fn emit_operation(
     output.push_str(" as const;\n  const pathPattern = ");
     output.push_str(&render_ts_string(&pattern));
     output.push_str(";\n");
-    if has_path_template {
-        output.push_str("  const pathTemplate: ProjectionContext[\"pathTemplate\"] = ");
+    if has_path_parameters {
+        output.push_str("  const pathTemplate: PathTemplate = ");
         output.push_str(&render_path_template(&operation.path_template));
         output.push_str(";\n");
     }
@@ -745,7 +749,7 @@ fn emit_operation(
         output.push_str(";\n");
     }
     if has_path_parameters {
-        output.push_str("  return pathTemplateHandler<never, never, ");
+        output.push_str("  return pathTemplateHandler<Record<string, string>, never, ");
         output.push_str(&response_body_name);
         output.push_str(">(");
         output.push_str(&render_ts_string(&method.to_ascii_uppercase()));
@@ -760,9 +764,17 @@ fn emit_operation(
     if projected_body.is_some() {
         output.push_str("async ");
     }
-    output.push_str("({ request, cookies: rawCookies }) => {\n");
+    output.push_str(if has_projected_parameters && has_path_parameters {
+        "({ request, params, cookies: rawCookies }) => {\n"
+    } else {
+        "({ request, cookies: rawCookies }) => {\n"
+    });
     if has_projected_parameters {
-        output.push_str("    const projectionContext: ProjectionContext = {\n      request,\n      baseUrl: resolvedBaseUrl,\n      pathTemplate,\n      cookies: rawCookies,\n    };\n");
+        output.push_str("    const projectionContext: ProjectionContext = {\n      request,\n");
+        if has_path_parameters {
+            output.push_str("      pathParameters: params,\n");
+        }
+        output.push_str("      cookies: rawCookies,\n    };\n");
     }
     if let Some(body) = &projected_body {
         let renderer = factory.worker();
@@ -4587,6 +4599,9 @@ paths:
         let parameterised = generated(&files, "msw/handlers/renamepet.ts");
         assert!(parameterised.contains("import { pathTemplateHandler, "));
         assert!(parameterised.contains("return pathTemplateHandler<"));
+        assert!(parameterised.contains("({ request, params, cookies: rawCookies }) => {"));
+        assert!(parameterised.contains("      pathParameters: params,\n"));
+        assert!(!parameterised.contains("baseUrl: resolvedBaseUrl"));
         assert!(!parameterised.contains("import { http }"));
         assert!(!parameterised.contains("return undefined;"));
 

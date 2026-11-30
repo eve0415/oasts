@@ -1020,10 +1020,12 @@ function serializeBodyMediaType(parsed: ParsedBodyMediaType): string {
 
 export type PathTemplatePart = { readonly literal: string } | { readonly parameter: string };
 
+export type PathTemplate = readonly (readonly PathTemplatePart[])[];
+
 export type ProjectionContext = {
   readonly request: Request;
-  readonly baseUrl: string;
-  readonly pathTemplate: readonly (readonly PathTemplatePart[])[];
+  /** The raw path parameter values the operation's handler matched, by wire name. */
+  readonly pathParameters?: Readonly<Record<string, string>>;
   readonly cookies?: Readonly<Record<string, string>>;
 };
 
@@ -1149,9 +1151,10 @@ function cookieValue(context: ProjectionContext, name: string): string | typeof 
  * An MSW handler for a parameterised path that matches only the operation's exact path template.
  *
  * MSW's pattern for such a path is looser than the template, because each parameter is a wildcard that also matches across a `/`.
- * The pattern still decides origin, base path and trailing slash, with any resolution base MSW supplies, and the template check then narrows the match.
+ * The pattern still decides origin, base path and trailing slash, and the template check then narrows the match while MSW parses the request.
  * A request that fails it does not match this handler at all, so MSW tries the next handler and reports a request no handler matches as unhandled.
  * Rejecting it from the resolver instead would make MSW treat it as matched and let it through to the network.
+ * The parameter values the template captured replace MSW's wildcard captures as the resolver's `params`, so projection reads the same match that admitted the request.
  */
 class PathTemplateHttpHandler<
   Params extends PathParams<keyof Params>,
@@ -1159,13 +1162,13 @@ class PathTemplateHttpHandler<
   ResponseBody extends DefaultBodyType,
 > extends HttpHandler {
   readonly #baseUrl: string;
-  readonly #pathTemplate: ProjectionContext["pathTemplate"];
+  readonly #pathTemplate: PathTemplate;
 
   constructor(
     method: string,
     baseUrl: string,
     pathPattern: string,
-    pathTemplate: ProjectionContext["pathTemplate"],
+    pathTemplate: PathTemplate,
     resolver: HttpResponseResolver<Params, RequestBody, ResponseBody>,
   ) {
     super(method, `${baseUrl}${pathPattern}`, resolver);
@@ -1173,16 +1176,25 @@ class PathTemplateHttpHandler<
     this.#pathTemplate = pathTemplate;
   }
 
-  override async predicate(args: Parameters<HttpHandler["predicate"]>[0]): Promise<boolean> {
-    return (
-      (await super.predicate(args)) &&
-      matchPathTemplate(
-        args.request,
-        this.#baseUrl,
-        this.#pathTemplate,
-        args.resolutionContext?.baseUrl,
-      ) !== null
+  override async parse(
+    args: Parameters<HttpHandler["parse"]>[0],
+  ): Promise<Awaited<ReturnType<HttpHandler["parse"]>>> {
+    const parsed = await super.parse(args);
+    if (!parsed.match.matches) {
+      return parsed;
+    }
+    const parameters = matchPathTemplate(
+      args.request,
+      resolvedBaseUrl(this.#baseUrl, args.resolutionContext?.baseUrl),
+      this.#pathTemplate,
     );
+    return {
+      match:
+        parameters === null
+          ? { matches: false, params: {} }
+          : { matches: true, params: parameters },
+      cookies: parsed.cookies,
+    };
   }
 }
 
@@ -1195,7 +1207,7 @@ export function pathTemplateHandler<
   method: string,
   baseUrl: string,
   pathPattern: string,
-  pathTemplate: ProjectionContext["pathTemplate"],
+  pathTemplate: PathTemplate,
   resolver: HttpResponseResolver<Params, RequestBody, ResponseBody>,
 ): HttpHandler {
   return new PathTemplateHttpHandler(method, baseUrl, pathPattern, pathTemplate, resolver);
@@ -1205,32 +1217,36 @@ function rawPathParameter(
   context: ProjectionContext,
   parameterName: string,
 ): string | typeof MISSING {
-  const matched = matchPathTemplate(context.request, context.baseUrl, context.pathTemplate);
-  if (matched === null) {
-    throw new TypeError("request URL does not match the operation path template");
-  }
-  for (const [index, value] of matched.values.entries()) {
-    if (matched.names[index] === parameterName) {
-      return value;
-    }
-  }
-  return MISSING;
+  return context.pathParameters !== undefined &&
+    Object.hasOwn(context.pathParameters, parameterName)
+    ? context.pathParameters[parameterName]
+    : MISSING;
 }
 
 /**
- * Matches the request path against `baseUrl` followed by the template.
- * The base resolves as the start of the handler's whole pattern does, so a relative `baseUrl` lands where MSW puts it: against the resolution base MSW supplies, or else against the request URL.
- * Resolved alone instead, `v1` would replace the last segment of that base and `""` would keep its whole path, where MSW puts `""` followed by `/items/*` at the root.
+ * The base URL the way MSW resolves the start of the handler's pattern, or `null` where MSW leaves the pattern relative.
+ * MSW resolves a relative pattern against the resolution base it was given and otherwise leaves it relative, and in Node a relative pattern matches no absolute request URL.
+ * The trailing `/` makes the base resolve as the start of the whole pattern: resolved alone, `v1` would replace the last segment of the resolution base and `""` would keep its whole path, where MSW puts `""` followed by `/items/*` at the root.
  */
+function resolvedBaseUrl(baseUrl: string, resolutionBase: string | undefined): URL | null {
+  const base = `${baseUrl}/`;
+  if (URL.canParse(base)) {
+    return new URL(base);
+  }
+  const origin = resolutionBase !== undefined && resolutionBase !== "" ? resolutionBase : undefined;
+  return origin !== undefined && URL.canParse(base, origin) ? new URL(base, origin) : null;
+}
+
+/** The template's raw parameter values by name when the request path is exactly `baseUrl` followed by the template. */
 function matchPathTemplate(
   request: Request,
-  baseUrl: string,
-  pathTemplate: ProjectionContext["pathTemplate"],
-  resolutionBase?: string,
-): { readonly names: readonly string[]; readonly values: readonly string[] } | null {
-  const requestUrl = new URL(request.url);
-  const resolvedBaseUrl = new URL(`${baseUrl}/`, resolutionBase ?? requestUrl);
-  let pattern = escapeRegex(resolvedBaseUrl.pathname.replace(/\/$/u, ""));
+  baseUrl: URL | null,
+  pathTemplate: PathTemplate,
+): Record<string, string> | null {
+  if (baseUrl === null) {
+    return null;
+  }
+  let pattern = escapeRegex(baseUrl.pathname.replace(/\/$/u, ""));
   const names: string[] = [];
   for (const segment of pathTemplate) {
     pattern += "/";
@@ -1243,8 +1259,10 @@ function matchPathTemplate(
       }
     }
   }
-  const match = new RegExp(`^${pattern}/?$`, "u").exec(requestUrl.pathname);
-  return match === null ? null : { names, values: match.slice(1) };
+  const match = new RegExp(`^${pattern}/?$`, "u").exec(new URL(request.url).pathname);
+  return match === null
+    ? null
+    : Object.fromEntries(names.map((name, index) => [name, match[index + 1]]));
 }
 
 // The WHATWG path percent-encode set — everything outside printable ASCII, plus space and these marks — and the backslash, which a special URL would otherwise turn into a separator.

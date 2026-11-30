@@ -604,8 +604,7 @@ describe("MSW malformed request bodies", () => {
       projectParameter(
         {
           request: new Request("https://api.test/items/not-an-integer"),
-          baseUrl: "https://api.test",
-          pathTemplate: [[{ literal: "items" }], [{ parameter: "id" }]],
+          pathParameters: { id: "not-an-integer" },
         },
         {
           location: "path",
