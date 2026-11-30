@@ -10,6 +10,7 @@ import type { SseEvent } from "../generated/types/stream.js";
 import type { Tick as MswTick } from "../generated-msw/types/components/tick.js";
 import type { SseEvent as MswSseEvent } from "../generated-msw/types/stream.js";
 import type { ExportTicksResponse200 } from "../generated/types/operations/exportticks.js";
+import type { PublishMessagesRequest } from "../generated/types/operations/publishmessages.js";
 import type { PublishTicksRequest } from "../generated/types/operations/publishticks.js";
 import type { UploadTicksRequest } from "../generated/types/operations/uploadticks.js";
 import type {
@@ -21,6 +22,7 @@ import type { WatchLegacyFeedResponse200 } from "../generated/types/operations/w
 import type { WatchMessagesResponse200 } from "../generated/types/operations/watchmessages.js";
 import type { WatchNoticesResponse200 } from "../generated/types/operations/watchnotices.js";
 import type { WatchTicksResponse200 } from "../generated/types/operations/watchticks.js";
+import type { PublishMessagesInput } from "../generated/client/operations/publishmessages.js";
 import type { PublishTicksInput } from "../generated/client/operations/publishticks.js";
 import type { UploadTicksInput } from "../generated/client/operations/uploadticks.js";
 import type { WatchFeedResult } from "../generated/client/operations/watchfeed.js";
@@ -81,6 +83,22 @@ type AssertPublishRequest = Expect<
 >;
 type AssertPublishInput = Expect<Equal<PublishTicksInput["body"], PublishTicksRequest["body"]>>;
 
+// A text-data event also takes the event shape the frame encoder requires, so an event without a string `data` does not type-check even where the event schema leaves `data` optional.
+type SseTextEventShape = { data: string; event?: string; id?: string; retry?: number };
+type PublishedMessage = { data?: string; event?: string } & SseTextEventShape;
+type AssertPublishMessagesRequest = Expect<
+  Equal<
+    PublishMessagesRequest["body"],
+    ReadableStream<Uint8Array> | AsyncIterable<PublishedMessage> | Iterable<PublishedMessage>
+  >
+>;
+type AssertPublishMessagesInput = Expect<
+  Equal<PublishMessagesInput["body"], PublishMessagesRequest["body"]>
+>;
+export const sendsTextEvents: PublishMessagesInput["body"] = [{ data: "hi", event: "note" }];
+// @ts-expect-error An event with no `data` is refused by the encoder, so it must not type-check.
+export const sendsAnEventWithoutData: PublishMessagesInput["body"] = [{}];
+
 // 5. An MSW resolver receives a JSON Lines request body as its decoded items, and returns a sequential response as items the kernel frames or as bytes it framed itself.
 // The MSW tree is generated under the default string date/time representation, so it has its own `Tick` and `SseEvent`.
 type AssertUploadResolver = Expect<
@@ -102,8 +120,8 @@ type AssertMessagesHandlerBody = Expect<
   Equal<
     WatchMessagesResponse["body"],
     | ReadableStream<Uint8Array>
-    | AsyncIterable<{ data: string; event?: string }>
-    | Iterable<{ data: string; event?: string }>
+    | AsyncIterable<{ data: string; event?: string } & SseTextEventShape>
+    | Iterable<{ data: string; event?: string } & SseTextEventShape>
   >
 >;
 
@@ -111,6 +129,8 @@ type AssertMessagesHandlerBody = Expect<
 type AssertStampsHandlerBody = Expect<
   Equal<
     MswDateWatchStampsResponse["body"],
-    ReadableStream<Uint8Array> | AsyncIterable<MswDateStampWire> | Iterable<MswDateStampWire>
+    | ReadableStream<Uint8Array>
+    | AsyncIterable<MswDateStampWire & SseTextEventShape>
+    | Iterable<MswDateStampWire & SseTextEventShape>
   >
 >;

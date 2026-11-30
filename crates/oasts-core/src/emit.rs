@@ -537,6 +537,16 @@ pub(super) enum TypeAxis {
     Wire,
 }
 
+/// Which end of an OpenAPI 3.2 sequential stream an item type describes: the items a sender hands to a frame encoder, or the items a decoder yields.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum SequenceSide {
+    Sent,
+    Received,
+}
+
+/// The event members the text-data frame encoders check: a string `data`, and `event`, `id` and `retry` of their framed types when present.
+const SSE_TEXT_EVENT_SHAPE: &str = "{ data: string; event?: string; id?: string; retry?: number }";
+
 /// The discriminators, by source, whose property an `allOf` sibling of their union requires.
 struct ConjoinedRequirements(HashSet<SourceRef>);
 
@@ -4196,7 +4206,14 @@ impl Emitter<'_, '_> {
                 return "ReadableStream<Uint8Array>".to_owned();
             }
             (Some(StreamKind::Sequence(kind)), TypePosition::Request) => {
-                let item = self.sequence_item_type(kind, schema, position, TypeAxis::Wire, indent);
+                let item = self.sequence_item_type(
+                    kind,
+                    SequenceSide::Sent,
+                    schema,
+                    position,
+                    TypeAxis::Wire,
+                    indent,
+                );
                 return format!(
                     "ReadableStream<Uint8Array> | AsyncIterable<{item}> | Iterable<{item}>"
                 );
@@ -4218,7 +4235,14 @@ impl Emitter<'_, '_> {
                 // Always the application surface, for the reason an OpenAPI 3.0/3.1 event is.
                 return format!(
                     "AsyncIterable<{}>",
-                    self.sequence_item_type(kind, schema, position, TypeAxis::Application, indent)
+                    self.sequence_item_type(
+                        kind,
+                        SequenceSide::Received,
+                        schema,
+                        position,
+                        TypeAxis::Application,
+                        indent
+                    )
                 );
             }
             (Some(StreamKind::Raw), TypePosition::Response | TypePosition::Neutral) => {
@@ -4238,23 +4262,30 @@ impl Emitter<'_, '_> {
     }
 
     /// The type of one item of an OpenAPI 3.2 sequential media type, whose `schema` is the per-item schema: an event whose decoded `data` it describes, the event object it describes itself, or the bare event when it declares none, and for a JSON sequence the item it describes.
+    /// A text-data event a sender hands to the frame encoder also takes the event shape the encoder requires, because the schema alone may leave `data` optional or untyped while the encoder refuses an event without a string `data`.
     pub(super) fn sequence_item_type(
         &self,
         kind: SequenceKind,
+        side: SequenceSide,
         schema: &SchemaNode,
         position: TypePosition,
         axis: TypeAxis,
         indent: usize,
     ) -> String {
-        match kind {
-            SequenceKind::SseJson => format!(
+        match (kind, side) {
+            (SequenceKind::SseJson, _) => format!(
                 "SseEvent<{}>",
                 self.render_type(schema, position, axis, indent)
             ),
-            SequenceKind::SseText { typed: false } => "SseEvent<string>".to_owned(),
-            SequenceKind::SseText { typed: true }
-            | SequenceKind::JsonLines
-            | SequenceKind::JsonSeq => self.render_type(schema, position, axis, indent),
+            (SequenceKind::SseText { typed: false }, _) => "SseEvent<string>".to_owned(),
+            (SequenceKind::SseText { typed: true }, SequenceSide::Sent) => format!(
+                "({}) & {SSE_TEXT_EVENT_SHAPE}",
+                self.render_type(schema, position, axis, indent)
+            ),
+            (SequenceKind::SseText { typed: true }, SequenceSide::Received)
+            | (SequenceKind::JsonLines | SequenceKind::JsonSeq, _) => {
+                self.render_type(schema, position, axis, indent)
+            }
         }
     }
 
@@ -13703,6 +13734,52 @@ mod tests {
         assert!(
             publish.contains("import type { SseEvent } from \"../stream.js\";"),
             "{publish}"
+        );
+    }
+
+    #[test]
+    fn a_text_data_event_sent_takes_the_encoders_event_shape_and_one_received_keeps_its_schema() {
+        let event = json!({ "itemSchema": { "type": "object", "properties": { "data": { "type": "string" } } } });
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "test", "version": "1" },
+            "paths": {
+                "/messages": {
+                    "get": {
+                        "operationId": "watchMessages",
+                        "responses": { "200": { "description": "streamed", "content": { "text/event-stream": event.clone() } } }
+                    },
+                    "post": {
+                        "operationId": "publishMessages",
+                        "requestBody": { "required": true, "content": { "text/event-stream": event } },
+                        "responses": { "204": { "description": "accepted" } }
+                    }
+                }
+            }
+        });
+        let (files, diagnostics) = compile(document, json!({ "artifacts": { "types": true } }));
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        let file = |path: &str| {
+            files
+                .iter()
+                .find(|file| file.relative_path == format!("types/operations/{path}.ts"))
+                .expect("types operation file")
+                .content
+                .clone()
+        };
+        let publish = file("publishmessages");
+        assert!(
+            publish.contains(
+                "  body: ReadableStream<Uint8Array> | AsyncIterable<({\n    data?: string;\n  }) & { data: string; event?: string; id?: string; retry?: number }> | Iterable<({\n    data?: string;\n  }) & { data: string; event?: string; id?: string; retry?: number }>;\n"
+            ),
+            "{publish}"
+        );
+        let watch = file("watchmessages");
+        assert!(
+            watch.contains(
+                "export type WatchMessagesResponse200 = AsyncIterable<{\n  data?: string;\n}>;\n"
+            ),
+            "{watch}"
         );
     }
 

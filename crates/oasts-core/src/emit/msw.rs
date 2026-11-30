@@ -28,10 +28,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::paths::relative_import;
 use super::{
     Emission, EmissionModel, Emitter as TypesEmitter, EmitterFactory, GeneratedFile,
-    ParameterGroup, Registrar, TypeAxis, TypePosition, assign_import_aliases, emit_in_parallel,
-    import_clause, import_extension, merge_emission, parameter_group_name, render_property_key,
-    render_ts_string, render_ts_value, runtime_assets::rewrite_relative_ts_imports,
-    uppercase_first, warning_diagnostic, write_source_metadata,
+    ParameterGroup, Registrar, SequenceSide, TypeAxis, TypePosition, assign_import_aliases,
+    emit_in_parallel, import_clause, import_extension, merge_emission, parameter_group_name,
+    render_property_key, render_ts_string, render_ts_value,
+    runtime_assets::rewrite_relative_ts_imports, uppercase_first, warning_diagnostic,
+    write_source_metadata,
 };
 use crate::client_model::{
     BodyPlan, FieldSerializationPlan, FormFieldPlan, FormPropertiesError, HelperId, ParameterPlan,
@@ -2523,6 +2524,7 @@ fn response_body_type(
     {
         let item = renderer.sequence_item_type(
             kind,
+            SequenceSide::Sent,
             &media.schema,
             TypePosition::Response,
             response_body_axis(media, projector),

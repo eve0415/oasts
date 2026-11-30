@@ -502,6 +502,15 @@ export const SEQUENCE_ENCODE_VECTORS: readonly SequenceEncodeVector[] = [
     outcome: { kind: "refused", message: /data must be a string/u },
   },
   {
+    cite: "OpenAPI 3.2.1 section 4.14.4",
+    description:
+      "A text event with no data is refused, which is why a request body's text events are typed with a required string data.",
+    encoding: "sse-text",
+    items: [{}],
+    // The client encoder and the MSW kernel word the refusal differently.
+    outcome: { kind: "refused", message: /data must be a string|event object with data/u },
+  },
+  {
     cite: "WHATWG HTML event-stream format",
     description:
       "A text event's id carrying an LF cannot be framed, exactly as for a JSON-data event.",

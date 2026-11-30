@@ -212,3 +212,21 @@ paths:
       responses:
         '204':
           description: Accepted.
+  # An event-stream request body whose `data` stays text, under an event schema that does not require `data`: each event the caller hands over still needs the string `data` the encoder frames.
+  /messages/publish:
+    post:
+      operationId: publishMessages
+      requestBody:
+        required: true
+        content:
+          text/event-stream:
+            itemSchema:
+              type: object
+              properties:
+                data:
+                  type: string
+                event:
+                  type: string
+      responses:
+        '204':
+          description: Accepted.
