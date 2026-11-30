@@ -495,6 +495,17 @@ fn resolve_links(ir: &Ir, sink: &mut DiagnosticSink) -> Vec<ResolvedLink> {
 }
 
 fn link_parameter_is_declared(operation: &Operation, key: &str) -> bool {
+    // An OpenAPI 3.2 querystring parameter is matched by its name, bare or qualified with its own
+    // `querystring` location, since it has no `ParamLocation`.
+    let querystring_named = |name: &str| {
+        operation
+            .querystring
+            .as_ref()
+            .is_some_and(|querystring| querystring.name == name)
+    };
+    if let Some(name) = key.strip_prefix("querystring.") {
+        return querystring_named(name);
+    }
     let qualified = key.split_once('.').and_then(|(prefix, name)| {
         let location = match prefix {
             "path" => ParamLocation::Path,
@@ -508,7 +519,7 @@ fn link_parameter_is_declared(operation: &Operation, key: &str) -> bool {
     let (location, name) = qualified.map_or((None, key), |(location, name)| (Some(location), name));
     operation.parameters.iter().any(|parameter| {
         parameter.name == name && location.is_none_or(|location| parameter.location == location)
-    })
+    }) || (location.is_none() && querystring_named(name))
 }
 
 /// Allocates one operation name from an explicit ID or its method/path fallback.
@@ -3282,6 +3293,81 @@ mod tests {
             "link 'Lookup' parameter 'body.missing' is not declared by the target operation",
         );
         assert_eq!(analyzed.link_targets[0].target_operation_index, Some(1));
+    }
+
+    #[test]
+    fn link_parameter_names_a_querystring_bare_or_by_its_location() {
+        let mut target = operation_with_response(
+            "/paths/~1target/get",
+            Some("target"),
+            "/paths/~1target/get/responses/200",
+            Vec::new(),
+        );
+        target.parameters = vec![parameter("session", ParamLocation::Cookie)];
+        target.querystring = Some(crate::ir::QuerystringParam {
+            name: "filter".to_owned(),
+            required: false,
+            deprecated: false,
+            description: None,
+            media: crate::ir::MediaType {
+                essence: "application/json".to_owned(),
+                full: "application/json".to_owned(),
+                range_kind: crate::media::MediaRangeKind::Concrete,
+                raw_name: "application/json".to_owned(),
+                schema: any_schema(
+                    "/paths/~1target/get/parameters/1/content/application~1json/schema",
+                ),
+                schema_present: false,
+                examples: Vec::new(),
+                encodings: Vec::new(),
+                streaming_marked: false,
+                oas_version: crate::ir::OasVersion::V3_2,
+                source: source("/paths/~1target/get/parameters/1/content/application~1json"),
+            },
+            source: source("/paths/~1target/get/parameters/1"),
+        });
+        let (_analyzed, sink) = analyze_links(vec![
+            operation_with_response(
+                "/paths/~1source/get",
+                Some("source"),
+                "/paths/~1source/get/responses/200",
+                vec![link(
+                    "Search",
+                    LinkTarget::OperationId("target".to_owned()),
+                    &[
+                        "filter",
+                        "querystring.filter",
+                        "querystring.session",
+                        "query.filter",
+                        "cookie.filter",
+                    ],
+                )],
+            ),
+            target,
+        ]);
+        let mut undeclared = sink
+            .as_slice()
+            .iter()
+            .map(|diagnostic| (diagnostic.code, diagnostic.message.as_str()))
+            .collect::<Vec<_>>();
+        undeclared.sort_unstable();
+        assert_eq!(
+            undeclared,
+            [
+                (
+                    CODE_LINK_PARAMETER,
+                    "link 'Search' parameter 'cookie.filter' is not declared by the target operation"
+                ),
+                (
+                    CODE_LINK_PARAMETER,
+                    "link 'Search' parameter 'query.filter' is not declared by the target operation"
+                ),
+                (
+                    CODE_LINK_PARAMETER,
+                    "link 'Search' parameter 'querystring.session' is not declared by the target operation"
+                ),
+            ]
+        );
     }
 
     #[test]
