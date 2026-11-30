@@ -1372,15 +1372,17 @@ fn default_part_media(
     visited: &mut HashSet<(String, String)>,
 ) -> (&'static str, bool) {
     let encoding = resolved_content_encoding(schema, projector);
-    default_part_media_impl(schema, version, encoding, projector, visited)
+    default_part_media_impl(schema, version, encoding, false, projector, visited)
 }
 
 // `encoding` is the part's effective `contentEncoding`, resolved once through `$ref`/conjunction
 // branches so it reaches the shape branch even when `split_for_conjunction` moved it to a sibling.
+// `nested` says the schema is already an array's item: the value one part carries.
 fn default_part_media_impl(
     schema: &SchemaNode,
     version: OasVersion,
     encoding: Option<&str>,
+    nested: bool,
     projector: &PrimitiveDomainProjector<'_>,
     visited: &mut HashSet<(String, String)>,
 ) -> (&'static str, bool) {
@@ -1406,10 +1408,16 @@ fn default_part_media_impl(
             ("application/octet-stream", false)
         }
         SchemaNode::Object { .. } | SchemaNode::Tuple { .. } => ("application/json", false),
+        // OAS 3.2 §4.15.1.1: a top-level array's parts each carry one item, so only an array inside
+        // that item meets the table's `array` row, which defaults to JSON. Earlier versions give
+        // no such row and keep classifying by the innermost items.
+        SchemaNode::Array { .. } if nested && version >= OasVersion::V3_2 => {
+            ("application/json", false)
+        }
         SchemaNode::Array { items, .. } if enter_array_items(items, visited) => {
             // An array's items carry their own encoding, not the array-level one.
             let items_encoding = resolved_content_encoding(items, projector);
-            default_part_media_impl(items, version, items_encoding, projector, visited)
+            default_part_media_impl(items, version, items_encoding, true, projector, visited)
         }
         SchemaNode::Array { .. } => ("text/plain", false),
         SchemaNode::Any { .. } | SchemaNode::Finite { .. } if version >= OasVersion::V3_1 => {
@@ -1427,7 +1435,7 @@ fn default_part_media_impl(
             branches
                 .iter()
                 .map(|branch| {
-                    default_part_media_impl(branch, version, encoding, projector, visited)
+                    default_part_media_impl(branch, version, encoding, nested, projector, visited)
                 })
                 .find(|(media, _)| *media != "text/plain")
                 .unwrap_or(("text/plain", false))
@@ -1527,7 +1535,9 @@ fn multipart_response_shape(
     );
     let payload = declared
         .and_then(|declared| declared_response_payload(schema, declared, projector))
-        .unwrap_or_else(|| multipart_response_payload(schema, version, projector, &mut visited));
+        .unwrap_or_else(|| {
+            multipart_response_payload(schema, version, false, projector, &mut visited)
+        });
     MultipartResponseShape {
         payload,
         repeated,
@@ -1581,14 +1591,19 @@ fn declared_response_payload(
 fn multipart_response_payload(
     schema: &SchemaNode,
     version: OasVersion,
+    nested: bool,
     projector: &PrimitiveDomainProjector<'_>,
     visited: &mut HashSet<(String, String)>,
 ) -> MultipartResponsePayload {
     let resolved = projector.resolve_schema(schema).unwrap_or(schema);
     match resolved {
         SchemaNode::Any { .. } | SchemaNode::Unknown { .. } => MultipartResponsePayload::Wire,
+        // The request classifier's OAS 3.2 rule: an array inside a part defaults to JSON.
+        SchemaNode::Array { .. } if nested && version >= OasVersion::V3_2 => {
+            MultipartResponsePayload::Json
+        }
         SchemaNode::Array { items, .. } if enter_array_items(items, visited) => {
-            multipart_response_payload(items, version, projector, visited)
+            multipart_response_payload(items, version, true, projector, visited)
         }
         // OAS 3.0's only binary spelling. OAS 3.1 replaced it with `contentEncoding`, which says the
         // string arrives already encoded and therefore stays text — the same reading the request
@@ -2238,9 +2253,17 @@ fn array_item_media(
     projector: &PrimitiveDomainProjector<'_>,
 ) -> Option<&'static str> {
     match projector.resolve_schema(schema) {
-        Some(SchemaNode::Array { items, .. }) => {
-            Some(default_part_media(items, version, projector, &mut HashSet::new()).0)
-        }
+        Some(SchemaNode::Array { items, .. }) => Some(
+            default_part_media_impl(
+                items,
+                version,
+                resolved_content_encoding(items, projector),
+                true,
+                projector,
+                &mut HashSet::new(),
+            )
+            .0,
+        ),
         _ => None,
     }
 }
@@ -3272,6 +3295,128 @@ mod tests {
                 ("extra".to_owned(), MultipartResponsePayload::Text),
             ]
         );
+    }
+
+    /// For a multipart request and response that both carry `matrix` (an array of integer arrays)
+    /// and `flat` (an integer array), the request's default part media per field and the
+    /// response's decoded payload per part.
+    fn nested_array_part_media(
+        version: &str,
+    ) -> (
+        Vec<(String, Vec<String>)>,
+        Vec<(String, MultipartResponsePayload)>,
+    ) {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "matrix": { "type": "array", "items": { "type": "array", "items": { "type": "integer" } } },
+                "flat": { "type": "array", "items": { "type": "integer" } }
+            }
+        });
+        let document = json!({
+            "openapi": version,
+            "info": { "title": "t", "version": "1" },
+            "paths": { "/grid": { "post": {
+                "operationId": "postgrid",
+                "requestBody": { "content": { "multipart/form-data": { "schema": schema } } },
+                "responses": { "200": { "description": "ok", "content": { "multipart/form-data": { "schema": schema } } } }
+            } } }
+        });
+        let (_temp, analyzed, config) = analyzed(
+            &document,
+            json!({ "authEnforcement": "types", "baseUrl": { "source": "runtime" } }),
+        );
+        let mut sink = DiagnosticSink::new();
+        let model = build_client_model(&analyzed, &config, &mut sink);
+        assert!(!sink.has_errors(), "{:#?}", sink.as_slice());
+        let operation = &model.operations[0];
+        let Some(BodyPlan::Multipart { fields, .. }) = &operation.body_plan else {
+            panic!("multipart body plan");
+        };
+        let request = fields
+            .iter()
+            .map(|field| {
+                let FieldSerializationPlan::Content { media, .. } = &field.serialization else {
+                    panic!("content-serialized field");
+                };
+                (field.name.clone(), media.values.clone())
+            })
+            .collect();
+        let response = operation.response_table[0].media[0]
+            .multipart
+            .as_ref()
+            .expect("multipart response plan")
+            .parts
+            .iter()
+            .map(|part| (part.name.clone(), part.shape.payload))
+            .collect();
+        (request, response)
+    }
+
+    #[test]
+    fn a_3_2_array_inside_a_multipart_part_defaults_to_json() {
+        let (request, response) = nested_array_part_media("3.2.0");
+        assert_eq!(
+            request,
+            [
+                ("matrix".to_owned(), vec!["application/json".to_owned()]),
+                ("flat".to_owned(), vec!["text/plain".to_owned()]),
+            ]
+        );
+        assert_eq!(
+            response,
+            [
+                ("matrix".to_owned(), MultipartResponsePayload::Json),
+                ("flat".to_owned(), MultipartResponsePayload::Text),
+            ]
+        );
+        let (request, response) = nested_array_part_media("3.1.1");
+        assert_eq!(
+            request,
+            [
+                ("matrix".to_owned(), vec!["text/plain".to_owned()]),
+                ("flat".to_owned(), vec!["text/plain".to_owned()]),
+            ]
+        );
+        assert_eq!(
+            response,
+            [
+                ("matrix".to_owned(), MultipartResponsePayload::Text),
+                ("flat".to_owned(), MultipartResponsePayload::Text),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_3_2_array_of_arrays_has_no_form_style_part_mapping() {
+        let codes = |version: &str| {
+            let document = json!({
+                "openapi": version,
+                "info": { "title": "t", "version": "1" },
+                "paths": { "/grid": { "post": {
+                    "operationId": "postgrid",
+                    "requestBody": { "content": { "multipart/form-data": {
+                        "schema": { "type": "object", "properties": {
+                            "matrix": { "type": "array", "items": { "type": "array", "items": { "type": "integer" } } }
+                        } },
+                        "encoding": { "matrix": { "style": "form", "explode": true } }
+                    } } },
+                    "responses": { "204": { "description": "ok" } }
+                } } }
+            });
+            let (_temp, analyzed, config) = analyzed(
+                &document,
+                json!({ "authEnforcement": "types", "baseUrl": { "source": "runtime" } }),
+            );
+            let mut sink = DiagnosticSink::new();
+            build_client_model(&analyzed, &config, &mut sink);
+            sink.as_slice()
+                .iter()
+                .map(|diagnostic| diagnostic.code)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(codes("3.2.0"), [CODE_MULTIPART_STYLE_UNDEFINED]);
+        assert!(codes("3.1.1").is_empty());
     }
 
     #[test]
