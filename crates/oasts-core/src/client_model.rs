@@ -535,6 +535,8 @@ pub enum MultipartResponsePayload {
     /// classify from. The part's own `Content-Type` decides at runtime, defaulting to `text/plain`
     /// (RFC 7578 §4.4). This is the one place the wire, not the description, picks the decoding.
     Wire,
+    /// An OpenAPI 3.2 part that constrains nothing, decoded by position or nested, whose Encoding Object admits both text and byte media (`FieldFraming::PerMedia`): each part decodes under the declared media its own Content-Type matches, as `MultipartResponseShape::selected` lists them.
+    Selected,
 }
 
 impl MultipartResponsePayload {
@@ -545,6 +547,7 @@ impl MultipartResponsePayload {
             Self::Text => "text",
             Self::Binary => "binary",
             Self::Wire => "wire",
+            Self::Selected => "selected",
         }
     }
 }
@@ -561,6 +564,8 @@ pub struct MultipartResponseShape {
     pub schema: SchemaNode,
     /// How an OpenAPI 3.2 nested multipart part (§4.15.2) splits into the parts of its own body, where its Encoding Object declares nesting; `payload` is then not read. A repeated property nests each part.
     pub nested: Option<MultipartResponsePlan>,
+    /// Each media type the part's Encoding Object admits with the payload a part received under it decodes to, when `payload` is `Selected`, and empty otherwise.
+    pub selected: Vec<(String, PayloadKind)>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -2702,6 +2707,7 @@ fn multipart_response_plan(
     schema: &SchemaNode,
     encodings: &[(String, EncodingObject)],
     version: OasVersion,
+    framing: FieldFraming,
     projector: &PrimitiveDomainProjector<'_>,
     sink: &mut DiagnosticSink,
 ) -> NamedMultipartResponsePlan {
@@ -2715,6 +2721,7 @@ fn multipart_response_plan(
             meta: SchemaNode::meta(schema).clone(),
         },
         nested: None,
+        selected: Vec::new(),
     };
     let Some(SchemaNode::Object {
         properties,
@@ -2744,7 +2751,7 @@ fn multipart_response_plan(
                 property,
                 encoding,
                 version,
-                PartPosition::ByName,
+                (PartPosition::ByName, framing),
                 projector,
                 &format!("'{name}'"),
                 sink,
@@ -2774,7 +2781,7 @@ fn multipart_response_plan(
                 additional,
                 None,
                 version,
-                PartPosition::ByName,
+                (PartPosition::ByName, framing),
                 projector,
                 "",
                 sink,
@@ -2841,7 +2848,7 @@ fn positional_response_from(
             &value,
             encoding,
             media.oas_version,
-            PartPosition::ByPosition,
+            (PartPosition::ByPosition, FieldFraming::PerMedia),
             projector,
             &index.to_string(),
             sink,
@@ -2885,24 +2892,38 @@ fn positional_response_from(
 }
 
 /// `label` names the part in a diagnostic about its nesting: its quoted name, or its index for a part decoded by position.
+/// `part` says how the part relates to its value and how it is framed: under `FieldFraming::PerMedia`, a part that constrains nothing and whose declared media mix text and byte media decodes by the media it arrives under (`per_media_response_payloads`).
 fn multipart_response_shape(
     schema: &SchemaNode,
     encoding: Option<&EncodingObject>,
     version: OasVersion,
-    position: PartPosition,
+    part: (PartPosition, FieldFraming),
     projector: &PrimitiveDomainProjector<'_>,
     label: &str,
     sink: &mut DiagnosticSink,
 ) -> (MultipartResponseShape, Option<String>) {
+    let (position, framing) = part;
     let declared = encoding.and_then(|encoding| encoding.content_type.as_deref());
     let mut visited = HashSet::new();
     let resolved = projector.resolve_schema(schema).unwrap_or(schema);
     let by_name = position == PartPosition::ByName;
     let repeated = by_name && matches!(resolved, SchemaNode::Array { .. });
     let derived = multipart_response_payload(schema, version, !by_name, projector, &mut visited);
-    let (payload, refused) = declared.map_or((derived, None), |declared| {
-        declared_response_payload(resolved, declared, derived, position, projector)
-    });
+    let selected = match declared {
+        Some(declared) if framing == FieldFraming::PerMedia => per_media_response_payloads(
+            part_schema(schema, position, projector),
+            declared,
+            projector,
+        ),
+        _ => Vec::new(),
+    };
+    let (payload, refused) = if selected.is_empty() {
+        declared.map_or((derived, None), |declared| {
+            declared_response_payload(resolved, declared, derived, position, projector)
+        })
+    } else {
+        (MultipartResponsePayload::Selected, None)
+    };
     let nested = nested_response_parts(
         part_schema(schema, position, projector),
         encoding,
@@ -2916,8 +2937,43 @@ fn multipart_response_shape(
         repeated,
         schema: schema.clone(),
         nested,
+        selected,
     };
     (shape, refused)
+}
+
+/// The payload each declared media type of a part decodes to, when the part constrains nothing and its media mix text and byte media, and nothing otherwise: bytes for a byte-only media type (`binary_only_media`), JSON for a JSON one and text for any other, as the request side sends them.
+fn per_media_response_payloads(
+    schema: &SchemaNode,
+    declared: &[String],
+    projector: &PrimitiveDomainProjector<'_>,
+) -> Vec<(String, PayloadKind)> {
+    if !unconstrained_part(schema, projector) {
+        return Vec::new();
+    }
+    let arms = declared
+        .iter()
+        .map(|value| {
+            let media = crate::media::canonical_encoding_content_type(value)
+                .map_or_else(|()| value.clone(), |parsed| parsed.full);
+            let payload = if binary_only_media(std::slice::from_ref(value)) {
+                PayloadKind::Binary
+            } else if is_json(&media) {
+                PayloadKind::Json
+            } else {
+                PayloadKind::Text
+            };
+            (media, payload)
+        })
+        .collect::<Vec<_>>();
+    let bytes = arms
+        .iter()
+        .filter(|(_, payload)| *payload == PayloadKind::Binary)
+        .count();
+    if bytes == 0 || bytes == arms.len() {
+        return Vec::new();
+    }
+    arms
 }
 
 /// How a response part whose Encoding Object declares nesting decodes its own body (§4.15.2), as the request side splits it, or `None` when the part does not nest; nesting that cannot apply is reported (OASTS5116) where it declares `prefixEncoding` or `itemEncoding`.
@@ -2957,6 +3013,7 @@ fn nested_response_parts(
                     &nested.schema,
                     &nested.encodings,
                     version,
+                    FieldFraming::PerMedia,
                     projector,
                     sink,
                 ),
@@ -3146,6 +3203,7 @@ fn response_table(
                                 &media.schema,
                                 &media.encodings,
                                 oas_version,
+                                FieldFraming::ByName,
                                 projector,
                                 sink,
                             ),
@@ -8590,7 +8648,7 @@ mod tests {
                 schema,
                 encoding.as_ref(),
                 OasVersion::V3_2,
-                position,
+                (position, FieldFraming::ByName),
                 &projector,
                 "",
                 &mut DiagnosticSink::new(),
@@ -15319,16 +15377,127 @@ mod tests {
                     MultipartResponsePayload::Text,
                     vec![location.clone(), ("X-Revision".to_owned(), false)]
                 )],
-                // The rest admits a string and every listed media type decodes it as text (`image/*` keeps the schema-derived text), so it decodes as text, as a by-name part with that list does.
+                // The rest constrains nothing and its media mix text with images, so each part decodes under the media it arrives under.
                 Some((
                     PartNaming::Unnamed,
-                    MultipartResponsePayload::Text,
+                    MultipartResponsePayload::Selected,
                     vec![location]
                 )),
                 1,
                 false
             )
         );
+        let rest = plans["readPage"]
+            .multipart
+            .as_ref()
+            .and_then(MultipartResponsePlan::as_positional)
+            .and_then(|plan| plan.rest.as_ref())
+            .expect("an open rest");
+        assert_eq!(
+            rest.shape.selected,
+            vec![
+                ("text/css".to_owned(), PayloadKind::Text),
+                ("text/javascript".to_owned(), PayloadKind::Text),
+                ("image/*".to_owned(), PayloadKind::Binary),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_response_part_mixing_text_and_byte_media_decodes_by_its_media_where_it_is_ordered_by_position()
+     {
+        let mixed = || json!({ "contentType": "text/plain, image/png, application/json" });
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": { "/r": { "get": {
+                "operationId": "readMixed",
+                "responses": { "200": { "description": "ok", "content": { "multipart/mixed": {
+                    "schema": { "type": "array", "prefixItems": [
+                        {},
+                        { "type": "string" },
+                        {},
+                        {},
+                        { "type": "object", "properties": { "inner": {} } }
+                    ] },
+                    "prefixEncoding": [
+                        mixed(),
+                        mixed(),
+                        { "contentType": "image/png, image/*" },
+                        { "contentType": "text/plain, application/xml" },
+                        { "contentType": "multipart/form-data", "encoding": { "inner": mixed() } }
+                    ]
+                } } } }
+            } } }
+        });
+        let (plans, diagnostics) = response_plans(&document);
+        assert_eq!(diagnostics, Vec::<ReportedDiagnostic>::new());
+        let positional = plans["readMixed"]
+            .multipart
+            .as_ref()
+            .and_then(MultipartResponsePlan::as_positional)
+            .expect("a response decoded by position");
+        let mixed_arms = vec![
+            ("text/plain".to_owned(), PayloadKind::Text),
+            ("image/png".to_owned(), PayloadKind::Binary),
+            ("application/json".to_owned(), PayloadKind::Json),
+        ];
+        let shapes = positional
+            .prefix
+            .iter()
+            .map(|part| (part.shape.payload, part.shape.selected.clone()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            shapes[..4],
+            [
+                (MultipartResponsePayload::Selected, mixed_arms.clone()),
+                // A string schema, a list of byte media alone and a list of text media alone each keep one decoding.
+                (MultipartResponsePayload::Text, vec![]),
+                (MultipartResponsePayload::Binary, vec![]),
+                (MultipartResponsePayload::Wire, vec![]),
+            ]
+        );
+        // A nested form-data part decodes its parts the same way.
+        let Some(MultipartResponsePlan::Named(nested)) = &positional.prefix[4].shape.nested else {
+            panic!("a nested form-data part");
+        };
+        assert_eq!(
+            (
+                nested.parts[0].shape.payload,
+                nested.parts[0].shape.selected.clone()
+            ),
+            (MultipartResponsePayload::Selected, mixed_arms)
+        );
+    }
+
+    #[test]
+    fn a_response_part_mixing_text_and_byte_media_decodes_by_its_own_content_type_by_name() {
+        // A by-name `multipart/form-data` response keeps the decoding it had before, in every version that parses response encodings.
+        for version in ["3.1.1", "3.2.0"] {
+            let document = json!({
+                "openapi": version,
+                "info": { "title": "t", "version": "1" },
+                "paths": { "/r": { "get": {
+                    "operationId": "readForm",
+                    "responses": { "200": { "description": "ok", "content": { "multipart/form-data": {
+                        "schema": { "type": "object", "properties": { "p": {} } },
+                        "encoding": { "p": { "contentType": "text/plain, image/png" } }
+                    } } } }
+                } } }
+            });
+            let (plans, _) = response_plans(&document);
+            let Some(MultipartResponsePlan::Named(plan)) = &plans["readForm"].multipart else {
+                panic!("a by-name multipart response");
+            };
+            assert_eq!(
+                (
+                    plan.parts[0].shape.payload,
+                    plan.parts[0].shape.selected.clone()
+                ),
+                (MultipartResponsePayload::Wire, vec![]),
+                "{version}"
+            );
+        }
     }
 
     #[test]

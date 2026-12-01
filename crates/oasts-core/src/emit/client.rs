@@ -3525,6 +3525,12 @@ fn positional_decoding_note(
     {
         note.push_str(" A binary part decodes to Uint8Array.");
     }
+    if parts
+        .iter()
+        .any(|part| part.shape.payload == MultipartResponsePayload::Selected)
+    {
+        note.push_str(" A part whose media mix text and bytes decodes under the declared media its Content-Type matches, a text media to a string and a byte media to Uint8Array, and one matching none of them fails the decode.");
+    }
     if parts.iter().any(|part| !part.headers.is_empty()) {
         note.push_str(" A part whose Encoding Object declares headers decodes to an object of its body and those headers, as the raw strings received; a missing required header fails the decode.");
     }
@@ -3600,7 +3606,14 @@ fn collect_response_shape_imports<'a>(
             Some(plan) => {
                 collect_response_shape_imports(renderer, response_plan_shapes(plan), imports)
             }
-            None if shape.payload != MultipartResponsePayload::Binary => {
+            // A part decoded by its media names its schema only through a JSON media.
+            None if shape.payload != MultipartResponsePayload::Binary
+                && (shape.payload != MultipartResponsePayload::Selected
+                    || shape
+                        .selected
+                        .iter()
+                        .any(|(_, payload)| *payload == PayloadKind::Json)) =>
+            {
                 renderer.collect_operation_imports(
                     &shape.schema,
                     TypePosition::Response,
@@ -3772,6 +3785,28 @@ fn render_multipart_part_type(
             "Uint8Array[]".to_owned()
         } else {
             "Uint8Array".to_owned()
+        };
+    }
+    if shape.payload == MultipartResponsePayload::Selected {
+        // Text media decode to a string, byte media to bytes, and JSON media to the value the schema types.
+        let mut members: Vec<String> = Vec::new();
+        for (_, payload) in &shape.selected {
+            let member = match payload {
+                PayloadKind::Text => "string".to_owned(),
+                PayloadKind::Binary => "Uint8Array".to_owned(),
+                PayloadKind::Json => {
+                    renderer.render_type(&shape.schema, TypePosition::Response, axis, indent)
+                }
+            };
+            if !members.contains(&member) {
+                members.push(member);
+            }
+        }
+        let union = members.join(" | ");
+        return if shape.repeated {
+            format!("({union})[]")
+        } else {
+            union
         };
     }
     renderer.render_type(&shape.schema, TypePosition::Response, axis, indent)
@@ -5115,8 +5150,24 @@ fn render_multipart_shape(shape: &MultipartResponseShape) -> String {
 }
 
 /// A part's `payload` value, followed by its `nested` plan for a nested multipart part.
+/// A part decoded by the media it arrives under follows its `payload` with the admitted media and the payload each decodes to.
 fn render_response_content(shape: &MultipartResponseShape) -> String {
     match &shape.nested {
+        None if shape.payload == MultipartResponsePayload::Selected => format!(
+            "\"selected\", admitted: [{}], payloads: [{}]",
+            shape
+                .selected
+                .iter()
+                .map(|(media, _)| render_ts_string(media))
+                .collect::<Vec<_>>()
+                .join(", "),
+            shape
+                .selected
+                .iter()
+                .map(|(_, payload)| render_ts_string(payload.as_str()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
         None => render_ts_string(shape.payload.as_str()),
         Some(plan) => format!("\"multipart\", nested: {}", render_response_plan(plan)),
     }
@@ -12606,6 +12657,58 @@ mod tests {
             content.contains(" * - response 200 multipart/related: the parts decode in order into the array, part i as item i, with no Content-Disposition read. A response with fewer parts than the 1 its schema requires fails to decode. A part whose Encoding Object declares headers decodes to an object of its body and those headers, as the raw strings received; a missing required header fails the decode.\n"),
             "{content}"
         );
+    }
+
+    #[test]
+    fn a_positional_response_part_mixing_text_and_byte_media_decodes_to_the_union_of_its_media() {
+        // Past the prefix, a part constraining nothing whose media mix text and bytes decodes to a string or bytes; a JSON media adds the value its schema types, here a component that constrains nothing.
+        let document = positional_response_document(
+            json!({ "multipart/mixed": {
+                "schema": {
+                    "type": "array",
+                    "prefixItems": [{ "$ref": "#/components/schemas/Anything" }],
+                    "items": {}
+                },
+                "prefixEncoding": [{ "contentType": "application/json, image/png" }],
+                "itemEncoding": { "contentType": "text/css, text/javascript, image/*" }
+            } }),
+            json!({ "schemas": { "Anything": { "description": "Any value" } } }),
+        );
+        let content = emit_validated_operation(document, "read", true, false);
+        assert_eq!(
+            read_data_type(&content),
+            "[Anything | Uint8Array, ...(string | Uint8Array)[]]"
+        );
+        assert!(
+            content.contains(r#"plan: { prefix: [{ naming: { kind: "unnamed" }, payload: "selected", admitted: ["application/json", "image/png"], payloads: ["json", "binary"] }], rest: { naming: { kind: "unnamed" }, payload: "selected", admitted: ["text/css", "text/javascript", "image/*"], payloads: ["text", "text", "binary"] }, required: 1 }"#),
+            "{content}"
+        );
+        assert!(
+            content
+                .contains("import type { Anything } from \"../../types/components/anything.js\";"),
+            "{content}"
+        );
+        assert!(
+            content.contains(" A part whose media mix text and bytes decodes under the declared media its Content-Type matches, a text media to a string and a byte media to Uint8Array, and one matching none of them fails the decode.\n"),
+            "{content}"
+        );
+    }
+
+    #[test]
+    fn a_positional_response_part_mixing_text_and_byte_media_imports_nothing_it_does_not_name() {
+        let document = positional_response_document(
+            json!({ "multipart/mixed": {
+                "schema": { "type": "array", "prefixItems": [{ "$ref": "#/components/schemas/Anything" }] },
+                "prefixEncoding": [{ "contentType": "text/plain, image/png" }]
+            } }),
+            json!({ "schemas": { "Anything": { "description": "Any value" } } }),
+        );
+        let content = emit_validated_operation(document, "read", true, false);
+        assert_eq!(
+            read_data_type(&content),
+            "[string | Uint8Array, ...unknown[]]"
+        );
+        assert!(!content.contains("components/anything.js"), "{content}");
     }
 
     #[test]
