@@ -1,0 +1,136 @@
+// Type-level assertions for the OpenAPI 3.2 multipart bodies this fixture orders by position: unnamed parts (§4.15.4.6), parts with a required header (§4.15.4.7), nested multipart (§4.15.4.10), multipart/form-data modelled as an array, and responses whose schema says nothing about their parts.
+// The file has no runtime behavior and is typechecked only after the emitter writes the sibling `../generated` and `../generated-msw` trees.
+//
+// Imports use `.js` suffixes because emit.importExtension resolves to `.js` over the on-disk `.ts`.
+
+import type { Metadata } from "../generated/types/components/metadata.js";
+import type { Metadata as MswMetadata } from "../generated-msw/types/components/metadata.js";
+import type { ReadDocumentResponse200 } from "../generated/types/operations/readdocument.js";
+import type { UploadDocumentRequest } from "../generated/types/operations/uploaddocument.js";
+import type { ClosedPartsInput } from "../generated/client/operations/closedparts.js";
+import type { PublishPageInput } from "../generated/client/operations/publishpage.js";
+import type { ReadBundleResult } from "../generated/client/operations/readbundle.js";
+import type { ReadDocumentResult } from "../generated/client/operations/readdocument.js";
+import type { ReadFormResult } from "../generated/client/operations/readform.js";
+import type { ReadMixedResult } from "../generated/client/operations/readmixed.js";
+import type { ReadTailResult } from "../generated/client/operations/readtail.js";
+import type { SendBundleInput } from "../generated/client/operations/sendbundle.js";
+import type { SubmitAttachmentsInput } from "../generated/client/operations/submitattachments.js";
+import type { SubmitFormInput } from "../generated/client/operations/submitform.js";
+import type { UploadAvatarInput } from "../generated/client/operations/uploadavatar.js";
+import type { UploadDocumentInput } from "../generated/client/operations/uploaddocument.js";
+import type { ClosedPartsResolverInput } from "../generated-msw/msw/handlers/closedparts.js";
+import type { PublishPageResolverInput } from "../generated-msw/msw/handlers/publishpage.js";
+import type { SendBundleResolverInput } from "../generated-msw/msw/handlers/sendbundle.js";
+import type { SubmitAttachmentsResolverInput } from "../generated-msw/msw/handlers/submitattachments.js";
+import type { SubmitFormResolverInput } from "../generated-msw/msw/handlers/submitform.js";
+import type { UploadDocumentResolverInput } from "../generated-msw/msw/handlers/uploaddocument.js";
+
+// Invariant type equality: true only when A and B are mutually assignable in both variance positions.
+// One-way assignability would let a too-wide declared type pass silently.
+type Equal<A, B> =
+  (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
+type Expect<T extends true> = T;
+
+// 1. A request body ordered by position is a tuple, one element per part.
+// An unconstrained part with a byte-only Content-Type is an upload, and a range (`image/*`) makes the caller name the concrete type it sends.
+type AssertUploadDocumentInput = Expect<
+  Equal<UploadDocumentInput["body"], [Metadata, { body: Blob | File; contentType: string }]>
+>;
+// Declared part headers wrap the value; a header whose schema is `false` must not be sent, so `Content-ID` is absent, and the `anyOf` of a string and an always-passing schema admits any value.
+type AssertPublishPageInput = Expect<
+  Equal<
+    PublishPageInput["body"],
+    [
+      { body: string; headers: { "Content-Location": string } },
+      ...{ body: unknown; contentType: string; headers: { "Content-Location": string } }[],
+    ]
+  >
+>;
+// `items: false` closes the tuple.
+type AssertClosedPartsInput = Expect<Equal<ClosedPartsInput["body"], [string, Metadata]>>;
+// A nested multipart/mixed part is the tuple of its own parts.
+type AssertSendBundleInput = Expect<
+  Equal<SendBundleInput["body"], [unknown[], [{ [key: string]: unknown }, string, Blob | File]]>
+>;
+
+// A required part header cannot be left out.
+export const pageWithLocation: PublishPageInput["body"] = [
+  { body: "<p>hi</p>", headers: { "Content-Location": "https://encoding.example.test/index.html" } },
+];
+// @ts-expect-error The root part of the page declares Content-Location as required.
+export const pageWithoutLocation: PublishPageInput["body"] = [{ body: "<p>hi</p>", headers: {} }];
+
+// 2. multipart/form-data modelled as an array is a tuple of one-member objects, each keyed by its part's name; past the prefix, `items: {}` lets the caller name each part.
+type AssertSubmitFormInput = Expect<
+  Equal<SubmitFormInput["body"], [{ meta: Metadata }, { file: Blob | File }, ...{ note: string }[]]>
+>;
+type AssertSubmitAttachmentsInput = Expect<
+  Equal<SubmitAttachmentsInput["body"], [{ meta: Metadata }, ...{ [name: string]: Blob | File }[]]>
+>;
+// By name, an unconstrained property with a byte-only Content-Type is an upload too.
+type AssertUploadAvatarInput = Expect<Equal<UploadAvatarInput["body"]["avatar"], Blob | File>>;
+
+// 3. A response ordered by position decodes to a tuple: an unconstrained part with a byte-only Content-Type is bytes, and the open rest decodes each further part by its own Content-Type.
+type AssertReadDocumentData = Expect<
+  Equal<Extract<ReadDocumentResult, { ok: true }>["data"], [Metadata, Uint8Array, ...unknown[]]>
+>;
+type AssertReadBundleData = Expect<
+  Equal<
+    Extract<ReadBundleResult, { ok: true }>["data"],
+    [unknown[], [{ [key: string]: unknown }, string, Uint8Array, ...unknown[]], ...unknown[]]
+  >
+>;
+// With no schema, or one that constrains nothing, every part is decoded by its own Content-Type.
+type AssertReadMixedData = Expect<
+  Equal<Extract<ReadMixedResult, { outcome: 200 }>["data"], unknown[]>
+>;
+type AssertReadMixedUnconstrainedData = Expect<
+  Equal<Extract<ReadMixedResult, { outcome: 203 }>["data"], unknown[]>
+>;
+// A part whose Encoding Object declares headers decodes to its body and those headers, as received.
+type AssertReadTailData = Expect<
+  Equal<
+    Extract<ReadTailResult, { ok: true }>["data"],
+    [
+      { body: string; headers: { "Content-Location": string; "X-Revision"?: string } },
+      ...Metadata[],
+    ]
+  >
+>;
+type AssertReadFormData = Expect<
+  Equal<
+    Extract<ReadFormResult, { ok: true }>["data"],
+    [{ meta: Metadata }, { file: Uint8Array }, ...{ note: string }[]]
+  >
+>;
+
+// 4. An MSW resolver receives the decoded parts as a tuple, with bytes for an upload.
+type AssertUploadDocumentResolver = Expect<
+  Equal<UploadDocumentResolverInput["body"], [MswMetadata, Uint8Array]>
+>;
+type AssertPublishPageResolver = Expect<
+  Equal<PublishPageResolverInput["body"], [string, ...unknown[]]>
+>;
+type AssertClosedPartsResolver = Expect<
+  Equal<ClosedPartsResolverInput["body"], [string, MswMetadata]>
+>;
+type AssertSendBundleResolver = Expect<
+  Equal<SendBundleResolverInput["body"], [unknown[], [{ [key: string]: unknown }, string, Uint8Array]]>
+>;
+type AssertSubmitFormResolver = Expect<
+  Equal<
+    SubmitFormResolverInput["body"],
+    [{ meta: MswMetadata }, { file: Uint8Array }, ...{ note: string }[]]
+  >
+>;
+type AssertSubmitAttachmentsResolver = Expect<
+  Equal<
+    SubmitAttachmentsResolverInput["body"],
+    [{ meta: MswMetadata }, ...{ [name: string]: Uint8Array }[]]
+  >
+>;
+
+// 5. The types artifact represents a multipart payload as `unknown`.
+type AssertUploadDocumentRequest = Expect<Equal<UploadDocumentRequest["body"], unknown>>;
+type AssertReadDocumentResponse = Expect<Equal<ReadDocumentResponse200, unknown>>;
