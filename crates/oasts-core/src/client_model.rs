@@ -5097,6 +5097,7 @@ mod tests {
             encodings: Vec::new(),
             prefix_encodings: Vec::new(),
             item_encoding: None,
+            item_schema_ignored: false,
             streaming_marked,
             sequence: None,
             oas_version: OasVersion::V3_1,

@@ -42,6 +42,10 @@ const CODE_RESPONSE_STATUS_DUPLICATE: &str = "OASTS2106";
 const CODE_VERSION_MISMATCH: &str = "OASTS2108";
 /// An OpenAPI 3.2 `itemSchema` this compiler does not apply: on a request body or response media type that is not sequential, or in parameter, header or querystring `content`, which is read as one value.
 const CODE_ITEM_SCHEMA_IGNORED: &str = "OASTS2110";
+/// An OpenAPI 3.2 `encoding` beside `prefixEncoding` or `itemEncoding` in one Media Type Object or one Encoding Object, which §4.14.1 and §4.15.1.1 forbid. `encoding` is kept and the positional fields are ignored.
+const CODE_ENCODING_CONFLICT: &str = "OASTS2125";
+/// An OpenAPI 3.2 positional or nested encoding field, or an RFC 6570 field of a positional part, that cannot apply where it is declared and is ignored.
+const CODE_ENCODING_IGNORED: &str = "OASTS2126";
 const CODE_MEDIA_TYPE: &str = "OASTS2111";
 const CODE_DUPLICATE_MEDIA_TYPE: &str = "OASTS2112";
 const CODE_RESERVED_HEADER_PARAMETER: &str = "OASTS2113";
@@ -354,6 +358,70 @@ struct ParsedParameters {
 enum ContentOwner {
     Payload,
     WholeValue,
+}
+
+/// What `parse_media_object_schema` reads from a Media Type Object.
+struct MediaObjectSchema {
+    schema: SchemaNode,
+    schema_present: bool,
+    sequence: Option<Sequence>,
+    /// Whether an OpenAPI 3.2 request-body or response `multipart/*` media type declared an `itemSchema`, which is ignored (`CODE_ITEM_SCHEMA_IGNORED`).
+    item_schema_ignored: bool,
+}
+
+/// The Encoding Objects a Media Type Object applies, by name and by position.
+#[derive(Default)]
+struct MediaEncodings {
+    by_name: Vec<(String, EncodingObject)>,
+    by_position: Vec<EncodingObject>,
+    item: Option<Box<EncodingObject>>,
+}
+
+/// What kind of content an Encoding Object's entries encode, which decides whether their RFC 6570 fields apply (OAS 3.2 §4.15.1.2).
+#[derive(Clone, Copy, PartialEq)]
+enum EncodingParent {
+    /// Form fields: urlencoded content, or `multipart/form-data` by name or by position. RFC 6570 fields apply there and make `contentType` ignored. Every by-name map is read this way, as before OpenAPI 3.2.
+    FormFields,
+    /// The unnamed parts of a multipart media type other than form data, encoded by position, where RFC 6570 fields do not apply.
+    UnnamedParts,
+}
+
+/// Why the fields an Encoding Object nests do not apply to it.
+#[derive(Clone, Copy)]
+enum NestedEncodingsIgnored {
+    /// The document is older than OpenAPI 3.2.
+    BeforeV3_2,
+    /// The Encoding Object is in parameter, header or querystring content.
+    WholeValue,
+    /// The part's own RFC 6570 fields make its `contentType` ignored.
+    ContentTypeIgnored,
+    /// The part's `contentType` admits no multipart media type.
+    NotMultipart,
+}
+
+/// The fields an OpenAPI 3.2 Encoding Object nests (§4.15.1.1), in the order they are read.
+const NESTED_ENCODING_FIELDS: [&str; 3] = ["encoding", "prefixEncoding", "itemEncoding"];
+
+/// The OpenAPI 3.2 positional encoding fields of a Media Type Object or an Encoding Object (§4.14.5.2).
+const POSITIONAL_ENCODING_FIELDS: [&str; 2] = ["prefixEncoding", "itemEncoding"];
+
+/// The canonical essences of an Encoding Object `contentType` list, skipping values that do not parse.
+fn content_type_essences(content_type: Option<&[String]>) -> impl Iterator<Item = String> + '_ {
+    content_type
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|value| crate::media::canonical_encoding_content_type(value).ok())
+        .map(|parsed| crate::media::media_essence(&parsed.full).to_owned())
+}
+
+/// Whether a media type or range can match a multipart media type.
+fn admits_multipart(essence: &str) -> bool {
+    essence == "*/*" || essence.starts_with("multipart/")
+}
+
+/// Whether a media type or range can match `multipart/form-data`, whose parts are named and so take `encoding` by name (§4.14.5.1).
+fn admits_form_data(essence: &str) -> bool {
+    matches!(essence, "*/*" | "multipart/*" | "multipart/form-data")
 }
 
 /// The OpenAPI 3.2 sequential media types (§4.14.3.1), by the framing of their items.
@@ -1627,14 +1695,14 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             parser.parse_media_object_schema(&media, &canonical.essence, ContentOwner::WholeValue)
         };
         // A referenced Media Type Object is parsed once for each place that names it.
-        let (schema, _, _) = if std::ptr::eq(media.value, value) {
+        let parsed = if std::ptr::eq(media.value, value) {
             parse(self)
         } else {
             self.parse_held(parse)
         };
         ContentSchema::Parsed {
             media_type: canonical.full,
-            schema: Box::new(schema),
+            schema: Box::new(parsed.schema),
         }
     }
 
@@ -2061,53 +2129,41 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             }
             canonical_keys.insert(canonical.full.clone(), (parsed.len(), raw_name.clone()));
             let parse = |parser: &mut Self| {
-                let (schema, schema_present, sequence) =
-                    parser.parse_media_object_schema(&media, &canonical.essence, owner);
-                let encodings = if parse_encodings
-                    && (canonical.essence == "application/x-www-form-urlencoded"
-                        || canonical.essence.starts_with("multipart/"))
-                {
-                    media
-                        .value
-                        .get("encoding")
-                        .map_or_else(Vec::new, |encoding| {
-                            parser.parse_encodings(NodeView {
-                                doc_id: media.doc_id,
-                                pointer: append_pointer(&media.pointer, "encoding"),
-                                value: encoding,
-                            })
-                        })
-                } else {
-                    Vec::new()
-                };
+                let parsed = parser.parse_media_object_schema(&media, &canonical.essence, owner);
+                let encodings = parser.parse_media_encodings(
+                    &media,
+                    &canonical.essence,
+                    parse_encodings,
+                    owner,
+                );
                 let examples =
                     parser.media_type_examples(media.doc_id, &media.pointer, media.value);
-                (schema, schema_present, sequence, encodings, examples)
+                (parsed, encodings, examples)
             };
             // A referenced Media Type Object is parsed once for each place that names it.
-            let (schema, schema_present, sequence, encodings, examples) =
-                if std::ptr::eq(media.value, value) {
-                    parse(self)
-                } else {
-                    self.parse_held(parse)
-                };
+            let (parsed_schema, encodings, examples) = if std::ptr::eq(media.value, value) {
+                parse(self)
+            } else {
+                self.parse_held(parse)
+            };
             parsed.push(Some(MediaType {
                 essence: canonical.essence,
                 full: canonical.full,
                 range_kind: canonical.range_kind,
                 raw_name: raw_name.clone(),
-                schema,
-                schema_present,
+                schema: parsed_schema.schema,
+                schema_present: parsed_schema.schema_present,
                 examples,
-                encodings,
-                prefix_encodings: Vec::new(),
-                item_encoding: None,
+                encodings: encodings.by_name,
+                prefix_encodings: encodings.by_position,
+                item_encoding: encodings.item,
+                item_schema_ignored: parsed_schema.item_schema_ignored,
                 streaming_marked: media
                     .value
                     .get("x-oasts-streaming")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
-                sequence,
+                sequence: parsed_schema.sequence,
                 oas_version: self.version,
                 source: self.source(node.doc_id, &pointer),
             }));
@@ -2132,19 +2188,49 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             .unwrap_or(node)
     }
 
-    /// The schema a resolved Media Type Object gives its content, with the framing of an OpenAPI 3.2 sequential media type in a request body or response.
+    /// The schema a resolved Media Type Object gives its content, with the framing of an OpenAPI 3.2 sequential media type in a request body or response, and whether its `itemSchema` was ignored on an OpenAPI 3.2 request-body or response multipart media type.
+    /// Every Media Type Object passes here, parameter and header content included, so this is also where positional encoding fields are reported in a document or a place they cannot apply to.
     fn parse_media_object_schema(
         &mut self,
         media: &NodeView<'graph>,
         essence: &str,
         owner: ContentOwner,
-    ) -> (SchemaNode, bool, Option<Sequence>) {
+    ) -> MediaObjectSchema {
         let sequential = match owner {
             ContentOwner::Payload if self.version >= OasVersion::V3_2 => {
                 sequential_essence(essence)
             }
             ContentOwner::Payload | ContentOwner::WholeValue => None,
         };
+        for field in POSITIONAL_ENCODING_FIELDS {
+            if media.value.get(field).is_none() {
+                continue;
+            }
+            let ignored = if self.version < OasVersion::V3_2 {
+                Some((
+                    CODE_UNSUPPORTED,
+                    format!("media type '{field}' requires OpenAPI 3.2 and is ignored"),
+                ))
+            } else if matches!(owner, ContentOwner::WholeValue) {
+                Some((
+                    CODE_ENCODING_IGNORED,
+                    format!(
+                        "'{field}' does not apply to parameter, header or querystring content and is ignored"
+                    ),
+                ))
+            } else {
+                None
+            };
+            if let Some((code, message)) = ignored {
+                self.sink.push(self.warning_diagnostic(
+                    code,
+                    media.doc_id,
+                    &append_pointer(&media.pointer, field),
+                    message,
+                ));
+            }
+        }
+        let mut item_schema_ignored = false;
         if media.value.get("itemSchema").is_some() {
             let ignored = if self.version < OasVersion::V3_2 {
                 Some((
@@ -2152,6 +2238,8 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                     "media type 'itemSchema' requires OpenAPI 3.2 and is ignored".to_owned(),
                 ))
             } else if sequential.is_none() {
+                item_schema_ignored =
+                    matches!(owner, ContentOwner::Payload) && essence.starts_with("multipart/");
                 Some((
                     CODE_ITEM_SCHEMA_IGNORED,
                     format!("'itemSchema' is not supported on '{essence}' and is ignored"),
@@ -2168,11 +2256,19 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 ));
             }
         }
-        if let Some(framing) = sequential {
-            return self.parse_sequential_media(media, essence, framing);
+        let (schema, schema_present, sequence) = if let Some(framing) = sequential {
+            self.parse_sequential_media(media, essence, framing)
+        } else {
+            let (schema, present) =
+                self.parse_media_schema(media.doc_id, &media.pointer, media.value);
+            (schema, present, None)
+        };
+        MediaObjectSchema {
+            schema,
+            schema_present,
+            sequence,
+            item_schema_ignored,
         }
-        let (schema, present) = self.parse_media_schema(media.doc_id, &media.pointer, media.value);
-        (schema, present, None)
     }
 
     /// The per-item schema of an OpenAPI 3.2 sequential media type (§4.14.3.1.1). `itemSchema` types each item; failing that, `schema` describes the whole sequence as an array, so its `items` do. For server-sent events whose `data` the item schema declares as JSON (§4.14.4), the `contentSchema` of that `data` is the per-item schema instead, and the item schema is kept as the envelope each framed event is checked against.
@@ -2575,7 +2671,211 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
         }
     }
 
-    fn parse_encodings(&mut self, node: NodeView<'graph>) -> Vec<(String, EncodingObject)> {
+    /// The Encoding Objects a Media Type Object applies (§4.14.5): `encoding` by name on urlencoded and multipart content wherever `parse_encodings` admits it, and from OpenAPI 3.2 `prefixEncoding` and `itemEncoding` by position on request-body and response multipart content.
+    /// `parse_media_object_schema` reports positional fields in an earlier document or in content read as one value, so here they are only left unread.
+    fn parse_media_encodings(
+        &mut self,
+        media: &NodeView<'graph>,
+        essence: &str,
+        parse_encodings: bool,
+        owner: ContentOwner,
+    ) -> MediaEncodings {
+        let multipart = essence.starts_with("multipart/");
+        if self.version >= OasVersion::V3_2 && matches!(owner, ContentOwner::Payload) {
+            if multipart {
+                return self.parse_multipart_encodings(
+                    media,
+                    admits_form_data(essence),
+                    owner,
+                    &format!("'{essence}'"),
+                );
+            }
+            let by_name = media.value.get("encoding").is_some();
+            for field in POSITIONAL_ENCODING_FIELDS {
+                if media.value.get(field).is_some() {
+                    let pointer = append_pointer(&media.pointer, field);
+                    self.sink.push(if by_name {
+                        self.encoding_conflict(media.doc_id, &pointer, field)
+                    } else {
+                        self.warning_diagnostic(
+                            CODE_ENCODING_IGNORED,
+                            media.doc_id,
+                            &pointer,
+                            format!("'{field}' applies only to multipart media types and is ignored on '{essence}'"),
+                        )
+                    });
+                }
+            }
+        }
+        let by_name = match media.value.get("encoding") {
+            Some(encoding)
+                if parse_encodings
+                    && (multipart || essence == "application/x-www-form-urlencoded") =>
+            {
+                self.parse_encoding_map(
+                    NodeView {
+                        doc_id: media.doc_id,
+                        pointer: append_pointer(&media.pointer, "encoding"),
+                        value: encoding,
+                    },
+                    EncodingParent::FormFields,
+                    owner,
+                )
+            }
+            _ => Vec::new(),
+        };
+        MediaEncodings {
+            by_name,
+            ..MediaEncodings::default()
+        }
+    }
+
+    /// The error for a positional encoding field declared beside `encoding`, which the specification forbids in every Media Type Object and Encoding Object.
+    fn encoding_conflict(&self, doc_id: DocId, pointer: &str, field: &str) -> Diagnostic {
+        self.input_diagnostic(
+            CODE_ENCODING_CONFLICT,
+            doc_id,
+            pointer,
+            format!("'{field}' must not appear beside 'encoding' and is ignored"),
+        )
+    }
+
+    /// The OpenAPI 3.2 `encoding`, `prefixEncoding` and `itemEncoding` of multipart content, a Media Type Object's or a nested part's.
+    /// The positional fields beside `encoding` are an error and ignored, and `encoding` applies only to content that can be `multipart/form-data`, whose parts have names; `content` names the other content in that diagnostic.
+    fn parse_multipart_encodings(
+        &mut self,
+        node: &NodeView<'graph>,
+        form_data: bool,
+        owner: ContentOwner,
+        content: &str,
+    ) -> MediaEncodings {
+        let mut encodings = MediaEncodings::default();
+        let by_name = node.value.get("encoding");
+        if by_name.is_some() {
+            for field in POSITIONAL_ENCODING_FIELDS {
+                if node.value.get(field).is_some() {
+                    let diagnostic = self.encoding_conflict(
+                        node.doc_id,
+                        &append_pointer(&node.pointer, field),
+                        field,
+                    );
+                    self.sink.push(diagnostic);
+                }
+            }
+        } else {
+            let parent = if form_data {
+                EncodingParent::FormFields
+            } else {
+                EncodingParent::UnnamedParts
+            };
+            (encodings.by_position, encodings.item) =
+                self.parse_positional_encodings(node, parent, owner);
+        }
+        if let Some(value) = by_name {
+            let pointer = append_pointer(&node.pointer, "encoding");
+            if form_data {
+                encodings.by_name = self.parse_encoding_map(
+                    NodeView {
+                        doc_id: node.doc_id,
+                        pointer,
+                        value,
+                    },
+                    EncodingParent::FormFields,
+                    owner,
+                );
+            } else {
+                self.sink.push(self.warning_diagnostic(
+                    CODE_ENCODING_IGNORED,
+                    node.doc_id,
+                    &pointer,
+                    format!("'encoding' by name is not supported on {content}, whose parts are encoded by position, and is ignored"),
+                ));
+            }
+        }
+        encodings
+    }
+
+    /// The `prefixEncoding` and `itemEncoding` of OpenAPI 3.2 multipart content. A `prefixEncoding` entry that is not an object is reported and takes the default encoding, so the entries after it keep their positions.
+    fn parse_positional_encodings(
+        &mut self,
+        node: &NodeView<'graph>,
+        parent: EncodingParent,
+        owner: ContentOwner,
+    ) -> (Vec<EncodingObject>, Option<Box<EncodingObject>>) {
+        let mut by_position = Vec::new();
+        if let Some(value) = node.value.get("prefixEncoding") {
+            let pointer = append_pointer(&node.pointer, "prefixEncoding");
+            if let Some(entries) = value.as_array() {
+                by_position.reserve_exact(entries.len());
+                for (index, entry) in entries.iter().enumerate() {
+                    let entry_node = NodeView {
+                        doc_id: node.doc_id,
+                        pointer: append_pointer_index(&pointer, index),
+                        value: entry,
+                    };
+                    by_position.push(self.parse_encoding_entry(entry_node, parent, owner));
+                }
+            } else {
+                self.shape_error(node.doc_id, &pointer, "prefixEncoding must be an array");
+            }
+        }
+        let item = node.value.get("itemEncoding").and_then(|value| {
+            let pointer = append_pointer(&node.pointer, "itemEncoding");
+            if let Some(object) = value.as_object() {
+                Some(Box::new(self.parse_encoding_object(
+                    NodeView {
+                        doc_id: node.doc_id,
+                        pointer,
+                        value,
+                    },
+                    object,
+                    parent,
+                    owner,
+                )))
+            } else {
+                self.shape_error(node.doc_id, &pointer, "itemEncoding must be an object");
+                None
+            }
+        });
+        (by_position, item)
+    }
+
+    /// One `prefixEncoding` entry, or the default Encoding Object, reported, when the entry is not an object.
+    fn parse_encoding_entry(
+        &mut self,
+        node: NodeView<'graph>,
+        parent: EncodingParent,
+        owner: ContentOwner,
+    ) -> EncodingObject {
+        if let Some(object) = node.value.as_object() {
+            return self.parse_encoding_object(node, object, parent, owner);
+        }
+        self.shape_error(
+            node.doc_id,
+            &node.pointer,
+            "prefixEncoding entry must be an object",
+        );
+        EncodingObject {
+            content_type: None,
+            headers: Vec::new(),
+            style: None,
+            explode: None,
+            allow_reserved: false,
+            allow_reserved_explicit: false,
+            encodings: Vec::new(),
+            prefix_encodings: Vec::new(),
+            item_encoding: None,
+            source: self.source(node.doc_id, &node.pointer),
+        }
+    }
+
+    /// An `encoding` map, by name.
+    fn parse_encoding_map(
+        &mut self,
+        node: NodeView<'graph>,
+        parent: EncodingParent,
+        owner: ContentOwner,
+    ) -> Vec<(String, EncodingObject)> {
         let Some(object) = node.value.as_object() else {
             self.shape_error(node.doc_id, &node.pointer, "encoding must be an object");
             return Vec::new();
@@ -2584,54 +2884,179 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             .iter()
             .filter_map(|(name, value)| {
                 let pointer = append_pointer(&node.pointer, name);
-                let Some(encoding) = value.as_object() else {
+                let Some(object) = value.as_object() else {
                     self.shape_error(node.doc_id, &pointer, "encoding value must be an object");
                     return None;
                 };
-                let encoding_node = NodeView {
-                    doc_id: node.doc_id,
-                    pointer,
-                    value,
-                };
-                let content_type =
-                    encoding
-                        .get("contentType")
-                        .and_then(Value::as_str)
-                        .map(|value| {
-                            crate::media::split_media_type_list(value)
-                                .unwrap_or_else(|()| vec![value])
-                                .into_iter()
-                                .map(str::trim)
-                                .map(str::to_owned)
-                                .collect()
-                        });
-                let headers = encoding.get("headers").map_or_else(Vec::new, |headers| {
-                    self.parse_encoding_headers(NodeView {
+                let encoding = self.parse_encoding_object(
+                    NodeView {
                         doc_id: node.doc_id,
-                        pointer: append_pointer(&encoding_node.pointer, "headers"),
-                        value: headers,
-                    })
-                });
-                let style = self.parse_param_style(&encoding_node, encoding, "encoding");
-                Some((
-                    name.clone(),
-                    EncodingObject {
-                        content_type,
-                        headers,
-                        style,
-                        explode: encoding.get("explode").and_then(Value::as_bool),
-                        allow_reserved: bool_field(encoding, "allowReserved"),
-                        allow_reserved_explicit: encoding
-                            .get("allowReserved")
-                            .is_some_and(Value::is_boolean),
-                        encodings: Vec::new(),
-                        prefix_encodings: Vec::new(),
-                        item_encoding: None,
-                        source: self.source(encoding_node.doc_id, &encoding_node.pointer),
+                        pointer,
+                        value,
                     },
-                ))
+                    object,
+                    parent,
+                    owner,
+                );
+                Some((name.clone(), encoding))
             })
             .collect()
+    }
+
+    /// One Encoding Object, `object` being its value, with the Encoding Objects nested in it.
+    /// Under unnamed parts encoded by position, RFC 6570 fields are reported and ignored (§4.15.1.2).
+    fn parse_encoding_object(
+        &mut self,
+        node: NodeView<'graph>,
+        object: &'graph Map<String, Value>,
+        parent: EncodingParent,
+        owner: ContentOwner,
+    ) -> EncodingObject {
+        let content_type = object
+            .get("contentType")
+            .and_then(Value::as_str)
+            .map(|value| {
+                crate::media::split_media_type_list(value)
+                    .unwrap_or_else(|()| vec![value])
+                    .into_iter()
+                    .map(str::trim)
+                    .map(str::to_owned)
+                    .collect()
+            });
+        let headers = object.get("headers").map_or_else(Vec::new, |headers| {
+            self.parse_encoding_headers(NodeView {
+                doc_id: node.doc_id,
+                pointer: append_pointer(&node.pointer, "headers"),
+                value: headers,
+            })
+        });
+        let mut encoding = EncodingObject {
+            content_type,
+            headers,
+            style: None,
+            explode: None,
+            allow_reserved: false,
+            allow_reserved_explicit: false,
+            encodings: Vec::new(),
+            prefix_encodings: Vec::new(),
+            item_encoding: None,
+            source: self.source(node.doc_id, &node.pointer),
+        };
+        match parent {
+            EncodingParent::FormFields => {
+                encoding.style = self.parse_param_style(&node, object, "encoding");
+                encoding.explode = object.get("explode").and_then(Value::as_bool);
+                encoding.allow_reserved = bool_field(object, "allowReserved");
+                encoding.allow_reserved_explicit =
+                    object.get("allowReserved").is_some_and(Value::is_boolean);
+            }
+            EncodingParent::UnnamedParts => {
+                for field in ["style", "explode", "allowReserved"] {
+                    if object.contains_key(field) {
+                        self.sink.push(self.warning_diagnostic(
+                            CODE_ENCODING_IGNORED,
+                            node.doc_id,
+                            &append_pointer(&node.pointer, field),
+                            format!("'{field}' does not apply to a part encoded by position outside multipart/form-data and is ignored"),
+                        ));
+                    }
+                }
+            }
+        }
+        let nested = self.parse_nested_encodings(&node, &encoding, owner);
+        encoding.encodings = nested.by_name;
+        encoding.prefix_encodings = nested.by_position;
+        encoding.item_encoding = nested.item;
+        encoding
+    }
+
+    /// The Encoding Objects an Encoding Object nests (§4.15.2), which apply only in OpenAPI 3.2 request-body and response content, to a part whose `contentType` can be multipart and is not ignored for RFC 6570 fields.
+    fn parse_nested_encodings(
+        &mut self,
+        node: &NodeView<'graph>,
+        encoding: &EncodingObject,
+        owner: ContentOwner,
+    ) -> MediaEncodings {
+        if NESTED_ENCODING_FIELDS
+            .iter()
+            .all(|field| node.value.get(field).is_none())
+        {
+            return MediaEncodings::default();
+        }
+        let essences = content_type_essences(encoding.content_type.as_deref()).collect::<Vec<_>>();
+        let multipart = essences.iter().any(|essence| admits_multipart(essence));
+        let urlencoded = essences
+            .iter()
+            .any(|essence| essence == "application/x-www-form-urlencoded");
+        let ignored = if self.version < OasVersion::V3_2 {
+            NestedEncodingsIgnored::BeforeV3_2
+        } else if matches!(owner, ContentOwner::WholeValue) {
+            NestedEncodingsIgnored::WholeValue
+        } else if encoding.has_rfc6570_fields() {
+            // Only a form-field parent leaves these fields set: under unnamed parts they are not read.
+            NestedEncodingsIgnored::ContentTypeIgnored
+        } else if !multipart {
+            NestedEncodingsIgnored::NotMultipart
+        } else {
+            return self.parse_multipart_encodings(
+                node,
+                essences.iter().any(|essence| admits_form_data(essence)),
+                owner,
+                "a multipart part other than multipart/form-data",
+            );
+        };
+        let diagnostics = NESTED_ENCODING_FIELDS
+            .iter()
+            .filter(|field| node.value.get(**field).is_some())
+            .map(|field| {
+                let (code, message) = match ignored {
+                    NestedEncodingsIgnored::BeforeV3_2 => (
+                        CODE_UNSUPPORTED,
+                        format!("Encoding Object '{field}' requires OpenAPI 3.2 and is ignored"),
+                    ),
+                    NestedEncodingsIgnored::WholeValue => (
+                        CODE_ENCODING_IGNORED,
+                        format!(
+                            "nested '{field}' does not apply to parameter, header or querystring content and is ignored"
+                        ),
+                    ),
+                    // The specification forbids the positional fields beside `encoding` wherever they are declared.
+                    NestedEncodingsIgnored::ContentTypeIgnored | NestedEncodingsIgnored::NotMultipart
+                        if *field != "encoding" && node.value.get("encoding").is_some() =>
+                    {
+                        return self.encoding_conflict(
+                            node.doc_id,
+                            &append_pointer(&node.pointer, field),
+                            field,
+                        );
+                    }
+                    NestedEncodingsIgnored::ContentTypeIgnored => (
+                        CODE_ENCODING_IGNORED,
+                        format!(
+                            "nested '{field}' is ignored because 'style', 'explode' or 'allowReserved' makes this part's contentType ignored"
+                        ),
+                    ),
+                    NestedEncodingsIgnored::NotMultipart if *field == "encoding" && urlencoded => (
+                        CODE_ENCODING_IGNORED,
+                        "nested 'encoding' on an application/x-www-form-urlencoded part is not supported and is ignored".to_owned(),
+                    ),
+                    NestedEncodingsIgnored::NotMultipart => (
+                        CODE_ENCODING_IGNORED,
+                        format!(
+                            "nested '{field}' applies only to a part whose contentType is a multipart media type and is ignored"
+                        ),
+                    ),
+                };
+                self.warning_diagnostic(
+                    code,
+                    node.doc_id,
+                    &append_pointer(&node.pointer, field),
+                    message,
+                )
+            })
+            .collect::<Vec<_>>();
+        self.sink.extend(diagnostics);
+        MediaEncodings::default()
     }
 
     fn parse_encoding_headers(&mut self, node: NodeView<'graph>) -> Vec<(String, EncodingHeader)> {
@@ -15526,6 +15951,884 @@ mod tests {
                     .collect::<Vec<_>>(),
                 ["x-next"],
                 "{version}"
+            );
+        }
+    }
+
+    const UP_REQUEST: &str = "/paths/~1up/post/requestBody/content";
+    const UP_RESPONSE: &str = "/paths/~1up/post/responses/200/content";
+
+    /// A document whose one operation, `POST /up`, takes `request` as its request-body content and answers 200 with `response`.
+    fn encoding_document(version: &str, request: Value, response: Value) -> Value {
+        json!({
+            "openapi": version,
+            "paths": { "/up": { "post": {
+                "requestBody": { "content": request },
+                "responses": { "200": { "description": "ok", "content": response } }
+            } } }
+        })
+    }
+
+    /// Every diagnostic as `(code, severity, pointer, message)`, sorted so that a test does not depend on the order parsing visits the document in.
+    fn sorted_diagnostics(sink: &DiagnosticSink) -> Vec<Owned> {
+        sorted(
+            sites_and_messages(sink)
+                .into_iter()
+                .map(|(code, severity, pointer, message)| {
+                    (
+                        code.to_owned(),
+                        severity,
+                        pointer.to_owned(),
+                        message.to_owned(),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    fn sorted(mut diagnostics: Vec<Owned>) -> Vec<Owned> {
+        diagnostics.sort();
+        diagnostics
+    }
+
+    fn diagnostic(code: &str, severity: Severity, pointer: &str, message: &str) -> Owned {
+        (
+            code.to_owned(),
+            severity,
+            pointer.to_owned(),
+            message.to_owned(),
+        )
+    }
+
+    /// Every Encoding Object of a media type, depth first, as its pointer below the media type and its `contentType` list (`-` when absent).
+    fn encoding_tree(media: &MediaType) -> Vec<String> {
+        let base = &media.source.json_pointer;
+        media
+            .encoding_objects()
+            .map(|encoding| {
+                format!(
+                    "{} {}",
+                    encoding
+                        .source
+                        .json_pointer
+                        .strip_prefix(base.as_str())
+                        .unwrap_or(&encoding.source.json_pointer),
+                    encoding
+                        .content_type
+                        .as_ref()
+                        .map_or_else(|| "-".to_owned(), |values| values.join(", "))
+                )
+            })
+            .collect()
+    }
+
+    fn request_media<'ir>(ir: &'ir Ir, essence: &str) -> &'ir MediaType {
+        ir.operations[0]
+            .request_body
+            .as_ref()
+            .expect("request body")
+            .media_types
+            .iter()
+            .find(|media| media.essence == essence)
+            .expect("request media type")
+    }
+
+    fn response_media<'ir>(ir: &'ir Ir, essence: &str) -> &'ir MediaType {
+        ir.operations[0].responses[0]
+            .media_types
+            .iter()
+            .find(|media| media.essence == essence)
+            .expect("response media type")
+    }
+
+    #[test]
+    fn positional_and_nested_encodings_parse_in_3_2() {
+        let mixed = json!({
+            "schema": { "type": "array" },
+            "prefixEncoding": [
+                {
+                    "contentType": "multipart/mixed",
+                    "prefixEncoding": [{ "contentType": "text/plain" }],
+                    "itemEncoding": { "contentType": "image/png" }
+                },
+                {
+                    "contentType": "application/json",
+                    "headers": { "X-Id": { "schema": { "type": "string" } } }
+                }
+            ],
+            "itemEncoding": {
+                "contentType": "multipart/form-data",
+                "encoding": { "note": { "contentType": "text/csv" } }
+            }
+        });
+        let form = json!({
+            "encoding": { "file": {
+                "contentType": "multipart/mixed",
+                "prefixEncoding": [{ "contentType": "image/png" }]
+            } }
+        });
+        let (_temp, ir, sink) = parse_value(&encoding_document(
+            "3.2.0",
+            json!({ "multipart/mixed": mixed.clone(), "multipart/form-data": form.clone() }),
+            json!({ "multipart/mixed": mixed, "multipart/form-data": form }),
+        ));
+        assert_eq!(sorted_diagnostics(&sink), []);
+        for media in [
+            request_media(&ir, "multipart/mixed"),
+            response_media(&ir, "multipart/mixed"),
+        ] {
+            assert_eq!(
+                encoding_tree(media),
+                [
+                    "/prefixEncoding/0 multipart/mixed",
+                    "/prefixEncoding/0/prefixEncoding/0 text/plain",
+                    "/prefixEncoding/0/itemEncoding image/png",
+                    "/prefixEncoding/1 application/json",
+                    "/itemEncoding multipart/form-data",
+                    "/itemEncoding/encoding/note text/csv",
+                ]
+            );
+            assert!(media.encodings.is_empty());
+            assert_eq!(media.prefix_encodings[1].headers[0].0, "X-Id");
+            assert!(!media.item_schema_ignored);
+        }
+        for media in [
+            request_media(&ir, "multipart/form-data"),
+            response_media(&ir, "multipart/form-data"),
+        ] {
+            assert_eq!(
+                encoding_tree(media),
+                [
+                    "/encoding/file multipart/mixed",
+                    "/encoding/file/prefixEncoding/0 image/png",
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn positional_and_nested_encodings_require_3_2() {
+        for version in ["3.0.3", "3.1.1"] {
+            let mut document = encoding_document(
+                version,
+                json!({
+                    "multipart/mixed": { "prefixEncoding": [{}], "itemEncoding": {} },
+                    "multipart/form-data": { "encoding": { "file": {
+                        "contentType": "multipart/mixed",
+                        "encoding": {},
+                        "prefixEncoding": [],
+                        "itemEncoding": {}
+                    } } }
+                }),
+                json!({
+                    "multipart/mixed": { "itemEncoding": {} },
+                    "multipart/form-data": { "encoding": { "file": {
+                        "contentType": "multipart/mixed",
+                        "prefixEncoding": []
+                    } } }
+                }),
+            );
+            document["paths"]["/up"]["post"]["parameters"] = json!([{
+                "name": "X-Filter",
+                "in": "header",
+                "content": { "application/json": { "prefixEncoding": [] } }
+            }]);
+            let (_temp, ir, sink) = parse_value(&document);
+            let media =
+                |field: &str| format!("media type '{field}' requires OpenAPI 3.2 and is ignored");
+            let nested = |field: &str| {
+                format!("Encoding Object '{field}' requires OpenAPI 3.2 and is ignored")
+            };
+            let file = format!("{UP_REQUEST}/multipart~1form-data/encoding/file");
+            assert_eq!(
+                sorted_diagnostics(&sink),
+                sorted(vec![
+                    diagnostic(
+                        CODE_UNSUPPORTED,
+                        Severity::Warning,
+                        "/paths/~1up/post/parameters/0/content/application~1json/prefixEncoding",
+                        &media("prefixEncoding")
+                    ),
+                    diagnostic(
+                        CODE_UNSUPPORTED,
+                        Severity::Warning,
+                        &format!("{UP_REQUEST}/multipart~1mixed/prefixEncoding"),
+                        &media("prefixEncoding")
+                    ),
+                    diagnostic(
+                        CODE_UNSUPPORTED,
+                        Severity::Warning,
+                        &format!("{UP_REQUEST}/multipart~1mixed/itemEncoding"),
+                        &media("itemEncoding")
+                    ),
+                    diagnostic(
+                        CODE_UNSUPPORTED,
+                        Severity::Warning,
+                        &format!("{file}/encoding"),
+                        &nested("encoding")
+                    ),
+                    diagnostic(
+                        CODE_UNSUPPORTED,
+                        Severity::Warning,
+                        &format!("{file}/prefixEncoding"),
+                        &nested("prefixEncoding")
+                    ),
+                    diagnostic(
+                        CODE_UNSUPPORTED,
+                        Severity::Warning,
+                        &format!("{file}/itemEncoding"),
+                        &nested("itemEncoding")
+                    ),
+                    diagnostic(
+                        CODE_UNSUPPORTED,
+                        Severity::Warning,
+                        &format!("{UP_RESPONSE}/multipart~1mixed/itemEncoding"),
+                        &media("itemEncoding")
+                    ),
+                ]),
+                "{version}"
+            );
+            assert_eq!(
+                encoding_tree(request_media(&ir, "multipart/form-data")),
+                ["/encoding/file multipart/mixed"],
+                "{version}"
+            );
+            assert_eq!(
+                encoding_tree(request_media(&ir, "multipart/mixed")),
+                Vec::<String>::new(),
+                "{version}"
+            );
+            assert_eq!(
+                encoding_tree(response_media(&ir, "multipart/mixed")),
+                Vec::<String>::new(),
+                "{version}"
+            );
+        }
+    }
+
+    #[test]
+    fn positional_and_nested_encodings_do_not_apply_to_content_read_as_one_value() {
+        let (_temp, ir, sink) = parse_value(&json!({
+            "openapi": "3.2.0",
+            "paths": { "/up": { "get": {
+                "parameters": [
+                    {
+                        "name": "X-Filter",
+                        "in": "header",
+                        "content": { "application/json": { "prefixEncoding": [] } }
+                    },
+                    {
+                        "name": "all",
+                        "in": "querystring",
+                        "content": { "application/x-www-form-urlencoded": {
+                            "itemEncoding": {},
+                            "encoding": { "a": {
+                                "contentType": "multipart/mixed",
+                                "prefixEncoding": []
+                            } }
+                        } }
+                    }
+                ],
+                "responses": { "200": { "description": "ok", "headers": {
+                    "X-Tags": { "content": { "multipart/mixed": { "itemEncoding": {} } } }
+                } } }
+            } } }
+        }));
+        let media = |field: &str| {
+            format!(
+                "'{field}' does not apply to parameter, header or querystring content and is ignored"
+            )
+        };
+        let querystring = "/paths/~1up/get/parameters/1/content/application~1x-www-form-urlencoded";
+        assert_eq!(
+            sorted_diagnostics(&sink),
+            sorted(vec![
+                diagnostic(
+                    CODE_ENCODING_IGNORED,
+                    Severity::Warning,
+                    "/paths/~1up/get/parameters/0/content/application~1json/prefixEncoding",
+                    &media("prefixEncoding")
+                ),
+                diagnostic(
+                    CODE_ENCODING_IGNORED,
+                    Severity::Warning,
+                    &format!("{querystring}/itemEncoding"),
+                    &media("itemEncoding")
+                ),
+                diagnostic(
+                    CODE_ENCODING_IGNORED,
+                    Severity::Warning,
+                    &format!("{querystring}/encoding/a/prefixEncoding"),
+                    "nested 'prefixEncoding' does not apply to parameter, header or querystring content and is ignored"
+                ),
+                diagnostic(
+                    CODE_ENCODING_IGNORED,
+                    Severity::Warning,
+                    "/paths/~1up/get/responses/200/headers/X-Tags/content/multipart~1mixed/itemEncoding",
+                    &media("itemEncoding")
+                ),
+            ])
+        );
+        assert_eq!(
+            encoding_tree(
+                &ir.operations[0]
+                    .querystring
+                    .as_ref()
+                    .expect("querystring")
+                    .media
+            ),
+            ["/encoding/a multipart/mixed"]
+        );
+    }
+
+    #[test]
+    fn positional_encodings_apply_only_to_multipart_media() {
+        let (_temp, ir, sink) = parse_value(&encoding_document(
+            "3.2.0",
+            json!({
+                "application/json": { "prefixEncoding": [], "itemEncoding": {} },
+                "application/x-www-form-urlencoded": {
+                    "encoding": { "a": { "contentType": "text/plain" } },
+                    "itemEncoding": {}
+                }
+            }),
+            json!({ "text/plain": { "prefixEncoding": [{}] } }),
+        ));
+        let ignored = |field: &str, essence: &str| {
+            format!("'{field}' applies only to multipart media types and is ignored on '{essence}'")
+        };
+        assert_eq!(
+            sorted_diagnostics(&sink),
+            sorted(vec![
+                diagnostic(
+                    CODE_ENCODING_IGNORED,
+                    Severity::Warning,
+                    &format!("{UP_REQUEST}/application~1json/prefixEncoding"),
+                    &ignored("prefixEncoding", "application/json")
+                ),
+                diagnostic(
+                    CODE_ENCODING_IGNORED,
+                    Severity::Warning,
+                    &format!("{UP_REQUEST}/application~1json/itemEncoding"),
+                    &ignored("itemEncoding", "application/json")
+                ),
+                diagnostic(
+                    CODE_ENCODING_CONFLICT,
+                    Severity::Error,
+                    &format!("{UP_REQUEST}/application~1x-www-form-urlencoded/itemEncoding"),
+                    "'itemEncoding' must not appear beside 'encoding' and is ignored"
+                ),
+                diagnostic(
+                    CODE_ENCODING_IGNORED,
+                    Severity::Warning,
+                    &format!("{UP_RESPONSE}/text~1plain/prefixEncoding"),
+                    &ignored("prefixEncoding", "text/plain")
+                ),
+            ])
+        );
+        for media in [
+            request_media(&ir, "application/json"),
+            response_media(&ir, "text/plain"),
+        ] {
+            assert_eq!(encoding_tree(media), Vec::<String>::new());
+        }
+        assert_eq!(
+            encoding_tree(request_media(&ir, "application/x-www-form-urlencoded")),
+            ["/encoding/a text/plain"]
+        );
+    }
+
+    #[test]
+    fn encoding_beside_positional_encodings_keeps_encoding() {
+        let (_temp, ir, sink) = parse_value(&encoding_document(
+            "3.2.0",
+            json!({
+                "multipart/form-data": {
+                    "encoding": { "a": { "contentType": "text/plain" } },
+                    "prefixEncoding": [{}],
+                    "itemEncoding": {}
+                },
+                "multipart/mixed": { "prefixEncoding": [{
+                    "contentType": "multipart/form-data",
+                    "encoding": { "b": {} },
+                    "itemEncoding": {}
+                }] },
+                "multipart/related": { "encoding": { "c": {} }, "itemEncoding": {} }
+            }),
+            json!({}),
+        ));
+        let conflict =
+            |field: &str| format!("'{field}' must not appear beside 'encoding' and is ignored");
+        assert_eq!(
+            sorted_diagnostics(&sink),
+            sorted(vec![
+                diagnostic(
+                    CODE_ENCODING_CONFLICT,
+                    Severity::Error,
+                    &format!("{UP_REQUEST}/multipart~1form-data/prefixEncoding"),
+                    &conflict("prefixEncoding")
+                ),
+                diagnostic(
+                    CODE_ENCODING_CONFLICT,
+                    Severity::Error,
+                    &format!("{UP_REQUEST}/multipart~1form-data/itemEncoding"),
+                    &conflict("itemEncoding")
+                ),
+                diagnostic(
+                    CODE_ENCODING_CONFLICT,
+                    Severity::Error,
+                    &format!("{UP_REQUEST}/multipart~1mixed/prefixEncoding/0/itemEncoding"),
+                    &conflict("itemEncoding")
+                ),
+                diagnostic(
+                    CODE_ENCODING_CONFLICT,
+                    Severity::Error,
+                    &format!("{UP_REQUEST}/multipart~1related/itemEncoding"),
+                    &conflict("itemEncoding")
+                ),
+                diagnostic(
+                    CODE_ENCODING_IGNORED,
+                    Severity::Warning,
+                    &format!("{UP_REQUEST}/multipart~1related/encoding"),
+                    "'encoding' by name is not supported on 'multipart/related', whose parts are encoded by position, and is ignored"
+                ),
+            ])
+        );
+        assert_eq!(
+            encoding_tree(request_media(&ir, "multipart/form-data")),
+            ["/encoding/a text/plain"]
+        );
+        assert_eq!(
+            encoding_tree(request_media(&ir, "multipart/mixed")),
+            [
+                "/prefixEncoding/0 multipart/form-data",
+                "/prefixEncoding/0/encoding/b -"
+            ]
+        );
+        assert_eq!(
+            encoding_tree(request_media(&ir, "multipart/related")),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn nested_encodings_apply_only_to_a_multipart_part() {
+        let (_temp, ir, sink) = parse_value(&encoding_document(
+            "3.2.0",
+            json!({ "multipart/form-data": { "encoding": {
+                "json": { "contentType": "application/json", "prefixEncoding": [] },
+                "plain": { "encoding": {} },
+                "form": {
+                    "contentType": "application/x-www-form-urlencoded",
+                    "encoding": {},
+                    "itemEncoding": {}
+                },
+                "any": { "contentType": "*/*", "prefixEncoding": [{ "contentType": "text/plain" }] },
+                "anyForm": { "contentType": "*/*", "encoding": { "x": {} } },
+                "both": { "contentType": "application/json", "encoding": {}, "prefixEncoding": [] }
+            } } }),
+            json!({}),
+        ));
+        let encoding = format!("{UP_REQUEST}/multipart~1form-data/encoding");
+        let not_multipart = |field: &str| {
+            format!(
+                "nested '{field}' applies only to a part whose contentType is a multipart media type and is ignored"
+            )
+        };
+        assert_eq!(
+            sorted_diagnostics(&sink),
+            sorted(vec![
+                diagnostic(
+                    CODE_ENCODING_IGNORED,
+                    Severity::Warning,
+                    &format!("{encoding}/json/prefixEncoding"),
+                    &not_multipart("prefixEncoding")
+                ),
+                diagnostic(
+                    CODE_ENCODING_IGNORED,
+                    Severity::Warning,
+                    &format!("{encoding}/plain/encoding"),
+                    &not_multipart("encoding")
+                ),
+                diagnostic(
+                    CODE_ENCODING_IGNORED,
+                    Severity::Warning,
+                    &format!("{encoding}/form/encoding"),
+                    "nested 'encoding' on an application/x-www-form-urlencoded part is not supported and is ignored"
+                ),
+                diagnostic(
+                    CODE_ENCODING_CONFLICT,
+                    Severity::Error,
+                    &format!("{encoding}/form/itemEncoding"),
+                    "'itemEncoding' must not appear beside 'encoding' and is ignored"
+                ),
+                diagnostic(
+                    CODE_ENCODING_IGNORED,
+                    Severity::Warning,
+                    &format!("{encoding}/both/encoding"),
+                    &not_multipart("encoding")
+                ),
+                diagnostic(
+                    CODE_ENCODING_CONFLICT,
+                    Severity::Error,
+                    &format!("{encoding}/both/prefixEncoding"),
+                    "'prefixEncoding' must not appear beside 'encoding' and is ignored"
+                ),
+            ])
+        );
+        assert_eq!(
+            encoding_tree(request_media(&ir, "multipart/form-data")),
+            [
+                "/encoding/json application/json",
+                "/encoding/plain -",
+                "/encoding/form application/x-www-form-urlencoded",
+                "/encoding/any */*",
+                "/encoding/any/prefixEncoding/0 text/plain",
+                "/encoding/anyForm */*",
+                "/encoding/anyForm/encoding/x -",
+                "/encoding/both application/json",
+            ]
+        );
+    }
+
+    #[test]
+    fn rfc6570_fields_decide_whether_nested_encodings_apply() {
+        let (_temp, ir, sink) = parse_value(&encoding_document(
+            "3.2.0",
+            json!({
+                "multipart/form-data": { "encoding": { "styled": {
+                    "style": "form",
+                    "contentType": "multipart/mixed",
+                    "prefixEncoding": []
+                } } },
+                "application/x-www-form-urlencoded": { "encoding": { "exploded": {
+                    "explode": true,
+                    "contentType": "multipart/mixed",
+                    "encoding": {}
+                } } },
+                "multipart/mixed": { "prefixEncoding": [{
+                    "style": "form",
+                    "contentType": "multipart/mixed",
+                    "itemEncoding": { "contentType": "image/png" }
+                }] }
+            }),
+            json!({}),
+        ));
+        let ignored = |field: &str| {
+            format!(
+                "nested '{field}' is ignored because 'style', 'explode' or 'allowReserved' makes this part's contentType ignored"
+            )
+        };
+        assert_eq!(
+            sorted_diagnostics(&sink),
+            sorted(vec![
+                diagnostic(
+                    CODE_ENCODING_IGNORED,
+                    Severity::Warning,
+                    &format!("{UP_REQUEST}/multipart~1form-data/encoding/styled/prefixEncoding"),
+                    &ignored("prefixEncoding")
+                ),
+                diagnostic(
+                    CODE_ENCODING_IGNORED,
+                    Severity::Warning,
+                    &format!(
+                        "{UP_REQUEST}/application~1x-www-form-urlencoded/encoding/exploded/encoding"
+                    ),
+                    &ignored("encoding")
+                ),
+                diagnostic(
+                    CODE_ENCODING_IGNORED,
+                    Severity::Warning,
+                    &format!("{UP_REQUEST}/multipart~1mixed/prefixEncoding/0/style"),
+                    "'style' does not apply to a part encoded by position outside multipart/form-data and is ignored"
+                ),
+            ])
+        );
+        assert_eq!(
+            encoding_tree(request_media(&ir, "multipart/mixed")),
+            [
+                "/prefixEncoding/0 multipart/mixed",
+                "/prefixEncoding/0/itemEncoding image/png"
+            ]
+        );
+        assert_eq!(
+            encoding_tree(request_media(&ir, "multipart/form-data")),
+            ["/encoding/styled multipart/mixed"]
+        );
+    }
+
+    #[test]
+    fn rfc6570_fields_apply_by_position_only_to_form_data() {
+        let entry = json!({ "style": "form", "explode": true, "allowReserved": false, "contentType": "text/plain" });
+        let (_temp, ir, sink) = parse_value(&encoding_document(
+            "3.2.0",
+            json!({
+                "multipart/mixed": {
+                    "prefixEncoding": [entry.clone()],
+                    "itemEncoding": { "style": "deepObject" }
+                },
+                "multipart/form-data": { "prefixEncoding": [entry] }
+            }),
+            json!({}),
+        ));
+        let ignored = |field: &str| {
+            format!(
+                "'{field}' does not apply to a part encoded by position outside multipart/form-data and is ignored"
+            )
+        };
+        let mixed = format!("{UP_REQUEST}/multipart~1mixed");
+        assert_eq!(
+            sorted_diagnostics(&sink),
+            sorted(vec![
+                diagnostic(
+                    CODE_ENCODING_IGNORED,
+                    Severity::Warning,
+                    &format!("{mixed}/prefixEncoding/0/style"),
+                    &ignored("style")
+                ),
+                diagnostic(
+                    CODE_ENCODING_IGNORED,
+                    Severity::Warning,
+                    &format!("{mixed}/prefixEncoding/0/explode"),
+                    &ignored("explode")
+                ),
+                diagnostic(
+                    CODE_ENCODING_IGNORED,
+                    Severity::Warning,
+                    &format!("{mixed}/prefixEncoding/0/allowReserved"),
+                    &ignored("allowReserved")
+                ),
+                diagnostic(
+                    CODE_ENCODING_IGNORED,
+                    Severity::Warning,
+                    &format!("{mixed}/itemEncoding/style"),
+                    &ignored("style")
+                ),
+            ])
+        );
+        let rfc6570 = |encoding: &EncodingObject| {
+            (
+                encoding.style,
+                encoding.explode,
+                encoding.allow_reserved_explicit,
+            )
+        };
+        let mixed = request_media(&ir, "multipart/mixed");
+        assert_eq!(rfc6570(&mixed.prefix_encodings[0]), (None, None, false));
+        assert_eq!(
+            mixed.prefix_encodings[0].content_type,
+            Some(vec!["text/plain".to_owned()])
+        );
+        assert_eq!(
+            rfc6570(mixed.item_encoding.as_deref().expect("item encoding")),
+            (None, None, false)
+        );
+        assert_eq!(
+            rfc6570(&request_media(&ir, "multipart/form-data").prefix_encodings[0]),
+            (Some(ParamStyle::Form), Some(true), true)
+        );
+    }
+
+    #[test]
+    fn encoding_by_name_applies_only_to_multipart_that_can_be_form_data() {
+        let (_temp, ir, sink) = parse_value(&encoding_document(
+            "3.2.0",
+            json!({
+                "multipart/mixed": { "encoding": { "a": {} } },
+                "multipart/form-data": { "encoding": { "part": {
+                    "contentType": "multipart/related",
+                    "encoding": { "x": {} }
+                } } }
+            }),
+            json!({ "multipart/*": { "encoding": { "a": { "contentType": "text/plain" } } } }),
+        ));
+        assert_eq!(
+            sorted_diagnostics(&sink),
+            sorted(vec![
+                diagnostic(
+                    CODE_ENCODING_IGNORED,
+                    Severity::Warning,
+                    &format!("{UP_REQUEST}/multipart~1mixed/encoding"),
+                    "'encoding' by name is not supported on 'multipart/mixed', whose parts are encoded by position, and is ignored"
+                ),
+                diagnostic(
+                    CODE_ENCODING_IGNORED,
+                    Severity::Warning,
+                    &format!("{UP_REQUEST}/multipart~1form-data/encoding/part/encoding"),
+                    "'encoding' by name is not supported on a multipart part other than multipart/form-data, whose parts are encoded by position, and is ignored"
+                ),
+            ])
+        );
+        assert_eq!(
+            encoding_tree(request_media(&ir, "multipart/mixed")),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            encoding_tree(request_media(&ir, "multipart/form-data")),
+            ["/encoding/part multipart/related"]
+        );
+        assert_eq!(
+            encoding_tree(response_media(&ir, "multipart/*")),
+            ["/encoding/a text/plain"]
+        );
+    }
+
+    #[test]
+    fn malformed_positional_encodings_are_shape_errors() {
+        let (_temp, ir, sink) = parse_value(&encoding_document(
+            "3.2.0",
+            json!({
+                "multipart/mixed": {
+                    "prefixEncoding": [1, { "contentType": "text/plain" }],
+                    "itemEncoding": []
+                },
+                "multipart/form-data": { "encoding": { "file": {
+                    "contentType": "multipart/mixed",
+                    "prefixEncoding": "x"
+                } } }
+            }),
+            json!({
+                "multipart/mixed": { "prefixEncoding": {} },
+                "multipart/form-data": { "encoding": { "a": {
+                    "contentType": "multipart/form-data",
+                    "encoding": []
+                } } }
+            }),
+        ));
+        assert_eq!(
+            sorted_diagnostics(&sink),
+            sorted(vec![
+                diagnostic(
+                    CODE_SHAPE,
+                    Severity::Error,
+                    &format!("{UP_REQUEST}/multipart~1mixed/prefixEncoding/0"),
+                    "prefixEncoding entry must be an object"
+                ),
+                diagnostic(
+                    CODE_SHAPE,
+                    Severity::Error,
+                    &format!("{UP_REQUEST}/multipart~1mixed/itemEncoding"),
+                    "itemEncoding must be an object"
+                ),
+                diagnostic(
+                    CODE_SHAPE,
+                    Severity::Error,
+                    &format!("{UP_REQUEST}/multipart~1form-data/encoding/file/prefixEncoding"),
+                    "prefixEncoding must be an array"
+                ),
+                diagnostic(
+                    CODE_SHAPE,
+                    Severity::Error,
+                    &format!("{UP_RESPONSE}/multipart~1mixed/prefixEncoding"),
+                    "prefixEncoding must be an array"
+                ),
+                diagnostic(
+                    CODE_SHAPE,
+                    Severity::Error,
+                    &format!("{UP_RESPONSE}/multipart~1form-data/encoding/a/encoding"),
+                    "encoding must be an object"
+                ),
+            ])
+        );
+        let mixed = request_media(&ir, "multipart/mixed");
+        assert_eq!(
+            encoding_tree(mixed),
+            ["/prefixEncoding/0 -", "/prefixEncoding/1 text/plain"]
+        );
+        assert!(mixed.item_encoding.is_none());
+        assert_eq!(
+            encoding_tree(request_media(&ir, "multipart/form-data")),
+            ["/encoding/file multipart/mixed"]
+        );
+    }
+
+    #[test]
+    fn an_ignored_multipart_item_schema_is_recorded() {
+        let (_temp, ir, _sink) = parse_value(&json!({
+            "openapi": "3.2.0",
+            "paths": { "/up": { "post": {
+                "parameters": [{
+                    "name": "all",
+                    "in": "querystring",
+                    "content": { "multipart/mixed": { "itemSchema": {} } }
+                }],
+                "requestBody": { "content": {
+                    "multipart/mixed": { "itemSchema": {} },
+                    "multipart/related": { "schema": { "type": "array" } }
+                } },
+                "responses": { "200": { "description": "ok", "content": {
+                    "multipart/form-data": { "itemSchema": {} },
+                    "application/json": { "itemSchema": {} }
+                } } }
+            } } }
+        }));
+        let ignored = |media: &MediaType| (media.essence.clone(), media.item_schema_ignored);
+        assert_eq!(
+            [
+                ignored(request_media(&ir, "multipart/mixed")),
+                ignored(request_media(&ir, "multipart/related")),
+                ignored(response_media(&ir, "multipart/form-data")),
+                ignored(response_media(&ir, "application/json")),
+                ignored(
+                    &ir.operations[0]
+                        .querystring
+                        .as_ref()
+                        .expect("querystring")
+                        .media
+                ),
+            ],
+            [
+                ("multipart/mixed".to_owned(), true),
+                ("multipart/related".to_owned(), false),
+                ("multipart/form-data".to_owned(), true),
+                ("application/json".to_owned(), false),
+                ("multipart/mixed".to_owned(), false),
+            ]
+        );
+        let (_temp, ir, _sink) = parse_value(&encoding_document(
+            "3.1.1",
+            json!({ "multipart/mixed": { "itemSchema": {} } }),
+            json!({}),
+        ));
+        assert!(!request_media(&ir, "multipart/mixed").item_schema_ignored);
+    }
+
+    #[test]
+    fn a_referenced_media_type_parses_its_positional_encodings_where_it_is_named() {
+        let (_temp, ir, sink) = parse_value(&json!({
+            "openapi": "3.2.0",
+            "paths": { "/up": { "post": {
+                "requestBody": { "content": {
+                    "multipart/mixed": { "$ref": "#/components/mediaTypes/Parts" }
+                } },
+                "responses": { "200": { "description": "ok", "content": {
+                    "multipart/mixed": { "$ref": "#/components/mediaTypes/Parts" }
+                } } }
+            } } },
+            "components": { "mediaTypes": { "Parts": {
+                "prefixEncoding": [{ "style": "form", "contentType": "text/plain" }]
+            } } }
+        }));
+        assert_eq!(
+            sorted_diagnostics(&sink),
+            [diagnostic(
+                CODE_ENCODING_IGNORED,
+                Severity::Warning,
+                "/components/mediaTypes/Parts/prefixEncoding/0/style",
+                "'style' does not apply to a part encoded by position outside multipart/form-data and is ignored"
+            )]
+        );
+        for media in [
+            request_media(&ir, "multipart/mixed"),
+            response_media(&ir, "multipart/mixed"),
+        ] {
+            assert_eq!(
+                media.prefix_encodings[0].source.json_pointer,
+                "/components/mediaTypes/Parts/prefixEncoding/0"
+            );
+            assert_eq!(
+                media.prefix_encodings[0].content_type,
+                Some(vec!["text/plain".to_owned()])
             );
         }
     }
