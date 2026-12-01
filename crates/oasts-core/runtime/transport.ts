@@ -183,6 +183,28 @@ export type MultipartFieldPlan = {
   readonly filename: boolean;
 };
 
+// How a part of an OpenAPI 3.2 multipart body encoded by position gets its Content-Disposition name: a part of any multipart media type other than `multipart/form-data` is unnamed and gets none.
+export type PositionalPartNaming = { readonly kind: 'unnamed' };
+
+export type PositionalPartPlan = {
+  readonly naming: PositionalPartNaming;
+  readonly payload: 'json' | 'text' | 'binary';
+  // Per-admitted-media payload kinds, index-for-index with contentType.admitted, as for a multipart field.
+  readonly payloads?: readonly ('json' | 'text' | 'binary')[];
+  readonly contentType: MultipartContentTypePolicy;
+  // Whether the element is a `{ body, contentType?, headers? }` wrapper, independent of the content-type policy: a part whose media the caller selects, or that carries part headers. Under a fixed policy the wrapper's contentType is not read.
+  readonly wrapper: boolean;
+  // The part headers the caller supplies in the wrapper's `headers`, written in this order.
+  readonly headers?: readonly { readonly name: string; readonly required: boolean }[];
+};
+
+// One part per item of the caller's array, in order: `prefix[i]` for the leading items, then `rest` for every later one, or no later item when it is null.
+export type PositionalMultipartPlan = {
+  readonly prefix: readonly PositionalPartPlan[];
+  readonly rest: PositionalPartPlan | null;
+  readonly required: number;
+};
+
 // A request body ships its encoder rather than a `kind` tag, for the same reason a multipart
 // response entry ships its decoder (see `MultipartResponseDecoder`): a tag would force `execute` to
 // name every branch statically, so every generated client — JSON body, no body at all — would carry
@@ -1531,6 +1553,146 @@ async function serializeMultipart(
   }
   const encoded = await encodeMultipart(parts);
   return { body: Uint8Array.from(encoded.body), contentType: `${media}; boundary=${encoded.boundary}` };
+}
+
+/** An OpenAPI 3.2 multipart request body encoded by position, sent under its declared media type unless a content-discriminated body selects one. */
+export function positionalMultipartBody(
+  plan: PositionalMultipartPlan,
+  declared: string,
+): BodyEncoder {
+  return (input, mediaType) => serializePositionalMultipart(plan, input, mediaType ?? declared);
+}
+
+async function serializePositionalMultipart(
+  plan: PositionalMultipartPlan,
+  input: unknown,
+  mediaType: string,
+): Promise<SerializedBody> {
+  const media = multipartMediaWithoutBoundary(mediaType);
+  if (!Array.isArray(input)) {
+    throw new TypeError('positional multipart body must be an array');
+  }
+  const items: readonly unknown[] = input;
+  // Trailing absent parts are not sent. A part's position is its only identity, so an absent part before a present one cannot be skipped.
+  let length = items.length;
+  while (length > 0 && items[length - 1] === undefined) {
+    length -= 1;
+  }
+  if (length < plan.required) {
+    throw new TypeError(
+      `positional multipart body has ${length} parts, fewer than the ${plan.required} it requires`,
+    );
+  }
+  const parts: MultipartPart[] = [];
+  for (const [index, slot] of plan.prefix.slice(0, length).entries()) {
+    parts.push(await positionalPart(slot, index, items[index], length - 1));
+  }
+  if (length > plan.prefix.length) {
+    if (plan.rest === null) {
+      throw new TypeError(
+        `positional multipart body takes at most ${plan.prefix.length} parts, got ${length}`,
+      );
+    }
+    for (let index = plan.prefix.length; index < length; index += 1) {
+      parts.push(await positionalPart(plan.rest, index, items[index], length - 1));
+    }
+  }
+  const encoded = await encodeMultipart(parts, media);
+  return { body: Uint8Array.from(encoded.body), contentType: encoded.contentTypeHeader };
+}
+
+async function positionalPart(
+  plan: PositionalPartPlan,
+  index: number,
+  element: unknown,
+  last: number,
+): Promise<MultipartPart> {
+  if (element === undefined) {
+    throw new TypeError(`positional multipart part ${index} is missing but part ${last} is present`);
+  }
+  if (element === null) {
+    throw new TypeError(`positional multipart part ${index} cannot be null`);
+  }
+  let wrapper: Readonly<Record<string, unknown>> | undefined;
+  if (plan.wrapper) {
+    if (!isRecord(element)) {
+      throw new TypeError(`positional multipart part ${index} wrapper must be an object`);
+    }
+    wrapper = element;
+  }
+  const body = wrapper === undefined ? element : wrapper.body;
+  if (body === null || body === undefined) {
+    throw new TypeError(`positional multipart part ${index} has no body`);
+  }
+  const media = positionalMedia(plan, wrapper?.contentType, index);
+  const payload = await multipartPayload(media.payload, body);
+  const headers = positionalHeaders(plan, wrapper?.headers, index);
+  return {
+    payload,
+    ...(media.contentType === undefined ? {} : { contentType: media.contentType }),
+    ...(headers.length === 0 ? {} : { headers }),
+  };
+}
+
+function positionalMedia(
+  plan: PositionalPartPlan,
+  selected: unknown,
+  index: number,
+): { readonly contentType: string | undefined; readonly payload: PositionalPartPlan['payload'] } {
+  if (plan.contentType.kind === 'none') {
+    return { contentType: undefined, payload: plan.payload };
+  }
+  if (plan.contentType.kind === 'fixed') {
+    return { contentType: plan.contentType.value, payload: plan.payload };
+  }
+  const chosen = selectedMediaType(selected, plan.contentType.admitted, mediaItself);
+  const payload = plan.payloads === undefined ? plan.payload : plan.payloads[chosen.index];
+  if (payload === undefined) {
+    throw new TypeError(
+      `positional multipart part ${index} has no payload kind for the selected media type`,
+    );
+  }
+  return { contentType: chosen.concrete, payload };
+}
+
+// Only the declared names are read, as own members, and in plan order, so nothing the caller's object carries beyond them reaches the wire.
+function positionalHeaders(
+  plan: PositionalPartPlan,
+  supplied: unknown,
+  index: number,
+): (readonly [string, string])[] {
+  const declared = plan.headers ?? [];
+  if (declared.length === 0) {
+    return [];
+  }
+  if (supplied !== undefined && !isRecord(supplied)) {
+    throw new TypeError(`positional multipart part ${index} headers must be an object`);
+  }
+  const lines: (readonly [string, string])[] = [];
+  for (const header of declared) {
+    const value =
+      isRecord(supplied) && Object.hasOwn(supplied, header.name) ? supplied[header.name] : undefined;
+    if (value === undefined) {
+      if (header.required) {
+        throw new TypeError(
+          `positional multipart part ${index} is missing required header ${header.name}`,
+        );
+      }
+      continue;
+    }
+    if (
+      typeof value !== 'string' &&
+      typeof value !== 'number' &&
+      typeof value !== 'boolean' &&
+      typeof value !== 'bigint'
+    ) {
+      throw new TypeError(
+        `positional multipart part ${index} header ${header.name} must be a string, number, boolean or bigint`,
+      );
+    }
+    lines.push([header.name, String(value)]);
+  }
+  return lines;
 }
 
 /** A JSON request body under the declared media type. */

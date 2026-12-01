@@ -601,10 +601,13 @@ export function serializeMediaType(parsed: ParsedMediaType): string {
 
 //#region oxs:helper:multipart
 export type MultipartPart = {
-  readonly name: string;
+  // A part with no name gets no Content-Disposition, and so no filename either.
+  readonly name?: string;
   readonly payload: Uint8Array;
   readonly contentType?: string;
   readonly filename?: string;
+  // Further part header fields, written after Content-Type in order.
+  readonly headers?: readonly (readonly [string, string])[];
 };
 
 export type MultipartBody = {
@@ -630,23 +633,44 @@ function concatMultipartBytes(
   return concatenated;
 }
 
-function buildEncapsulatedPart(part: MultipartPart): Uint8Array {
-  let contentDisposition =
-    `Content-Disposition: form-data; name="${escapeMultipartName(part.name)}"`;
-  if (part.filename !== undefined) {
-    contentDisposition +=
-      `; filename="${encodeMultipartFilenameValue(part.filename)}"`;
-  }
+const MULTIPART_HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
 
-  const headerLines = [contentDisposition];
+// A header value is written into the part's header block as is, so a line break or any other control character but a horizontal tab (RFC 9110 §5.5) would let it end the field and write another.
+function multipartHeaderLine(name: string, value: string): string {
+  if (!MULTIPART_HEADER_NAME.test(name)) {
+    throw new TypeError(`multipart part header name ${JSON.stringify(name)} is not a token`);
+  }
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if ((code < 0x20 && code !== 0x09) || code === 0x7f) {
+      throw new TypeError(`multipart part header ${name} value contains a control character`);
+    }
+  }
+  return `${name}: ${value}`;
+}
+
+function buildEncapsulatedPart(part: MultipartPart): Uint8Array {
+  const headerLines: string[] = [];
+  if (part.name !== undefined) {
+    let contentDisposition =
+      `Content-Disposition: form-data; name="${escapeMultipartName(part.name)}"`;
+    if (part.filename !== undefined) {
+      contentDisposition +=
+        `; filename="${encodeMultipartFilenameValue(part.filename)}"`;
+    }
+    headerLines.push(contentDisposition);
+  }
   if (part.contentType !== undefined) {
     headerLines.push(`Content-Type: ${part.contentType}`);
   }
+  for (const [name, value] of part.headers ?? []) {
+    headerLines.push(multipartHeaderLine(name, value));
+  }
 
-  return concatMultipartBytes([
-    UTF8_ENCODER.encode(`${headerLines.join("\r\n")}\r\n\r\n`),
-    part.payload,
-  ]);
+  // A part with no header field is its blank line and its body (RFC 2046 §5.1.1).
+  const head =
+    headerLines.length === 0 ? "\r\n" : `${headerLines.join("\r\n")}\r\n\r\n`;
+  return concatMultipartBytes([UTF8_ENCODER.encode(head), part.payload]);
 }
 
 function multipartBytesContain(
@@ -732,14 +756,16 @@ function buildMultipartBody(
   return concatMultipartBytes(chunks);
 }
 
+// `mediaType` carries no `boundary` parameter of its own: the boundary is chosen here, from the parts.
 export async function encodeMultipart(
   parts: readonly MultipartPart[],
+  mediaType = "multipart/form-data",
 ): Promise<MultipartBody> {
   const encapsulatedParts = parts.map(buildEncapsulatedPart);
   const boundary = await multipartBoundary(parts, encapsulatedParts);
   return {
     boundary,
-    contentTypeHeader: `multipart/form-data; boundary=${boundary}`,
+    contentTypeHeader: `${mediaType}; boundary=${boundary}`,
     body: buildMultipartBody(boundary, encapsulatedParts),
   };
 }
