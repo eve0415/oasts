@@ -3619,10 +3619,18 @@ fn diagnose_array_form_data(
             FormDataSlotNaming::Caller => format!("item {index}"),
         };
         if let Some(source) = unstyled {
+            let content_type = if slot
+                .encoding
+                .is_some_and(|encoding| encoding.content_type.is_some())
+            {
+                ", and so is its contentType"
+            } else {
+                ""
+            };
             slot_sink.push(source_diagnostic(
                 CODE_ARRAY_FORM_DATA_ENCODING_IGNORED,
                 format!(
-                    "style, explode and allowReserved on the multipart/form-data part '{label}' are ignored: its value is an array or an object, which a part encoded by position sends as JSON"
+                    "style, explode and allowReserved on the multipart/form-data part '{label}' are ignored{content_type}: its value is an array or an object, which a part encoded by position sends as JSON"
                 ),
                 source,
                 Severity::Warning,
@@ -13079,7 +13087,8 @@ mod tests {
                         one_property("tags", json!({ "type": "array", "items": { "type": "string" } })),
                         one_property("count", json!({ "type": "integer" })),
                         one_property("bad\u{1}", json!({ "type": "string" })),
-                        one_property("doc", json!({ "type": "string" }))
+                        one_property("doc", json!({ "type": "string" })),
+                        one_property("obj", json!({ "type": "object", "properties": { "x": { "type": "string" } } }))
                     ], "items": {} },
                     "prefixEncoding": [
                         { "style": "form", "explode": true, "contentType": "text/plain" },
@@ -13089,7 +13098,8 @@ mod tests {
                             "Content-Disposition": { "schema": { "const": "attachment" } },
                             "X-Trace": { "schema": { "type": "string" } },
                             "X Trace": { "schema": { "type": "string" } }
-                        } }
+                        } },
+                        { "style": "deepObject", "explode": true }
                     ],
                     "itemEncoding": { "headers": { "Content-Disposition": { "schema": { "const": "attachment" } } } }
                 } }),
@@ -13140,7 +13150,7 @@ mod tests {
                     CODE_ARRAY_FORM_DATA_ENCODING_IGNORED,
                     Severity::Warning,
                     "/paths/~1encoded/post/requestBody/content/multipart~1form-data; boundary=abc/prefixEncoding/0",
-                    "style, explode and allowReserved on the multipart/form-data part 'tags' are ignored: its value is an array or an object, which a part encoded by position sends as JSON",
+                    "style, explode and allowReserved on the multipart/form-data part 'tags' are ignored, and so is its contentType: its value is an array or an object, which a part encoded by position sends as JSON",
                 ),
                 (
                     "OASTS5101",
@@ -13172,6 +13182,12 @@ mod tests {
                     Severity::Warning,
                     "/paths/~1encoded/post/requestBody/content/multipart~1form-data; boundary=abc/prefixEncoding/3/headers/X Trace",
                     "multipart field 'doc' declares header 'X Trace', but it is never emitted because RFC 7578 §4.8 permits only Content-Disposition, Content-Type, and Content-Transfer-Encoding part headers",
+                ),
+                (
+                    CODE_ARRAY_FORM_DATA_ENCODING_IGNORED,
+                    Severity::Warning,
+                    "/paths/~1encoded/post/requestBody/content/multipart~1form-data; boundary=abc/prefixEncoding/4",
+                    "style, explode and allowReserved on the multipart/form-data part 'obj' are ignored: its value is an array or an object, which a part encoded by position sends as JSON",
                 ),
                 (
                     "OASTS5101",
