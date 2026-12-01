@@ -172,6 +172,9 @@ paths:
                 - type: string
                 - $ref: '#/components/schemas/Metadata'
               items: false
+            prefixEncoding:
+              - contentType: text/plain
+              - contentType: application/json
             itemEncoding:
               contentType: text/plain
       responses:
