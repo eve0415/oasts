@@ -1247,3 +1247,24 @@ fn a_reference_object_with_a_type_outside_a_component_is_not_a_scheme() {
         [requirement(&[("./frag.json#/x-ext/notAComponent", &[])])]
     );
 }
+
+#[test]
+fn a_webhook_named_examples_resolves_uri_keys() {
+    let key = "./schemes.json#/components/securitySchemes/partner";
+    let mut entry = document("3.2.0", json!({}), json!({}));
+    entry["webhooks"] = json!({ "examples": { "post": {
+        "operationId": "examples",
+        "security": [{ key: [] }],
+        "responses": { "204": { "description": "ok" } }
+    } } });
+    let schemes =
+        json!({ "components": { "securitySchemes": { "partner": header_key("X-Partner") } } });
+    let (_temp, _graph, ir, sink) =
+        parse_documents(&[("openapi.json", entry), ("schemes.json", schemes)]);
+    assert!(sink.as_slice().is_empty(), "{:?}", sink.as_slice());
+    assert_eq!(scheme_names(&ir), ["partner"]);
+    assert_eq!(
+        ir.webhooks[0].operations[0].security.as_deref(),
+        Some(&[requirement(&[("partner", &[])])][..])
+    );
+}
