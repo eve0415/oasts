@@ -1,4 +1,10 @@
 {
+  "containerEnv": {
+    "CARGO_BUILD_BUILD_DIR": "/var/cache/oasts-build/cargo/{workspace-path-hash}",
+    "KACHE_CACHE_DIR": "/var/cache/oasts-build/kache",
+    "KACHE_RUNTIME_DIR": "/tmp/kache-run",
+    "RUSTC_WRAPPER": "/home/vscode/.local/bin/kache"
+  },
   "features": {
     "ghcr.io/devcontainers/features/github-cli:1.1.3": {
       "extensions": "github/gh-stack",
@@ -16,6 +22,10 @@
     }
   },
   "image": "mcr.microsoft.com/devcontainers/rust:2.1.7-trixie",
+  "mounts": [
+    "source=oasts-build-${devcontainerId},target=/var/cache/oasts-build,type=volume"
+  ],
   "name": "oasts",
+  "onCreateCommand": "{ [ -O /var/cache/oasts-build ] || sudo chown -R vscode:vscode /var/cache/oasts-build; } && bash .devcontainer/install-kache.sh",
   "postCreateCommand": "pnpm install --frozen-lockfile && cargo run -p oasts-gen && pnpm -C packages/oasts build:napi"
 }
