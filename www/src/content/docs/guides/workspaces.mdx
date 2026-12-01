@@ -128,6 +128,70 @@ missing: generated/billing/types/headers.ts
 edited: generated/users/types/operations/listusers.ts
 ```
 
+## One spec across several documents
+
+A spec's `input` is its entry document, and every document a `$ref` reaches from it joins the same compile.
+A relative `$ref` resolves against the base URI of the document it is written in, which is where that document was read from: its file, or the URL [`remote`](/reference/configuration#remote) retrieved it from.
+
+An OpenAPI 3.2 document can also name itself with `$self`.
+The `$self`, resolved against where the document was read from, becomes the base of every relative `$ref` written in it, and a `$ref` to that URI reaches the document without reading anything again:
+
+```yaml title="pets.yaml"
+openapi: 3.2.1
+$self: api/openapi
+info:
+  title: Pets
+  version: 1.0.0
+paths:
+  /pets:
+    get:
+      responses:
+        "200":
+          description: One pet, read from the file beside this one.
+          content:
+            application/json:
+              schema:
+                $ref: ../shared.yaml#/components/schemas/Pet
+  /pets/{id}:
+    get:
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: The same pet, named by the shared document's $self.
+          content:
+            application/json:
+              schema:
+                $ref: shared#/components/schemas/Pet
+```
+
+```yaml title="shared.yaml"
+openapi: 3.2.1
+$self: api/shared
+info:
+  title: Shared components
+  version: 1.0.0
+components:
+  schemas:
+    Pet:
+      type: object
+```
+
+The entry's `$self` moves its base into `api/`, so the file beside it is `../shared.yaml`, and once that file has been read, `shared#/components/schemas/Pet` names it by its own `$self`.
+Documents are read as references reach them, in the order they are written, so a `$self` URI answers only after its document has been reached by where it is stored; a `$ref` to it written earlier is looked for at the location it names.
+
+A relative `$self` keeps local files local.
+An absolute one, such as `https://example.com/api/openapi`, moves every relative `$ref` in the document onto that host, which then has to be authorized and pinned under `remote` like any other retrieval.
+`$self` names the document, not the API, so server URLs are emitted as written and never re-based onto it.
+
+A `$self` that is not a URI reference, or that carries a fragment, is refused with `OASTS2008`.
+One claiming a URI `remote.integrity` pins is `OASTS2027`, one in a retrieved document claiming a local file is `OASTS2026`, and one repeating another document's `$self` or a schema's `$id`, or naming another local file the compile could read, under any spelling of it and whether or not anything references that file, is `OASTS2028`.
+In a document whose own `openapi` is 3.0 or 3.1, `$self` is reported with `OASTS2201` and ignored.
+
 ## Order
 
 Specs build in name order — lexicographic by byte, so an uppercase name sorts before a lowercase one — and diagnostics are grouped in that same order.

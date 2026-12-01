@@ -10,15 +10,15 @@ use crate::diag::{Diagnostic, DiagnosticSink, Severity};
 use crate::ir::{
     AdditionalMethod, AdditionalProperties, ArrayConstraints, Body, Callback, CallbackExpression,
     ConditionalApplicator, ContainsApplicator, Discriminator, EncodingHeader, EncodingObject,
-    EnumExtensionData, ExclusiveBound, FIXED_METHODS, FiniteConstraint, FixedMethod, Ir, Link,
-    LinkTarget, MediaType, MethodKind, NamedSchema, NamedSecurityScheme, NumericConstraints,
-    OAuthFlow, OAuthFlows, OasVersion, ObjectConstraints, Operation, Param, ParamLocation,
-    ParamStyle, PatternProperty, PatternPropertyKey, PrimitiveType, PropMeta, QUERY_METHOD,
-    QuerystringParam, RemovedDeclarations, ResponseEntry, ResponseHeader, ResponseStatus,
-    SchemaDocs, SchemaMeta, SchemaNode, SchemaRef, SecKind, SecurityRequirement, Segment,
-    SegmentPart, Sequence, ServerEntry, ServerVariable, SourceRef, SseData, StringConstraints,
-    TupleRest, ValidationApplicators, Webhook, box_if_populated, is_root_component_pointer,
-    mapping_schema_ref,
+    EnumExtensionData, ExampleValue, ExclusiveBound, FIXED_METHODS, FiniteConstraint, FixedMethod,
+    Ir, Link, LinkTarget, MappingTarget, MediaType, MethodKind, NamedSchema, NamedSecurityScheme,
+    NumericConstraints, OAuthFlow, OAuthFlows, OasVersion, ObjectConstraints, Operation, Param,
+    ParamLocation, ParamStyle, PatternProperty, PatternPropertyKey, PrimitiveType, PropMeta,
+    QUERY_METHOD, QuerystringParam, RemovedDeclarations, ResponseEntry, ResponseHeader,
+    ResponseStatus, SchemaDocs, SchemaMeta, SchemaNode, SchemaRef, SecKind, SecurityRequirement,
+    Segment, SegmentPart, Sequence, ServerEntry, ServerVariable, SourceRef, SseData,
+    StringConstraints, TupleRest, ValidationApplicators, Webhook, box_if_populated,
+    is_root_component_pointer,
 };
 use crate::loader::{
     DocId, DocumentGraph, DynamicResolution, SECURITY_SCHEME_TYPES, append_pointer,
@@ -57,6 +57,8 @@ const CODE_SEQUENCE_SCHEMA_NOT_ARRAY: &str = "OASTS2118";
 const CODE_SECURITY_SCHEME_URI_NAME: &str = "OASTS2119";
 /// A Security Scheme Object field that is ignored: a non-boolean OpenAPI 3.2 `deprecated`, an `oauth2MetadataUrl` on a scheme that is not `oauth2`, or one that is not an absolute `https` URL.
 const CODE_SECURITY_SCHEME_FIELD: &str = "OASTS2120";
+/// An OpenAPI 3.2 Example Object combining fields §4.19.1 forbids together, or a `serializedValue` that is not a string.
+const CODE_EXAMPLE_FIELDS: &str = "OASTS2131";
 const CODE_SERVER_VAR_ENUM_EMPTY: &str = "OASTS2121";
 const CODE_SERVER_VAR_DEFAULT: &str = "OASTS2122";
 const CODE_WEBHOOKS_VERSION: &str = "OASTS2123";
@@ -66,6 +68,8 @@ const CODE_UNSUPPORTED: &str = "OASTS2201";
 const CODE_PATH_PARAMETER: &str = "OASTS2202";
 const CODE_PHANTOM_REQUIRED: &str = "OASTS2203";
 const CODE_MULTIPLE_OF: &str = "OASTS2204";
+/// A `jsonSchemaDialect` or `$schema` naming a dialect other than an OpenAPI one or JSON Schema 2020-12.
+const CODE_UNRECOGNIZED_DIALECT: &str = "OASTS2206";
 /// A narrowing schema keyword the emitted TypeScript cannot apply. Unlike `CODE_UNSUPPORTED`, the
 /// leaf does not widen to `unknown` — the sibling type survives exactly as declared and only the
 /// narrowing is lost, so the emitted type is wider than the document. Reported rather than dropped
@@ -257,6 +261,18 @@ pub(crate) fn unsupported_version(version: &Value, source_id: &str) -> Diagnosti
     .with_json_pointer("/openapi")
 }
 
+/// The warning for a `$self` in a document whose own `openapi` names a line before 3.2, which keeps its retrieval URI.
+pub(crate) fn self_requires_v3_2(source_id: &str) -> Diagnostic {
+    let mut warning = Diagnostic::input(
+        CODE_UNSUPPORTED,
+        "'$self' requires OpenAPI 3.2 and is ignored",
+    )
+    .with_source(source_id)
+    .with_json_pointer("/$self");
+    warning.severity = Severity::Warning;
+    warning
+}
+
 /// The warning for a referenced OpenAPI document whose line differs from the entry document's.
 pub(crate) fn version_mismatch(
     source_id: &str,
@@ -315,6 +331,8 @@ struct Parser<'graph, 'sink> {
     /// what validates the rest of the object, and a schema that admits nothing can still be written
     /// in a document that is malformed elsewhere.
     admits_no_instance: bool,
+    /// The first warning for each unrecognized schema dialect, keyed by the dialect as written, so each is reported once per compile however many schemas declare it. Held apart from the sink until `parse_ir` finishes, because a parser forked for parallel parsing cannot see what its siblings already reported.
+    dialect_warnings: Vec<(String, Diagnostic)>,
 }
 
 #[derive(Clone, Debug)]
@@ -601,6 +619,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             entry_defs_referenced: false,
             held_diagnostics: Vec::new(),
             admits_no_instance: false,
+            dialect_warnings: Vec::new(),
         }
     }
 
@@ -636,6 +655,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 value,
             })
         });
+        self.diagnose_document_dialects();
         let mut security_schemes = self.parse_security_schemes(&root);
         let mut webhooks = self.parse_webhooks(&root);
         let mut operations = self.parse_operations(root.clone());
@@ -656,6 +676,11 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
         let mut schemas = self.parse_named_schemas(root);
         self.materialize_external_schemas(&mut schemas, &operations, &webhooks);
         self.report_held_diagnostics();
+        self.sink.extend(
+            std::mem::take(&mut self.dialect_warnings)
+                .into_iter()
+                .map(|(_, warning)| warning),
+        );
         Ir {
             operations,
             webhooks,
@@ -751,11 +776,9 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 .get(key.0.as_str())
                 .and_then(|&doc_id| self.graph.node_at(doc_id, &key.1));
             let Some(node) = node else {
-                // A mapping value is not a `$ref`, so nothing validated it upstream and a document
-                // is free to point one at a pointer that resolves to nothing. Emission reports the
-                // dangling entry (OASTS4204) and drops its tag, so there is nothing to materialize
-                // here and nothing to say twice. A `$ref` reaching this arm would mean the loader
-                // let an unresolved target through, which is why the assert stays.
+                // A mapping value written as a component name stands for that component whether or not the document declares one, so it can name nothing.
+                // Emission reports the dangling entry (OASTS4204) and drops its tag, so there is nothing to materialize here and nothing to say twice.
+                // A `$ref` reaching this arm would mean the loader let an unresolved target through, which is why the assert stays.
                 debug_assert_eq!(
                     origin,
                     RefOrigin::DiscriminatorMapping,
@@ -822,14 +845,21 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 let mut parser = Parser::new(self.graph, self.version, &mut sink);
                 let schema = parser.parse_named_schema(root.doc_id, pointer, name, value);
                 let entry_defs_referenced = parser.entry_defs_referenced;
-                (schema, sink.into_vec(), entry_defs_referenced)
+                let dialect_warnings = std::mem::take(&mut parser.dialect_warnings);
+                (
+                    schema,
+                    sink.into_vec(),
+                    entry_defs_referenced,
+                    dialect_warnings,
+                )
             })
             .collect::<Vec<_>>();
         let mut schemas = Vec::with_capacity(parsed.len());
-        for (schema, diagnostics, entry_defs_referenced) in parsed {
+        for (schema, diagnostics, entry_defs_referenced, dialect_warnings) in parsed {
             schemas.push(schema);
             self.sink.extend(diagnostics);
             self.entry_defs_referenced |= entry_defs_referenced;
+            self.adopt_dialect_warnings(dialect_warnings);
         }
         schemas
     }
@@ -883,20 +913,30 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 let operations = parser.parse_path_operations(root.doc_id, path, raw_path_item);
                 let entry_defs_referenced = parser.entry_defs_referenced;
                 let held_diagnostics = std::mem::take(&mut parser.held_diagnostics);
+                let dialect_warnings = std::mem::take(&mut parser.dialect_warnings);
                 (
                     operations,
                     sink.into_vec(),
                     entry_defs_referenced,
                     held_diagnostics,
+                    dialect_warnings,
                 )
             })
             .collect::<Vec<_>>();
         let mut operations = Vec::new();
-        for (mut path_operations, diagnostics, entry_defs_referenced, held_diagnostics) in parsed {
+        for (
+            mut path_operations,
+            diagnostics,
+            entry_defs_referenced,
+            held_diagnostics,
+            dialect_warnings,
+        ) in parsed
+        {
             operations.append(&mut path_operations);
             self.sink.extend(diagnostics);
             self.entry_defs_referenced |= entry_defs_referenced;
             self.held_diagnostics.extend(held_diagnostics);
+            self.adopt_dialect_warnings(dialect_warnings);
         }
         operations
     }
@@ -2042,15 +2082,17 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 } else {
                     Vec::new()
                 };
-                (schema, schema_present, sequence, encodings)
+                let examples =
+                    parser.media_type_examples(media.doc_id, &media.pointer, media.value);
+                (schema, schema_present, sequence, encodings, examples)
             };
             // A referenced Media Type Object is parsed once for each place that names it.
-            let (schema, schema_present, sequence, encodings) = if std::ptr::eq(media.value, value)
-            {
-                parse(self)
-            } else {
-                self.parse_held(parse)
-            };
+            let (schema, schema_present, sequence, encodings, examples) =
+                if std::ptr::eq(media.value, value) {
+                    parse(self)
+                } else {
+                    self.parse_held(parse)
+                };
             parsed.push(Some(MediaType {
                 essence: canonical.essence,
                 full: canonical.full,
@@ -2058,7 +2100,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 raw_name: raw_name.clone(),
                 schema,
                 schema_present,
-                examples: media_type_examples(media.value),
+                examples,
                 encodings,
                 streaming_marked: media
                     .value
@@ -2340,6 +2382,177 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 ..SchemaMeta::default()
             },
         }
+    }
+
+    /// Reports each OpenAPI document's `jsonSchemaDialect`, which OpenAPI 3.0 does not define and which, from 3.1, sets the dialect of every schema in that document.
+    fn diagnose_document_dialects(&mut self) {
+        let graph = self.graph;
+        for document in graph.documents() {
+            let Some(dialect) = document
+                .value
+                .get("jsonSchemaDialect")
+                .filter(|_| document.oas_version.is_some())
+            else {
+                continue;
+            };
+            if self.version < OasVersion::V3_1 {
+                self.sink.push(self.unsupported_diagnostic(
+                    document.id,
+                    "/jsonSchemaDialect",
+                    "'jsonSchemaDialect' requires OpenAPI 3.1 and is ignored",
+                ));
+            } else {
+                self.diagnose_dialect(document.id, "/jsonSchemaDialect", dialect);
+            }
+        }
+    }
+
+    /// Reports a schema dialect the compiler does not read as its own, the first time one is seen.
+    ///
+    /// Nothing changes for any dialect: an unrecognized one is still read as JSON Schema 2020-12 with the OpenAPI vocabulary, and the warning says so.
+    fn diagnose_dialect(&mut self, doc_id: DocId, pointer: &str, dialect: &Value) {
+        if dialect.as_str().is_some_and(is_recognized_dialect) {
+            return;
+        }
+        let written = dialect
+            .as_str()
+            .map_or_else(|| compact_json(dialect), str::to_owned);
+        let warning = self.warning_diagnostic(
+            CODE_UNRECOGNIZED_DIALECT,
+            doc_id,
+            pointer,
+            format!(
+                "schema dialect '{written}' is not one the compiler recognises; its keywords are read as JSON Schema 2020-12 with the OpenAPI vocabulary"
+            ),
+        );
+        self.adopt_dialect_warnings(vec![(written, warning)]);
+    }
+
+    /// Keeps each warning whose dialect has not been reported yet, in the order given.
+    fn adopt_dialect_warnings(&mut self, warnings: Vec<(String, Diagnostic)>) {
+        for (dialect, warning) in warnings {
+            if !self
+                .dialect_warnings
+                .iter()
+                .any(|(reported, _)| *reported == dialect)
+            {
+                self.dialect_warnings.push((dialect, warning));
+            }
+        }
+    }
+
+    /// Reads a Media Type Object's examples, the shorthand `example` first and then each named one, `$ref` entries resolved.
+    fn media_type_examples(
+        &mut self,
+        doc_id: DocId,
+        pointer: &str,
+        value: &'graph Value,
+    ) -> Vec<(String, ExampleValue)> {
+        let mut examples = Vec::new();
+        if let Some(example) = value.get("example") {
+            examples.push(("example".to_owned(), ExampleValue::Data(example.clone())));
+        }
+        let Some(named) = value.get("examples").and_then(Value::as_object) else {
+            return examples;
+        };
+        let named_pointer = append_pointer(pointer, "examples");
+        for (name, example) in named {
+            // An entry that is not an object names no example, and has always been passed over rather than refused.
+            if !example.is_object() {
+                continue;
+            }
+            // A reference that cannot be resolved has already been reported by the loader or by `resolve_object`, and shows nothing.
+            let resolved = self.resolve_object(
+                NodeView {
+                    doc_id,
+                    pointer: append_pointer(&named_pointer, name),
+                    value: example,
+                },
+                "example",
+            );
+            if let Some(chosen) = resolved.and_then(|resolved| self.example_value(&resolved)) {
+                examples.push((name.clone(), chosen));
+            }
+        }
+        examples
+    }
+
+    /// The one form of an Example Object the documentation shows: `dataValue`, then `serializedValue`, then `value`.
+    ///
+    /// The first of them present and usable is the one shown: a `serializedValue` that is not a string is reported and passed over.
+    /// OpenAPI 3.2 §4.19.1 forbids `value` beside either newer field and `serializedValue` beside `externalValue`; each such pair is reported, naming the field shown and the fields ignored.
+    /// Before 3.2 neither newer field exists, so only `value` is read.
+    fn example_value(&mut self, example: &NodeView<'graph>) -> Option<ExampleValue> {
+        let object = example.value.as_object()?;
+        let data = object.get("dataValue");
+        let serialized = object.get("serializedValue");
+        if self.version < OasVersion::V3_2 {
+            for (field, present) in [("dataValue", data), ("serializedValue", serialized)] {
+                if present.is_some() {
+                    self.sink.push(self.unsupported_diagnostic(
+                        example.doc_id,
+                        &append_pointer(&example.pointer, field),
+                        format!("Example Object '{field}' requires OpenAPI 3.2 and is ignored"),
+                    ));
+                }
+            }
+            return object.get("value").cloned().map(ExampleValue::Data);
+        }
+        let serialized = serialized.and_then(|serialized| {
+            let text = serialized.as_str();
+            if text.is_none() {
+                self.sink.push(self.warning_diagnostic(
+                    CODE_EXAMPLE_FIELDS,
+                    example.doc_id,
+                    &append_pointer(&example.pointer, "serializedValue"),
+                    "Example Object 'serializedValue' must be a string and is ignored",
+                ));
+            }
+            text
+        });
+        let value = object.get("value");
+        let shown = if data.is_some() {
+            Some("dataValue")
+        } else if serialized.is_some() {
+            Some("serializedValue")
+        } else {
+            value.map(|_| "value")
+        };
+        let newer = ["dataValue", "serializedValue"]
+            .into_iter()
+            .find(|field| object.contains_key(*field));
+        let forbidden = [
+            newer
+                .filter(|_| value.is_some())
+                .map(|newer| (newer, "value")),
+            (object.contains_key("serializedValue") && object.contains_key("externalValue"))
+                .then_some(("serializedValue", "externalValue")),
+        ];
+        for (first, second) in forbidden.into_iter().flatten() {
+            let outcome = match shown {
+                Some(field) if field == first => {
+                    format!("'{first}' is shown and '{second}' is ignored")
+                }
+                Some(field) if field == second => {
+                    format!("'{second}' is shown and '{first}' is ignored")
+                }
+                Some(field) => format!("'{field}' is shown and both are ignored"),
+                None => "neither is shown".to_owned(),
+            };
+            self.sink.push(self.warning_diagnostic(
+                CODE_EXAMPLE_FIELDS,
+                example.doc_id,
+                &append_pointer(&example.pointer, second),
+                format!("an Example Object may not carry both '{first}' and '{second}'; {outcome}"),
+            ));
+        }
+        if let Some(data) = data {
+            return Some(ExampleValue::Data(data.clone()));
+        }
+        if let Some(serialized) = serialized {
+            return Some(ExampleValue::Serialized(serialized.to_owned()));
+        }
+        value.cloned().map(ExampleValue::Data)
     }
 
     fn parse_media_schema(
@@ -3229,6 +3442,15 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
     /// successfully and exit 0 where the same document without the `not` is a fatal `OASTS2102`.
     /// A keyword that says "no instance is valid" says nothing about whether the document is valid.
     fn parse_schema(&mut self, node: NodeView<'graph>) -> SchemaNode {
+        if self.version >= OasVersion::V3_1
+            && let Some(dialect) = node.value.get("$schema")
+        {
+            self.diagnose_dialect(
+                node.doc_id,
+                &append_pointer(&node.pointer, "$schema"),
+                dialect,
+            );
+        }
         let outer = std::mem::replace(&mut self.admits_no_instance, false);
         let lowered = self.parse_schema_dispatch(node);
         let admits_no_instance = std::mem::replace(&mut self.admits_no_instance, outer);
@@ -3904,7 +4126,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
         if let Some(entries) = object.get("mapping").and_then(Value::as_object) {
             for (key, value) in entries {
                 match value.as_str() {
-                    Some(value) => mapping.push((key.clone(), value.to_owned())),
+                    Some(value) => mapping.push((key.clone(), self.mapping_target(&parent, value))),
                     // Dropped either way; the discriminator never shapes the union. Diagnosing it
                     // keeps a malformed value from being quieter than a dangling one (OASTS4204).
                     None => self.sink.push(self.warning_diagnostic(
@@ -3928,7 +4150,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 ));
                 None
             }
-            Some(Value::String(target)) => Some(target.clone()),
+            Some(Value::String(target)) => Some(self.mapping_target(&parent, target)),
             Some(_) => {
                 self.sink.push(self.warning_diagnostic(
                     CODE_MAPPING_VALUE_SHAPE,
@@ -3955,6 +4177,39 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             parent_requires,
             source: self.source(parent.doc_id, &pointer),
         })
+    }
+
+    /// Resolves a discriminator `mapping` or `defaultMapping` value written in the schema `parent`.
+    ///
+    /// A value that is a valid component name names a schema under the declaring document's `components/schemas`, as OpenAPI 3.2 §4.25.3 recommends for one that could also be read as a relative URI reference.
+    /// Any other value is a URI reference, resolved exactly as a `$ref` written beside the discriminator would be: against the base in force there, which a `$self` or an enclosing `$id` sets, and through the same registry of claimed URIs.
+    fn mapping_target(&self, parent: &NodeView<'graph>, value: &str) -> MappingTarget {
+        let component = append_pointer("/components/schemas", value);
+        let component_key = !value.is_empty()
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'));
+        // A key outside the component-name pattern still names a component the document declares under it.
+        let schema = if component_key
+            || (!value.contains('#') && self.graph.node_at(parent.doc_id, &component).is_some())
+        {
+            Some(SchemaRef {
+                source_id: self.source_id(parent.doc_id).to_owned(),
+                json_pointer: component,
+            })
+        } else {
+            self.graph
+                .resolve_from(parent.doc_id, &parent.pointer, value)
+                .ok()
+                .map(|target| SchemaRef {
+                    source_id: self.source_id(target.doc_id).to_owned(),
+                    json_pointer: target.json_pointer,
+                })
+        };
+        MappingTarget {
+            value: value.to_owned(),
+            schema,
+        }
     }
 
     fn parse_typed_schema(
@@ -5048,11 +5303,9 @@ pub(crate) fn collect_schema_refs(schema: &SchemaNode, out: &mut Vec<(SchemaRef,
                     .iter()
                     .map(|(_, target)| target)
                     .chain(&discriminator.default_mapping)
+                    .filter_map(|target| target.schema.clone())
                 {
-                    out.push((
-                        mapping_schema_ref(&discriminator.source, target),
-                        RefOrigin::DiscriminatorMapping,
-                    ));
+                    out.push((target, RefOrigin::DiscriminatorMapping));
                 }
             }
         }
@@ -5751,19 +6004,17 @@ fn render_exclusive_bound(bound: &ExclusiveBound) -> String {
     }
 }
 
-fn media_type_examples(value: &Value) -> Vec<(String, Value)> {
-    let mut examples = Vec::new();
-    if let Some(example) = value.get("example") {
-        examples.push(("example".to_owned(), example.clone()));
-    }
-    if let Some(named) = value.get("examples").and_then(Value::as_object) {
-        for (name, example) in named {
-            if let Some(value) = example.get("value") {
-                examples.push((name.clone(), value.clone()));
-            }
-        }
-    }
-    examples
+/// Whether `uri` names a dialect the compiler reads as its own: an OpenAPI 3.1 or 3.2 dialect, or plain JSON Schema 2020-12.
+fn is_recognized_dialect(uri: &str) -> bool {
+    const OPENAPI_DIALECTS: [&str; 2] = [
+        "https://spec.openapis.org/oas/3.1/dialect/",
+        "https://spec.openapis.org/oas/3.2/dialect/",
+    ];
+    const JSON_SCHEMA_2020_12: &str = "https://json-schema.org/draft/2020-12/schema";
+    OPENAPI_DIALECTS.iter().any(|prefix| {
+        uri.strip_prefix(prefix)
+            .is_some_and(|name| !name.is_empty() && !name.contains(['/', '?', '#']))
+    }) || uri.strip_suffix('#').unwrap_or(uri) == JSON_SCHEMA_2020_12
 }
 
 fn is_consumed_format(ty: &str, format: &str) -> bool {
@@ -8412,6 +8663,7 @@ mod tests {
             "params-3.2",
             "security-3.2",
             "streaming-3.2",
+            "document-3.2",
         ] {
             let (_config, graph) = load_fixture(name);
             let mut sink = DiagnosticSink::new();
@@ -11848,8 +12100,12 @@ mod tests {
             })
             .expect("the oneOf carries a discriminator");
         assert_eq!(
-            discriminator.mapping,
-            vec![("cat".to_owned(), "Cat".to_owned())]
+            discriminator
+                .mapping
+                .iter()
+                .map(|(tag, target)| (tag.as_str(), target.value.as_str()))
+                .collect::<Vec<_>>(),
+            [("cat", "Cat")]
         );
     }
 
@@ -12106,18 +12362,6 @@ mod tests {
             assert!(is_consumed_format("integer", format));
         }
         assert!(!is_consumed_format("object", "uuid"));
-
-        let examples = media_type_examples(&json!({
-            "example": 1,
-            "examples": { "two": { "value": 2 }, "ignored": {} }
-        }));
-        assert_eq!(
-            examples,
-            vec![
-                ("example".to_owned(), json!(1)),
-                ("two".to_owned(), json!(2))
-            ]
-        );
         assert_eq!(append_pointer("/a", "b/c~d"), "/a/b~1c~0d");
     }
 
@@ -12753,7 +12997,10 @@ mod tests {
                 })
                 .expect("the oneOf carries a discriminator");
             (
-                discriminator.default_mapping.clone(),
+                discriminator
+                    .default_mapping
+                    .as_ref()
+                    .map(|target| target.value.clone()),
                 codes_at(
                     &sink,
                     "/components/schemas/Pet/discriminator/defaultMapping",
@@ -13695,7 +13942,10 @@ mod tests {
         assert!(chained.schema_present);
         assert_eq!(
             chained.examples,
-            [("example".to_owned(), json!({ "name": "Rex" }))]
+            [(
+                "example".to_owned(),
+                ExampleValue::Data(json!({ "name": "Rex" }))
+            )]
         );
         assert!(!chained.streaming_marked);
         let bytes = &response.media_types[1];
@@ -14700,5 +14950,578 @@ mod tests {
                 .collect::<Vec<_>>(),
             [("OASTS2004", Severity::Error)]
         );
+    }
+
+    /// A response whose one media type carries every Example Object shape the documentation reader distinguishes.
+    fn examples_document(version: &str) -> Value {
+        json!({
+            "openapi": version,
+            "paths": { "/r": { "get": { "responses": { "200": {
+                "description": "ok",
+                "content": { "application/json": {
+                    "example": { "short": true },
+                    "examples": {
+                        "data": { "dataValue": { "id": 1 } },
+                        "serialized": { "serializedValue": "id=1" },
+                        "both": { "dataValue": { "id": 2 }, "serializedValue": "id=2" },
+                        "legacy": { "value": { "id": 3 } },
+                        "referenced": { "$ref": "#/components/examples/Shared" },
+                        "referencedLegacy": { "$ref": "#/components/examples/Old" },
+                        "dataAndValue": { "dataValue": { "id": 4 }, "value": { "id": 40 } },
+                        "serializedAndValue": { "serializedValue": "id=5", "value": { "id": 50 } },
+                        "serializedAndExternal": {
+                            "serializedValue": "id=6",
+                            "externalValue": "https://example.com/6"
+                        },
+                        "notString": { "serializedValue": 7, "value": { "id": 7 } },
+                        "allButValue": {
+                            "dataValue": { "id": 12 },
+                            "serializedValue": "id=12",
+                            "externalValue": "https://example.com/12"
+                        },
+                        "notStringExternal": {
+                            "serializedValue": 13,
+                            "externalValue": "https://example.com/13"
+                        },
+                        "external": { "externalValue": "https://example.com/8" },
+                        "scalar": 9
+                    }
+                } }
+            } } } } },
+            "components": { "examples": {
+                "Shared": { "dataValue": { "id": 10 } },
+                "Old": { "value": { "id": 11 } }
+            } }
+        })
+    }
+
+    fn media_examples(ir: &Ir) -> Vec<(&str, &ExampleValue)> {
+        ir.operations[0].responses[0].media_types[0]
+            .examples
+            .iter()
+            .map(|(name, value)| (name.as_str(), value))
+            .collect()
+    }
+
+    fn sorted_sites(sink: &DiagnosticSink) -> Vec<(&str, Severity, &str)> {
+        let mut sites = diagnostic_sites(sink);
+        sites.sort_unstable();
+        sites
+    }
+
+    const EXAMPLES_AT: &str = "/paths/~1r/get/responses/200/content/application~1json/examples";
+
+    #[test]
+    fn example_objects_show_data_value_then_serialized_value_then_value_from_3_2() {
+        let (_temp, ir, sink) = parse_value(&examples_document("3.2.0"));
+        let data = |value: Value| ExampleValue::Data(value);
+        let serialized = |text: &str| ExampleValue::Serialized(text.to_owned());
+        assert_eq!(
+            media_examples(&ir),
+            [
+                ("example", &data(json!({ "short": true }))),
+                ("data", &data(json!({ "id": 1 }))),
+                ("serialized", &serialized("id=1")),
+                ("both", &data(json!({ "id": 2 }))),
+                ("legacy", &data(json!({ "id": 3 }))),
+                ("referenced", &data(json!({ "id": 10 }))),
+                ("referencedLegacy", &data(json!({ "id": 11 }))),
+                ("dataAndValue", &data(json!({ "id": 4 }))),
+                ("serializedAndValue", &serialized("id=5")),
+                ("serializedAndExternal", &serialized("id=6")),
+                ("notString", &data(json!({ "id": 7 }))),
+                ("allButValue", &data(json!({ "id": 12 }))),
+            ]
+        );
+        let at = |path: &str| format!("{EXAMPLES_AT}/{path}");
+        let mut expected = [
+            (
+                at("allButValue/externalValue"),
+                "an Example Object may not carry both 'serializedValue' and 'externalValue'; 'dataValue' is shown and both are ignored",
+            ),
+            (
+                at("dataAndValue/value"),
+                "an Example Object may not carry both 'dataValue' and 'value'; 'dataValue' is shown and 'value' is ignored",
+            ),
+            // A `serializedValue` that is not a string is passed over, so the `value` beside it is what the documentation shows.
+            (
+                at("notString/serializedValue"),
+                "Example Object 'serializedValue' must be a string and is ignored",
+            ),
+            (
+                at("notString/value"),
+                "an Example Object may not carry both 'serializedValue' and 'value'; 'value' is shown and 'serializedValue' is ignored",
+            ),
+            (
+                at("notStringExternal/externalValue"),
+                "an Example Object may not carry both 'serializedValue' and 'externalValue'; neither is shown",
+            ),
+            (
+                at("notStringExternal/serializedValue"),
+                "Example Object 'serializedValue' must be a string and is ignored",
+            ),
+            (
+                at("serializedAndExternal/externalValue"),
+                "an Example Object may not carry both 'serializedValue' and 'externalValue'; 'serializedValue' is shown and 'externalValue' is ignored",
+            ),
+            (
+                at("serializedAndValue/value"),
+                "an Example Object may not carry both 'serializedValue' and 'value'; 'serializedValue' is shown and 'value' is ignored",
+            ),
+        ];
+        expected.sort_unstable();
+        let mut reported = sink
+            .as_slice()
+            .iter()
+            .map(|diagnostic| {
+                assert_eq!(
+                    (diagnostic.code, diagnostic.severity),
+                    (CODE_EXAMPLE_FIELDS, Severity::Warning)
+                );
+                (
+                    diagnostic
+                        .json_pointer
+                        .as_deref()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    diagnostic.message.as_str(),
+                )
+            })
+            .collect::<Vec<_>>();
+        reported.sort_unstable();
+        assert_eq!(
+            reported,
+            expected
+                .iter()
+                .map(|(pointer, message)| (pointer.clone(), *message))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn example_objects_before_3_2_show_value_and_report_the_newer_fields() {
+        for version in ["3.0.4", "3.1.2"] {
+            let (_temp, ir, sink) = parse_value(&examples_document(version));
+            let data = |value: Value| ExampleValue::Data(value);
+            assert_eq!(
+                media_examples(&ir),
+                [
+                    ("example", &data(json!({ "short": true }))),
+                    ("legacy", &data(json!({ "id": 3 }))),
+                    ("referencedLegacy", &data(json!({ "id": 11 }))),
+                    ("dataAndValue", &data(json!({ "id": 40 }))),
+                    ("serializedAndValue", &data(json!({ "id": 50 }))),
+                    ("notString", &data(json!({ "id": 7 }))),
+                ],
+                "{version}"
+            );
+            let at = |path: &str| format!("{EXAMPLES_AT}/{path}");
+            let mut expected = vec![
+                "/components/examples/Shared/dataValue".to_owned(),
+                at("allButValue/dataValue"),
+                at("allButValue/serializedValue"),
+                at("notStringExternal/serializedValue"),
+                at("both/dataValue"),
+                at("both/serializedValue"),
+                at("data/dataValue"),
+                at("dataAndValue/dataValue"),
+                at("notString/serializedValue"),
+                at("serialized/serializedValue"),
+                at("serializedAndExternal/serializedValue"),
+                at("serializedAndValue/serializedValue"),
+            ];
+            expected.sort_unstable();
+            assert_eq!(
+                sorted_sites(&sink),
+                expected
+                    .iter()
+                    .map(|pointer| (CODE_UNSUPPORTED, Severity::Warning, pointer.as_str()))
+                    .collect::<Vec<_>>(),
+                "{version}"
+            );
+        }
+    }
+
+    fn dialect_document(version: &str, root_dialect: &str, schemas: Value) -> Value {
+        json!({
+            "openapi": version,
+            "jsonSchemaDialect": root_dialect,
+            "paths": {},
+            "components": { "schemas": schemas }
+        })
+    }
+
+    #[test]
+    fn openapi_and_json_schema_2020_12_dialects_are_recognised() {
+        let (_temp, _ir, sink) = parse_value(&dialect_document(
+            "3.1.0",
+            "https://spec.openapis.org/oas/3.1/dialect/base",
+            json!({
+                "Plain": { "$schema": "https://json-schema.org/draft/2020-12/schema" },
+                "Fragment": { "$schema": "https://json-schema.org/draft/2020-12/schema#" },
+                "Dated": { "$schema": "https://spec.openapis.org/oas/3.1/dialect/2024-11-10" },
+                "Next": { "$schema": "https://spec.openapis.org/oas/3.2/dialect/2025-09-17" }
+            }),
+        ));
+        assert_eq!(diagnostic_sites(&sink), []);
+    }
+
+    /// Each unrecognized dialect is reported once, at its first appearance, however many schemas declare it — on the sequential path and on the forked one alike.
+    #[test]
+    fn each_unrecognized_dialect_is_reported_once() {
+        let mut schemas = Map::new();
+        for (name, dialect) in [
+            ("Draft7", json!("http://json-schema.org/draft-07/schema#")),
+            (
+                "Draft7Again",
+                json!("http://json-schema.org/draft-07/schema#"),
+            ),
+            ("SameAsRoot", json!("https://example.com/dialect")),
+            ("NotAString", json!(7)),
+            (
+                "NoName",
+                json!("https://spec.openapis.org/oas/3.1/dialect/"),
+            ),
+            (
+                "Nested",
+                json!("https://spec.openapis.org/oas/3.2/dialect/base/extra"),
+            ),
+            (
+                "Draft2019",
+                json!("https://json-schema.org/draft/2019-09/schema"),
+            ),
+        ] {
+            schemas.insert(name.to_owned(), json!({ "$schema": dialect }));
+        }
+        let expected = [
+            "/jsonSchemaDialect",
+            "/components/schemas/Draft7/$schema",
+            "/components/schemas/NotAString/$schema",
+            "/components/schemas/NoName/$schema",
+            "/components/schemas/Nested/$schema",
+            "/components/schemas/Draft2019/$schema",
+        ]
+        .map(|pointer| (CODE_UNRECOGNIZED_DIALECT, Severity::Warning, pointer));
+        for padding in [0, PARALLEL_PARSE_MIN_ITEMS] {
+            let mut schemas = schemas.clone();
+            for index in 0..padding {
+                schemas.insert(
+                    format!("Padding{index}"),
+                    json!({ "$schema": "http://json-schema.org/draft-07/schema#" }),
+                );
+            }
+            let (_temp, _ir, sink) = parse_value(&dialect_document(
+                "3.2.0",
+                "https://example.com/dialect",
+                Value::Object(schemas),
+            ));
+            assert_eq!(diagnostic_sites(&sink), expected, "{padding}");
+        }
+    }
+
+    #[test]
+    fn json_schema_dialect_is_reported_and_ignored_in_3_0() {
+        let (_temp, _ir, sink) = parse_value(&dialect_document(
+            "3.0.4",
+            "https://example.com/dialect",
+            json!({ "Draft7": { "$schema": "http://json-schema.org/draft-07/schema#" } }),
+        ));
+        assert_eq!(
+            diagnostic_sites(&sink),
+            [(CODE_UNSUPPORTED, Severity::Warning, "/jsonSchemaDialect")]
+        );
+    }
+
+    /// An example named like a data keyword is still an Example Object, so the loader reads the document its `$ref` names.
+    #[test]
+    fn an_example_named_example_or_value_is_shown() {
+        let temp = TempDir::new().expect("temp directory");
+        std::fs::write(
+            temp.path().join("oasts.json"),
+            r#"{"schemaVersion":1,"input":{"path":"openapi.json"},"output":"generated"}"#,
+        )
+        .expect("write config");
+        std::fs::write(
+            temp.path().join("examples.json"),
+            r#"{"Ex":{"value":{"external":true}}}"#,
+        )
+        .expect("write examples");
+        let document = json!({
+            "openapi": "3.2.0",
+            "paths": { "/r": { "get": { "responses": { "200": {
+                "description": "ok",
+                "content": { "application/json": { "examples": {
+                    "example": { "$ref": "./examples.json#/Ex" },
+                    "value": { "$ref": "#/components/examples/Local" }
+                } } }
+            } } } } },
+            "components": { "examples": {
+                "Local": { "dataValue": { "local": true } }
+            } }
+        });
+        std::fs::write(
+            temp.path().join("openapi.json"),
+            serde_json::to_vec(&document).expect("document json"),
+        )
+        .expect("write document");
+        let config =
+            load_single(Some(Path::new("oasts.json")), temp.path()).expect("resolved config");
+        let mut sink = DiagnosticSink::new();
+        let graph = load_graph(&config, &mut InputRecorder::off(), &mut sink).expect("graph");
+        assert_eq!(graph.documents().len(), 2);
+
+        let ir = parse(&graph, &mut sink).expect("supported version");
+
+        assert_eq!(diagnostic_sites(&sink), []);
+        assert_eq!(
+            media_examples(&ir),
+            [
+                ("example", &ExampleValue::Data(json!({ "external": true }))),
+                ("value", &ExampleValue::Data(json!({ "local": true }))),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_media_type_component_named_examples_keeps_an_example_named_data_value() {
+        let named = |component: &str| {
+            json!({
+                "openapi": "3.2.0",
+                "info": { "title": "t", "version": "1" },
+                "paths": { "/r": { "get": { "responses": { "200": {
+                    "description": "ok",
+                    "content": { "application/json": {
+                        "$ref": format!("#/components/mediaTypes/{component}")
+                    } }
+                } } } } },
+                "components": { "mediaTypes": { component: {
+                    "schema": { "type": "string" },
+                    "examples": {
+                        "dataValue": { "$ref": "examples.json#/components/examples/Named" },
+                        "other": { "dataValue": "o" }
+                    }
+                } } }
+            })
+        };
+        let shared = json!({ "components": { "examples": { "Named": { "dataValue": "n" } } } });
+        for component in ["examples", "plain"] {
+            let (_temp, ir, sink) = parse_documents(&[
+                ("openapi.json", named(component)),
+                ("examples.json", shared.clone()),
+            ]);
+            assert!(sink.as_slice().is_empty(), "{:?}", sink.as_slice());
+            assert_eq!(
+                media_examples(&ir),
+                [
+                    ("dataValue", &ExampleValue::Data(json!("n"))),
+                    ("other", &ExampleValue::Data(json!("o"))),
+                ],
+                "{component}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_encoding_named_examples_follows_a_header_named_data_value() {
+        for version in ["3.1.0", "3.2.0"] {
+            let entry = json!({
+                "openapi": version,
+                "info": { "title": "t", "version": "1" },
+                "paths": { "/r": { "post": {
+                    "requestBody": { "content": { "multipart/form-data": {
+                        "schema": { "type": "object" },
+                        "encoding": { "examples": { "headers": {
+                            "dataValue": { "$ref": "headers.json#/H" }
+                        } } }
+                    } } },
+                    "responses": { "204": { "description": "ok" } }
+                } } }
+            });
+            let headers = json!({ "H": { "required": true, "schema": { "type": "string" } } });
+            let (_temp, ir, sink) =
+                parse_documents(&[("openapi.json", entry), ("headers.json", headers)]);
+            assert!(
+                sink.as_slice().is_empty(),
+                "{version}: {:?}",
+                sink.as_slice()
+            );
+            let body = ir.operations[0]
+                .request_body
+                .as_ref()
+                .expect("request body");
+            let encodings = &body.media_types[0].encodings;
+            assert_eq!(encodings.len(), 1, "{version}");
+            assert_eq!(encodings[0].0, "examples", "{version}");
+            let headers = &encodings[0].1.headers;
+            assert_eq!(headers.len(), 1, "{version}");
+            assert_eq!(headers[0].0, "dataValue", "{version}");
+            assert!(headers[0].1.required, "{version}");
+            assert_eq!(
+                (
+                    headers[0].1.source.source_id.rsplit('/').next(),
+                    headers[0].1.source.json_pointer.as_str()
+                ),
+                (Some("headers.json"), "/H"),
+                "{version}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_webhook_named_example_or_value_loads_its_referenced_schema() {
+        let operation = |operation_id: &str| {
+            json!({ "post": {
+                "operationId": operation_id,
+                "requestBody": { "content": { "application/json": {
+                    "schema": { "$ref": "schemas.json#/S" }
+                } } },
+                "responses": { "204": { "description": "ok" } }
+            } })
+        };
+        for version in ["3.1.0", "3.2.0"] {
+            let entry = json!({
+                "openapi": version,
+                "info": { "title": "t", "version": "1" },
+                "webhooks": { "example": operation("onExample"), "value": operation("onValue") }
+            });
+            let schemas = json!({ "S": { "type": "string" } });
+            let (_temp, ir, sink) =
+                parse_documents(&[("openapi.json", entry), ("schemas.json", schemas)]);
+            assert!(
+                sink.as_slice().is_empty(),
+                "{version}: {:?}",
+                sink.as_slice()
+            );
+            assert_eq!(
+                ir.webhooks
+                    .iter()
+                    .map(|webhook| (
+                        webhook.name.as_str(),
+                        webhook.operations[0].operation_id.as_deref()
+                    ))
+                    .collect::<Vec<_>>(),
+                [("example", Some("onExample")), ("value", Some("onValue"))],
+                "{version}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_response_header_named_schema_loads_its_referenced_schema() {
+        for version in ["3.0.3", "3.1.0"] {
+            let entry = json!({
+                "openapi": version,
+                "info": { "title": "t", "version": "1" },
+                "paths": { "/r": { "get": { "responses": { "200": {
+                    "description": "ok",
+                    "headers": { "schema": { "schema": { "$ref": "schemas.json#/S" } } }
+                } } } } }
+            });
+            let schemas = json!({ "S": { "type": "string" } });
+            let (_temp, ir, sink) =
+                parse_documents(&[("openapi.json", entry), ("schemas.json", schemas)]);
+            assert!(
+                sink.as_slice().is_empty(),
+                "{version}: {:?}",
+                sink.as_slice()
+            );
+            assert_eq!(
+                ir.operations[0].responses[0]
+                    .headers
+                    .iter()
+                    .map(|(name, _)| name.as_str())
+                    .collect::<Vec<_>>(),
+                ["schema"],
+                "{version}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_link_reads_its_parameters_and_request_body_as_data() {
+        for version in ["3.0.3", "3.1.0", "3.2.0"] {
+            let entry = json!({
+                "openapi": version,
+                "info": { "title": "t", "version": "1" },
+                "paths": { "/a": { "get": {
+                    "operationId": "getA",
+                    "parameters": [
+                        { "name": "example", "in": "query", "schema": { "type": "string" } },
+                        { "name": "value", "in": "query", "schema": { "type": "string" } },
+                        { "name": "other", "in": "query", "schema": { "type": "string" } }
+                    ],
+                    "responses": { "200": {
+                        "description": "ok",
+                        "links": { "L": {
+                            "operationId": "getA",
+                            "parameters": {
+                                "example": { "$ref": "./missing.json" },
+                                "value": { "$ref": "#/paths/~1a" },
+                                "other": { "schema": { "$anchor": "not valid!" } }
+                            },
+                            "requestBody": { "$ref": "./missing.json" }
+                        } }
+                    } }
+                } } }
+            });
+            let (_temp, ir, sink) = parse_documents(&[("openapi.json", entry)]);
+            assert!(
+                sink.as_slice().is_empty(),
+                "{version}: {:?}",
+                sink.as_slice()
+            );
+            let links = &ir.operations[0].responses[0].links;
+            assert_eq!(links.len(), 1, "{version}");
+            assert_eq!(
+                links[0]
+                    .parameters
+                    .iter()
+                    .map(|(name, _)| name.as_str())
+                    .collect::<Vec<_>>(),
+                ["example", "value", "other"],
+                "{version}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_extension_value_is_data_while_a_map_member_named_like_one_is_walked() {
+        for version in ["3.0.3", "3.1.0", "3.2.0"] {
+            let entry = json!({
+                "openapi": version,
+                "info": { "title": "t", "version": "1" },
+                "servers": [{
+                    "url": "https://{value}.example.test",
+                    "variables": { "value": { "default": "api", "x-r": { "$ref": "./missing.json" } } }
+                }],
+                "x-cycle": { "content": { "schema": { "$ref": "#/x-cycle" } } },
+                "x-named": { "headers": { "example": { "schema": { "$ref": "./missing.json" } } } },
+                "x-plain": { "bar": { "$ref": "#/x-plain" } },
+                "paths": { "/r": { "get": {
+                    "x-operation": { "$ref": "./missing.json" },
+                    "responses": { "200": {
+                        "description": "ok",
+                        "headers": { "x-next": { "schema": { "$ref": "schemas.json#/S" } } }
+                    } }
+                } } }
+            });
+            let schemas = json!({ "S": { "type": "string" } });
+            let (_temp, ir, sink) =
+                parse_documents(&[("openapi.json", entry), ("schemas.json", schemas)]);
+            assert!(
+                sink.as_slice().is_empty(),
+                "{version}: {:?}",
+                sink.as_slice()
+            );
+            assert_eq!(
+                ir.operations[0].responses[0]
+                    .headers
+                    .iter()
+                    .map(|(name, _)| name.as_str())
+                    .collect::<Vec<_>>(),
+                ["x-next"],
+                "{version}"
+            );
+        }
     }
 }

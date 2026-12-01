@@ -18,47 +18,6 @@ pub fn is_root_component_pointer(json_pointer: &str) -> bool {
         .is_some_and(|name| !name.is_empty() && !name.contains('/'))
 }
 
-/// Resolves a relative file reference against a logical source id (e.g. `workspace/openapi.json`),
-/// normalizing `.` and `..` segments, so a `file#/...` discriminator mapping value can be resolved
-/// to the source it names.
-#[must_use]
-pub fn join_relative_source(base: &str, relative: &str) -> String {
-    let mut segments: Vec<&str> = base.split('/').collect();
-    segments.pop();
-    for part in relative.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                segments.pop();
-            }
-            segment => segments.push(segment),
-        }
-    }
-    segments.join("/")
-}
-
-/// Resolves one discriminator `mapping` value to the schema identity it names, using the same
-/// rules emission applies: a bare name is a root component of the declaring document, a leading
-/// `#` is a pointer into it, and a `file#pointer` is relative to the declaring document.
-#[must_use]
-pub fn mapping_schema_ref(source: &SourceRef, target: &str) -> SchemaRef {
-    let base = source.source_id.as_str();
-    match target.split_once('#') {
-        None => SchemaRef {
-            source_id: base.to_owned(),
-            json_pointer: format!("/components/schemas/{target}"),
-        },
-        Some(("", fragment)) => SchemaRef {
-            source_id: base.to_owned(),
-            json_pointer: fragment.to_owned(),
-        },
-        Some((file, fragment)) => SchemaRef {
-            source_id: join_relative_source(base, file),
-            json_pointer: fragment.to_owned(),
-        },
-    }
-}
-
 /// Stable source identity attached to parsed nodes.
 #[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
 pub struct SourceRef {
@@ -417,7 +376,7 @@ pub struct MediaType {
     /// Whether the Media Type Object declared `schema` rather than leaving it unconstrained. For an OpenAPI 3.2 sequential media type it says whether the per-item schema was declared.
     pub schema_present: bool,
     /// Media-type examples paired with a stable source label.
-    pub examples: Vec<(String, Value)>,
+    pub examples: Vec<(String, ExampleValue)>,
     /// Applicable request-body Encoding Objects, in source insertion order.
     pub encodings: Vec<(String, EncodingObject)>,
     /// Whether the Media Type Object explicitly opts into streaming semantics.
@@ -450,6 +409,15 @@ pub enum SseData {
     },
     /// `data` stays the field's raw text and `MediaType.schema` describes the whole event object.
     Text,
+}
+
+/// One Media Type Object example, in the form the document wrote it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ExampleValue {
+    /// A data value: the shorthand `example`, an Example Object's `value`, or its OpenAPI 3.2 `dataValue`.
+    Data(Value),
+    /// An OpenAPI 3.2 `serializedValue`: the example already encoded as the media type carries it.
+    Serialized(String),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1034,12 +1002,22 @@ pub enum TupleRest {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Discriminator {
     pub property_name: String,
-    pub mapping: Vec<(String, String)>,
+    /// Each `mapping` entry: the discriminating value and the schema it maps to.
+    pub mapping: Vec<(String, MappingTarget)>,
     /// OpenAPI 3.2 `defaultMapping`: the schema a payload selects when its discriminating value is absent or matches no mapping. Always `None` for an earlier document.
-    pub default_mapping: Option<String>,
+    pub default_mapping: Option<MappingTarget>,
     /// Whether the schema declaring the discriminator lists its property in its own `required`.
     pub parent_requires: bool,
     pub source: SourceRef,
+}
+
+/// A discriminator `mapping` or `defaultMapping` value and the schema it names.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MappingTarget {
+    /// The value as the document writes it, which diagnostics quote.
+    pub value: String,
+    /// The schema the value names, resolved where the discriminator is written; `None` when it names nothing in the loaded documents.
+    pub schema: Option<SchemaRef>,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -1288,7 +1266,7 @@ mod tests {
         assert_eq!(size_of::<SchemaDocs>(), 200);
         assert_eq!(size_of::<EnumExtensionData>(), 288);
         assert_eq!(size_of::<NumericConstraints>(), 120);
-        assert_eq!(size_of::<Discriminator>(), 144);
+        assert_eq!(size_of::<Discriminator>(), 192);
         assert_eq!(size_of::<SourceRef>(), 64);
     }
 

@@ -379,9 +379,9 @@ keys:
         deallocs: 1953
         allocBytes: 280740
       - stage: "parse"
-        allocs: 706
+        allocs: 710
         reallocs: 93
-        deallocs: 313
+        deallocs: 317
         allocBytes: 112169
       - stage: "filter"
         allocs: 34

@@ -22,7 +22,8 @@ use crate::diag::{Diagnostic, DiagnosticSink, Severity};
 use crate::inputs::InputRecorder;
 use crate::ir::{FIXED_METHODS, OasVersion, QUERY_METHOD};
 use crate::parse::{
-    detect_version, looks_like_uri_reference, unsupported_version, version_mismatch,
+    detect_version, looks_like_uri_reference, self_requires_v3_2, unsupported_version,
+    version_mismatch,
 };
 use crate::source::{
     DocumentSource, FetchPolicy, FetchStep, FetcherHandle, RemoteFetcher, SourceHandle, is_rooted,
@@ -37,6 +38,8 @@ const CODE_INVALID_REFERENCE: &str = "OASTS2004";
 const CODE_POINTER: &str = "OASTS2005";
 const CODE_NON_SCHEMA_CYCLE: &str = "OASTS2006";
 const CODE_EXTENSION_FALLBACK: &str = "OASTS2007";
+/// An OpenAPI 3.2 `$self` that is not a string URI reference, or that carries a fragment.
+const CODE_INVALID_SELF: &str = "OASTS2008";
 const CODE_MAX_DOCUMENT_BYTES: &str = "OASTS2011";
 const CODE_MAX_TOTAL_BYTES: &str = "OASTS2012";
 const CODE_MAX_DOCUMENTS: &str = "OASTS2013";
@@ -103,6 +106,15 @@ struct ResourceClaims<'a> {
     pinned: &'a BTreeMap<String, String>,
     /// The URI this document was itself retrieved from, which it may of course claim.
     own_uri: Option<&'a str>,
+    /// The canonical path this document was itself read from, which it may claim under any spelling.
+    own_file: Option<&'a Path>,
+    /// Where documents are read from, which says whether a claimed local file is one.
+    source: &'a SourceHandle,
+    /// The roots a local file has to lie under to be read at all.
+    workspace_root: &'a Path,
+    allow_roots: &'a [AllowRoot],
+    /// The documents already retrieved, none of which a later document may claim to be.
+    loaded_uris: &'a HashMap<String, DocId>,
 }
 
 /// Where a document came from, and the identity its references resolve against.
@@ -197,6 +209,17 @@ pub struct Document {
     pub sha256: [u8; 32],
     /// The OpenAPI line the root declares. `None` when the root is not an OpenAPI Object, and for an entry document whose `openapi` field is missing, not a string or unsupported, which the parser reports.
     pub oas_version: Option<OasVersion>,
+    /// The URI an OpenAPI 3.2 root's `$self` assigns the document, resolved against its retrieval URI. It replaces the retrieval URI as the base for every relative reference in the document, and names the document as a resource.
+    pub self_uri: Option<Url>,
+}
+
+impl Document {
+    /// The base URI relative references in this document resolve against: its `$self` when it declares one, otherwise its retrieval URI.
+    fn base_uri(&self) -> Result<Url, String> {
+        self.self_uri
+            .clone()
+            .map_or_else(|| self.location.retrieval_url(), Ok)
+    }
 }
 
 /// Why a document could not join the graph, which decides where a referenced one's failure is reported.
@@ -244,6 +267,8 @@ struct IdentifierRegistry {
     recursive_anchors: BTreeMap<String, NodeLocation>,
     /// Resource base URI -> the schema resource root declared by `$id`.
     resources: BTreeMap<String, NodeLocation>,
+    /// The local files claims have named since the builder last took them, whose appearing or disappearing changes whether those claims stand.
+    named_files: Vec<PathBuf>,
 }
 
 /// What a `$dynamicRef` or `$recursiveRef` can be lowered to, decided at load time.
@@ -450,7 +475,7 @@ impl DocumentGraph {
             target_id
         };
         let target = pointer_or_anchor(
-            &target_url,
+            &rebased_on_self(&self.documents[target_id.0], &target_url),
             target_id,
             &self.identifiers.anchors,
             Some(&base_document.source_id),
@@ -477,6 +502,7 @@ impl DocumentGraph {
             .document(base_doc)
             .map(|document| document.source_id.as_str());
         let target_url = resolve_identity_uri(&base, reference, source_id, Some(json_pointer))?;
+        let target_url = self.rebased_by_location(&target_url);
         let Some(fragment) = target_url.fragment() else {
             return Ok(DynamicResolution::Plain);
         };
@@ -519,23 +545,23 @@ impl DocumentGraph {
     ) -> Result<DynamicResolution, Diagnostic> {
         let base = self.schema_base_at(base_doc, json_pointer)?;
         let resource = resource_base_uri(&base);
-        let root = match self.identifiers.resources.get(&resource) {
-            Some(root) => root.clone(),
-            None => {
-                // No `$id` governs this position, so the resource is the whole document. In an
-                // OpenAPI document that root is the OpenAPI Object — a known non-schema, which
-                // §9.4.2 leaves as undefined behaviour rather than a resolvable target.
-                // `schema_base_at` above already indexed this document, so the ID is known good.
-                let document = &self.documents[base_doc.0];
-                if is_openapi_root(base_doc, &document.value) {
-                    return Ok(DynamicResolution::NonSchemaRoot);
-                }
-                NodeLocation {
-                    doc_id: base_doc,
-                    json_pointer: String::new(),
-                }
-            }
-        };
+        // No `$id` governs this position when the base names no resource, or names a document through its `$self`; either way the resource is the whole document.
+        // In an OpenAPI document that root is the OpenAPI Object — a known non-schema, which §9.4.2 leaves as undefined behaviour rather than a resolvable target.
+        // `schema_base_at` above already indexed this document, and a registered resource names a loaded one, so both IDs are known good.
+        let root = self
+            .identifiers
+            .resources
+            .get(&resource)
+            .cloned()
+            .unwrap_or(NodeLocation {
+                doc_id: base_doc,
+                json_pointer: String::new(),
+            });
+        if root.json_pointer.is_empty()
+            && is_openapi_root(root.doc_id, &self.documents[root.doc_id.0].value)
+        {
+            return Ok(DynamicResolution::NonSchemaRoot);
+        }
         let armed = self
             .node_at(root.doc_id, &root.json_pointer)
             .and_then(|node| node.value.get("$recursiveAnchor").and_then(Value::as_bool))
@@ -546,6 +572,28 @@ impl DocumentGraph {
             return Ok(DynamicResolution::Plain);
         }
         Ok(self.pin_or_defer(self.identifiers.recursive_anchors.len(), &root))
+    }
+
+    /// `url` moved onto the `$self` of the document it locates by where that document was read from, so an anchor in it is looked up under the URI the document keys it by.
+    fn rebased_by_location<'url>(&self, url: &'url Url) -> Cow<'url, Url> {
+        if registered_resource(&self.identifiers, url).is_some() {
+            return Cow::Borrowed(url);
+        }
+        let located = match url.scheme() {
+            "file" => file_path_from_url(url).and_then(|path| {
+                let canonical = self.source.canonicalize(&path).unwrap_or(path);
+                self.path_to_id.get(&canonical).copied()
+            }),
+            _ => {
+                let mut document = url.clone();
+                document.set_fragment(None);
+                self.uri_to_id.get(document.as_str()).copied()
+            }
+        };
+        match located {
+            Some(id) => rebased_on_self(&self.documents[id.0], url),
+            None => Cow::Borrowed(url),
+        }
     }
 
     /// The base URI in force at a schema node.
@@ -559,7 +607,7 @@ impl DocumentGraph {
             // loaded document, and a second fallible lookup would only add a branch nothing can
             // reach.
             let document = &self.documents[doc_id.0];
-            return document.location.retrieval_url().map_err(|message| {
+            return document.base_uri().map_err(|message| {
                 input_error(
                     CODE_INVALID_REFERENCE,
                     message,
@@ -696,6 +744,18 @@ pub(crate) fn may_name_security_scheme(
 enum WalkContext {
     Schema,
     NonSchema,
+    /// An Example Object: walked as any other OpenAPI object, except that its example fields hold data, which may look like a `$ref` without being one.
+    Example,
+    /// A map whose keys are names the document chooses (`paths`, `headers`, `content`, a `components` kind, ...), so a member is the object the map holds whatever its name.
+    NonSchemaMap,
+    /// An `examples` map: each member is an Example Object.
+    ExampleMap,
+    /// A `callbacks` map: each member is a Callback Object, itself a map of runtime expressions to Path Item Objects.
+    CallbackMap,
+    /// A `links` map: each member is a Link Object.
+    LinkMap,
+    /// A Link Object: walked as any other OpenAPI object, except that its `parameters` and `requestBody` hold data, which may look like a `$ref` without being one.
+    Link,
     SchemaMap,
     SchemaArray,
     Skip,
@@ -705,10 +765,22 @@ impl WalkContext {
     const fn position(self) -> PositionKind {
         match self {
             Self::Schema => PositionKind::Schema,
-            Self::NonSchema | Self::SchemaMap | Self::SchemaArray | Self::Skip => {
-                PositionKind::NonSchema
-            }
+            Self::NonSchema
+            | Self::Example
+            | Self::NonSchemaMap
+            | Self::ExampleMap
+            | Self::CallbackMap
+            | Self::LinkMap
+            | Self::Link
+            | Self::SchemaMap
+            | Self::SchemaArray
+            | Self::Skip => PositionKind::NonSchema,
         }
+    }
+
+    /// Whether an object walked in this context may be a Reference Object, so its `$ref` is followed and its `$ref` and `$id` members are not walked as children.
+    const fn reads_references(self) -> bool {
+        !matches!(self, Self::SchemaMap | Self::SchemaArray | Self::Skip)
     }
 }
 
@@ -743,6 +815,22 @@ struct TraversalState {
     active_references: Vec<ActiveReference>,
 }
 
+/// What a URI-shaped security requirement key names when the loader reads it.
+enum SecurityKeyTarget {
+    /// A document in the graph, which may hold the Security Scheme Object the key reaches.
+    Read(DocId),
+    /// A schema resource or anchor, never a Security Scheme Object.
+    Schema,
+    /// Nothing read so far.
+    Unread,
+}
+
+/// A security requirement key whose URI named no document when it was read.
+struct PendingSecurityKey {
+    target_url: Url,
+    ref_depth: u64,
+}
+
 struct ResolvedWalkNode<'value> {
     document: &'value Document,
     value: &'value Value,
@@ -768,6 +856,8 @@ struct GraphBuilder<'a> {
     total_bytes: u64,
     visited: HashSet<VisitKey>,
     warnings: Vec<Diagnostic>,
+    /// URI-shaped security requirement keys that named no document when they were read, which a document read later may name by its `$self`.
+    pending_security_keys: Vec<PendingSecurityKey>,
 }
 
 impl<'a> GraphBuilder<'a> {
@@ -828,6 +918,7 @@ impl<'a> GraphBuilder<'a> {
             total_bytes: 0,
             visited: HashSet::new(),
             warnings: Vec::new(),
+            pending_security_keys: Vec::new(),
         })
     }
 
@@ -839,8 +930,7 @@ impl<'a> GraphBuilder<'a> {
         // Every loaded document stores either a canonical absolute path or the URI it was
         // retrieved from, and both are representable as a retrieval URI.
         let entry_base = self.documents[entry_id.0]
-            .location
-            .retrieval_url()
+            .base_uri()
             .expect("a loaded document's location is representable as a retrieval URI");
         let mut state = TraversalState::default();
         self.walk_node(
@@ -853,6 +943,7 @@ impl<'a> GraphBuilder<'a> {
             0,
             &mut state,
         )?;
+        self.follow_pending_security_keys()?;
         self.report_unused_pins();
         let documents = self
             .documents
@@ -1194,26 +1285,61 @@ impl<'a> GraphBuilder<'a> {
         let oas_version = self.declared_version(&value, &source_id)?;
         let sha256 = Sha256::digest(raw).into();
         let id = DocId(self.documents.len());
-        if contains_anchor {
-            let base = location
-                .retrieval_url()
-                .expect("a loaded document's location is representable as a retrieval URI");
-            let scan = AnchorScan {
-                doc_id: id,
-                source_id: &source_id,
-                claims: ResourceClaims {
-                    pinned: &self.config.remote.integrity,
-                    own_uri: location.retrieved_from(),
-                },
-                // The entry is admitted first, so a document admitted into an empty graph is the entry.
-                item_schema: reads_item_schema(
-                    self.documents
-                        .first()
-                        .map_or(oas_version, |entry| entry.oas_version),
-                ),
-            };
-            collect_anchors(&value, base, scan, &mut self.identifiers)?;
-        }
+        let self_uri = self.declared_self(&value, oas_version, &location, &source_id)?;
+        let claims = ResourceClaims {
+            pinned: &self.config.remote.integrity,
+            own_uri: location.retrieved_from(),
+            own_file: location.as_path(),
+            source: &self.source,
+            workspace_root: &self.workspace_root,
+            allow_roots: &self.allow_roots,
+            loaded_uris: &self.uri_to_id,
+        };
+        let identifiers = &mut self.identifiers;
+        let claimed = (|| -> Result<(), Diagnostic> {
+            if let Some(self_uri) = &self_uri {
+                // Claimed before the schemas are scanned, so an `$id` repeating the document's own URI is the claim refused.
+                claim_resource(
+                    identifiers,
+                    resource_base_uri(self_uri),
+                    NodeLocation {
+                        doc_id: id,
+                        json_pointer: String::new(),
+                    },
+                    ResourceClaim {
+                        keyword: "$self",
+                        source_id: &source_id,
+                        pointer: "/$self",
+                        claims,
+                    },
+                )?;
+            }
+            if contains_anchor {
+                let base = self_uri.clone().unwrap_or_else(|| {
+                    location
+                        .retrieval_url()
+                        .expect("a loaded document's location is representable as a retrieval URI")
+                });
+                let scan = AnchorScan {
+                    doc_id: id,
+                    source_id: &source_id,
+                    claims,
+                    // The entry is admitted first, so a document admitted into an empty graph is the entry.
+                    item_schema: reads_item_schema(
+                        self.documents
+                            .first()
+                            .map_or(oas_version, |entry| entry.oas_version),
+                    ),
+                };
+                collect_anchors(&value, base, scan, identifiers)?;
+            }
+            Ok(())
+        })();
+        // Whether a file a claim names exists decides whether the claim stands, so its appearing or disappearing is a reason to compile again, whichever way this compile went.
+        self.inputs
+            .record_all(self.identifiers.named_files.iter().map(PathBuf::as_path));
+        self.identifiers.named_files.clear();
+        claimed?;
         self.documents.push(Rc::new(Document {
             id,
             location,
@@ -1221,9 +1347,49 @@ impl<'a> GraphBuilder<'a> {
             value,
             sha256,
             oas_version,
+            self_uri,
         }));
         self.total_bytes = next_total;
         Ok(id)
+    }
+
+    /// Reads the `$self` of a document about to be admitted, resolved against the URI it was retrieved from.
+    ///
+    /// Only an OpenAPI root declares one, and only one whose own `openapi` names 3.2 or later: the field is the document's identity, so a document on an earlier line keeps its retrieval URI even under a 3.2 entry. An entry whose line cannot be read declares nothing, because the parser stops the compile on that line.
+    fn declared_self(
+        &mut self,
+        value: &Value,
+        oas_version: Option<OasVersion>,
+        location: &DocumentLocation,
+        source_id: &str,
+    ) -> Result<Option<Url>, Diagnostic> {
+        let (Some(declared), Some(version)) = (value.get("$self"), oas_version) else {
+            return Ok(None);
+        };
+        if version < OasVersion::V3_2 {
+            self.warnings.push(self_requires_v3_2(source_id));
+            return Ok(None);
+        }
+        let invalid = |message: String| {
+            input_error(CODE_INVALID_SELF, message, Some(source_id), Some("/$self"))
+        };
+        let Some(text) = declared.as_str() else {
+            return Err(invalid("$self must be a string URI reference".to_owned()));
+        };
+        let reference = fluent_uri::UriRef::parse(text)
+            .map_err(|error| invalid(format!("$self '{text}' is not a URI reference: {error}")))?;
+        // A base URI never carries a fragment (RFC 3986 §5.1), and the OpenAPI 3.2 schema refuses one in `$self`.
+        if reference.has_fragment() {
+            return Err(invalid(format!(
+                "$self '{text}' carries a fragment, which a document's own URI may not"
+            )));
+        }
+        location
+            .retrieval_url()
+            .expect("a loaded document's location is representable as a retrieval URI")
+            .join(text)
+            .map(Some)
+            .map_err(|error| invalid(format!("$self '{text}' does not resolve to a URI: {error}")))
     }
 
     /// Reads the OpenAPI line of a document about to be admitted.
@@ -1358,7 +1524,7 @@ impl<'a> GraphBuilder<'a> {
 
         match container {
             Container::Object(object) => {
-                if matches!(context, WalkContext::Schema | WalkContext::NonSchema)
+                if context.reads_references()
                     && let Some(reference_value) = object.get("$ref")
                 {
                     let Some(reference) = reference_value.as_str() else {
@@ -1374,7 +1540,7 @@ impl<'a> GraphBuilder<'a> {
                             doc_id,
                             json_pointer,
                         },
-                        context.position(),
+                        context,
                         &effective_base,
                         reference,
                         ref_depth,
@@ -1398,9 +1564,7 @@ impl<'a> GraphBuilder<'a> {
                 }
 
                 for (name, child) in object {
-                    if matches!(context, WalkContext::Schema | WalkContext::NonSchema)
-                        && matches!(name.as_str(), "$ref" | "$id")
-                    {
+                    if context.reads_references() && matches!(name.as_str(), "$ref" | "$id") {
                         continue;
                     }
                     let child_context =
@@ -1455,15 +1619,17 @@ impl<'a> GraphBuilder<'a> {
         Ok(())
     }
 
+    /// Follows the `$ref` of the node at `from`, walking its target in the context the reference was written in: a schema position reaches a schema, and an example position an Example Object.
     fn follow_reference(
         &mut self,
         from: WalkPointer<'_>,
-        position: PositionKind,
+        context: WalkContext,
         base: &Url,
         reference: &str,
         ref_depth: u64,
         state: &mut TraversalState,
     ) -> Result<(), Diagnostic> {
+        let position = context.position();
         let reference_pointer = append_pointer(from.json_pointer, "$ref");
         let target_url = resolve_identity_uri(
             base,
@@ -1506,7 +1672,7 @@ impl<'a> GraphBuilder<'a> {
                     LoadFailure::Content(diagnostic) => diagnostic,
                 })?;
             pointer_or_anchor(
-                &target_url,
+                &rebased_on_self(&self.documents[target_id.0], &target_url),
                 target_id,
                 &self.identifiers.anchors,
                 self.source_id(from.doc_id),
@@ -1576,16 +1742,13 @@ impl<'a> GraphBuilder<'a> {
         });
         let target_doc_id = target.doc_id;
         let mut target_pointer = target.json_pointer;
-        let target_context = match position {
-            PositionKind::Schema => WalkContext::Schema,
-            PositionKind::NonSchema => WalkContext::NonSchema,
-        };
+        // A Reference Object stands where the object it names would, so the target is walked as that object: a referenced Callback Object is still a map.
         let result = self.walk_resolved_node(
             ResolvedWalkNode {
                 document: &target_document,
                 value: target_value,
                 doc_id: target_doc_id,
-                context: target_context,
+                context,
                 base: target_base,
                 ref_depth: next_depth,
             },
@@ -1672,37 +1835,66 @@ impl<'a> GraphBuilder<'a> {
         let Ok(target_url) = base.join(key) else {
             return Ok(());
         };
-        // A schema resource or anchor is never a Security Scheme Object, and is already in the graph.
-        if registered_resource(&self.identifiers, &target_url).is_some()
-            || !matches!(
-                registered_anchor_location(&target_url, &self.identifiers.anchors, None, None),
-                Ok(None)
-            )
-        {
-            return Ok(());
-        }
-        let origin = self.documents[doc_id.0].location.origin();
-        let Ok(retrieval) = retrieval_from_url(&target_url, origin, None, None) else {
-            return Ok(());
-        };
-        let loaded = match retrieval {
-            Retrieval::File(path) => {
-                if self.source.canonicalize(&path).is_err() {
-                    // The document named here does not exist yet, and its appearance is what would make the key resolve.
-                    self.inputs.record(&path);
-                    return Ok(());
-                }
-                self.load_document(&path)
+        match self.read_security_requirement_target(doc_id, key_pointer, &target_url)? {
+            SecurityKeyTarget::Read(target_id) => {
+                self.walk_security_scheme(target_id, &target_url, ref_depth, state)
             }
-            Retrieval::Remote(url) => self.load_remote_document(&url),
-        };
-        let target_id = loaded.map_err(|failure| match failure {
-            LoadFailure::Retrieval(diagnostic) => diagnostic
-                .with_source(self.documents[doc_id.0].source_id.as_str())
-                .with_json_pointer(key_pointer),
-            LoadFailure::Content(diagnostic) => diagnostic,
-        })?;
-        let Ok(json_pointer) = pointer_from_url(&target_url, None, None) else {
+            SecurityKeyTarget::Schema => Ok(()),
+            SecurityKeyTarget::Unread => {
+                self.pending_security_keys.push(PendingSecurityKey {
+                    target_url,
+                    ref_depth,
+                });
+                Ok(())
+            }
+        }
+    }
+
+    /// Follows each pending security requirement key that now names a document by its `$self`, until a pass follows none.
+    ///
+    /// The parser resolves keys once every document is read, so a key written before the document it names by `$self` is reached still reaches that document's scheme, and whatever that scheme references has to be loaded too.
+    fn follow_pending_security_keys(&mut self) -> Result<(), Diagnostic> {
+        loop {
+            let mut named = Vec::new();
+            for key in std::mem::take(&mut self.pending_security_keys) {
+                match self.self_named_document(&key.target_url) {
+                    Some(target_id) => named.push((target_id, key)),
+                    None => self.pending_security_keys.push(key),
+                }
+            }
+            if named.is_empty() {
+                return Ok(());
+            }
+            for (target_id, key) in named {
+                self.walk_security_scheme(
+                    target_id,
+                    &key.target_url,
+                    key.ref_depth,
+                    &mut TraversalState::default(),
+                )?;
+            }
+        }
+    }
+
+    /// The document that names itself `url` by its `$self`, if one has been read.
+    fn self_named_document(&self, url: &Url) -> Option<DocId> {
+        registered_resource(&self.identifiers, url)
+            .filter(|resource| {
+                resource.json_pointer.is_empty()
+                    && self.documents[resource.doc_id.0].self_uri.is_some()
+            })
+            .map(|resource| resource.doc_id)
+    }
+
+    /// Walks the Security Scheme Object a requirement key at `target_url` reaches in `target_id`, as a `$ref` written at the key would.
+    fn walk_security_scheme(
+        &mut self,
+        target_id: DocId,
+        target_url: &Url,
+        ref_depth: u64,
+        state: &mut TraversalState,
+    ) -> Result<(), Diagnostic> {
+        let Ok(json_pointer) = pointer_from_url(target_url, None, None) else {
             return Ok(());
         };
         let target_document = &self.documents[target_id.0];
@@ -1739,6 +1931,51 @@ impl<'a> GraphBuilder<'a> {
             next_depth,
             state,
         )
+    }
+
+    /// The document a URI-shaped security requirement key names, read the way a `$ref` to it would be.
+    fn read_security_requirement_target(
+        &mut self,
+        doc_id: DocId,
+        key_pointer: &str,
+        target_url: &Url,
+    ) -> Result<SecurityKeyTarget, Diagnostic> {
+        // A document already read can be named by its `$self`, and the scheme the key reaches in it still has to be walked.
+        if let Some(target_id) = self.self_named_document(target_url) {
+            return Ok(SecurityKeyTarget::Read(target_id));
+        }
+        // A schema resource or anchor is never a Security Scheme Object, and is already in the graph.
+        if registered_resource(&self.identifiers, target_url).is_some()
+            || !matches!(
+                registered_anchor_location(target_url, &self.identifiers.anchors, None, None),
+                Ok(None)
+            )
+        {
+            return Ok(SecurityKeyTarget::Schema);
+        }
+        let origin = self.documents[doc_id.0].location.origin();
+        let Ok(retrieval) = retrieval_from_url(target_url, origin, None, None) else {
+            return Ok(SecurityKeyTarget::Unread);
+        };
+        let loaded = match retrieval {
+            Retrieval::File(path) => {
+                if self.source.canonicalize(&path).is_err() {
+                    // The document named here does not exist yet, and its appearance is what would make the key resolve.
+                    self.inputs.record(&path);
+                    return Ok(SecurityKeyTarget::Unread);
+                }
+                self.load_document(&path)
+            }
+            Retrieval::Remote(url) => self.load_remote_document(&url),
+        };
+        loaded
+            .map(SecurityKeyTarget::Read)
+            .map_err(|failure| match failure {
+                LoadFailure::Retrieval(diagnostic) => diagnostic
+                    .with_source(self.documents[doc_id.0].source_id.as_str())
+                    .with_json_pointer(key_pointer),
+                LoadFailure::Content(diagnostic) => diagnostic,
+            })
     }
 
     fn base_at_target(
@@ -1791,7 +2028,7 @@ fn base_at_document(
     expected_position: PositionKind,
     item_schema: bool,
 ) -> Result<Url, Diagnostic> {
-    let mut base = document.location.retrieval_url().map_err(|message| {
+    let mut base = document.base_uri().map_err(|message| {
         input_error(
             CODE_INVALID_REFERENCE,
             message,
@@ -2036,48 +2273,23 @@ fn collect_anchors_at(
             return Ok(());
         };
         base = resolved;
-        let resource = resource_base_uri(&base);
-        let id_pointer = append_pointer(pointer, "$id");
-        // The configuration says that URI has particular bytes; the document says it *is* that
-        // URI. Resolving that in the document's favour is what would let any document in the graph
-        // stand in for a pinned one, unrequested and unhashed, so it is refused instead.
-        if scan.claims.pinned.contains_key(&resource)
-            && scan.claims.own_uri != Some(resource.as_str())
-        {
-            return Err(input_error(
-                CODE_ID_CLAIMS_PINNED,
-                format!(
-                    "$id claims '{resource}', which remote.integrity pins; a document may only claim the URI it was retrieved from"
-                ),
-                Some(scan.source_id),
-                Some(&id_pointer),
-            ));
-        }
         // `$id` is what makes this subtree a schema *resource*, and resource identity is the unit
         // the dynamic-scope walk counts in. Record the root so a dynamic reference resolving to
         // this resource's URI can find the schema it names.
-        //
-        // A second claim on one URI is refused rather than dropped: whichever arrived first would
-        // silently answer every reference to it, and which one that is depends on load order.
-        match identifiers.resources.entry(resource) {
-            std::collections::btree_map::Entry::Vacant(slot) => {
-                slot.insert(NodeLocation {
-                    doc_id: scan.doc_id,
-                    json_pointer: pointer.to_owned(),
-                });
-            }
-            std::collections::btree_map::Entry::Occupied(taken) => {
-                return Err(input_error(
-                    CODE_DUPLICATE_RESOURCE,
-                    format!(
-                        "$id '{}' is already declared as a schema resource; one URI names one resource",
-                        taken.key()
-                    ),
-                    Some(scan.source_id),
-                    Some(&id_pointer),
-                ));
-            }
-        }
+        claim_resource(
+            identifiers,
+            resource_base_uri(&base),
+            NodeLocation {
+                doc_id: scan.doc_id,
+                json_pointer: pointer.to_owned(),
+            },
+            ResourceClaim {
+                keyword: "$id",
+                source_id: scan.source_id,
+                pointer: &append_pointer(pointer, "$id"),
+                claims: scan.claims,
+            },
+        )?;
     }
 
     if context == WalkContext::Schema
@@ -2166,6 +2378,101 @@ fn collect_anchors_at(
         Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
     }
     Ok(())
+}
+
+/// Where one identity claim was written, and what the document making it may claim.
+struct ResourceClaim<'a> {
+    /// The keyword making the claim: `$id` for a schema resource, `$self` for a whole document.
+    keyword: &'static str,
+    source_id: &'a str,
+    /// The pointer to the keyword, which is where a refused claim is reported.
+    pointer: &'a str,
+    claims: ResourceClaims<'a>,
+}
+
+/// Records `resource` as the URI naming `location`, so a reference to it is answered from the registry.
+fn claim_resource(
+    identifiers: &mut IdentifierRegistry,
+    resource: String,
+    location: NodeLocation,
+    claim: ResourceClaim<'_>,
+) -> Result<(), Diagnostic> {
+    let ResourceClaim {
+        keyword,
+        source_id,
+        pointer,
+        claims,
+    } = claim;
+    // The configuration says that URI has particular bytes; the document says it *is* that URI.
+    // Resolving that in the document's favour is what would let any document in the graph stand in for a pinned one, unrequested and unhashed, so it is refused instead.
+    if claims.pinned.contains_key(&resource) && claims.own_uri != Some(resource.as_str()) {
+        return Err(input_error(
+            CODE_ID_CLAIMS_PINNED,
+            format!(
+                "{keyword} claims '{resource}', which remote.integrity pins; a document may only claim the URI it was retrieved from"
+            ),
+            Some(source_id),
+            Some(pointer),
+        ));
+    }
+    // A document that arrived over the network does not get to choose which local files are read, and naming itself as one would replace that file for every reference to it, read or not.
+    if claims.own_uri.is_some() && resource.starts_with("file:") {
+        return Err(input_error(
+            CODE_LOCAL_FROM_RETRIEVED,
+            format!(
+                "{keyword} claims the local file '{resource}', which a document retrieved over the network may not"
+            ),
+            Some(source_id),
+            Some(pointer),
+        ));
+    }
+    // Another document at that URI is the resource it names, and its own references resolve against it.
+    // A claim answered from the registry instead would hand every reference to it, its own fragment references included, to the claimant.
+    // A local file is that document whether or not it has been read yet, so the outcome cannot depend on which of the two was reached first; it is compared by canonical path, the way the loader keys what it reads, so a symlink or a query spells the same file.
+    // A file outside every authorized root can never be read, so naming one takes nothing from it, and a directory or a pipe is no document at all.
+    let url = Url::parse(&resource).ok();
+    let names_another_document = match url
+        .as_ref()
+        .filter(|url| url.scheme() == "file")
+        .and_then(file_path_from_url)
+    {
+        Some(path) => {
+            let canonical = claims.source.canonicalize(&path);
+            identifiers.named_files.push(path);
+            canonical.is_ok_and(|canonical| {
+                claims.own_file != Some(canonical.as_path())
+                    && authorize_path(&canonical, claims.workspace_root, claims.allow_roots).is_ok()
+                    && claims.source.is_document(&canonical)
+            })
+        }
+        None => url.is_some_and(|url| claims.loaded_uris.contains_key(url.as_str())),
+    };
+    if names_another_document {
+        return Err(input_error(
+            CODE_DUPLICATE_RESOURCE,
+            format!(
+                "{keyword} '{resource}' names the location of another document; one URI names one resource"
+            ),
+            Some(source_id),
+            Some(pointer),
+        ));
+    }
+    // A second claim on one URI is refused rather than dropped: whichever arrived first would silently answer every reference to it, and which one that is depends on load order.
+    match identifiers.resources.entry(resource) {
+        std::collections::btree_map::Entry::Vacant(slot) => {
+            slot.insert(location);
+            Ok(())
+        }
+        std::collections::btree_map::Entry::Occupied(taken) => Err(input_error(
+            CODE_DUPLICATE_RESOURCE,
+            format!(
+                "{keyword} '{}' is already declared as a resource; one URI names one resource",
+                taken.key()
+            ),
+            Some(source_id),
+            Some(pointer),
+        )),
+    }
 }
 
 fn valid_anchor_name(name: &str) -> bool {
@@ -2937,6 +3244,20 @@ fn registered_anchor_location(
     Ok(anchors.get(&(resource_base_uri(url), name)).cloned())
 }
 
+/// The URI a reference that reached `document` by its retrieval URI names inside it.
+///
+/// A document declaring `$self` keys its anchors by that URI, so a reference written against where the document was retrieved from is moved onto it, fragment and all, before an anchor is looked up.
+fn rebased_on_self<'url>(document: &Document, target_url: &'url Url) -> Cow<'url, Url> {
+    match &document.self_uri {
+        None => Cow::Borrowed(target_url),
+        Some(self_uri) => {
+            let mut rebased = self_uri.clone();
+            rebased.set_fragment(target_url.fragment());
+            Cow::Owned(rebased)
+        }
+    }
+}
+
 fn pointer_or_anchor(
     url: &Url,
     doc_id: DocId,
@@ -3125,7 +3446,13 @@ pub(crate) fn append_pointer_index(pointer: &str, index: usize) -> String {
 fn array_child_context(context: WalkContext) -> WalkContext {
     match context {
         WalkContext::Schema | WalkContext::SchemaArray => WalkContext::Schema,
-        WalkContext::NonSchema => WalkContext::NonSchema,
+        WalkContext::NonSchema
+        | WalkContext::Example
+        | WalkContext::NonSchemaMap
+        | WalkContext::ExampleMap
+        | WalkContext::CallbackMap
+        | WalkContext::LinkMap
+        | WalkContext::Link => WalkContext::NonSchema,
         WalkContext::SchemaMap | WalkContext::Skip => WalkContext::Skip,
     }
 }
@@ -3146,13 +3473,48 @@ fn child_context(
         WalkContext::SchemaMap => WalkContext::Schema,
         WalkContext::SchemaArray => WalkContext::Schema,
         WalkContext::Skip => WalkContext::Skip,
-        WalkContext::NonSchema => {
-            if name == "schema" || (item_schema && name == "itemSchema") {
+        WalkContext::NonSchemaMap => WalkContext::NonSchema,
+        WalkContext::ExampleMap => WalkContext::Example,
+        WalkContext::CallbackMap => WalkContext::NonSchemaMap,
+        WalkContext::LinkMap => WalkContext::Link,
+        // `serializedValue` is data too, but a string, which the walk never descends into.
+        WalkContext::Example if name == "dataValue" => WalkContext::Skip,
+        WalkContext::Link if matches!(name, "parameters" | "requestBody") => WalkContext::Skip,
+        WalkContext::NonSchema | WalkContext::Example | WalkContext::Link => {
+            // A Specification Extension's value is data; one a `$ref` names is walked through that reference. A map member named `x-…` is the object the map holds, so this applies to fixed fields only.
+            if name.starts_with("x-") {
+                WalkContext::Skip
+            } else if name == "schema" || (item_schema && name == "itemSchema") {
                 WalkContext::Schema
             } else if name == "schemas" && pointer == "/components" {
                 WalkContext::SchemaMap
             } else if matches!(name, "example" | "value") {
                 WalkContext::Skip
+            } else if !value.is_object() {
+                WalkContext::NonSchema
+            } else if name == "examples" {
+                WalkContext::ExampleMap
+            } else if name == "callbacks" {
+                WalkContext::CallbackMap
+            } else if name == "links" {
+                WalkContext::LinkMap
+            } else if matches!(
+                name,
+                "paths"
+                    | "webhooks"
+                    | "responses"
+                    | "parameters"
+                    | "requestBodies"
+                    | "headers"
+                    | "securitySchemes"
+                    | "pathItems"
+                    | "mediaTypes"
+                    | "content"
+                    | "encoding"
+                    | "additionalOperations"
+                    | "variables"
+            ) {
+                WalkContext::NonSchemaMap
             } else {
                 WalkContext::NonSchema
             }
@@ -5789,9 +6151,16 @@ mod tests {
         let object = json!({});
         let array = json!([]);
         let boolean = json!(true);
+        let string = json!("s");
         for context in [
             WalkContext::Schema,
             WalkContext::NonSchema,
+            WalkContext::Example,
+            WalkContext::NonSchemaMap,
+            WalkContext::ExampleMap,
+            WalkContext::CallbackMap,
+            WalkContext::LinkMap,
+            WalkContext::Link,
             WalkContext::SchemaMap,
             WalkContext::SchemaArray,
             WalkContext::Skip,
@@ -5802,6 +6171,28 @@ mod tests {
                 PositionKind::NonSchema
             };
             assert_eq!(context.position(), expected);
+            assert_eq!(
+                context.reads_references(),
+                !matches!(
+                    context,
+                    WalkContext::SchemaMap | WalkContext::SchemaArray | WalkContext::Skip
+                )
+            );
+        }
+        for (context, expected) in [
+            (WalkContext::Schema, WalkContext::Schema),
+            (WalkContext::SchemaArray, WalkContext::Schema),
+            (WalkContext::NonSchema, WalkContext::NonSchema),
+            (WalkContext::Example, WalkContext::NonSchema),
+            (WalkContext::NonSchemaMap, WalkContext::NonSchema),
+            (WalkContext::ExampleMap, WalkContext::NonSchema),
+            (WalkContext::CallbackMap, WalkContext::NonSchema),
+            (WalkContext::LinkMap, WalkContext::NonSchema),
+            (WalkContext::Link, WalkContext::NonSchema),
+            (WalkContext::SchemaMap, WalkContext::Skip),
+            (WalkContext::Skip, WalkContext::Skip),
+        ] {
+            assert_eq!(array_child_context(context), expected, "{context:?}");
         }
         assert_eq!(
             child_context(WalkContext::SchemaMap, "", "x", &object, true),
@@ -5815,21 +6206,211 @@ mod tests {
             child_context(WalkContext::Skip, "", "x", &object, true),
             WalkContext::Skip
         );
-        for (pointer, name, expected) in [
-            ("", "schema", WalkContext::Schema),
+        // A map member is the object the map holds, whatever its name.
+        for name in [
+            "schema",
+            "itemSchema",
+            "example",
+            "value",
+            "examples",
+            "dataValue",
+            "headers",
+            "x-extension",
+        ] {
+            for (context, expected) in [
+                (WalkContext::NonSchemaMap, WalkContext::NonSchema),
+                (WalkContext::ExampleMap, WalkContext::Example),
+                (WalkContext::CallbackMap, WalkContext::NonSchemaMap),
+                (WalkContext::LinkMap, WalkContext::Link),
+            ] {
+                assert_eq!(
+                    child_context(context, "/components/headers", name, &object, true),
+                    expected,
+                    "{context:?} {name}"
+                );
+            }
+        }
+        for (context, pointer, name, value, expected) in [
             (
-                "/paths/~1events/get/responses/200/content/application~1jsonl",
-                "itemSchema",
+                WalkContext::NonSchema,
+                "",
+                "schema",
+                &object,
                 WalkContext::Schema,
             ),
-            ("/components", "schemas", WalkContext::SchemaMap),
-            ("", "example", WalkContext::Skip),
-            ("", "value", WalkContext::Skip),
-            ("", "other", WalkContext::NonSchema),
+            (
+                WalkContext::NonSchema,
+                "/paths/~1events/get/responses/200/content/application~1jsonl",
+                "itemSchema",
+                &object,
+                WalkContext::Schema,
+            ),
+            (
+                WalkContext::NonSchema,
+                "/components",
+                "schemas",
+                &object,
+                WalkContext::SchemaMap,
+            ),
+            (
+                WalkContext::NonSchema,
+                "",
+                "schemas",
+                &object,
+                WalkContext::NonSchema,
+            ),
+            (
+                WalkContext::NonSchema,
+                "",
+                "example",
+                &object,
+                WalkContext::Skip,
+            ),
+            (
+                WalkContext::NonSchema,
+                "",
+                "value",
+                &object,
+                WalkContext::Skip,
+            ),
+            (
+                WalkContext::NonSchema,
+                "",
+                "examples",
+                &object,
+                WalkContext::ExampleMap,
+            ),
+            (
+                WalkContext::NonSchema,
+                "",
+                "examples",
+                &array,
+                WalkContext::NonSchema,
+            ),
+            (
+                WalkContext::NonSchema,
+                "",
+                "callbacks",
+                &object,
+                WalkContext::CallbackMap,
+            ),
+            (
+                WalkContext::NonSchema,
+                "",
+                "headers",
+                &string,
+                WalkContext::NonSchema,
+            ),
+            (
+                WalkContext::NonSchema,
+                "",
+                "dataValue",
+                &object,
+                WalkContext::NonSchema,
+            ),
+            (
+                WalkContext::NonSchema,
+                "",
+                "other",
+                &object,
+                WalkContext::NonSchema,
+            ),
+            (
+                WalkContext::Example,
+                "",
+                "dataValue",
+                &object,
+                WalkContext::Skip,
+            ),
+            (
+                WalkContext::Example,
+                "",
+                "value",
+                &object,
+                WalkContext::Skip,
+            ),
+            (
+                WalkContext::Example,
+                "",
+                "x-extension",
+                &object,
+                WalkContext::Skip,
+            ),
+            (
+                WalkContext::NonSchema,
+                "",
+                "x-schema",
+                &object,
+                WalkContext::Skip,
+            ),
+            (
+                WalkContext::Link,
+                "",
+                "x-extension",
+                &object,
+                WalkContext::Skip,
+            ),
+            (
+                WalkContext::Link,
+                "",
+                "parameters",
+                &object,
+                WalkContext::Skip,
+            ),
+            (
+                WalkContext::Link,
+                "",
+                "requestBody",
+                &object,
+                WalkContext::Skip,
+            ),
+            (
+                WalkContext::Link,
+                "",
+                "server",
+                &object,
+                WalkContext::NonSchema,
+            ),
+            (
+                WalkContext::NonSchema,
+                "",
+                "links",
+                &object,
+                WalkContext::LinkMap,
+            ),
+            (
+                WalkContext::NonSchema,
+                "",
+                "parameters",
+                &array,
+                WalkContext::NonSchema,
+            ),
         ] {
             assert_eq!(
-                child_context(WalkContext::NonSchema, pointer, name, &object, true),
-                expected
+                child_context(context, pointer, name, value, true),
+                expected,
+                "{context:?} {pointer} {name}"
+            );
+        }
+        for name in [
+            "paths",
+            "webhooks",
+            "responses",
+            "parameters",
+            "requestBodies",
+            "headers",
+            "securitySchemes",
+            "pathItems",
+            "mediaTypes",
+            "content",
+            "encoding",
+            "additionalOperations",
+            "variables",
+        ] {
+            assert_eq!(
+                child_context(WalkContext::NonSchema, "", name, &object, true),
+                WalkContext::NonSchemaMap,
+                "{name}"
             );
         }
         assert_eq!(
@@ -5913,6 +6494,7 @@ mod tests {
             value: json!({}),
             sha256: [0; 32],
             oas_version: None,
+            self_uri: None,
         };
         let graph = DocumentGraph {
             source: SourceHandle::Fs,
@@ -6111,6 +6693,11 @@ mod tests {
             claims: ResourceClaims {
                 pinned: pins,
                 own_uri: None,
+                own_file: None,
+                source: &SourceHandle::Fs,
+                workspace_root: Path::new("/"),
+                allow_roots: &[],
+                loaded_uris: Box::leak(Box::default()),
             },
             item_schema: true,
         }
@@ -7043,5 +7630,987 @@ mod tests {
 
         let local = DocumentLocation::File(PathBuf::from("/workspace/openapi.yaml"));
         assert_eq!(local.as_path(), Some(Path::new("/workspace/openapi.yaml")));
+    }
+
+    /// Every retained edge as `(reference, target document index, target pointer)`, in walk order.
+    fn edge_targets(graph: &DocumentGraph) -> Vec<(String, usize, String)> {
+        graph
+            .edges()
+            .iter()
+            .map(|edge| {
+                (
+                    edge.reference.clone(),
+                    edge.to.doc_id.index(),
+                    edge.to.json_pointer.clone(),
+                )
+            })
+            .collect()
+    }
+
+    fn self_uris(graph: &DocumentGraph) -> Vec<Option<String>> {
+        graph
+            .documents()
+            .iter()
+            .map(|document| document.self_uri.as_ref().map(Url::to_string))
+            .collect()
+    }
+
+    /// The second document of OpenAPI 3.2 Appendix F.1, with absolute `$self` and `$id`.
+    const F1_SHARED: &str = "openapi: 3.2.1\n$self: https://example.com/api/shared/foo\ninfo:\n  title: Shared components for all APIs\n  version: 1.0\ncomponents:\n  requestBodies:\n    Foo:\n      content:\n        application/json:\n          schema:\n            $ref: ../schemas/foo\n  schemas:\n    Foo:\n      $id: https://example.com/api/schemas/foo\n      properties:\n        bar:\n          $ref: bar\n    Bar:\n      $id: https://example.com/api/schemas/bar\n      type: string\n";
+
+    /// The edges Appendix F.1 and F.5 resolve, whichever host the documents are served from.
+    fn appendix_f_edges(entry_reference: &str) -> Vec<(String, usize, String)> {
+        vec![
+            (
+                entry_reference.to_owned(),
+                1,
+                "/components/requestBodies/Foo".to_owned(),
+            ),
+            (
+                "../schemas/foo".to_owned(),
+                1,
+                "/components/schemas/Foo".to_owned(),
+            ),
+            ("bar".to_owned(), 1, "/components/schemas/Bar".to_owned()),
+        ]
+    }
+
+    /// OpenAPI 3.2 Appendix F.1: the entry's relative `$ref` resolves against its `$self`, not the file it was read from, and the `$id` hops inside the second document are answered without a request.
+    #[test]
+    fn appendix_f1_resolves_against_self() {
+        const SHARED_URI: &str = "https://example.com/api/shared/foo";
+        let directory = TempDir::new().expect("tempdir should be created");
+        write(
+            directory.path(),
+            "workspace/entry.yaml",
+            "openapi: 3.2.1\n$self: https://example.com/api/openapi\ninfo:\n  title: Example API\n  version: 1.0\npaths:\n  /foo:\n    get:\n      requestBody:\n        $ref: \"shared/foo#/components/requestBodies/Foo\"\n",
+        );
+        let config = resolved_config(
+            directory.path(),
+            &remote_block(&["example.com"], "", &[(SHARED_URI, F1_SHARED)]),
+        );
+        let fetcher = RecordingFetcher::new([(SHARED_URI, body(F1_SHARED))]);
+
+        let (graph, diagnostics) = load_retrieving(&config, &fetcher);
+
+        assert_eq!(diagnostics, []);
+        let graph = graph.expect("graph should load");
+        assert_eq!(
+            edge_targets(&graph),
+            appendix_f_edges("shared/foo#/components/requestBodies/Foo")
+        );
+        assert_eq!(fetcher.requests(), [SHARED_URI]);
+        assert_eq!(
+            self_uris(&graph),
+            [
+                Some("https://example.com/api/openapi".to_owned()),
+                Some(SHARED_URI.to_owned()),
+            ]
+        );
+    }
+
+    /// Appendix F.1 says the retrieval URIs are irrelevant: the second document, reached where it is hosted, still resolves its own references against its `$self`.
+    #[test]
+    fn a_document_reached_by_its_retrieval_uri_resolves_against_its_self() {
+        const HOSTED_URI: &str = "https://git.example.com/shared/blob/main/shared/foo.yaml";
+        let directory = TempDir::new().expect("tempdir should be created");
+        write(
+            directory.path(),
+            "workspace/entry.yaml",
+            &format!(
+                "openapi: 3.2.1\ninfo:\n  title: Example API\n  version: 1.0\npaths:\n  /foo:\n    get:\n      requestBody:\n        $ref: \"{HOSTED_URI}#/components/requestBodies/Foo\"\n"
+            ),
+        );
+        let config = resolved_config(
+            directory.path(),
+            &remote_block(&["git.example.com"], "", &[(HOSTED_URI, F1_SHARED)]),
+        );
+        let fetcher = RecordingFetcher::new([(HOSTED_URI, body(F1_SHARED))]);
+
+        let (graph, diagnostics) = load_retrieving(&config, &fetcher);
+
+        assert_eq!(diagnostics, []);
+        let graph = graph.expect("graph should load");
+        assert_eq!(
+            edge_targets(&graph),
+            appendix_f_edges(&format!("{HOSTED_URI}#/components/requestBodies/Foo"))
+        );
+        assert_eq!(fetcher.requests(), [HOSTED_URI]);
+    }
+
+    /// OpenAPI 3.2 Appendix F.5: a relative `$self` and relative `$id`s take their host from the retrieval URI.
+    #[test]
+    fn appendix_f5_resolves_relative_self_and_id_against_the_retrieval_uri() {
+        const ENTRY: &str = "openapi: 3.2.1\n$self: /api/openapi\ninfo:\n  title: Example API\n  version: 1.0\npaths:\n  /foo:\n    get:\n      requestBody:\n        $ref: \"shared/foo#/components/requestBodies/Foo\"\n";
+        const SHARED: &str = "openapi: 3.2.1\n$self: /api/shared/foo\ninfo:\n  title: Shared components for all APIs\n  version: 1.0\ncomponents:\n  requestBodies:\n    Foo:\n      content:\n        application/json:\n          schema:\n            $ref: ../schemas/foo\n  schemas:\n    Foo:\n      $id: /api/schemas/foo\n      properties:\n        bar:\n          $ref: bar\n    Bar:\n      $id: /api/schemas/bar\n      type: string\n";
+        const ENTRY_AT: &str = "https://staging.example.com/api/openapi";
+        const SHARED_AT: &str = "https://staging.example.com/api/shared/foo";
+        let directory = TempDir::new().expect("tempdir should be created");
+        let config = retrieved_entry_config(
+            directory.path(),
+            ENTRY_AT,
+            &remote_block(
+                &["staging.example.com"],
+                "",
+                &[(ENTRY_AT, ENTRY), (SHARED_AT, SHARED)],
+            ),
+        );
+        let fetcher = RecordingFetcher::new([(ENTRY_AT, body(ENTRY)), (SHARED_AT, body(SHARED))]);
+
+        let (graph, diagnostics) = load_retrieving(&config, &fetcher);
+
+        assert_eq!(diagnostics, []);
+        let graph = graph.expect("graph should load");
+        assert_eq!(
+            edge_targets(&graph),
+            appendix_f_edges("shared/foo#/components/requestBodies/Foo")
+        );
+        assert_eq!(fetcher.requests(), [ENTRY_AT, SHARED_AT]);
+        assert_eq!(
+            self_uris(&graph),
+            [Some(ENTRY_AT.to_owned()), Some(SHARED_AT.to_owned())]
+        );
+        let bar = graph
+            .resolve(DocId(1), "/api/schemas/bar")
+            .expect("the relative $id names the Bar schema");
+        assert_eq!(bar.json_pointer, "/components/schemas/Bar");
+    }
+
+    /// The shared document of the local `$self` graph: its `$self` moves it into `v1/`, beside the entry's.
+    const LOCAL_SHARED: &str = "openapi: 3.2.0\n$self: v1/shared\ncomponents:\n  schemas:\n    Shared:\n      $ref: '#/components/schemas/Inner'\n    Inner:\n      type: string\n    Anchored:\n      $anchor: Pinned\n      type: integer\n";
+
+    fn local_self_graph(directory: &Path, schemas: &str) -> ResolvedConfig {
+        write(
+            directory,
+            "workspace/entry.yaml",
+            &format!("openapi: 3.2.0\n$self: v1/openapi\ncomponents:\n  schemas:\n{schemas}"),
+        );
+        write(directory, "workspace/shared.yaml", LOCAL_SHARED);
+        resolved_config(directory, "")
+    }
+
+    /// A relative `$self` moves the base of every relative reference in its document, and a document loaded once is then reachable through its `$self` URI, by pointer or by anchor, without a second read.
+    #[test]
+    fn a_loaded_document_is_reachable_by_its_self_uri() {
+        let directory = TempDir::new().expect("tempdir should be created");
+        let config = local_self_graph(
+            directory.path(),
+            "    ByLocation:\n      $ref: ../shared.yaml#/components/schemas/Shared\n    BySelf:\n      $ref: shared#/components/schemas/Shared\n    ByAnchor:\n      $ref: ../shared.yaml#Pinned\n    Local:\n      $ref: '#/components/schemas/BySelf'\n",
+        );
+
+        let graph = load_ok(&config);
+
+        assert_eq!(graph.documents().len(), 2);
+        assert_eq!(
+            edge_targets(&graph),
+            [
+                (
+                    "../shared.yaml#/components/schemas/Shared".to_owned(),
+                    1,
+                    "/components/schemas/Shared".to_owned()
+                ),
+                (
+                    "#/components/schemas/Inner".to_owned(),
+                    1,
+                    "/components/schemas/Inner".to_owned()
+                ),
+                (
+                    "shared#/components/schemas/Shared".to_owned(),
+                    1,
+                    "/components/schemas/Shared".to_owned()
+                ),
+                (
+                    "../shared.yaml#Pinned".to_owned(),
+                    1,
+                    "/components/schemas/Anchored".to_owned()
+                ),
+                (
+                    "#/components/schemas/BySelf".to_owned(),
+                    0,
+                    "/components/schemas/BySelf".to_owned()
+                ),
+            ]
+        );
+        let workspace = Url::from_directory_path(
+            fs::canonicalize(directory.path().join("workspace")).expect("workspace exists"),
+        )
+        .expect("absolute directory");
+        assert_eq!(
+            self_uris(&graph),
+            [
+                Some(workspace.join("v1/openapi").expect("joins").to_string()),
+                Some(workspace.join("v1/shared").expect("joins").to_string()),
+            ]
+        );
+        let inner = graph
+            .resolve(graph.entry().id, "shared#/components/schemas/Inner")
+            .expect("the $self URI answers from the registry");
+        assert_eq!(
+            (inner.doc_id, inner.json_pointer.as_str()),
+            (DocId(1), "/components/schemas/Inner")
+        );
+    }
+
+    /// The loader reads documents as references reach them, so a `$self` URI names its document only once that document has been read; one written before then is looked for where it points.
+    #[test]
+    fn a_self_uri_written_before_its_document_is_read_is_looked_for_where_it_points() {
+        let directory = TempDir::new().expect("tempdir should be created");
+        let config = local_self_graph(
+            directory.path(),
+            "    BySelf:\n      $ref: shared#/components/schemas/Shared\n    ByLocation:\n      $ref: ../shared.yaml#/components/schemas/Shared\n",
+        );
+
+        let mut sink = DiagnosticSink::new();
+        assert!(load_graph(&config, &mut InputRecorder::off(), &mut sink).is_none());
+        assert_eq!(sink.as_slice().len(), 1, "{:#?}", sink.as_slice());
+        let diagnostic = &sink.as_slice()[0];
+
+        assert_eq!(diagnostic.code, CODE_DOCUMENT_IO);
+        assert!(
+            diagnostic.message.contains("workspace/v1/shared'"),
+            "{}",
+            diagnostic.message
+        );
+        assert_eq!(
+            diagnostic.source_id.as_deref(),
+            Some("workspace/entry.yaml")
+        );
+        assert_eq!(
+            diagnostic.json_pointer.as_deref(),
+            Some("/components/schemas/BySelf/$ref")
+        );
+    }
+
+    /// A `$self` that is not a string URI reference without a fragment is refused at the field.
+    #[test]
+    fn an_invalid_self_is_refused() {
+        for (written, expected) in [
+            ("7", "must be a string"),
+            ("\"has space\"", "is not a URI reference"),
+            ("\"https://example.com/api#top\"", "carries a fragment"),
+            ("\"#\"", "carries a fragment"),
+            ("\"http://example.com:99999/api\"", "does not resolve"),
+        ] {
+            let directory = TempDir::new().expect("tempdir should be created");
+            write(
+                directory.path(),
+                "workspace/entry.yaml",
+                &format!("openapi: 3.2.0\n$self: {written}\npaths: {{}}\n"),
+            );
+            let config = resolved_config(directory.path(), "");
+
+            let diagnostic = assert_load_code(&config, CODE_INVALID_SELF);
+
+            assert_eq!(
+                diagnostic.source_id.as_deref(),
+                Some("workspace/entry.yaml")
+            );
+            assert_eq!(diagnostic.json_pointer.as_deref(), Some("/$self"));
+            assert!(
+                diagnostic.message.contains(expected),
+                "{written}: {}",
+                diagnostic.message
+            );
+        }
+    }
+
+    /// A local document may not name itself by a URI `remote.integrity` pins, which would answer references to the pinned document without retrieving it.
+    #[test]
+    fn a_self_claiming_a_pinned_uri_is_refused() {
+        let directory = TempDir::new().expect("tempdir should be created");
+        write(
+            directory.path(),
+            "workspace/entry.yaml",
+            &format!("openapi: 3.2.0\n$self: {ENTRY_URI}\npaths: {{}}\n"),
+        );
+        let config = resolved_config(
+            directory.path(),
+            &remote_block(&["specs.example.test"], "", &[(ENTRY_URI, ENTRY_DOCUMENT)]),
+        );
+
+        let diagnostic = assert_load_code(&config, CODE_ID_CLAIMS_PINNED);
+
+        assert_eq!(
+            diagnostic.source_id.as_deref(),
+            Some("workspace/entry.yaml")
+        );
+        assert_eq!(diagnostic.json_pointer.as_deref(), Some("/$self"));
+        assert!(
+            diagnostic.message.starts_with("$self claims"),
+            "{}",
+            diagnostic.message
+        );
+    }
+
+    /// A retrieved document may name itself by the pinned URI it was retrieved from, and its fragment references then resolve through that name.
+    #[test]
+    fn a_retrieved_document_may_claim_the_pinned_uri_it_came_from() {
+        let document = format!(
+            "openapi: 3.2.0\n$self: {ENTRY_URI}\ncomponents:\n  schemas:\n    Pet:\n      $ref: '#/components/schemas/Name'\n    Name:\n      type: string\n"
+        );
+        let directory = TempDir::new().expect("tempdir should be created");
+        let config = retrieved_entry_config(
+            directory.path(),
+            ENTRY_URI,
+            &remote_block(&["specs.example.test"], "", &[(ENTRY_URI, &document)]),
+        );
+        let fetcher = RecordingFetcher::new([(ENTRY_URI, body(&document))]);
+
+        let (graph, diagnostics) = load_retrieving(&config, &fetcher);
+
+        assert_eq!(diagnostics, []);
+        assert_eq!(
+            edge_targets(&graph.expect("graph should load")),
+            [(
+                "#/components/schemas/Name".to_owned(),
+                0,
+                "/components/schemas/Name".to_owned()
+            )]
+        );
+    }
+
+    /// One URI names one resource, whether a `$self` or an `$id` claims it first.
+    #[test]
+    fn a_self_shared_with_another_resource_is_refused() {
+        let directory = TempDir::new().expect("tempdir should be created");
+        write(
+            directory.path(),
+            "workspace/entry.yaml",
+            "openapi: 3.2.0\n$self: https://example.com/api\ncomponents:\n  schemas:\n    Same:\n      $id: https://example.com/api\n",
+        );
+        let config = resolved_config(directory.path(), "");
+        let diagnostic = assert_load_code(&config, CODE_DUPLICATE_RESOURCE);
+        assert_eq!(
+            diagnostic.json_pointer.as_deref(),
+            Some("/components/schemas/Same/$id")
+        );
+
+        let directory = TempDir::new().expect("tempdir should be created");
+        write(
+            directory.path(),
+            "workspace/entry.yaml",
+            "openapi: 3.2.0\n$self: same\ncomponents:\n  schemas:\n    Other:\n      $ref: other.yaml#/Other\n",
+        );
+        write(
+            directory.path(),
+            "workspace/other.yaml",
+            "openapi: 3.2.0\n$self: same\nOther:\n  type: string\n",
+        );
+        let config = resolved_config(directory.path(), "");
+        let diagnostic = assert_load_code(&config, CODE_DUPLICATE_RESOURCE);
+        assert_eq!(
+            diagnostic.source_id.as_deref(),
+            Some("workspace/other.yaml")
+        );
+        assert_eq!(diagnostic.json_pointer.as_deref(), Some("/$self"));
+    }
+
+    /// A `$self` in a document whose own `openapi` predates 3.2 is reported and ignored, so its references keep resolving against where it was read from; a 3.2 document keeps its `$self` under an earlier entry.
+    #[test]
+    fn self_follows_the_line_of_the_document_declaring_it() {
+        let directory = TempDir::new().expect("tempdir should be created");
+        write(
+            directory.path(),
+            "workspace/entry.yaml",
+            "openapi: 3.1.0\n$self: v1/openapi\ncomponents:\n  schemas:\n    Other:\n      $ref: other.yaml#/components/schemas/Other\n",
+        );
+        write(
+            directory.path(),
+            "workspace/other.yaml",
+            "openapi: 3.2.0\n$self: v1/other\ncomponents:\n  schemas:\n    Other:\n      type: string\n",
+        );
+        let config = resolved_config(directory.path(), "");
+        let mut sink = DiagnosticSink::new();
+        let graph =
+            load_graph(&config, &mut InputRecorder::off(), &mut sink).expect("graph should load");
+        let reported = sink
+            .as_slice()
+            .iter()
+            .map(|diagnostic| {
+                (
+                    diagnostic.code,
+                    diagnostic.severity,
+                    diagnostic.source_id.as_deref(),
+                    diagnostic.json_pointer.as_deref(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            reported,
+            [
+                (
+                    "OASTS2201",
+                    Severity::Warning,
+                    Some("workspace/entry.yaml"),
+                    Some("/$self")
+                ),
+                (
+                    "OASTS2108",
+                    Severity::Warning,
+                    Some("workspace/other.yaml"),
+                    Some("/openapi")
+                ),
+            ]
+        );
+        let uris = self_uris(&graph);
+        assert_eq!(uris[0], None);
+        assert!(
+            uris[1]
+                .as_deref()
+                .is_some_and(|uri| uri.ends_with("/workspace/v1/other")),
+            "{uris:?}"
+        );
+
+        let directory = TempDir::new().expect("tempdir should be created");
+        write(
+            directory.path(),
+            "workspace/entry.yaml",
+            "openapi: 3.2.0\ncomponents:\n  schemas:\n    Other:\n      $ref: other.yaml#/components/schemas/Other\n",
+        );
+        write(
+            directory.path(),
+            "workspace/other.yaml",
+            "openapi: 3.1.0\n$self: v1/other\ncomponents:\n  schemas:\n    Other:\n      $ref: third.yaml#/Third\n",
+        );
+        write(
+            directory.path(),
+            "workspace/third.yaml",
+            "Third:\n  type: string\n",
+        );
+        let config = resolved_config(directory.path(), "");
+        let mut sink = DiagnosticSink::new();
+        let graph =
+            load_graph(&config, &mut InputRecorder::off(), &mut sink).expect("graph should load");
+        let reported = sink
+            .as_slice()
+            .iter()
+            .map(|diagnostic| (diagnostic.code, diagnostic.source_id.as_deref()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            reported,
+            [
+                ("OASTS2108", Some("workspace/other.yaml")),
+                ("OASTS2201", Some("workspace/other.yaml")),
+            ]
+        );
+        assert_eq!(self_uris(&graph), [None, None, None]);
+    }
+
+    /// A retrieved document's `$self` changes what its references are resolved against, never what they may reach: a `file:` URI is still not one it may read.
+    #[test]
+    fn a_retrieved_document_naming_itself_by_a_file_uri_still_reads_no_file() {
+        let document = "openapi: 3.2.0\n$self: file:///etc/openapi.yaml\ncomponents:\n  schemas:\n    Pet:\n      $ref: passwd#/Pet\n";
+        let directory = TempDir::new().expect("tempdir should be created");
+        let config = retrieved_entry_config(
+            directory.path(),
+            ENTRY_URI,
+            &remote_block(&["specs.example.test"], "", &[(ENTRY_URI, document)]),
+        );
+        let fetcher = RecordingFetcher::new([(ENTRY_URI, body(document))]);
+
+        let diagnostic = assert_retrieval_code(&config, &fetcher, CODE_LOCAL_FROM_RETRIEVED);
+
+        assert_eq!(diagnostic.source_id.as_deref(), Some(ENTRY_URI));
+        assert_eq!(diagnostic.json_pointer.as_deref(), Some("/$self"));
+        assert!(
+            diagnostic.message.contains("'file:///etc/openapi.yaml'"),
+            "{}",
+            diagnostic.message
+        );
+        assert_eq!(fetcher.requests(), [ENTRY_URI]);
+    }
+
+    /// `$self` names a whole OpenAPI document, so a `$recursiveRef` governed by no `$id` still reaches the OpenAPI Object rather than a schema.
+    #[test]
+    fn a_recursive_ref_under_self_still_reaches_the_openapi_object() {
+        let directory = TempDir::new().expect("tempdir should be created");
+        write(
+            directory.path(),
+            "workspace/entry.yaml",
+            "openapi: 3.2.0\n$self: https://example.com/api\ncomponents:\n  schemas:\n    Node:\n      $recursiveRef: '#'\n",
+        );
+        let config = resolved_config(directory.path(), "");
+        let graph = load_ok(&config);
+
+        assert_eq!(
+            graph
+                .resolve_recursive_ref(graph.entry().id, "/components/schemas/Node")
+                .expect("the root is known"),
+            DynamicResolution::NonSchemaRoot
+        );
+    }
+
+    /// An Example Object's `dataValue` is data, so a `$ref` inside it is never followed.
+    #[test]
+    fn a_data_value_is_never_walked_for_references() {
+        let directory = TempDir::new().expect("tempdir should be created");
+        write(
+            directory.path(),
+            "workspace/entry.yaml",
+            "openapi: 3.2.0\ncomponents:\n  examples:\n    Literal:\n      dataValue:\n        $ref: missing.yaml\n",
+        );
+        let config = resolved_config(directory.path(), "");
+
+        let graph = load_ok(&config);
+
+        assert_eq!(graph.documents().len(), 1);
+        assert_eq!(graph.edges(), []);
+    }
+
+    /// A document already read from a URI is the resource that URI names, so no later document may claim it — by `$self` or by `$id`, whether it is the entry, whose own fragment references it would capture, or a document read earlier.
+    #[test]
+    fn a_claim_on_a_document_already_read_is_refused() {
+        for (claimant, claimed, pointer) in [
+            ("$self: entry.yaml\n", "entry.yaml", "/$self"),
+            ("$self: first.yaml\n", "first.yaml", "/$self"),
+            (
+                "components:\n  schemas:\n    Taken:\n      $id: entry.yaml\n",
+                "entry.yaml",
+                "/components/schemas/Taken/$id",
+            ),
+        ] {
+            let directory = TempDir::new().expect("tempdir should be created");
+            write(
+                directory.path(),
+                "workspace/entry.yaml",
+                "openapi: 3.2.0\ncomponents:\n  schemas:\n    First:\n      $ref: first.yaml#/First\n    Second:\n      $ref: second.yaml#/Second\n    Local:\n      $ref: '#/components/schemas/First'\n",
+            );
+            write(
+                directory.path(),
+                "workspace/first.yaml",
+                "First:\n  type: string\n",
+            );
+            write(
+                directory.path(),
+                "workspace/second.yaml",
+                &format!("openapi: 3.2.0\n{claimant}Second:\n  type: boolean\n"),
+            );
+            let config = resolved_config(directory.path(), "");
+
+            let diagnostic = assert_load_code(&config, CODE_DUPLICATE_RESOURCE);
+
+            assert_eq!(
+                diagnostic.source_id.as_deref(),
+                Some("workspace/second.yaml")
+            );
+            assert_eq!(
+                diagnostic.json_pointer.as_deref(),
+                Some(pointer),
+                "{claimant}"
+            );
+            assert!(
+                diagnostic.message.contains(&format!(
+                    "/workspace/{claimed}' names the location of another document"
+                )),
+                "{}",
+                diagnostic.message
+            );
+        }
+    }
+
+    /// `a.yaml` claims the location of `b.yaml` by `claim`, a `$self` or a schema's `$id`, and the entry references both, through `b_spelling` and in the order given; `alias.yaml` is a symlink to `b.yaml`.
+    fn claim_conflict(claim: &str, b_spelling: &str, a_first: bool) -> Diagnostic {
+        use std::os::unix::fs::symlink;
+
+        let directory = TempDir::new().expect("tempdir should be created");
+        let use_a = "    UseA:\n      $ref: a.yaml#/components/schemas/A\n";
+        let use_b = format!("    UseB:\n      $ref: {b_spelling}#/components/schemas/B\n");
+        let uses = if a_first {
+            format!("{use_a}{use_b}")
+        } else {
+            format!("{use_b}{use_a}")
+        };
+        write(
+            directory.path(),
+            "workspace/entry.yaml",
+            &format!("openapi: 3.2.0\ncomponents:\n  schemas:\n{uses}"),
+        );
+        write(
+            directory.path(),
+            "workspace/a.yaml",
+            &format!("openapi: 3.2.0\n{claim}"),
+        );
+        let b = write(
+            directory.path(),
+            "workspace/b.yaml",
+            "openapi: 3.2.0\ncomponents:\n  schemas:\n    B:\n      $ref: '#/components/schemas/C'\n    C:\n      type: string\n",
+        );
+        symlink(&b, directory.path().join("workspace/alias.yaml"))
+            .expect("fixture symlink should be created");
+        let config = resolved_config(directory.path(), "");
+        let diagnostic = assert_load_code(&config, CODE_DUPLICATE_RESOURCE);
+        // The temporary directory differs per call; what the claim names inside it does not.
+        let message = diagnostic.message.replace(
+            &format!("file://{}", directory.path().display()),
+            "file://<tmp>",
+        );
+        Diagnostic {
+            message,
+            ..diagnostic
+        }
+    }
+
+    /// A claim on the location of another local document is refused whichever of the two is reached first and however either names that file, so no document's own references can resolve into the claimant: every pair of orders below reports the one diagnostic, at the claim.
+    #[test]
+    fn a_claim_on_another_documents_location_is_refused_in_either_order() {
+        const SELF_CLAIM: &str = "$self: b.yaml\ncomponents:\n  schemas:\n    A:\n      type: integer\n    C:\n      type: boolean\n";
+        const SELF_ALIAS_CLAIM: &str =
+            "$self: alias.yaml\ncomponents:\n  schemas:\n    A:\n      type: integer\n";
+        const ID_CLAIM: &str =
+            "components:\n  schemas:\n    A:\n      $id: b.yaml\n      type: integer\n";
+        const ID_ALIAS_CLAIM: &str =
+            "components:\n  schemas:\n    A:\n      $id: alias.yaml\n      type: integer\n";
+        let self_refusal = |claimed: &str| {
+            (
+                Some("workspace/a.yaml".to_owned()),
+                Some("/$self".to_owned()),
+                format!(
+                    "$self 'file://<tmp>/workspace/{claimed}' names the location of another document; one URI names one resource"
+                ),
+            )
+        };
+        let id_refusal = |claimed: &str| {
+            (
+                Some("workspace/a.yaml".to_owned()),
+                Some("/components/schemas/A/$id".to_owned()),
+                format!(
+                    "$id 'file://<tmp>/workspace/{claimed}' names the location of another document; one URI names one resource"
+                ),
+            )
+        };
+        for (claim, b_spelling, expected) in [
+            (SELF_CLAIM, "b.yaml", self_refusal("b.yaml")),
+            (SELF_CLAIM, "b.yaml?v=1", self_refusal("b.yaml")),
+            (SELF_CLAIM, "alias.yaml", self_refusal("b.yaml")),
+            (SELF_ALIAS_CLAIM, "b.yaml", self_refusal("alias.yaml")),
+            (ID_CLAIM, "b.yaml", id_refusal("b.yaml")),
+            (ID_CLAIM, "b.yaml?v=1", id_refusal("b.yaml")),
+            (ID_CLAIM, "alias.yaml", id_refusal("b.yaml")),
+            (ID_ALIAS_CLAIM, "b.yaml", id_refusal("alias.yaml")),
+        ] {
+            for a_first in [true, false] {
+                let diagnostic = claim_conflict(claim, b_spelling, a_first);
+                assert_eq!(
+                    (
+                        diagnostic.source_id.as_deref().map(str::to_owned),
+                        diagnostic.json_pointer.as_deref().map(str::to_owned),
+                        diagnostic.message
+                    ),
+                    expected,
+                    "{claim} {b_spelling} a_first={a_first}"
+                );
+            }
+        }
+    }
+
+    /// A file a claim names decides whether the claim stands, so it is an input of the compile whether or not it exists, and whether the claim stood or was refused.
+    #[test]
+    fn a_file_a_claim_names_is_an_input() {
+        for (claimed, sibling_exists) in [("later.yaml", false), ("sibling.yaml", true)] {
+            let directory = TempDir::new().expect("tempdir should be created");
+            write(
+                directory.path(),
+                "workspace/entry.yaml",
+                &format!(
+                    "openapi: 3.2.0\ncomponents:\n  schemas:\n    Named:\n      $id: {claimed}\n      type: string\n"
+                ),
+            );
+            write(directory.path(), "workspace/sibling.yaml", "{}\n");
+            let config = resolved_config(directory.path(), "");
+            let mut inputs = InputRecorder::on();
+            let mut sink = DiagnosticSink::new();
+
+            let loaded = load_graph(&config, &mut inputs, &mut sink);
+
+            assert_eq!(loaded.is_none(), sibling_exists, "{claimed}");
+            let named = fs::canonicalize(directory.path().join("workspace"))
+                .expect("workspace exists")
+                .join(claimed);
+            assert!(
+                inputs.into_inputs().iter().any(
+                    |input| input.path == named && input.kind == crate::inputs::InputKind::File
+                ),
+                "{claimed}"
+            );
+        }
+    }
+
+    /// A claim naming no local file is a URI like any other, so a query or a trailing slash makes a different resource even though both spell the same path.
+    #[test]
+    fn claims_naming_no_file_are_distinct_by_uri() {
+        let directory = TempDir::new().expect("tempdir should be created");
+        write(
+            directory.path(),
+            "workspace/entry.yaml",
+            "openapi: 3.2.0\ncomponents:\n  schemas:\n    V1:\n      $id: thing.json?version=1\n      type: string\n    V2:\n      $id: thing.json?version=2\n      type: integer\n    Base:\n      $id: schemas/\n      type: boolean\n    Bare:\n      $id: schemas\n      type: number\n    UseV2:\n      $ref: thing.json?version=2\n",
+        );
+        let config = resolved_config(directory.path(), "");
+
+        let graph = load_ok(&config);
+
+        assert_eq!(
+            edge_targets(&graph),
+            [(
+                "thing.json?version=2".to_owned(),
+                0,
+                "/components/schemas/V2".to_owned()
+            )]
+        );
+    }
+
+    /// A `$self` may name its own file under another spelling, a symlink to it included, and a path that is no readable document: a directory, or a file outside every authorized root.
+    #[test]
+    fn a_self_naming_no_other_readable_document_is_kept() {
+        for self_uri in [
+            "./entry.yaml",
+            "self-alias.yaml",
+            "nested",
+            "../outside.yaml",
+        ] {
+            let directory = TempDir::new().expect("tempdir should be created");
+            write(
+                directory.path(),
+                "workspace/entry.yaml",
+                &format!(
+                    "openapi: 3.2.0\n$self: {self_uri}\ncomponents:\n  schemas:\n    Local:\n      $ref: '#/components/schemas/Target'\n    Target:\n      type: string\n"
+                ),
+            );
+            write(directory.path(), "workspace/nested/inner.yaml", "{}\n");
+            write(directory.path(), "outside.yaml", "{}\n");
+            std::os::unix::fs::symlink(
+                directory.path().join("workspace/entry.yaml"),
+                directory.path().join("workspace/self-alias.yaml"),
+            )
+            .expect("fixture symlink should be created");
+            let config = resolved_config(directory.path(), "");
+
+            let graph = load_ok(&config);
+
+            assert_eq!(
+                edge_targets(&graph),
+                [(
+                    "#/components/schemas/Target".to_owned(),
+                    0,
+                    "/components/schemas/Target".to_owned()
+                )],
+                "{self_uri}"
+            );
+        }
+    }
+
+    /// A retrieved document may not claim a local file already read, however its own bytes are pinned.
+    #[test]
+    fn a_retrieved_document_may_not_claim_the_local_entry() {
+        const SHARED_URI: &str = "https://specs.example.test/shared.yaml";
+        // The entry, already read, and a local file the entry references only afterwards.
+        for claimed in ["entry.yaml", "local.yaml"] {
+            let directory = TempDir::new().expect("tempdir should be created");
+            write(
+                directory.path(),
+                "workspace/entry.yaml",
+                &format!(
+                    "openapi: 3.2.0\ncomponents:\n  schemas:\n    Shared:\n      $ref: {SHARED_URI}#/Shared\n    Local:\n      $ref: local.yaml#/Local\n"
+                ),
+            );
+            write(
+                directory.path(),
+                "workspace/local.yaml",
+                "Local:\n  type: string\n",
+            );
+            let workspace = Url::from_directory_path(
+                fs::canonicalize(directory.path().join("workspace")).expect("workspace exists"),
+            )
+            .expect("absolute directory");
+            let claimed_uri = workspace.join(claimed).expect("joins");
+            let shared =
+                format!("openapi: 3.2.0\n$self: {claimed_uri}\nShared:\n  type: boolean\n");
+            let config = resolved_config(
+                directory.path(),
+                &remote_block(&["specs.example.test"], "", &[(SHARED_URI, &shared)]),
+            );
+            let fetcher = RecordingFetcher::new([(SHARED_URI, body(&shared))]);
+
+            let diagnostic = assert_retrieval_code(&config, &fetcher, CODE_LOCAL_FROM_RETRIEVED);
+
+            assert_eq!(
+                diagnostic.source_id.as_deref(),
+                Some(SHARED_URI),
+                "{claimed}"
+            );
+            assert_eq!(
+                diagnostic.json_pointer.as_deref(),
+                Some("/$self"),
+                "{claimed}"
+            );
+        }
+    }
+
+    /// An Example Object reached through a `$ref` from an `examples` entry is still one, whether the reference names a whole file or a pointer into one, so a `$ref` inside its `dataValue` or `value` is data.
+    #[test]
+    fn a_referenced_example_objects_data_is_never_walked() {
+        let directory = TempDir::new().expect("tempdir should be created");
+        write(
+            directory.path(),
+            "workspace/entry.yaml",
+            "openapi: 3.2.0\npaths:\n  /r:\n    get:\n      responses:\n        '200':\n          description: ok\n          content:\n            application/json:\n              examples:\n                whole:\n                  $ref: example.yaml\n                pointed:\n                  $ref: examples.yaml#/Ex\n",
+        );
+        write(
+            directory.path(),
+            "workspace/example.yaml",
+            "summary: A JSON Reference payload\ndataValue:\n  $ref: missing.yaml\n",
+        );
+        write(
+            directory.path(),
+            "workspace/examples.yaml",
+            "Ex:\n  dataValue:\n    $ref: missing.yaml\n  value:\n    $ref: missing.yaml\n",
+        );
+        let config = resolved_config(directory.path(), "");
+
+        let graph = load_ok(&config);
+
+        assert_eq!(
+            edge_targets(&graph),
+            [
+                ("example.yaml".to_owned(), 1, String::new()),
+                ("examples.yaml#/Ex".to_owned(), 2, "/Ex".to_owned()),
+            ]
+        );
+    }
+
+    /// A header named `serializedValue` is walked even below a component named `examples`, which the walk cannot tell from an `examples` map.
+    #[test]
+    fn a_header_named_serialized_value_is_walked_below_a_component_named_examples() {
+        let directory = TempDir::new().expect("tempdir should be created");
+        write(
+            directory.path(),
+            "workspace/entry.yaml",
+            "openapi: 3.2.0\ncomponents:\n  responses:\n    examples:\n      description: ok\n      headers:\n        serializedValue:\n          $ref: headers.yaml#/H\n",
+        );
+        write(
+            directory.path(),
+            "workspace/headers.yaml",
+            "H:\n  schema:\n    type: integer\n",
+        );
+        let config = resolved_config(directory.path(), "");
+
+        let graph = load_ok(&config);
+
+        assert_eq!(
+            edge_targets(&graph),
+            [("headers.yaml#/H".to_owned(), 1, "/H".to_owned())]
+        );
+    }
+
+    /// `dataValue` is data only inside an Example Object; a header of that name is a header like any other.
+    #[test]
+    fn only_an_example_objects_data_value_is_skipped() {
+        let directory = TempDir::new().expect("tempdir should be created");
+        write(
+            directory.path(),
+            "workspace/entry.yaml",
+            "openapi: 3.1.0\npaths:\n  /r:\n    get:\n      responses:\n        '200':\n          description: ok\n          headers:\n            dataValue:\n              $ref: header.yaml#/Header\n",
+        );
+        write(
+            directory.path(),
+            "workspace/header.yaml",
+            "Header:\n  schema:\n    type: string\n",
+        );
+        let config = resolved_config(directory.path(), "");
+
+        let graph = load_ok(&config);
+
+        assert_eq!(
+            edge_targets(&graph),
+            [("header.yaml#/Header".to_owned(), 1, "/Header".to_owned())]
+        );
+    }
+
+    /// A `$dynamicRef` reaching a `$self` document by where it was read from finds the dynamic anchor that document keys by its `$self`.
+    #[test]
+    fn a_dynamic_ref_by_retrieval_uri_finds_the_anchor_under_self() {
+        let directory = TempDir::new().expect("tempdir should be created");
+        write(
+            directory.path(),
+            "workspace/entry.yaml",
+            "openapi: 3.2.0\ncomponents:\n  schemas:\n    Load:\n      $ref: other.yaml#/components/schemas/Tree\n    ByLocation:\n      $dynamicRef: other.yaml#node\n",
+        );
+        write(
+            directory.path(),
+            "workspace/other.yaml",
+            "openapi: 3.2.0\n$self: v1/other\ncomponents:\n  schemas:\n    Tree:\n      $dynamicAnchor: node\n      type: object\n",
+        );
+        std::os::unix::fs::symlink(
+            directory.path().join("workspace/other.yaml"),
+            directory.path().join("workspace/alias.yaml"),
+        )
+        .expect("fixture symlink should be created");
+        let config = resolved_config(directory.path(), "");
+        let graph = load_ok(&config);
+
+        // A symlink spells the same file, so it reaches the same document.
+        for reference in ["other.yaml#node", "alias.yaml#node"] {
+            assert_eq!(
+                graph
+                    .resolve_dynamic_ref(
+                        graph.entry().id,
+                        "/components/schemas/ByLocation",
+                        reference
+                    )
+                    .expect("the anchor is known"),
+                DynamicResolution::Pinned(NodeLocation {
+                    doc_id: DocId(1),
+                    json_pointer: "/components/schemas/Tree".to_owned(),
+                }),
+                "{reference}"
+            );
+        }
+        // A URI naming no document in the graph is left as written, and no anchor arms it.
+        assert_eq!(
+            graph
+                .resolve_dynamic_ref(
+                    graph.entry().id,
+                    "/components/schemas/ByLocation",
+                    "https://elsewhere.example.test/other#node"
+                )
+                .expect("the URI is well-formed"),
+            DynamicResolution::Plain
+        );
+    }
+
+    /// The same holds for a retrieved document reached by the URI it was retrieved from.
+    #[test]
+    fn a_dynamic_ref_by_a_retrieved_documents_uri_finds_the_anchor_under_self() {
+        const OTHER_URI: &str = "https://specs.example.test/other.yaml";
+        const OTHER: &str = "openapi: 3.2.0\n$self: v1/other\ncomponents:\n  schemas:\n    Tree:\n      $dynamicAnchor: node\n      type: object\n";
+        let directory = TempDir::new().expect("tempdir should be created");
+        write(
+            directory.path(),
+            "workspace/entry.yaml",
+            &format!(
+                "openapi: 3.2.0\ncomponents:\n  schemas:\n    Load:\n      $ref: {OTHER_URI}#/components/schemas/Tree\n"
+            ),
+        );
+        let config = resolved_config(
+            directory.path(),
+            &remote_block(&["specs.example.test"], "", &[(OTHER_URI, OTHER)]),
+        );
+        let fetcher = RecordingFetcher::new([(OTHER_URI, body(OTHER))]);
+        let (graph, diagnostics) = load_retrieving(&config, &fetcher);
+        assert_eq!(diagnostics, []);
+        let graph = graph.expect("graph should load");
+
+        assert_eq!(
+            graph
+                .resolve_dynamic_ref(
+                    graph.entry().id,
+                    "/components/schemas/Load",
+                    &format!("{OTHER_URI}#node")
+                )
+                .expect("the anchor is known"),
+            DynamicResolution::Pinned(NodeLocation {
+                doc_id: DocId(1),
+                json_pointer: "/components/schemas/Tree".to_owned(),
+            })
+        );
     }
 }

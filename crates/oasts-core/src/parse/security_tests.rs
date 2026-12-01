@@ -1247,3 +1247,161 @@ fn a_reference_object_with_a_type_outside_a_component_is_not_a_scheme() {
         [requirement(&[("./frag.json#/x-ext/notAComponent", &[])])]
     );
 }
+
+#[test]
+fn a_webhook_named_examples_resolves_uri_keys() {
+    let key = "./schemes.json#/components/securitySchemes/partner";
+    let mut entry = document("3.2.0", json!({}), json!({}));
+    entry["webhooks"] = json!({ "examples": { "post": {
+        "operationId": "examples",
+        "security": [{ key: [] }],
+        "responses": { "204": { "description": "ok" } }
+    } } });
+    let schemes =
+        json!({ "components": { "securitySchemes": { "partner": header_key("X-Partner") } } });
+    let (_temp, _graph, ir, sink) =
+        parse_documents(&[("openapi.json", entry), ("schemes.json", schemes)]);
+    assert!(sink.as_slice().is_empty(), "{:?}", sink.as_slice());
+    assert_eq!(scheme_names(&ir), ["partner"]);
+    assert_eq!(
+        ir.webhooks[0].operations[0].security.as_deref(),
+        Some(&[requirement(&[("partner", &[])])][..])
+    );
+}
+
+#[test]
+fn a_uri_key_naming_a_read_document_by_its_self_follows_the_scheme_reference() {
+    let mut entry = document(
+        "3.2.0",
+        json!({}),
+        operations(&[(
+            "partner",
+            json!([{ "lib/shared#/components/securitySchemes/partner": [] }]),
+        )]),
+    );
+    entry["components"]["schemas"] =
+        json!({ "Pet": { "$ref": "./shared.json#/components/schemas/Pet" } });
+    let shared = json!({
+        "openapi": "3.2.0",
+        "$self": "lib/shared",
+        "info": { "title": "shared", "version": "1" },
+        "components": {
+            "schemas": { "Pet": { "type": "string" } },
+            "securitySchemes": {
+                "partner": { "$ref": "../schemes.json#/components/securitySchemes/partner" }
+            }
+        }
+    });
+    let schemes =
+        json!({ "components": { "securitySchemes": { "partner": header_key("X-Partner") } } });
+    let (_temp, graph, ir, sink) = parse_documents(&[
+        ("openapi.json", entry),
+        ("shared.json", shared),
+        ("schemes.json", schemes),
+    ]);
+    assert!(sink.as_slice().is_empty(), "{:?}", sink.as_slice());
+    assert_eq!(graph.documents().len(), 3);
+    assert_eq!(scheme_names(&ir), ["partner"]);
+    assert_eq!(
+        operation_security(&ir, "partner"),
+        [requirement(&[("partner", &[])])]
+    );
+}
+
+#[test]
+fn a_uri_key_naming_a_document_by_a_self_read_later_follows_the_scheme_reference() {
+    let mut entry = document("3.2.0", json!({}), operations(&[("plain", json!([]))]));
+    entry["$self"] = json!("api/openapi");
+    entry["security"] = json!([{ "shared#/components/securitySchemes/partner": [] }]);
+    entry["components"]["schemas"] =
+        json!({ "Animal": { "$ref": "../shared.json#/components/schemas/Pet" } });
+    let shared = json!({
+        "openapi": "3.2.0",
+        "$self": "api/shared",
+        "info": { "title": "shared", "version": "1" },
+        "components": {
+            "schemas": { "Pet": { "type": "string" } },
+            "securitySchemes": {
+                "partner": { "$ref": "../schemes.json#/components/securitySchemes/partner" }
+            }
+        }
+    });
+    let schemes =
+        json!({ "components": { "securitySchemes": { "partner": header_key("X-Partner") } } });
+    let (_temp, graph, ir, sink) = parse_documents(&[
+        ("openapi.json", entry),
+        ("shared.json", shared),
+        ("schemes.json", schemes),
+    ]);
+    assert!(sink.as_slice().is_empty(), "{:?}", sink.as_slice());
+    assert_eq!(graph.documents().len(), 3);
+    assert_eq!(scheme_names(&ir), ["partner"]);
+    assert_eq!(ir.root_security, [requirement(&[("partner", &[])])]);
+}
+
+#[test]
+fn a_webhook_named_value_resolves_uri_keys() {
+    let key = "./schemes.json#/components/securitySchemes/partner";
+    let mut entry = document("3.2.0", json!({}), json!({}));
+    entry["webhooks"] = json!({ "value": { "post": {
+        "operationId": "value",
+        "security": [{ key: [] }],
+        "responses": { "204": { "description": "ok" } }
+    } } });
+    let schemes =
+        json!({ "components": { "securitySchemes": { "partner": header_key("X-Partner") } } });
+    let (_temp, _graph, ir, sink) =
+        parse_documents(&[("openapi.json", entry), ("schemes.json", schemes)]);
+    assert!(sink.as_slice().is_empty(), "{:?}", sink.as_slice());
+    assert_eq!(scheme_names(&ir), ["partner"]);
+    assert_eq!(
+        ir.webhooks[0].operations[0].security.as_deref(),
+        Some(&[requirement(&[("partner", &[])])][..])
+    );
+}
+
+#[test]
+fn an_example_named_after_a_method_reads_no_uri_keys() {
+    let key = "https://schemes.example.test/schemes.json#/components/securitySchemes/partner";
+    let mut entry = document("3.2.0", json!({}), json!({}));
+    entry["components"]["examples"] = json!({ "get": {
+        "dataValue": 1,
+        "security": [{ key: [] }]
+    } });
+    let (_temp, _graph, ir, sink) = parse_documents(&[("openapi.json", entry)]);
+    assert!(sink.as_slice().is_empty(), "{:?}", sink.as_slice());
+    assert_eq!(scheme_names(&ir), Vec::<&str>::new());
+}
+
+#[test]
+fn an_https_key_naming_a_self_read_later_is_retrieved() {
+    let mut entry = document("3.2.0", json!({}), operations(&[("plain", json!([]))]));
+    entry["security"] =
+        json!([{ "https://schemes.example.test/shared#/components/securitySchemes/partner": [] }]);
+    entry["components"]["schemas"] =
+        json!({ "Animal": { "$ref": "./shared.json#/components/schemas/Pet" } });
+    let shared = json!({
+        "openapi": "3.2.0",
+        "$self": "https://schemes.example.test/shared",
+        "info": { "title": "shared", "version": "1" },
+        "components": {
+            "schemas": { "Pet": { "type": "string" } },
+            "securitySchemes": { "partner": header_key("X-Partner") }
+        }
+    });
+    let temp = workspace(&[("openapi.json", entry), ("shared.json", shared)]);
+    let (graph, sink) = graph(&temp);
+    assert!(graph.is_none());
+    assert_eq!(
+        sink.as_slice()
+            .iter()
+            .map(|diagnostic| (diagnostic.code, diagnostic.json_pointer.as_deref()))
+            .collect::<Vec<_>>(),
+        [(
+            "OASTS2021",
+            Some(
+                "/security/0/https:~1~1schemes.example.test~1shared#~1components~1securitySchemes~1partner"
+            )
+        )]
+    );
+}

@@ -44,10 +44,10 @@ use crate::config::{
 use crate::diag::{Diagnostic, DiagnosticSink, Severity};
 use crate::inputs::InputRecorder;
 use crate::ir::{
-    AdditionalProperties, Body, Discriminator, Ir, MediaType, Operation, Param, ParamLocation,
-    PatternProperty, PatternPropertyKey, PrimitiveType, PropMeta, QuerystringParam, ResponseEntry,
-    ResponseHeader, ResponseStatus, SchemaDocs, SchemaNode, SchemaRef, SourceRef, TupleRest,
-    finite_parts, mapping_schema_ref,
+    AdditionalProperties, Body, Discriminator, ExampleValue, Ir, MappingTarget, MediaType,
+    Operation, Param, ParamLocation, PatternProperty, PatternPropertyKey, PrimitiveType, PropMeta,
+    QuerystringParam, ResponseEntry, ResponseHeader, ResponseStatus, SchemaDocs, SchemaNode,
+    SchemaRef, SourceRef, TupleRest, finite_parts,
 };
 use crate::media::{is_json, is_xml};
 use crate::num::{first_number_outside_binary64, render_number_value};
@@ -1498,7 +1498,7 @@ impl<'model, 'input> Emitter<'model, 'input> {
             ));
         }
         let default = self.default_branch(branches, discriminator);
-        if let Some(target) = discriminator.default_mapping.as_deref()
+        if let Some(MappingTarget { value: target, .. }) = &discriminator.default_mapping
             && default.is_none()
         {
             diagnostics.push(warning_diagnostic(
@@ -1519,7 +1519,11 @@ impl<'model, 'input> Emitter<'model, 'input> {
                 .any(|branch| !self.property_required(branch, property, &mut HashSet::new()))
         {
             // A dangling defaultMapping satisfies the requirement no better than an absent one, and the narrowing analysis below would only restate either case as a warning.
-            let message = match discriminator.default_mapping.as_deref() {
+            let message = match discriminator
+                .default_mapping
+                .as_ref()
+                .map(|target| target.value.as_str())
+            {
                 None => format!(
                     "discriminator property '{property}' is optional in at least one branch but the discriminator has no defaultMapping; OpenAPI 3.2 requires one naming the schema a payload without it selects"
                 ),
@@ -1720,9 +1724,9 @@ impl<'model, 'input> Emitter<'model, 'input> {
         let mut resolved: Vec<(&'a str, usize)> = Vec::new();
         let mut dangling: Vec<&'a str> = Vec::new();
         for (tag, target) in &discriminator.mapping {
-            match self.resolve_mapping_target(discriminator, target) {
+            match self.resolve_mapping_target(target) {
                 Some(index) => resolved.push((tag.as_str(), index)),
-                None => dangling.push(target.as_str()),
+                None => dangling.push(target.value.as_str()),
             }
         }
         (resolved, dangling)
@@ -1822,26 +1826,14 @@ impl<'model, 'input> Emitter<'model, 'input> {
         Ok(proven)
     }
 
-    /// The index of the branch OpenAPI 3.2 `defaultMapping` selects, resolved the way a `mapping` value is: a component the branch `$ref`s, or, as a URI reference may also name, the inline branch itself. `None` without a `defaultMapping`, or when it names no branch of this union.
+    /// The index of the branch OpenAPI 3.2 `defaultMapping` selects: a component the branch `$ref`s, or, as a URI reference may also name, the inline branch itself. `None` without a `defaultMapping`, or when it names no branch of this union.
     pub(super) fn default_branch(
         &self,
         branches: &[SchemaNode],
         discriminator: &Discriminator,
     ) -> Option<usize> {
-        let target = discriminator.default_mapping.as_deref()?;
-        let named =
-            self.branch_named_by(branches, &mapping_schema_ref(&discriminator.source, target));
-        // A value no component key could spell, such as `./other-pet.yaml`, is a relative URI reference to a whole document, as OpenAPI 3.2 requires `./` to force.
-        let component_key = target
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'));
-        if named.is_some() || component_key || target.contains('#') {
-            return named;
-        }
-        self.branch_named_by(
-            branches,
-            &mapping_schema_ref(&discriminator.source, &format!("{target}#")),
-        )
+        let target = discriminator.default_mapping.as_ref()?.schema.as_ref()?;
+        self.branch_named_by(branches, target)
     }
 
     fn branch_named_by(&self, branches: &[SchemaNode], reference: &SchemaRef) -> Option<usize> {
@@ -1868,14 +1860,9 @@ impl<'model, 'input> Emitter<'model, 'input> {
             .map(|target| target.index)
     }
 
-    /// Resolves a discriminator `mapping` value to an allocated component index. A bare name is a
-    /// component in the discriminator's own document; a `#/...` fragment is a local pointer there;
-    /// a `file#/...` value resolves the file relative to that document. `None` means the value
-    /// designates no allocated schema (a dangling mapping target).
-    fn resolve_mapping_target(&self, discriminator: &Discriminator, target: &str) -> Option<usize> {
-        // One resolution rule, shared with the reachability walk that decides whether a mapping
-        // target survives pruning — the two must never disagree about what a mapping value names.
-        let reference = mapping_schema_ref(&discriminator.source, target);
+    /// The allocated component index a discriminator `mapping` value names, read from the schema the parser resolved it to, which the reachability walk deciding whether the target survives pruning reads too. `None` means the value designates no allocated schema (a dangling mapping target).
+    fn resolve_mapping_target(&self, target: &MappingTarget) -> Option<usize> {
+        let reference = target.schema.as_ref()?;
         self.model
             .schema_target(&reference.source_id, &reference.json_pointer)
             .map(|target| target.index)
@@ -4794,7 +4781,15 @@ struct TsDoc<'a> {
 
 struct DocExample<'a> {
     label: Option<Cow<'a, str>>,
-    value: Cow<'a, Value>,
+    body: DocExampleBody<'a>,
+}
+
+/// What one `@example` block shows.
+enum DocExampleBody<'a> {
+    /// A data value, rendered as pretty-printed JSON.
+    Json(Cow<'a, Value>),
+    /// An example already serialized for its media type, shown as written.
+    Raw(&'a str),
 }
 
 fn write_schema_tsdoc(
@@ -4873,7 +4868,7 @@ fn write_schema_tsdoc(
                 });
                 DocExample {
                     label,
-                    value: Cow::Borrowed(value),
+                    body: DocExampleBody::Json(Cow::Borrowed(value)),
                 }
             })
             .collect();
@@ -5153,7 +5148,10 @@ fn push_media_examples<'a>(
                 "Source: {source} {label} ({})",
                 media_type.essence
             ))),
-            value: Cow::Borrowed(value),
+            body: match value {
+                ExampleValue::Data(value) => DocExampleBody::Json(Cow::Borrowed(value)),
+                ExampleValue::Serialized(text) => DocExampleBody::Raw(text),
+            },
         });
     }
     for value in &media_type.schema.meta().docs.examples {
@@ -5162,7 +5160,7 @@ fn push_media_examples<'a>(
                 "Source: {source} ({})",
                 media_type.essence
             ))),
-            value: Cow::Borrowed(value),
+            body: DocExampleBody::Json(Cow::Borrowed(value)),
         });
     }
 }
@@ -5308,11 +5306,25 @@ fn write_tsdoc(output: &mut String, docs: &TsDoc<'_>, indent: usize) {
             writer.encoded_lines(label);
             writer.plain_line("");
         }
-        writer.plain_line("```json");
-        for line in render_json_pretty(example.value.as_ref()).lines() {
-            writer.neutralized_line(line);
+        match &example.body {
+            DocExampleBody::Json(value) => {
+                writer.plain_line("```json");
+                for line in render_json_pretty(value.as_ref()).lines() {
+                    writer.neutralized_line(line);
+                }
+                writer.plain_line("```");
+            }
+            DocExampleBody::Raw(text) => {
+                let text = normalize_comment_newlines(text);
+                // A fence longer than any backtick run inside it, so no line of the example can close it.
+                let fence = "`".repeat(longest_backtick_run(&text).max(2) + 1);
+                writer.plain_line(&format!("{fence}text"));
+                for line in text.lines() {
+                    writer.neutralized_line(line);
+                }
+                writer.plain_line(&fence);
+            }
         }
-        writer.plain_line("```");
     }
     if let Some(private_remarks) = &docs.private_remarks {
         writer.begin_section();
@@ -5487,6 +5499,14 @@ fn write_comment_inline(output: &mut String, value: &str) {
         index += character_len;
         previous_whitespace = character.is_whitespace();
     }
+}
+
+fn longest_backtick_run(value: &str) -> usize {
+    value
+        .split(|character| character != '`')
+        .map(str::len)
+        .max()
+        .unwrap_or(0)
 }
 
 fn write_neutralized(output: &mut String, mut value: &str) {
@@ -6544,7 +6564,23 @@ mod tests {
     }
 
     fn compile(document: Value, config_patch: Value) -> (Vec<GeneratedFile>, Vec<Diagnostic>) {
+        compile_beside(document, &[], config_patch)
+    }
+
+    /// Compiles `document` as `openapi.json` with each of `siblings` written beside it under its relative path.
+    fn compile_beside(
+        document: Value,
+        siblings: &[(&str, Value)],
+        config_patch: Value,
+    ) -> (Vec<GeneratedFile>, Vec<Diagnostic>) {
         let temp = TempDir::new().expect("temp directory");
+        for (path, sibling) in siblings {
+            fs::write(
+                temp.path().join(path),
+                serde_json::to_vec_pretty(sibling).expect("sibling JSON"),
+            )
+            .expect("write sibling");
+        }
         let input = temp.path().join("openapi.json");
         let config_path = temp.path().join("oasts.json");
         fs::write(
@@ -8097,7 +8133,10 @@ mod tests {
                     raw_name: String::new(),
                     schema: request_schema,
                     schema_present: true,
-                    examples: vec![("sample".to_owned(), json!({ "bytes": 2 }))],
+                    examples: vec![(
+                        "sample".to_owned(),
+                        ExampleValue::Data(json!({ "bytes": 2 })),
+                    )],
                     encodings: Vec::new(),
                     streaming_marked: false,
                     sequence: None,
@@ -8118,7 +8157,10 @@ mod tests {
                         raw_name: String::new(),
                         schema: response_schema,
                         schema_present: true,
-                        examples: vec![("sample".to_owned(), json!({ "bytes": 3 }))],
+                        examples: vec![(
+                            "sample".to_owned(),
+                            ExampleValue::Data(json!({ "bytes": 3 })),
+                        )],
                         encodings: Vec::new(),
                         streaming_marked: false,
                         sequence: None,
@@ -10551,6 +10593,171 @@ mod tests {
         );
     }
 
+    /// A `Pet` union over the `Dog` and `Cat` of `shared.json`, reached through `branch_prefix`, whose discriminator maps `doggo` and `kitty` to the values given.
+    fn shared_pet_union(
+        self_uri: Option<&str>,
+        branch_prefix: &str,
+        dog: &str,
+        cat: &str,
+    ) -> Value {
+        let mut document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "e", "version": "1" },
+            "paths": {},
+            "components": { "schemas": { "Pet": {
+                "oneOf": [
+                    { "$ref": format!("{branch_prefix}shared.json#/components/schemas/Dog") },
+                    { "$ref": format!("{branch_prefix}shared.json#/components/schemas/Cat") }
+                ],
+                "discriminator": {
+                    "propertyName": "kind",
+                    "mapping": { "doggo": dog, "kitty": cat }
+                }
+            } } }
+        });
+        if let Some(self_uri) = self_uri {
+            document["$self"] = json!(self_uri);
+        }
+        document
+    }
+
+    fn shared_pets(self_uri: Option<&str>) -> Value {
+        let pet = |property: &str| {
+            json!({
+                "type": "object",
+                "required": ["kind", property],
+                "properties": { "kind": { "type": "string" }, property: { "type": "boolean" } }
+            })
+        };
+        let mut document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "s", "version": "1" },
+            "components": { "schemas": { "Dog": pet("bark"), "Cat": pet("purr") } }
+        });
+        if let Some(self_uri) = self_uri {
+            document["$self"] = json!(self_uri);
+        }
+        document
+    }
+
+    fn mapped_pet_diagnostics(diagnostics: &[Diagnostic]) -> Vec<(&str, &str)> {
+        discriminator_diagnostics(diagnostics)
+            .iter()
+            .map(|diagnostic| (diagnostic.code, diagnostic.message.as_str()))
+            .collect()
+    }
+
+    /// What a `Pet` union reports when both mapping values resolve: the tags come from the mapping, which no branch type declares.
+    const MAPPED_PET_TAGS: [(&str, &str); 1] = [(
+        CODE_DISCRIMINATOR_NARROWING,
+        "discriminator property 'kind' uses mapping literals that the structural branch types do not declare, so the emitted union cannot narrow on those tags",
+    )];
+
+    #[test]
+    fn a_mapping_value_resolves_against_the_self_of_its_document() {
+        // Without `$self` the values are relative to the entry's own location.
+        let (_files, diagnostics) = compile_beside(
+            shared_pet_union(
+                None,
+                "",
+                "shared.json#/components/schemas/Dog",
+                "shared.json#/components/schemas/Cat",
+            ),
+            &[("shared.json", shared_pets(None))],
+            json!({}),
+        );
+        assert_eq!(mapped_pet_diagnostics(&diagnostics), MAPPED_PET_TAGS);
+        // `$self: api/openapi` moves the base one directory down, so `../shared.json` names the document the `$ref` beside it does.
+        let (_files, diagnostics) = compile_beside(
+            shared_pet_union(
+                Some("api/openapi"),
+                "../",
+                "../shared.json#/components/schemas/Dog",
+                "../shared.json#/components/schemas/Cat",
+            ),
+            &[("shared.json", shared_pets(None))],
+            json!({}),
+        );
+        assert_eq!(mapped_pet_diagnostics(&diagnostics), MAPPED_PET_TAGS);
+    }
+
+    #[test]
+    fn a_mapping_value_may_name_a_document_by_its_self() {
+        for (self_uri, dog, cat) in [
+            (
+                "lib/shared",
+                "lib/shared#/components/schemas/Dog",
+                "lib/shared#/components/schemas/Cat",
+            ),
+            (
+                "https://example.com/shared",
+                "https://example.com/shared#/components/schemas/Dog",
+                "https://example.com/shared#/components/schemas/Cat",
+            ),
+        ] {
+            let (_files, diagnostics) = compile_beside(
+                shared_pet_union(None, "", dog, cat),
+                &[("shared.json", shared_pets(Some(self_uri)))],
+                json!({}),
+            );
+            assert_eq!(
+                mapped_pet_diagnostics(&diagnostics),
+                MAPPED_PET_TAGS,
+                "{self_uri}"
+            );
+        }
+    }
+
+    /// A mapping value written as a component name in a referenced document names that document's component even when it declares none, which materialization walks past and emission reports as dangling.
+    #[test]
+    fn a_dangling_component_name_in_a_referenced_document_is_only_reported() {
+        let mut shared = shared_pets(None);
+        shared["components"]["schemas"]["Pet"] = json!({
+            "oneOf": [
+                { "$ref": "#/components/schemas/Dog" },
+                { "$ref": "#/components/schemas/Cat" }
+            ],
+            "discriminator": {
+                "propertyName": "kind",
+                "mapping": { "doggo": "Dog", "ghost": "Phantom" }
+            }
+        });
+        let entry = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "e", "version": "1" },
+            "paths": {},
+            "components": { "schemas": { "Use": { "$ref": "shared.json#/components/schemas/Pet" } } }
+        });
+        let (files, diagnostics) = compile_beside(entry, &[("shared.json", shared)], json!({}));
+        assert_eq!(
+            diagnostics
+                .iter()
+                .map(|diagnostic| (
+                    diagnostic.code,
+                    diagnostic.severity,
+                    diagnostic.message.as_str()
+                ))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    CODE_MAPPING_TARGET,
+                    Severity::Warning,
+                    "discriminator mapping value 'Phantom' resolves to no component schema; the entry contributes no tag"
+                ),
+                (
+                    CODE_DISCRIMINATOR_NARROWING,
+                    Severity::Warning,
+                    MAPPED_PET_TAGS[0].1
+                ),
+            ]
+        );
+        assert!(
+            find_file(&files, "types/components/pet.ts")
+                .content
+                .contains("export type Pet = Dog | Cat;")
+        );
+    }
+
     /// Every mapping entry dangling still emits the same structural union, with one warning per dead
     /// entry and one narrowing warning after proof falls back to referenced component names.
     #[test]
@@ -10730,17 +10937,6 @@ mod tests {
             schema_file(&files, "choice")
                 .content
                 .contains("export type Choice = Dead | Live;")
-        );
-    }
-
-    #[test]
-    fn discriminator_join_relative_source_normalizes_segments() {
-        assert_eq!(
-            crate::ir::join_relative_source(
-                "workspace/nested/openapi.json",
-                "./sibling/../shared.json"
-            ),
-            "workspace/nested/shared.json"
         );
     }
 
@@ -11002,6 +11198,42 @@ mod tests {
         assert!(!generated_body(&flags_off[0]).contains("/**"));
     }
 
+    /// A media type's serialized example reaches the operation's TSDoc as written, not as a JSON string.
+    #[test]
+    fn media_serialized_examples_render_as_written() {
+        let (files, diagnostics) = compile(
+            json!({
+                "openapi": "3.2.0",
+                "info": { "title": "test", "version": "1" },
+                "paths": { "/r": { "post": {
+                    "operationId": "send",
+                    "requestBody": { "content": { "text/plain": {
+                        "schema": { "type": "string" },
+                        "examples": { "raw": { "serializedValue": "a \"b\"" } }
+                    } } },
+                    "responses": { "204": { "description": "sent" } }
+                } } }
+            }),
+            json!({}),
+        );
+        assert_eq!(diagnostics, []);
+        let operation = files
+            .iter()
+            .find(|file| file.relative_path == "types/operations/send.ts")
+            .expect("operation module");
+        assert!(
+            operation.content.contains(concat!(
+                " * Source: request body raw (text/plain)\n",
+                " * \n",
+                " * ```text\n",
+                " * a \"b\"\n",
+                " * ```\n",
+            )),
+            "{}",
+            operation.content
+        );
+    }
+
     #[test]
     fn annotated_default_and_example_markers_render() {
         let document = serde_json::from_str::<Value>(
@@ -11073,11 +11305,11 @@ mod tests {
             examples: vec![
                 DocExample {
                     label: Some(Cow::Owned("Label @tag\r\nnext".to_owned())),
-                    value: Cow::Owned(json!("*/ sourceMappingURL=")),
+                    body: DocExampleBody::Json(Cow::Owned(json!("*/ sourceMappingURL="))),
                 },
                 DocExample {
                     label: None,
-                    value: Cow::Owned(json!([1, true])),
+                    body: DocExampleBody::Json(Cow::Owned(json!([1, true]))),
                 },
             ],
             private_remarks: Some(Cow::Owned(
@@ -11142,6 +11374,48 @@ mod tests {
                 "   * @see {@link u\\{v\\}\\|\\<x\\>  *\\/sourceMappingURL\\= | L\\{a\\}  B}\n",
                 "   */\n",
             ),
+        );
+    }
+
+    /// A serialized example is shown line for line in a fence no line of it can close, with line breaks normalized and a comment close neutralized.
+    #[test]
+    fn serialized_examples_render_as_raw_text_blocks() {
+        let docs = TsDoc {
+            examples: vec![
+                DocExample {
+                    label: Some(Cow::Borrowed("Source: form")),
+                    body: DocExampleBody::Raw("a=1&b=2"),
+                },
+                DocExample {
+                    label: None,
+                    body: DocExampleBody::Raw("first\r\n```\r*/ last"),
+                },
+            ],
+            ..TsDoc::default()
+        };
+        let mut output = String::new();
+
+        write_tsdoc(&mut output, &docs, 0);
+
+        assert_eq!(
+            output,
+            concat!(
+                "/**\n",
+                " * @example\n",
+                " * Source: form\n",
+                " * \n",
+                " * ```text\n",
+                " * a=1&b=2\n",
+                " * ```\n",
+                " * \n",
+                " * @example\n",
+                " * ````text\n",
+                " * first\n",
+                " * ```\n",
+                " * *\\/ last\n",
+                " * ````\n",
+                " */\n",
+            )
         );
     }
 
