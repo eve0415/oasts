@@ -2285,39 +2285,40 @@ fn content_field_parts(
     // Parse each declared media once, taking both facets from that single parse: the canonical
     // string and whether it is a concrete media (not a range). The default-media branch is always a
     // concrete literal, so it needs no parse.
-    let (values, all_concrete, binary_upload, declared) =
-        match encoding.and_then(|encoding| encoding.content_type.as_ref()) {
-            None => {
-                let (media, binary) =
-                    default_part_media(schema, version, position, projector, &mut HashSet::new());
-                (vec![media.to_owned()], true, binary, false)
-            }
-            Some(values) => {
-                let mut canonicals = Vec::with_capacity(values.len());
-                let mut all_concrete = true;
-                for value in values {
-                    match crate::media::canonical_encoding_content_type(value) {
-                        Ok(parsed) => {
-                            all_concrete &= parsed.range_kind == MediaRangeKind::Concrete;
-                            canonicals.push(parsed.full);
-                        }
-                        Err(()) => {
-                            all_concrete = false;
-                            canonicals.push(value.clone());
-                        }
+    let (values, all_concrete, binary_upload, declared) = match encoding
+        .and_then(|encoding| encoding.content_type.as_ref())
+    {
+        None => {
+            let (media, binary) =
+                default_part_media(schema, version, position, projector, &mut HashSet::new());
+            (vec![media.to_owned()], true, binary, false)
+        }
+        Some(values) => {
+            let mut canonicals = Vec::with_capacity(values.len());
+            let mut all_concrete = true;
+            for value in values {
+                match crate::media::canonical_encoding_content_type(value) {
+                    Ok(parsed) => {
+                        all_concrete &= parsed.range_kind == MediaRangeKind::Concrete;
+                        canonicals.push(parsed.full);
+                    }
+                    Err(()) => {
+                        all_concrete = false;
+                        canonicals.push(value.clone());
                     }
                 }
-                let binary_upload =
-                    explicit_binary_upload(schema, position, projector, &mut HashSet::new())
-                        || (multipart
-                            && binary_only_part(
-                                part_schema(schema, position, projector),
-                                values,
-                                projector,
-                            ));
-                (canonicals, all_concrete, binary_upload, true)
             }
-        };
+            let binary_upload = explicit_binary_upload(
+                schema,
+                position,
+                projector,
+                &mut HashSet::new(),
+                &mut HashSet::new(),
+            ) || (multipart
+                && binary_only_part(part_schema(schema, position, projector), values, projector));
+            (canonicals, all_concrete, binary_upload, true)
+        }
+    };
     // A binary upload is binary for every admitted media, independent of the media string, so it
     // short-circuits the per-value classification (which is only ever reached with `binary_upload`
     // false). Each value gets a fresh cycle-guard set — a cycle is per-traversal.
@@ -2343,13 +2344,33 @@ fn content_field_parts(
     )
 }
 
+/// Whether a part schema declares `format: binary`, through `$ref` chains, a lowered conjunction's branches and, by name, an array's `items`.
+/// The caller seeds `visited` and `path`; a ref-cyclic array, or a branch referring back to a schema the walk is inside (`PrimitiveDomainProjector::walk_resolved`), is not an upload.
 fn explicit_binary_upload(
     schema: &SchemaNode,
     position: PartPosition,
     projector: &PrimitiveDomainProjector<'_>,
     visited: &mut HashSet<(String, String)>,
+    path: &mut HashSet<usize>,
 ) -> bool {
-    let resolved = projector.resolve_schema(schema).unwrap_or(schema);
+    projector.walk_resolved(schema, path, std::convert::identity, |resolved, path| {
+        explicit_binary_upload_of(
+            resolved.unwrap_or(schema),
+            position,
+            projector,
+            visited,
+            path,
+        )
+    })
+}
+
+fn explicit_binary_upload_of(
+    resolved: &SchemaNode,
+    position: PartPosition,
+    projector: &PrimitiveDomainProjector<'_>,
+    visited: &mut HashSet<(String, String)>,
+    path: &mut HashSet<usize>,
+) -> bool {
     match resolved {
         SchemaNode::Primitive {
             ty: PrimitiveType::String,
@@ -2360,11 +2381,11 @@ fn explicit_binary_upload(
         SchemaNode::Array { items, .. }
             if position == PartPosition::ByName && enter_array_items(items, visited) =>
         {
-            explicit_binary_upload(items, position, projector, visited)
+            explicit_binary_upload(items, position, projector, visited, path)
         }
         SchemaNode::AllOf { branches, .. } => branches
             .iter()
-            .any(|branch| explicit_binary_upload(branch, position, projector, visited)),
+            .any(|branch| explicit_binary_upload(branch, position, projector, visited, path)),
         SchemaNode::Ref { .. }
         | SchemaNode::Primitive { .. }
         | SchemaNode::Finite { .. }
@@ -2400,8 +2421,8 @@ fn binary_only_part(
 ) -> bool {
     let resolved = projector.resolve_schema(schema).unwrap_or(schema);
     projector.project(resolved) == Projection::Known(Domain::FULL)
-        && resolved_content_encoding(schema, projector).is_none()
-        && !resolved_byte_format(schema, projector)
+        && resolved_content_encoding(schema, projector, &mut HashSet::new()).is_none()
+        && !resolved_byte_format(schema, projector, &mut HashSet::new())
         && binary_only_media(declared)
 }
 
@@ -2443,30 +2464,41 @@ fn binary_only_media(declared: &[String]) -> bool {
 }
 
 /// Whether a part schema declares the typeless `format: byte`, resolved through `$ref` chains and a lowered conjunction's branches as `resolved_content_encoding` resolves its annotation.
-fn resolved_byte_format(schema: &SchemaNode, projector: &PrimitiveDomainProjector<'_>) -> bool {
-    let resolved = projector.resolve_schema(schema).unwrap_or(schema);
-    resolved.meta().byte_format
-        || matches!(resolved, SchemaNode::AllOf { branches, .. } if branches.iter().any(|branch| resolved_byte_format(branch, projector)))
+/// The caller seeds `path` (`PrimitiveDomainProjector::walk_resolved`); a branch referring back to a schema the walk is inside counts as an unresolvable ref.
+fn resolved_byte_format(
+    schema: &SchemaNode,
+    projector: &PrimitiveDomainProjector<'_>,
+    path: &mut HashSet<usize>,
+) -> bool {
+    projector.walk_resolved(schema, path, std::convert::identity, |resolved, path| {
+        let resolved = resolved.unwrap_or(schema);
+        resolved.meta().byte_format
+            || matches!(resolved, SchemaNode::AllOf { branches, .. } if branches.iter().any(|branch| resolved_byte_format(branch, projector, path)))
+    })
 }
 
 /// The `contentEncoding` in effect for a part schema, resolved through `$ref` chains and the
 /// branches of a lowered conjunction. `SchemaMeta::split_for_conjunction` moves the annotation onto
 /// the synthetic typed branch, so a `{$ref, contentEncoding}` part carries it on a sibling of the
 /// shape branch; this reunites them the way the classifier folds a conjunction's shape.
+/// The caller seeds `path` (`PrimitiveDomainProjector::walk_resolved`); a branch referring back to a schema the walk is inside counts as an unresolvable ref.
 fn resolved_content_encoding<'a>(
     schema: &'a SchemaNode,
     projector: &'a PrimitiveDomainProjector<'_>,
+    path: &mut HashSet<usize>,
 ) -> Option<&'a str> {
-    let resolved = projector.resolve_schema(schema).unwrap_or(schema);
-    if let Some(encoding) = resolved.meta().content_encoding.as_deref() {
-        return Some(encoding);
-    }
-    match resolved {
-        SchemaNode::AllOf { branches, .. } => branches
-            .iter()
-            .find_map(|branch| resolved_content_encoding(branch, projector)),
-        _ => None,
-    }
+    projector.walk_resolved(schema, path, std::convert::identity, |resolved, path| {
+        let resolved = resolved.unwrap_or(schema);
+        if let Some(encoding) = resolved.meta().content_encoding.as_deref() {
+            return Some(encoding);
+        }
+        match resolved {
+            SchemaNode::AllOf { branches, .. } => branches
+                .iter()
+                .find_map(|branch| resolved_content_encoding(branch, projector, path)),
+            _ => None,
+        }
+    })
 }
 
 // The media component is always a static literal, so it is returned borrowed: `diagnose_form_media`
@@ -2480,23 +2512,70 @@ fn default_part_media(
     projector: &PrimitiveDomainProjector<'_>,
     visited: &mut HashSet<(String, String)>,
 ) -> (&'static str, bool) {
-    let encoding = resolved_content_encoding(schema, projector);
+    let encoding = resolved_content_encoding(schema, projector, &mut HashSet::new());
     // A positional part's value is already one item of the body array, as an item of a by-name array property is.
     let nested = position == PartPosition::ByPosition;
-    default_part_media_impl(schema, version, encoding, nested, projector, visited)
+    default_part_media_impl(
+        schema,
+        version,
+        encoding,
+        nested,
+        projector,
+        visited,
+        &mut HashSet::new(),
+    )
 }
 
 // `encoding` is the part's effective `contentEncoding`, resolved once through `$ref`/conjunction branches so it reaches the shape branch even when `split_for_conjunction` moved it to a sibling.
 // `nested` says the schema is already an array's item: the value one part carries.
-fn default_part_media_impl(
-    schema: &SchemaNode,
+// `path` holds the ref targets the conjunction walk is inside, each with the `nested` and `encoding` it was entered under (`PrimitiveDomainProjector::walk_resolved`); a branch referring back to one of them under the same two counts as an unresolvable ref.
+fn default_part_media_impl<'e>(
+    schema: &'e SchemaNode,
     version: OasVersion,
-    encoding: Option<&str>,
+    encoding: Option<&'e str>,
     nested: bool,
-    projector: &PrimitiveDomainProjector<'_>,
+    projector: &'e PrimitiveDomainProjector<'_>,
     visited: &mut HashSet<(String, String)>,
+    path: &mut HashSet<PartMediaWalk<'e>>,
 ) -> (&'static str, bool) {
-    let resolved = projector.resolve_schema(schema).unwrap_or(schema);
+    projector.walk_resolved(
+        schema,
+        path,
+        |index| (index, nested, encoding),
+        |resolved, path| {
+            let resolved = resolved.unwrap_or(schema);
+            default_part_media_of(
+                resolved, version, encoding, nested, projector, visited, path,
+            )
+        },
+    )
+}
+
+/// A ref target the default part media walk is inside, with the `nested` and `encoding` it was entered under: re-entering it under both again repeats the walk exactly, while re-entering it under either changed can still end, as an array inside a part does at the OAS 3.2 `array` row.
+type PartMediaWalk<'e> = (usize, bool, Option<&'e str>);
+
+/// The `path` a walk takes below an array's `items` that `enter_array_items` admitted: a `$ref` item is now in `visited`, which bounds every cycle through it, so the walk below it starts afresh in `fresh` and may re-enter the ref targets above it, until `visited` refuses the item again; an inline item keeps `path`, so a cycle that returns through a conjunction branch rather than a `$ref` item is still cut.
+fn below_items<'p, K>(
+    items: &SchemaNode,
+    path: &'p mut HashSet<K>,
+    fresh: &'p mut HashSet<K>,
+) -> &'p mut HashSet<K> {
+    if matches!(items, SchemaNode::Ref { .. }) {
+        fresh
+    } else {
+        path
+    }
+}
+
+fn default_part_media_of<'e>(
+    resolved: &'e SchemaNode,
+    version: OasVersion,
+    encoding: Option<&'e str>,
+    nested: bool,
+    projector: &'e PrimitiveDomainProjector<'_>,
+    visited: &mut HashSet<(String, String)>,
+    path: &mut HashSet<PartMediaWalk<'e>>,
+) -> (&'static str, bool) {
     match resolved {
         SchemaNode::Ref { .. } => ("application/octet-stream", false),
         SchemaNode::Primitive {
@@ -2524,8 +2603,16 @@ fn default_part_media_impl(
         }
         SchemaNode::Array { items, .. } if enter_array_items(items, visited) => {
             // An array's items carry their own encoding, not the array-level one.
-            let items_encoding = resolved_content_encoding(items, projector);
-            default_part_media_impl(items, version, items_encoding, true, projector, visited)
+            let items_encoding = resolved_content_encoding(items, projector, &mut HashSet::new());
+            default_part_media_impl(
+                items,
+                version,
+                items_encoding,
+                true,
+                projector,
+                visited,
+                below_items(items, path, &mut HashSet::new()),
+            )
         }
         SchemaNode::Array { .. } => ("text/plain", false),
         SchemaNode::Any { .. } | SchemaNode::Finite { .. } if version >= OasVersion::V3_1 => {
@@ -2543,7 +2630,9 @@ fn default_part_media_impl(
             branches
                 .iter()
                 .map(|branch| {
-                    default_part_media_impl(branch, version, encoding, nested, projector, visited)
+                    default_part_media_impl(
+                        branch, version, encoding, nested, projector, visited, path,
+                    )
                 })
                 .find(|(media, _)| *media != "text/plain")
                 .unwrap_or(("text/plain", false))
@@ -3820,9 +3909,10 @@ fn array_item_media(
             default_part_media_impl(
                 items,
                 version,
-                resolved_content_encoding(items, projector),
+                resolved_content_encoding(items, projector, &mut HashSet::new()),
                 true,
                 projector,
+                &mut HashSet::new(),
                 &mut HashSet::new(),
             )
             .0,
@@ -4094,6 +4184,7 @@ fn diagnose_nested_part(
         schema,
         PartPosition::ByPosition,
         projector,
+        &mut HashSet::new(),
         &mut HashSet::new(),
     ) {
         report_ignored_nesting(source, NotNested::BinaryUpload, label, sink);
@@ -4477,7 +4568,9 @@ fn diagnose_multipart_headers(
                     continue;
                 };
                 let canonical = canonical_content_disposition(disposition_name);
-                if schema_admits_string(&header.schema, &canonical, projector) != Some(true) {
+                if schema_admits_string(&header.schema, &canonical, projector, &mut HashSet::new())
+                    != Some(true)
+                {
                     sink.push(source_diagnostic(
                         "OASTS5103",
                         format!(
@@ -4525,12 +4618,25 @@ fn canonical_content_disposition(field_name: &str) -> String {
     format!("form-data; name=\"{escaped}\"")
 }
 
+/// Whether a header schema admits the string `value`, or `None` when that cannot be told, as for a `$ref` that does not resolve.
+/// The caller seeds `path`; a branch referring back to a schema the walk is inside counts as an unresolvable ref (`PrimitiveDomainProjector::walk_resolved`).
 fn schema_admits_string(
     schema: &SchemaNode,
     value: &str,
     projector: &PrimitiveDomainProjector<'_>,
+    path: &mut HashSet<usize>,
 ) -> Option<bool> {
-    let schema = projector.resolve_schema(schema)?;
+    projector.walk_resolved(schema, path, std::convert::identity, |resolved, path| {
+        resolved_admits_string(resolved?, value, projector, path)
+    })
+}
+
+fn resolved_admits_string(
+    schema: &SchemaNode,
+    value: &str,
+    projector: &PrimitiveDomainProjector<'_>,
+    path: &mut HashSet<usize>,
+) -> Option<bool> {
     match schema {
         SchemaNode::Primitive {
             ty: PrimitiveType::String,
@@ -4559,13 +4665,13 @@ fn schema_admits_string(
         | SchemaNode::Tuple { .. } => Some(false),
         SchemaNode::AnyOf { branches, .. } | SchemaNode::OneOf { branches, .. } => branches
             .iter()
-            .map(|branch| schema_admits_string(branch, value, projector))
+            .map(|branch| schema_admits_string(branch, value, projector, path))
             .try_fold(false, |admitted, branch| {
                 branch.map(|branch| admitted || branch)
             }),
         SchemaNode::AllOf { branches, .. } => branches
             .iter()
-            .map(|branch| schema_admits_string(branch, value, projector))
+            .map(|branch| schema_admits_string(branch, value, projector, path))
             .try_fold(true, |admitted, branch| {
                 branch.map(|branch| admitted && branch)
             }),
@@ -4978,6 +5084,56 @@ impl<'ir> PrimitiveDomainProjector<'ir> {
             current = &self.schemas.get(index)?.schema;
         }
         Some(current)
+    }
+
+    /// Runs `walk` on what `resolve_schema` gives for `schema`, for a walk that recurses into the resolved schema's composition branches.
+    /// `path` holds the ref targets the walk is inside, each as `key` makes it from the target's schema index together with whatever else the walk's result depends on: a branch that refers back to one of them, as in `S: {allOf: [{$ref: S}]}`, starts a fresh ref chain whose cycle `resolve_schema`'s per-call seen-set cannot see, so without `path` the walk recurses until the stack overflows and aborts the host process (an uncatchable SIGABRT through napi).
+    /// A chain that reaches a key already on `path` gives `walk` `None`, as an unresolvable ref does, so the walk ends in its `Ref` arm; the keys the chain entered leave `path` once `walk` returns, so a schema reached twice without a cycle, such as both branches of `allOf: [{$ref: A}, {$ref: A}]`, is walked both times.
+    fn walk_resolved<'schema, K: Eq + std::hash::Hash, R>(
+        &'schema self,
+        schema: &'schema SchemaNode,
+        path: &mut HashSet<K>,
+        key: impl Fn(usize) -> K,
+        walk: impl FnOnce(Option<&'schema SchemaNode>, &mut HashSet<K>) -> R,
+    ) -> R
+    where
+        'ir: 'schema,
+    {
+        let mut entered = 0;
+        let mut cyclic = false;
+        for index in self.ref_chain(schema) {
+            if !path.insert(key(index)) {
+                cyclic = true;
+                break;
+            }
+            entered += 1;
+        }
+        let resolved = if cyclic {
+            None
+        } else {
+            self.resolve_schema(schema)
+        };
+        let walked = walk(resolved, path);
+        for index in self.ref_chain(schema).take(entered) {
+            path.remove(&key(index));
+        }
+        walked
+    }
+
+    /// The schema indices a chain of `$ref`s starting at `schema` passes through, in order, ending before a target that does not resolve; a chain that cycles repeats forever, so the caller bounds it.
+    fn ref_chain<'schema>(&'schema self, schema: &'schema SchemaNode) -> impl Iterator<Item = usize>
+    where
+        'ir: 'schema,
+    {
+        let mut current = Some(schema);
+        std::iter::from_fn(move || {
+            let SchemaNode::Ref { target, .. } = current? else {
+                return None;
+            };
+            let index = schema_index(&self.indices, &target.source_id, &target.json_pointer)?;
+            current = self.schemas.get(index).map(|named| &named.schema);
+            Some(index)
+        })
     }
 }
 
@@ -7788,6 +7944,477 @@ mod tests {
         assert!(model.operations[0].body_plan.is_some());
     }
 
+    /// Set in the child process `in_child_process` starts, so the child runs the test body instead of spawning another child.
+    const CHILD_PROCESS_ENV: &str = "OASTS_CLIENT_MODEL_CHILD_TEST";
+
+    /// Runs `body` in a child process running only the test `name`, so a stack overflow, which aborts the whole process rather than panicking, fails this one test instead of ending the suite.
+    fn in_child_process(name: &str, body: impl FnOnce()) {
+        if std::env::var_os(CHILD_PROCESS_ENV).is_some() {
+            body();
+            return;
+        }
+        let test = format!("client_model::tests::{name}");
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([test.as_str(), "--exact", "--test-threads=1"])
+            .env(CHILD_PROCESS_ENV, "1")
+            .output()
+            .expect("child test process");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed"),
+            "child test {test} failed with {}\nstdout:\n{stdout}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// The client model of a document whose components declare `S`, a schema that is only an `allOf` of a reference to itself, `A`, the same through `anyOf`, `E`, the same beside a `contentEncoding` branch, `T`, an array of itself, `U` and `V`, arrays of each other, `WE`, an array whose items are an encoded `allOf` of `WE`, and `X` and `Y`, an encoded array of `Y` and an encoded `allOf` of `X` and an object, with every diagnostic loading and planning reported.
+    fn cyclic_composition_model(
+        version: &str,
+        operation: Value,
+    ) -> (ClientModel, Vec<(&'static str, Severity, String)>) {
+        let document = json!({
+            "openapi": version,
+            "info": { "title": "cycles", "version": "1" },
+            "components": {
+                "schemas": {
+                    "S": { "allOf": [{ "$ref": "#/components/schemas/S" }] },
+                    "A": { "anyOf": [{ "$ref": "#/components/schemas/A" }] },
+                    "E": {
+                        "allOf": [
+                            { "$ref": "#/components/schemas/E" },
+                            { "contentEncoding": "base64" }
+                        ]
+                    },
+                    "T": { "type": "array", "items": { "$ref": "#/components/schemas/T" } },
+                    "U": { "type": "array", "items": { "$ref": "#/components/schemas/V" } },
+                    "V": { "type": "array", "items": { "$ref": "#/components/schemas/U" } },
+                    "WE": {
+                        "type": "array",
+                        "items": {
+                            "allOf": [{ "$ref": "#/components/schemas/WE" }],
+                            "contentEncoding": "base64"
+                        }
+                    },
+                    "X": {
+                        "type": "array",
+                        "items": { "$ref": "#/components/schemas/Y" },
+                        "contentEncoding": "base64"
+                    },
+                    "Y": {
+                        "allOf": [{ "$ref": "#/components/schemas/X" }, { "type": "object" }],
+                        "contentEncoding": "base64"
+                    }
+                }
+            },
+            "paths": { "/d": { "post": operation } }
+        });
+        let (_temp, analyzed, config, mut sink) = analyzed_with_diagnostics(
+            &document,
+            json!({ "authEnforcement": "types", "baseUrl": { "source": "runtime" } }),
+        );
+        let model = build_client_model(&analyzed, &config, &mut sink);
+        let diagnostics = sink
+            .as_slice()
+            .iter()
+            .map(|diagnostic| {
+                (
+                    diagnostic.code,
+                    diagnostic.severity,
+                    diagnostic.message.clone(),
+                )
+            })
+            .collect();
+        (model, diagnostics)
+    }
+
+    fn form_data_operation(property: Value, encoding: Value) -> Value {
+        json!({
+            "operationId": "cycD",
+            "requestBody": {
+                "content": {
+                    "multipart/form-data": {
+                        "schema": { "type": "object", "properties": { "p": property } },
+                        "encoding": encoding
+                    }
+                }
+            },
+            "responses": { "204": { "description": "ok" } }
+        })
+    }
+
+    /// The `(values, payloads, binary_upload)` the plan of field `p` of a by-name multipart body takes.
+    fn field_p_media(model: &ClientModel) -> (Vec<String>, Vec<PayloadKind>, bool) {
+        let fields = model.operations[0]
+            .body_plan
+            .as_ref()
+            .and_then(BodyPlan::multipart_fields)
+            .expect("multipart body");
+        let field = fields
+            .iter()
+            .find(|field| field.name == "p")
+            .expect("field p");
+        let media = field.serialization.content_media().expect("content field");
+        (
+            media.values.clone(),
+            media.payloads.clone(),
+            media.binary_upload,
+        )
+    }
+
+    /// The `(values, payloads)` one slot of a positional body is planned with.
+    fn slot_media(slot: &PositionalPartPlan) -> (Vec<String>, Vec<PayloadKind>) {
+        let media = slot
+            .value
+            .serialization
+            .content_media()
+            .expect("content slot");
+        (media.values.clone(), media.payloads.clone())
+    }
+
+    fn positional_parts(model: &ClientModel) -> &PositionalPartsPlan {
+        model.operations[0]
+            .body_plan
+            .as_ref()
+            .and_then(BodyPlan::positional_parts)
+            .expect("a body encoded by position")
+            .1
+    }
+
+    #[test]
+    fn a_form_data_part_whose_schema_cycles_through_all_of_is_planned_in_3_0_and_3_1() {
+        // `S` resolves to an `allOf` whose only branch refers back to `S`: before the composition walks kept the targets they were inside, finding the part's `contentEncoding` recursed until the stack overflowed and aborted the process.
+        in_child_process(
+            "a_form_data_part_whose_schema_cycles_through_all_of_is_planned_in_3_0_and_3_1",
+            || {
+                for version in ["3.0.3", "3.1.1"] {
+                    let (model, diagnostics) = cyclic_composition_model(
+                        version,
+                        form_data_operation(json!({ "$ref": "#/components/schemas/S" }), json!({})),
+                    );
+                    assert_eq!(diagnostics, [], "{version}");
+                    // No type, no encoding and no object shape: the default table's text/plain.
+                    assert_eq!(
+                        field_p_media(&model),
+                        (
+                            vec!["text/plain".to_owned()],
+                            vec![PayloadKind::Text],
+                            false
+                        ),
+                        "{version}"
+                    );
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn a_positional_part_whose_schema_cycles_through_all_of_is_planned() {
+        in_child_process(
+            "a_positional_part_whose_schema_cycles_through_all_of_is_planned",
+            || {
+                let positional = |schema: Value| {
+                    cyclic_composition_model(
+                        "3.2.0",
+                        json!({
+                            "operationId": "cycD",
+                            "requestBody": {
+                                "content": { "multipart/mixed": { "schema": schema } }
+                            },
+                            "responses": { "204": { "description": "ok" } }
+                        }),
+                    )
+                };
+                let (model, diagnostics) = positional(json!({
+                    "type": "array",
+                    "prefixItems": [{ "$ref": "#/components/schemas/S" }]
+                }));
+                assert_eq!(diagnostics, []);
+                let parts = positional_parts(&model);
+                assert_eq!(parts.prefix.len(), 1);
+                assert_eq!(
+                    slot_media(&parts.prefix[0]),
+                    (vec!["text/plain".to_owned()], vec![PayloadKind::Text])
+                );
+                assert_eq!(parts.rest, None);
+                assert_eq!(parts.required, 1);
+
+                let (model, diagnostics) = positional(json!({
+                    "type": "array",
+                    "items": { "$ref": "#/components/schemas/S" }
+                }));
+                assert_eq!(diagnostics, []);
+                let parts = positional_parts(&model);
+                assert_eq!(parts.prefix, []);
+                assert_eq!(
+                    slot_media(parts.rest.as_ref().expect("rest slot")),
+                    (vec!["text/plain".to_owned()], vec![PayloadKind::Text])
+                );
+                assert_eq!(parts.required, 0);
+            },
+        );
+    }
+
+    #[test]
+    fn a_cyclic_part_declared_with_only_byte_media_is_an_upload() {
+        // Checking for `format: binary` through the conjunction, then for `format: byte` on the binary-only path, each walk the same cycle.
+        in_child_process(
+            "a_cyclic_part_declared_with_only_byte_media_is_an_upload",
+            || {
+                let (model, diagnostics) = cyclic_composition_model(
+                    "3.1.1",
+                    form_data_operation(
+                        json!({ "$ref": "#/components/schemas/S" }),
+                        json!({ "p": { "contentType": "image/png" } }),
+                    ),
+                );
+                assert_eq!(diagnostics, []);
+                assert_eq!(
+                    field_p_media(&model),
+                    (
+                        vec!["image/png".to_owned()],
+                        vec![PayloadKind::Binary],
+                        true
+                    )
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn a_cyclic_part_with_a_content_encoding_defaults_to_octet_stream() {
+        // With a `contentEncoding` found, the default media walks the conjunction's branches; the branch referring back to `E` is an unresolvable ref there, whose default is application/octet-stream.
+        in_child_process(
+            "a_cyclic_part_with_a_content_encoding_defaults_to_octet_stream",
+            || {
+                let (model, diagnostics) = cyclic_composition_model(
+                    "3.1.1",
+                    form_data_operation(json!({ "$ref": "#/components/schemas/E" }), json!({})),
+                );
+                assert_eq!(diagnostics, []);
+                assert_eq!(
+                    field_p_media(&model),
+                    (
+                        vec!["application/octet-stream".to_owned()],
+                        vec![PayloadKind::Text],
+                        false
+                    )
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn a_cyclic_content_disposition_schema_is_not_known_to_admit_the_part_name() {
+        in_child_process(
+            "a_cyclic_content_disposition_schema_is_not_known_to_admit_the_part_name",
+            || {
+                for (component, combinator) in [("S", "allOf"), ("A", "anyOf")] {
+                    let (_, diagnostics) = cyclic_composition_model(
+                        "3.1.1",
+                        form_data_operation(
+                            json!({ "type": "string" }),
+                            json!({
+                                "p": {
+                                    "headers": {
+                                        "Content-Disposition": {
+                                            "schema": { "$ref": format!("#/components/schemas/{component}") }
+                                        }
+                                    }
+                                }
+                            }),
+                        ),
+                    );
+                    assert_eq!(
+                        diagnostics,
+                        [(
+                            "OASTS5103",
+                            Severity::Error,
+                            "declared Content-Disposition for field 'p' does not admit the encoder-owned value".to_owned()
+                        )],
+                        "{combinator}"
+                    );
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn a_response_part_whose_schema_cycles_through_all_of_decodes_as_text() {
+        in_child_process(
+            "a_response_part_whose_schema_cycles_through_all_of_decodes_as_text",
+            || {
+                let (model, diagnostics) = cyclic_composition_model(
+                    "3.1.1",
+                    json!({
+                        "operationId": "cycD",
+                        "responses": {
+                            "200": {
+                                "description": "ok",
+                                "content": {
+                                    "multipart/form-data": {
+                                        "schema": {
+                                            "type": "object",
+                                            "properties": {
+                                                "p": { "$ref": "#/components/schemas/S" }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }),
+                );
+                assert_eq!(diagnostics, []);
+                let plan = model.operations[0].response_table[0].media[0]
+                    .multipart
+                    .as_ref()
+                    .and_then(MultipartResponsePlan::as_named)
+                    .expect("a by-name multipart response plan");
+                let parts = plan
+                    .parts
+                    .iter()
+                    .map(|part| (part.name.as_str(), part.shape.payload, part.shape.repeated))
+                    .collect::<Vec<_>>();
+                assert_eq!(parts, [("p", MultipartResponsePayload::Text, false)]);
+            },
+        );
+    }
+
+    #[test]
+    fn a_ref_cycle_through_array_items_ends_at_the_array_fallback_or_the_array_row() {
+        // A ref cycle through an array's items ends where `visited` refuses the item again, at an array's text/plain fallback, or at the OAS 3.2 `array` row for an array inside a part: below a `$ref` item the walk re-enters the schemas above it, and an inline item re-entered under a changed `nested` is followed too.
+        in_child_process(
+            "a_ref_cycle_through_array_items_ends_at_the_array_fallback_or_the_array_row",
+            || {
+                let text = (
+                    vec!["text/plain".to_owned()],
+                    vec![PayloadKind::Text],
+                    false,
+                );
+                let json = (
+                    vec!["application/json".to_owned()],
+                    vec![PayloadKind::Json],
+                    false,
+                );
+                let reference = |component: &str| json!({ "$ref": format!("#/components/schemas/{component}") });
+                for (version, property, expected) in [
+                    ("3.0.3", reference("T"), &text),
+                    ("3.1.1", reference("T"), &text),
+                    ("3.0.3", reference("U"), &text),
+                    ("3.1.1", reference("U"), &text),
+                    ("3.2.0", reference("T"), &json),
+                    ("3.2.0", reference("WE"), &json),
+                    // `Y`'s branch back to `X` is reached below the `$ref` item `Y` and under the same `nested` and `encoding` as `X` was entered, and is followed as before, to the text/plain of an array whose item ref was already visited, so the object branch decides.
+                    (
+                        "3.1.1",
+                        json!({ "type": "array", "items": reference("X") }),
+                        &json,
+                    ),
+                ] {
+                    let label = format!("{version} {property}");
+                    let (model, diagnostics) =
+                        cyclic_composition_model(version, form_data_operation(property, json!({})));
+                    assert_eq!(diagnostics, [], "{label}");
+                    assert_eq!(&field_p_media(&model), expected, "{label}");
+                }
+
+                let urlencoded = |encoding: Value| {
+                    cyclic_composition_model(
+                        "3.2.0",
+                        json!({
+                            "operationId": "cycE",
+                            "requestBody": {
+                                "content": {
+                                    "application/x-www-form-urlencoded": {
+                                        "schema": {
+                                            "type": "object",
+                                            "properties": { "t": { "$ref": "#/components/schemas/T" } }
+                                        },
+                                        "encoding": encoding
+                                    }
+                                }
+                            },
+                            "responses": { "204": { "description": "ok" } }
+                        }),
+                    )
+                };
+                let (model, diagnostics) = urlencoded(json!({}));
+                assert_eq!(diagnostics, []);
+                let fields = model.operations[0]
+                    .body_plan
+                    .as_ref()
+                    .and_then(urlencoded_fields)
+                    .expect("urlencoded body");
+                assert_eq!(
+                    fields[0]
+                        .serialization
+                        .content_media()
+                        .map(|media| media.payloads.clone()),
+                    Some(vec![PayloadKind::Json])
+                );
+                let (_, diagnostics) = urlencoded(json!({ "t": { "contentType": "text/plain" } }));
+                assert_eq!(
+                    diagnostics,
+                    [(
+                        "OASTS5108",
+                        Severity::Error,
+                        "form field 't' declares a text media type but its schema is an object; use application/json (or a *+json media type) for structured urlencoded values".to_owned()
+                    )]
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn a_schema_reached_twice_without_a_cycle_is_walked_both_times() {
+        // Both branches refer to `D`, whose enum admits the name the encoder writes; the second visit is no cycle, so the conjunction admits the value and nothing is reported.
+        let document = json!({
+            "openapi": "3.1.1",
+            "info": { "title": "diamond", "version": "1" },
+            "components": {
+                "schemas": {
+                    "D": { "type": "string", "enum": ["form-data; name=\"p\""] }
+                }
+            },
+            "paths": {
+                "/d": {
+                    "post": form_data_operation(
+                        json!({ "type": "string" }),
+                        json!({
+                            "p": {
+                                "headers": {
+                                    "Content-Disposition": {
+                                        "schema": {
+                                            "allOf": [
+                                                { "$ref": "#/components/schemas/D" },
+                                                { "$ref": "#/components/schemas/D" }
+                                            ]
+                                        }
+                                    }
+                                }
+                            }
+                        }),
+                    )
+                }
+            }
+        });
+        let (_temp, analyzed, config, mut sink) = analyzed_with_diagnostics(
+            &document,
+            json!({ "authEnforcement": "types", "baseUrl": { "source": "runtime" } }),
+        );
+        let model = build_client_model(&analyzed, &config, &mut sink);
+        assert_eq!(diagnostic_codes(&sink), []);
+        assert_eq!(
+            field_p_media(&model),
+            (
+                vec!["text/plain".to_owned()],
+                vec![PayloadKind::Text],
+                false
+            )
+        );
+    }
+
     #[test]
     fn credential_headers_follow_effective_reachable_security() {
         let document = json!({
@@ -7870,6 +8497,7 @@ mod tests {
                 &uploads,
                 position,
                 &projector,
+                &mut HashSet::new(),
                 &mut HashSet::new()
             )
             .to_string()),
@@ -8056,7 +8684,10 @@ mod tests {
             finite: None,
             meta: test_meta("/tuple"),
         };
-        assert_eq!(schema_admits_string(&tuple, "x", &projector), Some(false));
+        assert_eq!(
+            schema_admits_string(&tuple, "x", &projector, &mut HashSet::new()),
+            Some(false)
+        );
         assert!(string_constraints_admit(None, None, "x"));
         assert!(string_constraints_admit(
             Some(&[json!("y"), json!("x")]),
@@ -8077,6 +8708,7 @@ mod tests {
                 },
                 "x",
                 &projector,
+                &mut HashSet::new(),
             ),
             None
         );
@@ -8134,8 +8766,14 @@ mod tests {
             ],
             meta: test_meta("/all-of"),
         };
-        assert_eq!(schema_admits_string(&any_of, "x", &projector), Some(true));
-        assert_eq!(schema_admits_string(&all_of, "x", &projector), Some(true));
+        assert_eq!(
+            schema_admits_string(&any_of, "x", &projector, &mut HashSet::new()),
+            Some(true)
+        );
+        assert_eq!(
+            schema_admits_string(&all_of, "x", &projector, &mut HashSet::new()),
+            Some(true)
+        );
 
         let all_json_types = SchemaNode::Finite {
             enum_values: Some(vec![
