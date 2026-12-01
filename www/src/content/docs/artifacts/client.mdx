@@ -156,6 +156,22 @@ With request validation on, a form querystring is checked as one value, unless i
 A query API key is appended after the query string as `&name=value`.
 For a form querystring a field with the key's name is refused (`OASTS5003`); for any other media type the appended pair stops the query string being that media type, which `OASTS5009` warns about.
 
+### Multipart parts
+
+A `multipart/form-data` part is an upload, typed `Blob | File` and sent as its bytes, when its schema says so: `type: string, format: binary`, or, in OpenAPI 3.1 and later, a schema that constrains nothing with no `contentType` declared.
+In every OpenAPI version it is also an upload when its schema constrains nothing (`{}` or only annotations), it has no `contentEncoding`, and every media type its Encoding Object's `contentType` lists carries bytes: anything but JSON (`application/json`, `+json`), `text/*`, XML (`application/xml`, `+xml`), YAML (`application/yaml`, `+yaml`), `application/x-www-form-urlencoded` and `multipart/*`.
+So `profileImage: {}` with `contentType: image/png` takes a `Blob | File`, and an array property whose `items` is such a schema takes one file per part, as `(Blob | File)[]`.
+A range counts by what it can match: `image/*` carries bytes, while `application/*` and `*/*` do not.
+An XML, YAML or text part, a list mixing text with bytes, and a schema with `contentEncoding` stay a value sent as text.
+Earlier releases sent an unconstrained part declared with byte media as text, so a string passed for one now fails the call with `outcome: "request-encode"`.
+Urlencoded bodies and querystrings are text formats, so their fields are never uploads, whatever `contentType` they declare.
+
+OpenAPI 3.2 also reads Encoding Objects on responses, and there an unconstrained part whose `contentType` carries only bytes decodes to a `Uint8Array`, or an array of them for an array property.
+
+When a request body offers several media types and you select its `multipart/form-data` one, the Content-Type sent is your selected type plus the boundary the encoder used for the bytes.
+A `boundary` parameter on the selected type is dropped, so only one is ever sent, and a `multipart/form-data` key that declares one gets an `OASTS5117` warning.
+Any other multipart key, such as `multipart/mixed` or a `multipart/*` range, takes bytes you have already framed, so the type you select, boundary included, is sent unchanged.
+
 ## One module per operation, or one object
 
 Each operation is its own module, so a bundler drops the ones you never import.
