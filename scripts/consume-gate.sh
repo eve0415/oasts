@@ -670,3 +670,182 @@ try {
 }
 NODE
 echo "ok: JSON Lines and JSON text sequence round trip (generated client to generated MSW handler under setupServer)"
+
+# OpenAPI 3.2 multipart bodies ordered by position end to end through consumed output: unnamed parts (§4.15.4.6), parts with a required header (§4.15.4.7), a nested multipart/mixed part (§4.15.4.10) and multipart/form-data modelled as an array, each encoded by the generated client and decoded by the generated MSW handler, and two responses decoded by the generated client.
+# A transport `fetch` wrapper keeps a copy of each request body as bytes, so the wire text is compared literally with the boundary the encoder chose substituted in.
+generate_fixture encoding-js .js fixtures/encoding-3.2 oasts-msw.yaml
+encoding_fixture="$work/encoding-js"
+ln -s "$runtime_root/node_modules" "$encoding_fixture/node_modules"
+printf '%s\n' \
+  'export { uploadDocument } from "./generated-msw/client/operations/uploaddocument.js";' \
+  'export { publishPage } from "./generated-msw/client/operations/publishpage.js";' \
+  'export { sendBundle } from "./generated-msw/client/operations/sendbundle.js";' \
+  'export { readDocument } from "./generated-msw/client/operations/readdocument.js";' \
+  'export { submitForm } from "./generated-msw/client/operations/submitform.js";' \
+  'export { readMixed } from "./generated-msw/client/operations/readmixed.js";' \
+  'export { createTransport } from "./generated-msw/runtime/transport.js";' \
+  'export { uploadDocumentHandler } from "./generated-msw/msw/handlers/uploaddocument.js";' \
+  'export { publishPageHandler } from "./generated-msw/msw/handlers/publishpage.js";' \
+  'export { sendBundleHandler } from "./generated-msw/msw/handlers/sendbundle.js";' \
+  'export { readDocumentHandler } from "./generated-msw/msw/handlers/readdocument.js";' \
+  'export { submitFormHandler } from "./generated-msw/msw/handlers/submitform.js";' \
+  'export { readMixedHandler } from "./generated-msw/msw/handlers/readmixed.js";' \
+  'export { HttpResponse } from "msw";' \
+  'export { setupServer } from "msw/node";' \
+  >"$encoding_fixture/encoding-entry.ts"
+encoding_bundle="$encoding_fixture/encoding-bundle.mjs"
+if ! "$esbuild_bin" "$encoding_fixture/encoding-entry.ts" --bundle --format=esm --platform=node \
+  --target=es2022 --packages=external --outfile="$encoding_bundle" >"$work/esbuild-encoding.log" 2>&1; then
+  cat "$work/esbuild-encoding.log" >&2
+  exit 1
+fi
+node --input-type=module - "$encoding_bundle" <<'NODE'
+import assert from "node:assert/strict";
+import { pathToFileURL } from "node:url";
+
+const bundle = await import(pathToFileURL(process.argv[2]).href);
+const baseUrl = "https://encoding.example.test";
+// The PNG signature, whose CR LF, SUB and LF bytes would not survive a text round trip.
+const png = Uint8Array.of(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a);
+const pngText = "\x89PNG\r\n\x1a\n";
+const meta = { author: "Ada Lovelace", created: "1843-10-01", license: "CC-BY-4.0" };
+const metaJson = '{"author":"Ada Lovelace","created":"1843-10-01","license":"CC-BY-4.0"}';
+const received = [];
+const latin1 = (bytes) => Buffer.from(bytes).toString("latin1");
+const fromLatin1 = (text) => new Uint8Array(Buffer.from(text, "latin1"));
+const server = bundle.setupServer(
+  bundle.uploadDocumentHandler(({ body, respond }) => {
+    received.push(body);
+    return respond({ match: 204, status: 204 });
+  }, { baseUrl }),
+  bundle.publishPageHandler(({ body, respond }) => {
+    received.push(body);
+    return respond({ match: 204, status: 204 });
+  }, { baseUrl }),
+  bundle.sendBundleHandler(({ body, respond }) => {
+    received.push(body);
+    return respond({ match: 204, status: 204 });
+  }, { baseUrl }),
+  bundle.submitFormHandler(({ body, respond }) => {
+    received.push(body);
+    return respond({ match: 204, status: 204 });
+  }, { baseUrl }),
+  // A buffered multipart response is bytes the resolver frames itself, so it answers with its own Response carrying the boundary.
+  bundle.readDocumentHandler(
+    () =>
+      new bundle.HttpResponse(
+        fromLatin1(
+          // The first part's delimiter and header lines end in LF alone, which a lenient reader accepts.
+          `--doc\nContent-Type: application/json\n\n${metaJson}\n--doc\r\nContent-Type: image/png\r\n\r\n${pngText}\r\n--doc--\r\n`,
+        ),
+        { status: 200, headers: { "Content-Type": "multipart/mixed; boundary=doc" } },
+      ),
+    { baseUrl },
+  ),
+  bundle.readMixedHandler(
+    () =>
+      new bundle.HttpResponse(
+        fromLatin1(
+          '--outer\r\nContent-Type: application/json\r\n\r\n{"kind":"cover"}\r\n' +
+            '--outer\r\nContent-Type: multipart/mixed; boundary=inner\r\n\r\n--inner\r\nContent-Type: text/plain\r\n\r\nleaf\r\n--inner--\r\n' +
+            "--outer--\r\n",
+        ),
+        { status: 200, headers: { "Content-Type": "multipart/mixed; boundary=outer" } },
+      ),
+    { baseUrl },
+  ),
+);
+server.listen({ onUnhandledFrame: "error" });
+const wire = [];
+const transport = bundle.createTransport({
+  baseUrl,
+  fetch: async (request) => {
+    const sent = request.body === null ? null : request.clone().arrayBuffer();
+    wire.push({ contentType: request.headers.get("content-type"), sent: sent === null ? null : latin1(await sent) });
+    return globalThis.fetch(request);
+  },
+});
+// The encoder chooses the boundary, so it is read from the Content-Type and substituted into the expected text.
+const boundaryOf = (contentType, media) => {
+  assert.ok(contentType.startsWith(`${media}; boundary=oxb-`), contentType);
+  return contentType.slice(`${media}; boundary=`.length);
+};
+try {
+  // 1. Unnamed parts in order, each with only its Content-Type: the JSON metadata and the image under the type the caller chose from `image/*`.
+  const upload = await bundle.uploadDocument(transport, {
+    body: [meta, { body: new Blob([png], { type: "image/png" }), contentType: "image/png" }],
+  });
+  assert.equal(upload.ok, true, JSON.stringify(upload));
+  assert.equal(upload.status, 204);
+  const upBoundary = boundaryOf(wire[0].contentType, "multipart/mixed");
+  assert.equal(
+    wire[0].sent,
+    `--${upBoundary}\r\nContent-Type: application/json\r\n\r\n${metaJson}\r\n--${upBoundary}\r\nContent-Type: image/png\r\n\r\n${pngText}\r\n--${upBoundary}--`,
+  );
+  assert.deepEqual(received[0], [meta, png]);
+
+  // 2. Every part of the page carries its required Content-Location header, and the outer media keeps its `type` parameter.
+  const page = await bundle.publishPage(transport, {
+    body: [
+      { body: "<p>hi</p>", headers: { "Content-Location": "https://encoding.example.test/index.html" } },
+      { body: "p {}", contentType: "text/css", headers: { "Content-Location": "https://encoding.example.test/site.css" } },
+    ],
+  });
+  assert.equal(page.ok, true, JSON.stringify(page));
+  const pageBoundary = boundaryOf(wire[1].contentType, 'multipart/related; type="text/html"');
+  assert.equal(
+    wire[1].sent,
+    `--${pageBoundary}\r\nContent-Type: text/html\r\nContent-Location: https://encoding.example.test/index.html\r\n\r\n<p>hi</p>\r\n` +
+      `--${pageBoundary}\r\nContent-Type: text/css\r\nContent-Location: https://encoding.example.test/site.css\r\n\r\np {}\r\n--${pageBoundary}--`,
+  );
+  assert.deepEqual(received[1], ["<p>hi</p>", "p {}"]);
+
+  // 3. The second part is itself a multipart/mixed body with its own boundary, and the handler receives its parts as a nested tuple.
+  const sent = await bundle.sendBundle(transport, {
+    body: [[1, 2], [{ id: 1 }, "leaf", new Blob([png], { type: "image/png" })]],
+  });
+  assert.equal(sent.ok, true, JSON.stringify(sent));
+  const outer = boundaryOf(wire[2].contentType, "multipart/mixed");
+  const innerMatch = /Content-Type: multipart\/mixed; boundary=(oxb-[^\r]+)\r\n/.exec(wire[2].sent);
+  assert.notEqual(innerMatch, null, wire[2].sent);
+  const inner = innerMatch[1];
+  assert.notEqual(inner, outer);
+  assert.equal(
+    wire[2].sent,
+    `--${outer}\r\nContent-Type: application/json\r\n\r\n[1,2]\r\n` +
+      `--${outer}\r\nContent-Type: multipart/mixed; boundary=${inner}\r\n\r\n` +
+      `--${inner}\r\nContent-Type: application/xml\r\n\r\n{"id":1}\r\n--${inner}\r\nContent-Type: text/plain\r\n\r\nleaf\r\n` +
+      `--${inner}\r\nContent-Type: image/png\r\n\r\n${pngText}\r\n--${inner}--\r\n--${outer}--`,
+  );
+  assert.deepEqual(received[2], [[1, 2], [{ id: 1 }, "leaf", png]]);
+
+  // 4. The client decodes the parts by position: the JSON metadata, then the image as bytes.
+  const document = await bundle.readDocument(transport, {});
+  assert.equal(document.ok, true, JSON.stringify(document));
+  assert.deepEqual(document.data, [meta, png]);
+
+  // 5. Form data modelled as an array: each part is named after its item's property, in order, and the handler receives the one-member objects.
+  const form = await bundle.submitForm(transport, {
+    body: [{ meta }, { file: new Blob([png], { type: "image/png" }) }, { note: "first" }, { note: "second" }],
+  });
+  assert.equal(form.ok, true, JSON.stringify(form));
+  assert.deepEqual(
+    [...wire[4].sent.matchAll(/Content-Disposition: form-data; name="([^"]+)"/g)].map((match) => match[1]),
+    ["meta", "file", "note", "note"],
+  );
+  assert.deepEqual(received[3], [{ meta }, { file: png }, { note: "first" }, { note: "second" }]);
+
+  // 6. With no schema, each part decodes by its own Content-Type, and a nested multipart part stays its raw bytes.
+  const mixed = await bundle.readMixed(transport, {});
+  assert.equal(mixed.ok, true, JSON.stringify(mixed));
+  assert.deepEqual(mixed.data, [
+    { kind: "cover" },
+    fromLatin1("--inner\r\nContent-Type: text/plain\r\n\r\nleaf\r\n--inner--"),
+  ]);
+  assert.equal(received.length, 4);
+  assert.equal(wire.length, 6);
+} finally {
+  server.close();
+}
+NODE
+echo "ok: multipart by position round trip (generated client to generated MSW handler under setupServer)"
