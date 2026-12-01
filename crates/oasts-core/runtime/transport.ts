@@ -20,6 +20,8 @@ import {
   type ParamPrimitive,
   type ParamValue,
   type ParsedMediaType,
+  type PositionalPartNaming,
+  type PositionalResponsePlan,
   type UrlencodedField,
   type UrlencodedStyleField,
 } from './serialize.ts';
@@ -183,12 +185,6 @@ export type MultipartFieldPlan = {
   readonly filename: boolean;
 };
 
-// How a part of an OpenAPI 3.2 multipart body encoded by position gets its Content-Disposition name: a part of any multipart media type other than `multipart/form-data` is unnamed and gets none, and a part of array-modelled `multipart/form-data` is the caller's one-member object, whose member is the declared name or, for a caller-named part, any name the caller chooses.
-export type PositionalPartNaming =
-  | { readonly kind: 'unnamed' }
-  | { readonly kind: 'named'; readonly name: string }
-  | { readonly kind: 'caller' };
-
 export type PositionalPartPlan = {
   readonly naming: PositionalPartNaming;
   readonly payload: 'json' | 'text' | 'binary';
@@ -235,6 +231,16 @@ export type MultipartResponseDecoder = {
     plan: MultipartResponsePlan,
   ) => Readonly<Record<string, unknown>>;
   readonly plan: MultipartResponsePlan;
+};
+
+// An OpenAPI 3.2 multipart response decoded by position, shipped as its decoder for the reason a `multipart/form-data` one is, and told apart from it by the property it carries, so existing descriptors stay as they are. `decodeParts` is always `decodePositionalMultipartResponse`.
+export type PositionalMultipartResponseDecoder = {
+  readonly decodeParts: (
+    bytes: Uint8Array,
+    parameters: ParsedMediaType['parameters'],
+    plan: PositionalResponsePlan,
+  ) => readonly unknown[];
+  readonly plan: PositionalResponsePlan;
 };
 
 // A streaming response entry ships its reader for the same reason a multipart one ships its
@@ -311,6 +317,7 @@ export type ResponseMediaDecoder =
   | 'binary'
   | LosslessJsonResponseDecoder
   | MultipartResponseDecoder
+  | PositionalMultipartResponseDecoder
   | SseResponseDecoder
   | SequenceResponseDecoder
   | RawResponseDecoder;
@@ -322,7 +329,8 @@ type BufferedResponseDecoder =
   | 'text'
   | 'binary'
   | LosslessJsonResponseDecoder
-  | MultipartResponseDecoder;
+  | MultipartResponseDecoder
+  | PositionalMultipartResponseDecoder;
 
 function isStreamingResponseDecoder(
   decoder: ResponseMediaDecoder,
@@ -2464,7 +2472,9 @@ async function assembleResponse(
     const decoder = buffered.decoder;
     const payload = typeof decoder === 'string' || 'json' in decoder
       ? await decodedBody(read, decoder)
-      : decoder.decode(new Uint8Array(read), buffered.parameters, decoder.plan);
+      : 'decodeParts' in decoder
+        ? decoder.decodeParts(new Uint8Array(read), buffered.parameters, decoder.plan)
+        : decoder.decode(new Uint8Array(read), buffered.parameters, decoder.plan);
     return matchedResponseResult(
       plan,
       response.status,

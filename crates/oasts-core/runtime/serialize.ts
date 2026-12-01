@@ -281,6 +281,26 @@ export type MultipartResponsePlan = {
   // `additionalProperties`, or the wire-classified fallback when the schema omits or closes it.
   readonly additional: MultipartResponsePartShape;
 };
+
+// How a part of an OpenAPI 3.2 multipart body ordered by position is named, in both directions: a part of any multipart media type other than `multipart/form-data` is unnamed and carries no Content-Disposition, and a part of array-modelled `multipart/form-data` is a one-member object, whose member is the declared name or, for a caller-named part, any name.
+export type PositionalPartNaming =
+  | { readonly kind: "unnamed" }
+  | { readonly kind: "named"; readonly name: string }
+  | { readonly kind: "caller" };
+
+// One slot of an OpenAPI 3.2 multipart response decoded by position. A part with declared `headers` decodes to `{ body, headers }`, whose `headers` carries those names only, as the raw strings received.
+export type PositionalResponsePartPlan = {
+  readonly naming: PositionalPartNaming;
+  readonly payload: MultipartResponsePayload;
+  readonly headers?: readonly { readonly name: string; readonly required: boolean }[];
+};
+
+// Part `i` decodes under `prefix[i]` and every later part under `rest`; fewer than `required` parts, or a part past the prefix when `rest` is null, fails the decode, so the decoded array always matches its tuple type.
+export type PositionalResponsePlan = {
+  readonly prefix: readonly PositionalResponsePartPlan[];
+  readonly rest: PositionalResponsePartPlan | null;
+  readonly required: number;
+};
 //#endregion
 
 //#region oxs:helper:content-json-header
@@ -786,11 +806,6 @@ export function encodeContentDispositionFilename(filename: string): string {
 // reached only through the response descriptor — never through a static transport import — so a
 // client whose operations declare no multipart response carries none of this, in the emitted file
 // or in a bundle. Its plan types live in `oxs:core`; see the note there.
-type MultipartResponsePart = {
-  readonly name: string;
-  readonly contentType: string | undefined;
-  readonly body: Uint8Array;
-};
 
 const CARRIAGE_RETURN = 0x0d;
 const LINE_FEED = 0x0a;
@@ -1034,22 +1049,35 @@ function wireClassifiedPayload(
   return "binary";
 }
 
-function decodePart(shape: MultipartResponsePartShape, part: MultipartResponsePart): unknown {
-  const payload = shape.payload === "wire"
-    ? wireClassifiedPayload(part.contentType)
-    : shape.payload;
+// `label` names the part in the error a malformed JSON body raises: its quoted name, or its index for a part decoded by position.
+function decodePart(
+  declared: MultipartResponsePayload,
+  contentType: string | undefined,
+  body: Uint8Array,
+  label: string,
+): unknown {
+  const payload = declared === "wire" ? wireClassifiedPayload(contentType) : declared;
   if (payload === "binary") {
-    return part.body;
+    return body;
   }
-  const text = UTF8_DECODER.decode(part.body);
+  const text = UTF8_DECODER.decode(body);
   if (payload !== "json") {
     return text;
   }
   try {
     return JSON.parse(text);
   } catch (cause) {
-    throw new DecodeError(`multipart part "${part.name}" is not valid JSON`, { cause });
+    throw new DecodeError(`multipart part ${label} is not valid JSON`, { cause });
   }
+}
+
+// RFC 2046 §5.1.1 puts the boundary in the received Content-Type's parameters, and nothing in an OpenAPI description can declare it, so a response that arrives without one is rejected rather than guessed at.
+function responseBoundary(parameters: readonly (readonly [string, string])[]): string {
+  const boundary = parameters.find(([name]) => name === "boundary")?.[1];
+  if (boundary === undefined || boundary.length === 0) {
+    throw new DecodeError("multipart response Content-Type has no boundary parameter");
+  }
+  return boundary;
 }
 
 /**
@@ -1073,23 +1101,15 @@ export function decodeMultipartResponse(
   parameters: readonly (readonly [string, string])[],
   plan: MultipartResponsePlan,
 ): Readonly<Record<string, unknown>> {
-  const boundary = parameters.find(([name]) => name === "boundary")?.[1];
-  if (boundary === undefined || boundary.length === 0) {
-    throw new DecodeError("multipart response Content-Type has no boundary parameter");
-  }
+  const boundary = responseBoundary(parameters);
   const order: string[] = [];
   const repeated = new Map<string, unknown[]>();
   const single = new Map<string, unknown>();
   for (const encapsulation of splitEncapsulations(bytes, boundary)) {
     const { headers, body } = partHeaders(encapsulation);
     const name = dispositionName(headers.get("content-disposition"));
-    const part: MultipartResponsePart = {
-      name,
-      contentType: headers.get("content-type"),
-      body,
-    };
     const shape = plan.parts.find((declared) => declared.name === name) ?? plan.additional;
-    const value = decodePart(shape, part);
+    const value = decodePart(shape.payload, headers.get("content-type"), body, `"${name}"`);
     if (!repeated.has(name) && !single.has(name)) {
       order.push(name);
     }
@@ -1125,6 +1145,102 @@ export function decodeMultipartResponse(
     });
   }
   return decoded;
+}
+
+// A received name or header name becomes a key here, so it is defined rather than assigned: an assignment to `__proto__` would reach the prototype setter instead of adding a member.
+function defineMember(target: Record<string, unknown>, key: string, value: unknown): void {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
+// A part's header fields, its body and, for a part of array-modelled `multipart/form-data`, its form-data name; anything malformed is reported against the part's index.
+function readPositionalPart(
+  slot: PositionalResponsePartPlan,
+  encapsulation: Uint8Array,
+  index: number,
+): {
+  readonly headers: ReadonlyMap<string, string>;
+  readonly body: Uint8Array;
+  readonly name: string | null;
+} {
+  try {
+    const { headers, body } = partHeaders(encapsulation);
+    const name = slot.naming.kind === "unnamed"
+      ? null
+      : dispositionName(headers.get("content-disposition"));
+    return { headers, body, name };
+  } catch (cause) {
+    throw new DecodeError(`multipart response part ${index} is malformed`, { cause });
+  }
+}
+
+function decodePositionalPart(
+  slot: PositionalResponsePartPlan,
+  encapsulation: Uint8Array,
+  index: number,
+): unknown {
+  const { headers, body, name } = readPositionalPart(slot, encapsulation, index);
+  if (slot.naming.kind === "named" && name !== slot.naming.name) {
+    throw new DecodeError(
+      `multipart response part ${index} is named "${String(name)}", but its slot expects "${slot.naming.name}"`,
+    );
+  }
+  const value = decodePart(slot.payload, headers.get("content-type"), body, String(index));
+  if (name !== null) {
+    const member: Record<string, unknown> = {};
+    defineMember(member, name, value);
+    return member;
+  }
+  if (slot.headers === undefined) {
+    return value;
+  }
+  const received: Record<string, unknown> = {};
+  for (const header of slot.headers) {
+    const field = headers.get(header.name.toLowerCase());
+    if (field !== undefined) {
+      defineMember(received, header.name, field);
+    } else if (header.required) {
+      throw new DecodeError(
+        `multipart response part ${index} has no ${header.name} header, which its Encoding Object requires`,
+      );
+    }
+  }
+  return { body: value, headers: received };
+}
+
+/**
+ * Decodes an OpenAPI 3.2 multipart response ordered by position (§4.14.5.2) into the array its schema describes: part `i` is item `i`, decoded under `plan.prefix[i]`, and every part past the prefix under `plan.rest`.
+ *
+ * A part of a multipart media type other than `multipart/form-data` is read with no Content-Disposition at all. A part of array-modelled `multipart/form-data` (§4.14.5.3) must carry a form-data name, equal to its slot's for a named slot and any name for a caller-named one, and decodes to the one-member object `{ [name]: value }`. A slot whose Encoding Object declares headers decodes to `{ body, headers }`, whose `headers` carries those names only, as the raw strings received.
+ *
+ * A part decoded by its own Content-Type is never split further, so a nested multipart part in such a slot decodes to its raw bytes.
+ *
+ * Throws `DecodeError`, naming the part's index, for too few parts, a part past a closed tuple, a malformed part, a named part with another name, and a missing required header; the transport turns that into a `response-decode` failure.
+ */
+export function decodePositionalMultipartResponse(
+  bytes: Uint8Array,
+  parameters: readonly (readonly [string, string])[],
+  plan: PositionalResponsePlan,
+): readonly unknown[] {
+  const encapsulations = splitEncapsulations(bytes, responseBoundary(parameters));
+  if (encapsulations.length < plan.required) {
+    throw new DecodeError(
+      `multipart response has too few parts: ${encapsulations.length} of the ${plan.required} its schema requires`,
+    );
+  }
+  return encapsulations.map((encapsulation, index) => {
+    const slot = plan.prefix[index] ?? plan.rest;
+    if (slot === null) {
+      throw new DecodeError(
+        `multipart response part ${index} is past the ${plan.prefix.length} its schema admits`,
+      );
+    }
+    return decodePositionalPart(slot, encapsulation, index);
+  });
 }
 //#endregion
 
