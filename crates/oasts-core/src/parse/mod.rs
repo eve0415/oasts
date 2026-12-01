@@ -2461,42 +2461,20 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             if !example.is_object() {
                 continue;
             }
-            let resolved = self.resolve_example(NodeView {
-                doc_id,
-                pointer: append_pointer(&named_pointer, name),
-                value: example,
-            });
+            // A reference that cannot be resolved has already been reported by the loader or by `resolve_object`, and shows nothing.
+            let resolved = self.resolve_object(
+                NodeView {
+                    doc_id,
+                    pointer: append_pointer(&named_pointer, name),
+                    value: example,
+                },
+                "example",
+            );
             if let Some(chosen) = resolved.and_then(|resolved| self.example_value(&resolved)) {
                 examples.push((name.clone(), chosen));
             }
         }
         examples
-    }
-
-    /// Follows a named example's `$ref` chain to the Example Object it names, reporting nothing.
-    ///
-    /// The loader reports every reference it walks. One it never walked — an example named `example` or `value`, keys it reads as data wherever they appear — may name a document it never read, and an example is documentation only, so such an example shows nothing rather than failing the compile.
-    fn resolve_example(&self, node: NodeView<'graph>) -> Option<NodeView<'graph>> {
-        follow_ref_chain(node, self.graph.max_ref_depth(), &mut |current| {
-            let Some(reference) = current.value.get("$ref").and_then(Value::as_str) else {
-                return RefChainStep::Done;
-            };
-            match self.graph.resolve(current.doc_id, reference) {
-                Ok(target) => RefChainStep::Next {
-                    member: RefChainMember {
-                        doc_index: target.doc_id.index(),
-                        pointer: target.json_pointer.clone(),
-                    },
-                    node: NodeView {
-                        doc_id: target.doc_id,
-                        pointer: target.json_pointer,
-                        value: target.value,
-                    },
-                },
-                Err(diagnostic) => RefChainStep::Fail(Box::new(diagnostic)),
-            }
-        })
-        .ok()
     }
 
     /// The one form of an Example Object the documentation shows: `dataValue`, then `serializedValue`, then `value`.
