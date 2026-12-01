@@ -163,6 +163,7 @@ Each has a remedy in `naming.overrides`, and the run prints a ready-made block o
 | `OASTS5008` | warning | An OpenAPI 3.2 cookie parameter declaring `allowReserved: true` whose schema admits or may admit an array or an object. The flag is ignored and the value is serialized as without it, because the Cookie header cannot carry the comma that separates the members |
 | `OASTS5009` | warning | A query API key reachable from an operation whose querystring parameter is JSON, text or caller-serialized: the key is appended to the query string as `&name=value`, which then no longer parses as that media type |
 | `OASTS5114` | warning | An OpenAPI 3.2 multipart response part whose Encoding Object declares a `text/*` `contentType` although its schema admits no string. The part keeps the decoding its schema implies, so the decoded value still has its declared type |
+| `OASTS5117` | warning | A `multipart/form-data` request body key that declares a `boundary` parameter. The multipart encoder chooses the boundary its bytes use and sends only that one, so the declared parameter is ignored, as is a `boundary` on the media type a caller selects for that key |
 
 ### Artifact projections
 

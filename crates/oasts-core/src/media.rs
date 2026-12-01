@@ -67,6 +67,13 @@ pub(crate) fn canonical_encoding_content_type(input: &str) -> Result<ParsedDecla
     })
 }
 
+/// Whether a media type declares the named parameter, compared case-insensitively as RFC 9110 §8.3.1 requires; a malformed media type declares none.
+/// A media type with no `;` has no parameters, which settles the common case without parsing.
+pub(crate) fn declares_parameter(media: &str, name: &str) -> bool {
+    media.contains(';')
+        && parse_media(media).is_ok_and(|parsed| parsed.parameters.contains_key(name))
+}
+
 pub(crate) fn split_media_type_list(input: &str) -> Result<Vec<&str>, ()> {
     split_quoted(input, ',')
 }
@@ -292,8 +299,8 @@ pub(crate) fn is_tchar(byte: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        MediaRangeKind, canonical_content_key, canonical_encoding_content_type, is_json,
-        parse_parameter_value, split_media_type_list, split_quoted,
+        MediaRangeKind, canonical_content_key, canonical_encoding_content_type, declares_parameter,
+        is_json, parse_parameter_value, split_media_type_list, split_quoted,
     };
 
     #[test]
@@ -424,6 +431,28 @@ mod tests {
         }
         assert!(split_quoted("text/plain; note=\"unterminated", ';').is_err());
         assert!(parse_parameter_value(r#""trailing\""#).is_err());
+    }
+
+    #[test]
+    fn a_declared_parameter_is_found_whatever_its_case() {
+        // Parameter names are case-insensitive (RFC 9110 §8.3.1), so the raw key's spelling does not matter.
+        assert!(declares_parameter(
+            "multipart/form-data; BOUNDARY=\"q q\"",
+            "boundary"
+        ));
+        assert!(declares_parameter(
+            "Multipart/Form-Data;Boundary=abc",
+            "boundary"
+        ));
+        assert!(!declares_parameter(
+            "multipart/form-data; charset=utf-8",
+            "boundary"
+        ));
+        assert!(!declares_parameter("multipart/form-data", "boundary"));
+        assert!(!declares_parameter(
+            "multipart/form-data; boundary",
+            "boundary"
+        ));
     }
 
     #[test]

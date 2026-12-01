@@ -47,6 +47,41 @@ function requestFailure(result: ExecutionResult | Response): RequestPhaseFailure
   return narrowRequestFailure(result);
 }
 
+// The parts of the first frozen multipart vector (`vectors-multipart.ts`), whose boundary `oxb-2e3babebf8f4063be0a8da57` is hand-derived there, sent through a two-arm content-discriminated body.
+const vectorOneFields = [
+  {
+    name: "field1",
+    required: true,
+    repeated: false,
+    wrapper: false,
+    payload: "text",
+    contentType: { kind: "fixed", value: "text/plain" },
+    filename: false,
+  },
+  {
+    name: "file1",
+    required: true,
+    repeated: false,
+    wrapper: false,
+    payload: "binary",
+    contentType: { kind: "fixed", value: "application/octet-stream" },
+    filename: true,
+  },
+] as const;
+const vectorOneInput = () => ({ field1: "hello", file1: new File(["world"], "a.txt") });
+const vectorOneBody =
+  "--oxb-2e3babebf8f4063be0a8da57\r\n" +
+  'Content-Disposition: form-data; name="field1"\r\n' +
+  "Content-Type: text/plain\r\n" +
+  "\r\n" +
+  "hello\r\n" +
+  "--oxb-2e3babebf8f4063be0a8da57\r\n" +
+  'Content-Disposition: form-data; name="file1"; filename="a.txt"\r\n' +
+  "Content-Type: application/octet-stream\r\n" +
+  "\r\n" +
+  "world\r\n" +
+  "--oxb-2e3babebf8f4063be0a8da57--";
+
 describe("request serialization and fetch contract", () => {
   test("serializes parameters and preserves operation-owned request fields", async () => {
     let capturedRequest: Request | undefined;
@@ -620,6 +655,137 @@ describe("request serialization and fetch contract", () => {
     assert.ok(captured);
     assert.equal(captured.headers.get("content-type"), "application/problem+json; charset=utf-8");
     assert.deepEqual(await captured.json(), { code: 4 });
+  });
+
+  test("a multipart arm of a content-discriminated body keeps the boundary its bytes use", async () => {
+    const requests: Request[] = [];
+    const transport = createTransport({
+      fetch: async (request) => {
+        requests.push(request);
+        return new Response();
+      },
+    });
+    const send = (arm: string, contentType: string) =>
+      execute(
+        transport,
+        operation({
+          method: "POST",
+          body: discriminatedBody([
+            ["application/json", jsonBody("application/json")],
+            [arm, multipartBody(vectorOneFields)],
+          ]),
+        }),
+        { body: { contentType, body: vectorOneInput() } },
+      );
+
+    await send("multipart/form-data", "multipart/form-data");
+    // A declared parameter other than the boundary stays on the selected type, ahead of the boundary.
+    await send("multipart/form-data; charset=utf-8", "multipart/form-data; charset=UTF-8");
+    // A boundary already on the selected type is dropped, so exactly one is sent and it is the one the bytes use.
+    await send("multipart/form-data; boundary=abc", "multipart/form-data; boundary=abc");
+
+    assert.deepEqual(
+      requests.map((request) => request.headers.get("content-type")),
+      [
+        "multipart/form-data; boundary=oxb-2e3babebf8f4063be0a8da57",
+        "multipart/form-data; charset=utf-8; boundary=oxb-2e3babebf8f4063be0a8da57",
+        "multipart/form-data; boundary=oxb-2e3babebf8f4063be0a8da57",
+      ],
+    );
+    for (const request of requests) {
+      assert.equal(await request.text(), vectorOneBody);
+    }
+  });
+
+  test("a byte arm of a content-discriminated body keeps the caller's boundary", async () => {
+    const requests: Request[] = [];
+    const transport = createTransport({
+      fetch: async (request) => {
+        requests.push(request);
+        return new Response();
+      },
+    });
+    const body = new TextEncoder().encode("--abc\r\n\r\nx\r\n--abc--");
+    const descriptor = operation({
+      method: "POST",
+      body: discriminatedBody([
+        ["application/json", jsonBody("application/json")],
+        // A declared key carrying the boundary, in the compact form the generator emits for a content-map key.
+        ["multipart/related;boundary=abc", binaryBody("multipart/related;boundary=abc")],
+        ["multipart/*", binaryBody("multipart/*")],
+      ]),
+    });
+
+    await execute(transport, descriptor, {
+      body: { contentType: "multipart/mixed; boundary=abc", body },
+    });
+    await execute(transport, descriptor, {
+      body: { contentType: "multipart/related; boundary=abc", body },
+    });
+
+    assert.deepEqual(
+      requests.map((request) => request.headers.get("content-type")),
+      ["multipart/mixed; boundary=abc", "multipart/related; boundary=abc"],
+    );
+  });
+
+  test("an arm that names no Content-Type of its own sends the selected one", async () => {
+    let captured: Request | undefined;
+    const transport = createTransport({
+      fetch: async (request) => {
+        captured = request;
+        return new Response();
+      },
+    });
+
+    await execute(
+      transport,
+      operation({
+        method: "POST",
+        body: discriminatedBody([
+          ["application/json", jsonBody("application/json")],
+          ["application/octet-stream", () => Promise.resolve({ body: "raw", contentType: null })],
+        ]),
+      }),
+      { body: { contentType: "application/octet-stream", body: "raw" } },
+    );
+
+    assert.ok(captured);
+    assert.equal(captured.headers.get("content-type"), "application/octet-stream");
+  });
+
+  test("a multipart body sends its declared media type with the encoder's boundary", async () => {
+    let captured: Request | undefined;
+    const transport = createTransport({
+      fetch: async (request) => {
+        captured = request;
+        return new Response();
+      },
+    });
+
+    // The compact form is what the generator emits for a declared content-map key.
+    await execute(
+      transport,
+      operation({
+        method: "POST",
+        body: multipartBody(vectorOneFields, "multipart/form-data;charset=utf-8"),
+      }),
+      { body: vectorOneInput() },
+    );
+
+    assert.ok(captured);
+    assert.equal(
+      captured.headers.get("content-type"),
+      "multipart/form-data; charset=utf-8; boundary=oxb-2e3babebf8f4063be0a8da57",
+    );
+    assert.equal(await captured.text(), vectorOneBody);
+  });
+
+  test("a multipart body encoder refuses a malformed media type", async () => {
+    await assert.rejects(multipartBody(vectorOneFields)(vectorOneInput(), "multipart/form-data;"), {
+      name: "TypeError",
+      message: "multipart body media type must be well-formed",
+    });
   });
 
   // Three request literals whose members are optional. A plan that declares nothing for one of

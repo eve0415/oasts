@@ -10,7 +10,14 @@ import {
 } from "../msw-project.ts";
 import { OastsHandlerError } from "../msw-runtime.ts";
 import { encodeMultipart } from "../serialize.ts";
-import { binaryBody, jsonBody, multipartBody, textBody, urlencodedBody } from "../transport.ts";
+import {
+  binaryBody,
+  discriminatedBody,
+  jsonBody,
+  multipartBody,
+  textBody,
+  urlencodedBody,
+} from "../transport.ts";
 
 const BODY_SOURCE = {
   logicalSourceId: "$single",
@@ -352,6 +359,89 @@ describe("MSW request body projection round trips", () => {
       value,
     );
     assert.deepEqual(await projectRequestBody<typeof value>(request, MULTIPART_DESCRIPTOR), value);
+  });
+
+  test("a multipart key declaring a boundary accepts the boundary the client encoder sends", async () => {
+    // The client always sends its own boundary, so a `boundary` on the declared key must not take part in matching.
+    const fields = [
+      {
+        name: "meta",
+        required: true,
+        repeated: false,
+        wrapper: false,
+        payload: "json",
+        contentType: { kind: "fixed", value: "application/json" },
+        filename: false,
+      },
+      {
+        name: "file",
+        required: true,
+        repeated: false,
+        wrapper: false,
+        payload: "binary",
+        contentType: { kind: "fixed", value: "application/octet-stream" },
+        filename: true,
+      },
+    ] as const;
+    const value = { meta: { name: "Ada" }, file: Uint8Array.of(0, 10, 255) };
+    const declared = "multipart/form-data;boundary=abc";
+    const media = { ...MULTIPART_DESCRIPTOR.media[0], media: declared };
+
+    const single = await encodedRequest(multipartBody(fields, declared), value);
+    assert.match(single.headers.get("content-type") ?? "", /^multipart\/form-data; boundary=oxb-/u);
+    assert.deepEqual(
+      await projectRequestBody<typeof value>(single, { ...MULTIPART_DESCRIPTOR, media: [media] }),
+      value,
+    );
+
+    const discriminated = await encodedRequest(
+      discriminatedBody([
+        ["application/json", jsonBody("application/json")],
+        [declared, multipartBody(fields)],
+      ]),
+      { contentType: declared, body: value },
+    );
+    assert.deepEqual(
+      await projectRequestBody<{ contentType: string; body: typeof value }>(discriminated, {
+        ...MULTIPART_DESCRIPTOR,
+        discriminated: true,
+        media: [{ media: "application/json", kind: "json", sourcePointer: MEDIA_SOURCE }, media],
+      }),
+      { contentType: declared, body: value },
+    );
+  });
+
+  test("a single multipart key with a parameter matches the request its encoder sends", async () => {
+    const fields = [
+      {
+        name: "note",
+        required: true,
+        repeated: false,
+        wrapper: false,
+        payload: "text",
+        contentType: { kind: "fixed", value: "text/plain" },
+        filename: false,
+      },
+    ] as const;
+    const declared = "multipart/form-data;charset=utf-8";
+    const request = await encodedRequest(multipartBody(fields, declared), { note: "hi" });
+    assert.match(
+      request.headers.get("content-type") ?? "",
+      /^multipart\/form-data; charset=utf-8; boundary=oxb-[0-9a-f]{24}$/u,
+    );
+    const note = multipartField({
+      name: "note",
+      contentType: { kind: "fixed", value: "text/plain" },
+    });
+    const descriptor = {
+      required: true,
+      discriminated: false,
+      sourcePointer: BODY_SOURCE,
+      media: [{ media: declared, kind: "multipart", sourcePointer: MEDIA_SOURCE, fields: [note] }],
+    } satisfies RequestBodyDescriptor & { readonly required: true };
+    assert.deepEqual(await projectRequestBody<{ note: string }>(request, descriptor), {
+      note: "hi",
+    });
   });
 
   test("the sent media chooses a discriminated exact or range arm", async () => {

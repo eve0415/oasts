@@ -3985,6 +3985,52 @@ components:
     }
 
     #[test]
+    fn a_byte_media_multipart_part_reaches_the_handler_as_bytes() {
+        let document = r#"
+openapi: 3.1.0
+info: { title: Uploads, version: 1.0.0 }
+paths:
+  /upload:
+    post:
+      operationId: upload
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                profileImage: {}
+                photos: { type: array, items: {} }
+                page: {}
+            encoding:
+              profileImage: { contentType: image/png }
+              photos: { contentType: image/png }
+              page: { contentType: application/xml }
+      responses: { "204": { description: ok } }
+"#;
+        let files = generate(document, MSW_CONFIG);
+        let handler = generated(&files, "msw/handlers/upload.ts");
+        // The XML part stays text, so only the byte-media parts become `Uint8Array`.
+        assert!(
+            handler.contains(
+                "  body: {\n    profileImage?: Uint8Array;\n    photos?: Uint8Array[];\n    page?: unknown;\n  };"
+            ),
+            "{handler}"
+        );
+        for (name, repeated, payload, media, filename) in [
+            ("profileImage", false, "binary", "image/png", true),
+            ("photos", true, "binary", "image/png", true),
+            ("page", false, "text", "application/xml", false),
+        ] {
+            let descriptor = format!(
+                "{{ name: \"{name}\", required: false, sourcePointer: {{ logicalSourceId: \"workspace/openapi.yaml\", jsonPointer: \"/paths/~1upload/post/requestBody/content/multipart~1form-data/schema/properties/{name}\" }}, repeated: {repeated}, payload: \"{payload}\", contentType: {{ kind: \"fixed\", value: \"{media}\" }}, filename: {filename} }},"
+            );
+            assert!(handler.contains(&descriptor), "{descriptor}\n{handler}");
+        }
+    }
+
+    #[test]
     fn text_ranges_and_multiple_request_media_keep_the_sent_media_arm() {
         let document = r#"
 openapi: 3.1.0

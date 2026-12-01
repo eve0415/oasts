@@ -4772,6 +4772,8 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             content_encoding: (self.version >= OasVersion::V3_1)
                 .then(|| string_field(object, "contentEncoding"))
                 .flatten(),
+            byte_format: !object.contains_key("type")
+                && object.get("format").and_then(Value::as_str) == Some("byte"),
             docs: SchemaDocs {
                 title: string_field(object, "title"),
                 description: string_field(object, "description"),
