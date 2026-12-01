@@ -802,7 +802,7 @@ try {
 
   // 3. The second part is itself a multipart/mixed body with its own boundary, and the handler receives its parts as a nested tuple.
   const sent = await bundle.sendBundle(transport, {
-    body: [[1, 2], [{ id: 1 }, "leaf", new Blob([png], { type: "image/png" })]],
+    body: [[1, 2], ["<doc/>", "leaf", new Blob([png], { type: "image/png" })]],
   });
   assert.equal(sent.ok, true, JSON.stringify(sent));
   const outer = boundaryOf(wire[2].contentType, "multipart/mixed");
@@ -814,10 +814,10 @@ try {
     wire[2].sent,
     `--${outer}\r\nContent-Type: application/json\r\n\r\n[1,2]\r\n` +
       `--${outer}\r\nContent-Type: multipart/mixed; boundary=${inner}\r\n\r\n` +
-      `--${inner}\r\nContent-Type: application/xml\r\n\r\n{"id":1}\r\n--${inner}\r\nContent-Type: text/plain\r\n\r\nleaf\r\n` +
+      `--${inner}\r\nContent-Type: application/xml\r\n\r\n<doc/>\r\n--${inner}\r\nContent-Type: text/plain\r\n\r\nleaf\r\n` +
       `--${inner}\r\nContent-Type: image/png\r\n\r\n${pngText}\r\n--${inner}--\r\n--${outer}--`,
   );
-  assert.deepEqual(received[2], [[1, 2], [{ id: 1 }, "leaf", png]]);
+  assert.deepEqual(received[2], [[1, 2], ["<doc/>", "leaf", png]]);
 
   // 4. The client decodes the parts by position: the JSON metadata, then the image as bytes.
   const document = await bundle.readDocument(transport, {});

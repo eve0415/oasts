@@ -51,7 +51,7 @@ type AssertPublishPageInput = Expect<
 type AssertClosedPartsInput = Expect<Equal<ClosedPartsInput["body"], [string, Metadata]>>;
 // A nested multipart/mixed part is the tuple of its own parts.
 type AssertSendBundleInput = Expect<
-  Equal<SendBundleInput["body"], [unknown[], [{ [key: string]: unknown }, string, Blob | File]]>
+  Equal<SendBundleInput["body"], [unknown[], [string, string, Blob | File]]>
 >;
 
 // A required part header cannot be left out.
@@ -78,7 +78,7 @@ type AssertReadDocumentData = Expect<
 type AssertReadBundleData = Expect<
   Equal<
     Extract<ReadBundleResult, { ok: true }>["data"],
-    [unknown[], [{ [key: string]: unknown }, string, Uint8Array, ...unknown[]], ...unknown[]]
+    [unknown[], [string, string, Uint8Array, ...unknown[]], ...unknown[]]
   >
 >;
 // With no schema, or one that constrains nothing, every part is decoded by its own Content-Type.
@@ -116,7 +116,7 @@ type AssertClosedPartsResolver = Expect<
   Equal<ClosedPartsResolverInput["body"], [string, MswMetadata]>
 >;
 type AssertSendBundleResolver = Expect<
-  Equal<SendBundleResolverInput["body"], [unknown[], [{ [key: string]: unknown }, string, Uint8Array]]>
+  Equal<SendBundleResolverInput["body"], [unknown[], [string, string, Uint8Array]]>
 >;
 type AssertSubmitFormResolver = Expect<
   Equal<

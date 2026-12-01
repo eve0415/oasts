@@ -109,6 +109,7 @@ paths:
           description: Published
   /bundles:
     # A JSON array followed by a nested multipart/mixed of XML, plain text and a PNG image (§4.15.4.10), sent and received.
+    # §4.15.4.10 types the XML part `type: object`; it is typed here as the string of its serialized text, since oasts serializes no XML.
     post:
       operationId: sendBundle
       requestBody:
@@ -121,7 +122,7 @@ paths:
                 - type: array
                 - type: array
                   prefixItems:
-                    - type: object
+                    - type: string
                     - type: string
                     - {}
             prefixEncoding:
@@ -147,7 +148,7 @@ paths:
                   - type: array
                   - type: array
                     prefixItems:
-                      - type: object
+                      - type: string
                       - type: string
                       - {}
               prefixEncoding:
