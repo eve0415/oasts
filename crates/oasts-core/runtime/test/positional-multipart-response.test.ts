@@ -113,6 +113,60 @@ describe("positional multipart response", () => {
     assert.deepEqual(decode(body, { prefix: [TEXT_PART], rest: null, required: 1 }), ["{}"]);
   });
 
+  test("decodes a part whose media mix text and bytes by the media its Content-Type matches most narrowly", () => {
+    // OAS 3.2 §4.15.4.7's resources, plus a JSON range and `*/*`, so every kind of match is reached.
+    const mixed: PositionalResponsePartPlan = {
+      naming: UNNAMED,
+      payload: "selected",
+      admitted: ["image/*", "text/css", "text/*", "image/png", "application/json", "*/*"],
+      payloads: ["binary", "text", "text", "text", "json", "binary"],
+    };
+    const body = bytes(
+      "--b\r\nContent-Type: text/css; charset=utf-8\r\n\r\np {}\r\n",
+      "--b\r\nContent-Type: IMAGE/GIF\r\n\r\n",
+      PNG,
+      "\r\n--b\r\nContent-Type: image/png\r\n\r\npng as text\r\n",
+      '--b\r\nContent-Type: application/json\r\n\r\n{"a":1}\r\n',
+      "--b\r\n\r\nplain\r\n",
+      "--b\r\nContent-Type: font/woff2\r\n\r\n",
+      PNG,
+      "\r\n--b\r\nContent-Type: nonsense\r\n\r\n",
+      PNG,
+      "\r\n--b--",
+    );
+
+    // An exact type beats its range in either order, a range beats `*/*`, and a part with no Content-Type is text/plain.
+    assert.deepEqual(decode(body, { prefix: [], rest: mixed, required: 0 }), [
+      "p {}",
+      Uint8Array.from(PNG),
+      "png as text",
+      { a: 1 },
+      "plain",
+      Uint8Array.from(PNG),
+      Uint8Array.from(PNG),
+    ]);
+  });
+
+  test("refuses a part whose Content-Type none of its media types admits", () => {
+    const mixed: PositionalResponsePartPlan = {
+      naming: UNNAMED,
+      payload: "selected",
+      admitted: ["text/css", "image/*"],
+      payloads: ["text", "binary"],
+    };
+
+    for (const head of ["Content-Type: application/json\r\n", "", "Content-Type: imagery\r\n"]) {
+      assert.equal(
+        decodeError(bytes(`--b\r\n${head}\r\n{}\r\n--b--`), {
+          prefix: [mixed],
+          rest: null,
+          required: 1,
+        }).message,
+        "multipart part 0 has a Content-Type that none of its declared media types admits",
+      );
+    }
+  });
+
   test("decodes a response with no parts past an empty prefix to an empty array", () => {
     assert.deepEqual(decode(bytes("--b--"), { prefix: [], rest: WIRE_PART, required: 0 }), []);
   });

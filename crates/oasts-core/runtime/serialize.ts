@@ -265,8 +265,14 @@ function encodeMultipartFilenameValue(filename: string): string {
 export type MultipartResponsePayload = "json" | "text" | "binary" | "wire";
 
 // How one part's body decodes: as a single value by its payload kind, or, for an OpenAPI 3.2 part whose Encoding Object declares nesting (§4.15.2), as a multipart body of its own, split at the boundary its own Content-Type carries and decoded by position or, under `multipart/form-data`, by name.
+// An OpenAPI 3.2 part that constrains nothing, decoded by position or nested, whose Encoding Object admits both text and byte media decodes by the media its own Content-Type matches: `payloads[i]` for `admitted[i]`.
 export type MultipartResponseContent =
   | { readonly payload: MultipartResponsePayload }
+  | {
+      readonly payload: "selected";
+      readonly admitted: readonly string[];
+      readonly payloads: readonly Exclude<MultipartResponsePayload, "wire">[];
+    }
   | { readonly payload: "multipart"; readonly nested: NestedMultipartResponsePlan };
 
 export type NestedMultipartResponsePlan = MultipartResponsePlan | PositionalResponsePlan;
@@ -1083,6 +1089,9 @@ function decodePartContent(
   body: Uint8Array,
   label: string,
 ): unknown {
+  if (content.payload === "selected") {
+    return decodePart(selectedPartPayload(content.admitted, content.payloads, contentType, label), contentType, body, label);
+  }
   if (content.payload !== "multipart") {
     return decodePart(content.payload, contentType, body, label);
   }
@@ -1094,6 +1103,32 @@ function decodePartContent(
   } catch (cause) {
     throw new DecodeError(`multipart part ${label} is not the nested multipart body its Encoding Object declares`, { cause });
   }
+}
+
+// The payload of the admitted media type a part's Content-Type matches most narrowly: its own type and subtype, then a range of its type, then `*/*`. A part with no Content-Type is `text/plain` (RFC 2046 §5.1), and one that matches none of them cannot be decoded into the type its slot declares.
+function selectedPartPayload(
+  admitted: readonly string[],
+  payloads: readonly Exclude<MultipartResponsePayload, "wire">[],
+  contentType: string | undefined,
+  label: string,
+): Exclude<MultipartResponsePayload, "wire"> {
+  const essence = partMediaEssence(contentType);
+  const slash = essence.indexOf("/");
+  const range = slash < 0 ? undefined : `${essence.slice(0, slash)}/*`;
+  let selected: Exclude<MultipartResponsePayload, "wire"> | undefined;
+  let score = -1;
+  for (const [index, value] of admitted.entries()) {
+    const declared = partMediaEssence(value);
+    const match = declared === essence ? 2 : declared === range ? 1 : declared === "*/*" ? 0 : -1;
+    if (match > score) {
+      score = match;
+      selected = payloads[index];
+    }
+  }
+  if (selected === undefined) {
+    throw new DecodeError(`multipart part ${label} has a Content-Type that none of its declared media types admits`);
+  }
+  return selected;
 }
 
 // A nested part's boundary is in its own Content-Type (RFC 2046 §5.1.1), never in the enclosing one, and nothing in an OpenAPI description can declare it.
