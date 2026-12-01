@@ -8806,6 +8806,266 @@ mod tests {
         );
     }
 
+    /// A `multipart/form-data` upload whose properties are each declared with one Encoding Object `contentType`, keyed by property name.
+    fn declared_part_upload_document(version: &str, parts: &[(&str, Value, &str)]) -> Value {
+        let properties = parts
+            .iter()
+            .map(|(name, schema, _)| ((*name).to_owned(), schema.clone()))
+            .collect::<serde_json::Map<_, _>>();
+        let encoding = parts
+            .iter()
+            .map(|(name, _, content_type)| {
+                ((*name).to_owned(), json!({ "contentType": content_type }))
+            })
+            .collect::<serde_json::Map<_, _>>();
+        json!({
+            "openapi": version,
+            "info": { "title": "t", "version": "1" },
+            "paths": { "/upload": { "post": {
+                "operationId": "upload",
+                "requestBody": { "required": true, "content": { "multipart/form-data": {
+                    "schema": { "type": "object", "properties": properties },
+                    "encoding": encoding
+                } } },
+                "responses": { "204": { "description": "ok" } }
+            } } }
+        })
+    }
+
+    #[test]
+    fn an_unconstrained_part_declared_with_byte_media_only_is_a_binary_upload() {
+        let document = declared_part_upload_document(
+            "3.1.0",
+            &[
+                // OAS 3.2 §4.15.4.4: `profileImage: {}` declared `image/png`.
+                ("profileImage", json!({}), "image/png"),
+                (
+                    "photos",
+                    json!({ "type": "array", "items": {} }),
+                    "image/png",
+                ),
+                ("scan", json!({}), "image/*"),
+                (
+                    "described",
+                    json!({ "description": "any bytes" }),
+                    "application/pdf",
+                ),
+                ("page", json!({}), "application/xml"),
+                ("vector", json!({}), "image/svg+xml"),
+                ("config", json!({}), "application/yaml"),
+                ("manifest", json!({}), "application/vnd.app+yaml"),
+                ("note", json!({}), "text/plain"),
+                ("meta", json!({}), "application/json"),
+                ("anyApplication", json!({}), "application/*"),
+                ("mixed", json!({}), "text/plain, image/png"),
+                (
+                    "encoded",
+                    json!({ "contentEncoding": "base64" }),
+                    "image/png",
+                ),
+                ("form", json!({}), "application/x-www-form-urlencoded"),
+                ("bundle", json!({}), "multipart/mixed"),
+                (
+                    "grid",
+                    json!({ "type": "array", "items": { "type": "array", "items": {} } }),
+                    "image/png",
+                ),
+            ],
+        );
+        let content = emit_validated_operation(document, "upload", true, false);
+        // Only the first four parts change: an XML, SVG or YAML part is text, a range that can match JSON or text is not binary-only, nor a list mixing text with bytes, an encoded string, an urlencoded or multipart part, or an array nested in an array property.
+        assert!(
+            content.contains(
+                r#"export type UploadInput = {
+  body: {
+    profileImage?: Blob | File;
+    photos?: (Blob | File)[];
+    scan?: { body: Blob | File; contentType: string; filename?: string };
+    described?: Blob | File;
+    page?: unknown;
+    vector?: unknown;
+    config?: unknown;
+    manifest?: unknown;
+    note?: unknown;
+    meta?: unknown;
+    anyApplication?: { body: unknown; contentType: string };
+    mixed?: { body: unknown; contentType: "text/plain" | "image/png" };
+    encoded?: unknown;
+    form?: unknown;
+    bundle?: unknown;
+    grid?: unknown[][];
+  };
+};"#
+            ),
+            "input type mismatch:\n{content}"
+        );
+        assert!(
+            content.contains(
+                r#"  body: multipartBody([
+    { name: "profileImage", required: false, repeated: false, wrapper: false, payload: "binary", contentType: { kind: "fixed", value: "image/png" }, filename: true },
+    { name: "photos", required: false, repeated: true, wrapper: false, payload: "binary", contentType: { kind: "fixed", value: "image/png" }, filename: true },
+    { name: "scan", required: false, repeated: false, wrapper: true, payload: "binary", contentType: { kind: "selected", admitted: ["image/*"] }, payloads: ["binary"], filename: true },
+    { name: "described", required: false, repeated: false, wrapper: false, payload: "binary", contentType: { kind: "fixed", value: "application/pdf" }, filename: true },
+    { name: "page", required: false, repeated: false, wrapper: false, payload: "text", contentType: { kind: "fixed", value: "application/xml" }, filename: false },
+    { name: "vector", required: false, repeated: false, wrapper: false, payload: "text", contentType: { kind: "fixed", value: "image/svg+xml" }, filename: false },
+    { name: "config", required: false, repeated: false, wrapper: false, payload: "text", contentType: { kind: "fixed", value: "application/yaml" }, filename: false },
+    { name: "manifest", required: false, repeated: false, wrapper: false, payload: "text", contentType: { kind: "fixed", value: "application/vnd.app+yaml" }, filename: false },
+    { name: "note", required: false, repeated: false, wrapper: false, payload: "text", contentType: { kind: "fixed", value: "text/plain" }, filename: false },
+    { name: "meta", required: false, repeated: false, wrapper: false, payload: "json", contentType: { kind: "fixed", value: "application/json" }, filename: false },
+    { name: "anyApplication", required: false, repeated: false, wrapper: true, payload: "text", contentType: { kind: "selected", admitted: ["application/*"] }, payloads: ["text"], filename: false },
+    { name: "mixed", required: false, repeated: false, wrapper: true, payload: "text", contentType: { kind: "selected", admitted: ["text/plain", "image/png"] }, payloads: ["text", "text"], filename: false },
+    { name: "encoded", required: false, repeated: false, wrapper: false, payload: "text", contentType: { kind: "fixed", value: "image/png" }, filename: false },
+    { name: "form", required: false, repeated: false, wrapper: false, payload: "text", contentType: { kind: "fixed", value: "application/x-www-form-urlencoded" }, filename: false },
+    { name: "bundle", required: false, repeated: false, wrapper: false, payload: "text", contentType: { kind: "fixed", value: "multipart/mixed" }, filename: false },
+    { name: "grid", required: false, repeated: true, wrapper: false, payload: "text", contentType: { kind: "fixed", value: "image/png" }, filename: false },
+  ]),"#
+            ),
+            "descriptor mismatch:\n{content}"
+        );
+        // A binary upload carries no schema value, so its validator is neither imported nor called.
+        assert!(
+            content.contains(
+                "import { validateUploadRequestBodyAnyApplication, validateUploadRequestBodyBundle, validateUploadRequestBodyConfig, validateUploadRequestBodyEncoded, validateUploadRequestBodyForm, validateUploadRequestBodyGrid, validateUploadRequestBodyManifest, validateUploadRequestBodyMeta, validateUploadRequestBodyMixed, validateUploadRequestBodyNote, validateUploadRequestBodyPage, validateUploadRequestBodyVector } from \"../../validators/operations/upload.js\";"
+            ),
+            "validator imports mismatch:\n{content}"
+        );
+    }
+
+    #[test]
+    fn a_byte_media_part_is_a_binary_upload_in_every_version() {
+        for version in ["3.0.3", "3.1.0", "3.2.0"] {
+            let document =
+                declared_part_upload_document(version, &[("profileImage", json!({}), "image/png")]);
+            let content = emit_validated_operation(document, "upload", true, false);
+            assert!(
+                content.contains("    profileImage?: Blob | File;\n")
+                    && content.contains(
+                        r#"    { name: "profileImage", required: false, repeated: false, wrapper: false, payload: "binary", contentType: { kind: "fixed", value: "image/png" }, filename: true },"#
+                    ),
+                "{version}:\n{content}"
+            );
+        }
+    }
+
+    /// A `multipart/form-data` response declaring an image part, an array of image parts, an XML part and an encoded part, each through its Encoding Object `contentType`.
+    fn declared_part_response_document(version: &str) -> Value {
+        json!({
+            "openapi": version,
+            "info": { "title": "t", "version": "1" },
+            "paths": { "/album": { "get": {
+                "operationId": "album",
+                "responses": { "200": { "description": "ok", "content": { "multipart/form-data": {
+                    "schema": { "type": "object", "properties": {
+                        "cover": {},
+                        "pages": { "type": "array", "items": {} },
+                        "caption": {},
+                        "thumbnail": { "contentEncoding": "base64" }
+                    } },
+                    "encoding": {
+                        "cover": { "contentType": "image/png" },
+                        "pages": { "contentType": "image/*" },
+                        "caption": { "contentType": "application/xml" },
+                        "thumbnail": { "contentType": "image/png" }
+                    }
+                } } } }
+            } } }
+        })
+    }
+
+    #[test]
+    fn a_byte_media_response_part_decodes_as_bytes() {
+        // OpenAPI 3.2 is the first version whose response Encoding Objects are read, so a 3.1 document keeps every unconstrained part `wire`, typed `unknown`.
+        for (version, cover, pages) in [
+            (
+                "3.2.0",
+                ("Uint8Array", "binary"),
+                ("Uint8Array[]", "binary"),
+            ),
+            ("3.1.0", ("unknown", "wire"), ("unknown[]", "wire")),
+        ] {
+            let content = emit_validated_operation(
+                declared_part_response_document(version),
+                "album",
+                false,
+                true,
+            );
+            let data = format!(
+                "data: {{\n    cover?: {};\n    pages?: {};\n    caption?: unknown;\n    thumbnail?: unknown;\n    [key: string]: unknown;\n  }};",
+                cover.0, pages.0
+            );
+            let plan = format!(
+                "plan: {{ parts: [{{ name: \"cover\", payload: \"{}\", repeated: false }}, {{ name: \"pages\", payload: \"{}\", repeated: true }}, {{ name: \"caption\", payload: \"wire\", repeated: false }}, {{ name: \"thumbnail\", payload: \"wire\", repeated: false }}], additional: {{ payload: \"wire\", repeated: false }} }}",
+                cover.1, pages.1
+            );
+            assert!(
+                content.contains(&data) && content.contains(&plan),
+                "{version}:\n{data}\n{plan}\n{content}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_part_schema_the_projection_cannot_read_keeps_its_value_type() {
+        // `type: [string, array]` lowers its `array` member to `unknown` (OASTS2201), so the part admits a string and an unread shape rather than every value, and neither the request field nor the response part becomes bytes.
+        let part = json!({ "type": ["string", "array"] });
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": { "/album": { "post": {
+                "operationId": "album",
+                "requestBody": { "required": true, "content": { "multipart/form-data": {
+                    "schema": { "type": "object", "properties": { "cover": part } },
+                    "encoding": { "cover": { "contentType": "image/png" } }
+                } } },
+                "responses": { "200": { "description": "ok", "content": { "multipart/form-data": {
+                    "schema": { "type": "object", "properties": { "cover": part } },
+                    "encoding": { "cover": { "contentType": "image/png" } }
+                } } } }
+            } } }
+        });
+        let (files, diagnostics) = emit_validated_files(&document, true, false);
+        // The unread member also has no validator (OASTS6003); only the type and the wire plan are under test here.
+        assert!(
+            diagnostics
+                .iter()
+                .all(|diagnostic| matches!(diagnostic.code, "OASTS2201" | "OASTS6003")),
+            "{diagnostics:#?}"
+        );
+        let content = operation_file(&files, "album");
+        assert!(
+            content.contains("  body: {\n    cover?: string | unknown;\n  };")
+                && content.contains(
+                    r#"    { name: "cover", required: false, repeated: false, wrapper: false, payload: "text", contentType: { kind: "fixed", value: "image/png" }, filename: false },"#
+                )
+                && content.contains(r#"plan: { parts: [{ name: "cover", payload: "text", repeated: false }]"#),
+            "{content}"
+        );
+    }
+
+    #[test]
+    fn a_byte_media_urlencoded_field_stays_text() {
+        // OAS 3.0 gives an unconstrained urlencoded field the text default, so only the multipart scope of the byte-media rule keeps it a string.
+        let document = json!({
+            "openapi": "3.0.3",
+            "info": { "title": "t", "version": "1" },
+            "paths": { "/submit": { "post": {
+                "operationId": "submit",
+                "requestBody": { "required": true, "content": { "application/x-www-form-urlencoded": {
+                    "schema": { "type": "object", "properties": { "logo": {} } },
+                    "encoding": { "logo": { "contentType": "image/png" } }
+                } } },
+                "responses": { "204": { "description": "ok" } }
+            } } }
+        });
+        let content = emit_validated_operation(document, "submit", true, false);
+        assert!(
+            content.contains("    logo?: unknown;\n")
+                && content
+                    .contains(r#"    { name: "logo", required: false, payloads: ["text"] },"#),
+            "{content}"
+        );
+    }
+
     #[test]
     fn a_repeated_wrapped_multipart_field_validates_the_wrapper_bodies() {
         let document = json!({

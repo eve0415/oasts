@@ -4280,4 +4280,29 @@ paths:
             .count();
         assert_eq!(descriptors, 0);
     }
+
+    #[test]
+    fn a_query_with_a_byte_media_multipart_part_emits_no_query_descriptor() {
+        // `profileImage` is a `Blob | File` upload only because its declared media is binary, while `note` is declared XML and stays a string, so only the first operation is refused.
+        let document = "openapi: 3.2.0\ninfo:\n  title: t\n  version: '1'\npaths:\n  /search:\n    query:\n      operationId: searchByImage\n      requestBody:\n        required: true\n        content:\n          multipart/form-data:\n            schema:\n              type: object\n              properties:\n                profileImage: {}\n            encoding:\n              profileImage:\n                contentType: image/png\n      responses:\n        '200':\n          description: ok\n          content:\n            application/json:\n              schema:\n                type: string\n  /notes:\n    query:\n      operationId: searchByNote\n      requestBody:\n        required: true\n        content:\n          multipart/form-data:\n            schema:\n              type: object\n              properties:\n                note: {}\n            encoding:\n              note:\n                contentType: application/xml\n      responses:\n        '200':\n          description: ok\n          content:\n            application/json:\n              schema:\n                type: string\n";
+        let (files, diagnostics) = emit(document, TANSTACK_CONFIG);
+        let skipped = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == CODE_INELIGIBLE_QUERY)
+            .map(|diagnostic| diagnostic.message.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            skipped,
+            [
+                "operation 'searchByImage' emits no query descriptor: its QUERY request body can carry a multipart upload, a Blob or File that a query key hashes as an empty object and so cannot tell apart",
+            ],
+            "{diagnostics:#?}"
+        );
+        let descriptors = files
+            .iter()
+            .filter(|file| file.relative_path.starts_with("tanstack/operations/"))
+            .map(|file| file.relative_path.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(descriptors, ["tanstack/operations/searchbynote.ts"]);
+    }
 }

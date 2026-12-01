@@ -1423,7 +1423,7 @@ fn field_plan(
         )
     } else {
         let (part_media, encoding_source) =
-            content_field_parts(schema, encoding, media.oas_version, projector);
+            content_field_parts(schema, encoding, media.oas_version, multipart, projector);
         let wrapped = part_media.values.len() > 1 || !part_media.all_concrete;
         let filename = part_media.binary_upload;
         let all_concrete = part_media.all_concrete;
@@ -1449,10 +1449,15 @@ fn field_plan(
     }
 }
 
+/// Plans a content-serialized form field's admitted media and payload kinds.
+///
+/// A field is a binary upload when its schema says so (`format: binary`, or the version's binary default), or, in a multipart body only, when its schema constrains nothing and its Encoding Object's `contentType` admits only byte media (`binary_only_part`): in every OpenAPI version that media type is then the one thing the document says about the payload.
+/// Urlencoded body and querystring fields never take the second rule, because those formats are text.
 fn content_field_parts(
     schema: &SchemaNode,
     encoding: Option<&EncodingObject>,
     version: OasVersion,
+    multipart: bool,
     projector: &PrimitiveDomainProjector<'_>,
 ) -> (PartMediaPlan, Option<SourceRef>) {
     let resolved = projector.resolve_schema(schema).unwrap_or(schema);
@@ -1481,7 +1486,9 @@ fn content_field_parts(
                         }
                     }
                 }
-                let binary_upload = explicit_binary_upload(schema, projector, &mut HashSet::new());
+                let binary_upload = explicit_binary_upload(schema, projector, &mut HashSet::new())
+                    || (multipart
+                        && binary_only_part(part_schema(schema, projector), values, projector));
                 (canonicals, all_concrete, binary_upload, true)
             }
         };
@@ -1538,6 +1545,52 @@ fn explicit_binary_upload(
         | SchemaNode::Never { .. }
         | SchemaNode::Unknown { .. } => false,
     }
+}
+
+/// The schema one part of a by-name multipart field carries: an array property is sent as one part per item (OAS 3.2 §4.14.5.1), so its `items`, one level deep, and otherwise the schema itself.
+fn part_schema<'a>(
+    schema: &'a SchemaNode,
+    projector: &'a PrimitiveDomainProjector<'_>,
+) -> &'a SchemaNode {
+    match projector.resolve_schema(schema).unwrap_or(schema) {
+        SchemaNode::Array { items, .. } => items,
+        _ => schema,
+    }
+}
+
+/// Whether an unconstrained multipart part is carried as bytes because of its declared media alone: its schema is known to admit every JSON type, it has no `contentEncoding` (an encoded string stays text), and every media type its `contentType` admits is binary-only (`binary_only_media`).
+/// A schema the projection cannot read, such as one with a branch lowered to `unknown`, is not known to be unconstrained, so it keeps its value type.
+fn binary_only_part(
+    schema: &SchemaNode,
+    declared: &[String],
+    projector: &PrimitiveDomainProjector<'_>,
+) -> bool {
+    let resolved = projector.resolve_schema(schema).unwrap_or(schema);
+    projector.project(resolved) == Projection::Known(Domain::FULL)
+        && resolved_content_encoding(schema, projector).is_none()
+        && binary_only_media(declared)
+}
+
+/// Whether every media type in an Encoding Object's `contentType` list carries bytes rather than a string: none is JSON, `text/*`, XML, YAML, `application/x-www-form-urlencoded` or `multipart/*`.
+/// A range is judged by what it can match, so `image/*` is binary-only while `application/*` and `*/*` are not; a malformed value says nothing certain and is not binary-only.
+fn binary_only_media(declared: &[String]) -> bool {
+    !declared.is_empty()
+        && declared.iter().all(|value| {
+            crate::media::canonical_encoding_content_type(value).is_ok_and(|parsed| {
+                let essence = media_essence(&parsed.full);
+                let (ty, subtype) = essence.split_once('/').unwrap_or((essence, ""));
+                if subtype == "*" {
+                    return !matches!(ty, "*" | "application" | "text" | "multipart");
+                }
+                !(ty == "text"
+                    || ty == "multipart"
+                    || is_json(essence)
+                    || crate::media::is_xml(essence)
+                    || essence == "application/yaml"
+                    || subtype.ends_with("+yaml")
+                    || essence == "application/x-www-form-urlencoded")
+            })
+        })
 }
 
 /// The `contentEncoding` in effect for a part schema, resolved through `$ref` chains and the
@@ -1758,8 +1811,10 @@ fn multipart_response_shape(
 /// Any other media type says nothing the decoder can act on, so the schema-derived `derived` stands for it.
 /// A `text/*` value the schema refuses is reported only when the schema-derived decoding differs from text, because otherwise the part decodes exactly as declared anyway.
 ///
+/// An unconstrained part whose declared media types are all binary-only decodes as bytes, as the request encoder sends such a part (`binary_only_part`).
+///
 /// The schema-derived decoding also stands in two more cases.
-/// An unconstrained schema stays `Wire`: its type is `unknown`, so the part's own `Content-Type` can pick the decoding without contradicting a declared shape.
+/// Any other unconstrained schema stays `Wire`: its type is `unknown`, so the part's own `Content-Type` can pick the decoding without contradicting a declared shape.
 /// And a list whose alternatives decode differently cannot fix one decoding at generation time, while every one of them was declared acceptable.
 fn declared_response_payload(
     resolved: &SchemaNode,
@@ -1767,17 +1822,21 @@ fn declared_response_payload(
     derived: MultipartResponsePayload,
     projector: &PrimitiveDomainProjector<'_>,
 ) -> (MultipartResponsePayload, Option<String>) {
+    // A part carries one element of a repeated property, so the element is what has to admit the text.
+    let item = match resolved {
+        SchemaNode::Array { items, .. } => items.as_ref(),
+        _ => resolved,
+    };
+    // The request rule, mirrored: an unconstrained part declared with byte media only is bytes.
+    if binary_only_part(item, declared, projector) {
+        return (MultipartResponsePayload::Binary, None);
+    }
     if matches!(
         resolved,
         SchemaNode::Any { .. } | SchemaNode::Unknown { .. }
     ) {
         return (derived, None);
     }
-    // A part carries one element of a repeated property, so the element is what has to admit the text.
-    let item = match resolved {
-        SchemaNode::Array { items, .. } => items.as_ref(),
-        _ => resolved,
-    };
     let admits_text = !projection_excludes_string(projector.project(item));
     let mut refused = None;
     let mut payload = None;
