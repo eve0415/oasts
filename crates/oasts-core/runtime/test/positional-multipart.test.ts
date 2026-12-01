@@ -612,7 +612,7 @@ describe("array-modelled multipart/form-data request body", () => {
     ]) {
       assert.equal(
         await encodeFailure(body, [{ meta: {} }, { file: Uint8Array.of(1) }, { [name]: "x" }]),
-        `positional multipart part 2 name ${JSON.stringify(name)} contains a control character`,
+        "positional multipart part 2 has a name that contains a control character",
       );
     }
   });

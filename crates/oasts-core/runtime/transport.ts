@@ -1692,7 +1692,8 @@ function positionalPartName(
   }
   // A caller's part name is written into Content-Disposition, so it may hold no control character at all, C1 controls included, which the field-name escaping would write as UTF-8.
   if (naming.kind === 'caller' && containsControlCharacter(key)) {
-    throw new TypeError(`positional multipart part ${index} name ${JSON.stringify(key)} contains a control character`);
+    // The name is left out of the message, which would otherwise carry the control character itself.
+    throw new TypeError(`positional multipart part ${index} has a name that contains a control character`);
   }
   return { name: key, value: element[key] };
 }
