@@ -26,5 +26,6 @@
     "source=oasts-build-${devcontainerId},target=/var/cache/oasts-build,type=volume"
   ],
   "name": "oasts",
-  "postCreateCommand": "sudo chown vscode:vscode /var/cache/oasts-build && bash .devcontainer/install-kache.sh && pnpm install --frozen-lockfile && cargo run -p oasts-gen && pnpm -C packages/oasts build:napi"
+  "onCreateCommand": "sudo chown vscode:vscode /var/cache/oasts-build && bash .devcontainer/install-kache.sh",
+  "postCreateCommand": "pnpm install --frozen-lockfile && cargo run -p oasts-gen && pnpm -C packages/oasts build:napi"
 }
