@@ -754,6 +754,33 @@ describe("request serialization and fetch contract", () => {
     assert.equal(captured.headers.get("content-type"), "application/octet-stream");
   });
 
+  test("a multipart body sends its declared media type with the encoder's boundary", async () => {
+    let captured: Request | undefined;
+    const transport = createTransport({
+      fetch: async (request) => {
+        captured = request;
+        return new Response();
+      },
+    });
+
+    // The compact form is what the generator emits for a declared content-map key.
+    await execute(
+      transport,
+      operation({
+        method: "POST",
+        body: multipartBody(vectorOneFields, "multipart/form-data;charset=utf-8"),
+      }),
+      { body: vectorOneInput() },
+    );
+
+    assert.ok(captured);
+    assert.equal(
+      captured.headers.get("content-type"),
+      "multipart/form-data; charset=utf-8; boundary=oxb-2e3babebf8f4063be0a8da57",
+    );
+    assert.equal(await captured.text(), vectorOneBody);
+  });
+
   test("a multipart body encoder refuses a malformed media type", async () => {
     await assert.rejects(multipartBody(vectorOneFields)(vectorOneInput(), "multipart/form-data;"), {
       name: "TypeError",

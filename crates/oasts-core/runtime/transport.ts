@@ -1468,9 +1468,12 @@ async function multipartPart(plan: MultipartFieldPlan, value: unknown): Promise<
   };
 }
 
-/** A `multipart/form-data` request body over the declared fields. */
-export function multipartBody(fields: readonly MultipartFieldPlan[]): BodyEncoder {
-  return (input, mediaType) => serializeMultipart(fields, input, mediaType);
+/** A `multipart/form-data` request body over the declared fields, sent under its declared media type unless a content-discriminated body selects one. */
+export function multipartBody(
+  fields: readonly MultipartFieldPlan[],
+  declared?: string,
+): BodyEncoder {
+  return (input, mediaType) => serializeMultipart(fields, input, mediaType ?? declared);
 }
 
 // The encoder chooses the boundary, so a `boundary` parameter already on the selected media type is dropped rather than sent beside the encoder's own.

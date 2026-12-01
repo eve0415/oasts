@@ -3921,13 +3921,19 @@ fn write_body_descriptor(
             push_indent(output, indent);
             output.push_str("])");
         }
-        BodyPlan::Multipart { fields, .. } => {
+        BodyPlan::Multipart { media, fields, .. } => {
             output.push_str("multipartBody([\n");
             for field in fields {
                 write_multipart_field(output, model, field, indent + 2);
             }
             push_indent(output, indent);
-            output.push_str("])");
+            output.push(']');
+            // The encoder's default is bare `multipart/form-data`, so only a key with parameters names itself.
+            if media != "multipart/form-data" {
+                output.push_str(", ");
+                output.push_str(&render_ts_string(media));
+            }
+            output.push(')');
         }
         BodyPlan::ContentTypeDiscriminated { arms, .. } => {
             output.push_str("discriminatedBody([\n");
@@ -8956,6 +8962,30 @@ mod tests {
   ]),"#
             ) && content.contains(
                 "  body: {\n    legacyConfig?: unknown;\n    events?: unknown;\n    records?: unknown;\n    sequence?: unknown;\n    features?: unknown;\n  };"
+            ),
+            "{content}"
+        );
+    }
+
+    #[test]
+    fn a_single_multipart_key_with_parameters_names_its_media_to_the_encoder() {
+        let document = json!({
+            "openapi": "3.1.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": { "/upload": { "post": {
+                "operationId": "upload",
+                "requestBody": { "required": true, "content": { "multipart/form-data; charset=UTF-8": {
+                    "schema": { "type": "object", "properties": { "note": { "type": "string" } } }
+                } } },
+                "responses": { "204": { "description": "ok" } }
+            } } }
+        });
+        let content = emit_validated_operation(document, "upload", true, false);
+        assert!(
+            content.contains(
+                r#"  body: multipartBody([
+    { name: "note", required: false, repeated: false, wrapper: false, payload: "text", contentType: { kind: "fixed", value: "text/plain" }, filename: false },
+  ], "multipart/form-data;charset=utf-8"),"#
             ),
             "{content}"
         );
