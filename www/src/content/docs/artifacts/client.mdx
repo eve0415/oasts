@@ -159,10 +159,10 @@ For a form querystring a field with the key's name is refused (`OASTS5003`); for
 ### Multipart parts
 
 A `multipart/form-data` part is an upload, typed `Blob | File` and sent as its bytes, when its schema says so: `type: string, format: binary`, or, in OpenAPI 3.1 and later, a schema that constrains nothing with no `contentType` declared.
-In every OpenAPI version it is also an upload when its schema constrains nothing (`{}` or only annotations), it has no `contentEncoding`, and every media type its Encoding Object's `contentType` lists carries bytes: anything but JSON (`application/json`, `+json`), `text/*`, XML (`application/xml`, `+xml`), YAML (`application/yaml`, `+yaml`), `application/x-www-form-urlencoded` and `multipart/*`.
+In every OpenAPI version it is also an upload when its schema constrains nothing (`{}` or only annotations), it has no `contentEncoding`, and every media type its Encoding Object's `contentType` lists carries bytes: anything but JSON (`application/json`, `+json`), a JSON text sequence (`application/jsonl`, `application/x-ndjson`, `application/json-seq`, `+json-seq`), `text/*`, XML (`application/xml`, `+xml`), YAML (`application/yaml`, `application/x-yaml`, `+yaml`), `application/x-www-form-urlencoded` and `multipart/*`.
 So `profileImage: {}` with `contentType: image/png` takes a `Blob | File`, and an array property whose `items` is such a schema takes one file per part, as `(Blob | File)[]`.
 A range counts by what it can match: `image/*` carries bytes, while `application/*` and `*/*` do not.
-An XML, YAML or text part, a list mixing text with bytes, and a schema with `contentEncoding` stay a value sent as text.
+An XML, YAML, JSON text sequence or text part, a list mixing text with bytes, and a schema with `contentEncoding` stay a value sent as text.
 Earlier releases sent an unconstrained part declared with byte media as text, so a string passed for one now fails the call with `outcome: "request-encode"`.
 Urlencoded bodies and querystrings are text formats, so their fields are never uploads, whatever `contentType` they declare.
 

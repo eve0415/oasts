@@ -8932,6 +8932,36 @@ mod tests {
     }
 
     #[test]
+    fn a_yaml_or_json_text_sequence_part_stays_text() {
+        // Legacy YAML spellings and the JSON text sequence families are textual structured media, so an unconstrained part declared with one is a value sent as text, not an upload.
+        let document = declared_part_upload_document(
+            "3.1.0",
+            &[
+                ("legacyConfig", json!({}), "application/x-yaml"),
+                ("events", json!({}), "application/jsonl"),
+                ("records", json!({}), "application/x-ndjson"),
+                ("sequence", json!({}), "application/json-seq"),
+                ("features", json!({}), "application/geo+json-seq"),
+            ],
+        );
+        let content = emit_validated_operation(document, "upload", true, false);
+        assert!(
+            content.contains(
+                r#"  body: multipartBody([
+    { name: "legacyConfig", required: false, repeated: false, wrapper: false, payload: "text", contentType: { kind: "fixed", value: "application/x-yaml" }, filename: false },
+    { name: "events", required: false, repeated: false, wrapper: false, payload: "text", contentType: { kind: "fixed", value: "application/jsonl" }, filename: false },
+    { name: "records", required: false, repeated: false, wrapper: false, payload: "text", contentType: { kind: "fixed", value: "application/x-ndjson" }, filename: false },
+    { name: "sequence", required: false, repeated: false, wrapper: false, payload: "text", contentType: { kind: "fixed", value: "application/json-seq" }, filename: false },
+    { name: "features", required: false, repeated: false, wrapper: false, payload: "text", contentType: { kind: "fixed", value: "application/geo+json-seq" }, filename: false },
+  ]),"#
+            ) && content.contains(
+                "  body: {\n    legacyConfig?: unknown;\n    events?: unknown;\n    records?: unknown;\n    sequence?: unknown;\n    features?: unknown;\n  };"
+            ),
+            "{content}"
+        );
+    }
+
+    #[test]
     fn a_byte_media_part_is_a_binary_upload_in_every_version() {
         for version in ["3.0.3", "3.1.0", "3.2.0"] {
             let document =

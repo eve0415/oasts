@@ -1571,7 +1571,7 @@ fn binary_only_part(
         && binary_only_media(declared)
 }
 
-/// Whether every media type in an Encoding Object's `contentType` list carries bytes rather than a string: none is JSON, `text/*`, XML, YAML, `application/x-www-form-urlencoded` or `multipart/*`.
+/// Whether every media type in an Encoding Object's `contentType` list carries bytes rather than a string: none is JSON, a JSON text sequence (`application/jsonl`, `application/x-ndjson`, `application/json-seq`, `+json-seq`), `text/*`, XML, YAML (`application/yaml`, `application/x-yaml`, `+yaml`), `application/x-www-form-urlencoded` or `multipart/*`.
 /// A range is judged by what it can match, so `image/*` is binary-only while `application/*` and `*/*` are not; a malformed value says nothing certain and is not binary-only.
 fn binary_only_media(declared: &[String]) -> bool {
     !declared.is_empty()
@@ -1586,8 +1586,16 @@ fn binary_only_media(declared: &[String]) -> bool {
                     || ty == "multipart"
                     || is_json(essence)
                     || crate::media::is_xml(essence)
-                    || essence == "application/yaml"
+                    || matches!(
+                        essence,
+                        "application/yaml"
+                            | "application/x-yaml"
+                            | "application/jsonl"
+                            | "application/x-ndjson"
+                            | "application/json-seq"
+                    )
                     || subtype.ends_with("+yaml")
+                    || subtype.ends_with("+json-seq")
                     || essence == "application/x-www-form-urlencoded")
             })
         })
