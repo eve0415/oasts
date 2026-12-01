@@ -28,10 +28,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::paths::relative_import;
 use super::{
     Emission, EmissionModel, Emitter as TypesEmitter, EmitterFactory, GeneratedFile,
-    ParameterGroup, Registrar, TypeAxis, TypePosition, assign_import_aliases, emit_in_parallel,
-    import_clause, import_extension, merge_emission, parameter_group_name, render_property_key,
-    render_ts_string, render_ts_value, runtime_assets::rewrite_relative_ts_imports,
-    uppercase_first, warning_diagnostic, write_source_metadata,
+    ParameterGroup, Registrar, SequenceSide, TypeAxis, TypePosition, assign_import_aliases,
+    emit_in_parallel, import_clause, import_extension, merge_emission, parameter_group_name,
+    render_property_key, render_ts_string, render_ts_value,
+    runtime_assets::rewrite_relative_ts_imports, uppercase_first, warning_diagnostic,
+    write_source_metadata,
 };
 use crate::client_model::{
     BodyPlan, FieldSerializationPlan, FormFieldPlan, FormPropertiesError, HelperId, ParameterPlan,
@@ -47,7 +48,8 @@ use crate::ir::{
 };
 use crate::loader::HEX_DIGITS;
 use crate::response_media::{
-    ResponseMediaKind, classify_response_media, diagnose_operation_response_media,
+    ResponseMediaKind, SequenceKind, StreamKind, classify_response_media,
+    diagnose_operation_response_media, media_stream_kind, statically_bodyless,
 };
 use crate::semantic::AllocatedOperationName;
 use crate::transform::TransformKind;
@@ -77,6 +79,9 @@ const CODE_STREAMING_OPERATION: &str = "OASTS6206";
 /// A form body whose schema declares no properties. The handler is still emitted; it just has no
 /// body fields to project.
 const CODE_UNCONSTRAINED_FORM_BODY: &str = "OASTS6207";
+
+/// One response content type is written two different ways across an operation's statuses, and a handler frames each content type one way, so the artifact emits no handler for the operation.
+const CODE_CONFLICTING_RESPONSE_FRAMING: &str = "OASTS6209";
 
 const MAX_PARAMETER_SHAPE_DEPTH: usize = 10;
 
@@ -339,7 +344,7 @@ fn emit_paths(
                         renderer.collect_operation_imports(
                             &media.schema,
                             TypePosition::Response,
-                            TypeAxis::Application,
+                            response_body_axis(media, projector),
                             &mut component_imports,
                         );
                     }
@@ -350,6 +355,15 @@ fn emit_paths(
 
     let declared = BTreeSet::from(["paths".to_owned()]);
     let mut reserved = BTreeSet::from(["Uint8Array"]);
+    let names_sse_event = operations
+        .iter()
+        .any(|operation| responses_name_sse_event(operation, projector));
+    if names_sse_event {
+        reserved.insert(SSE_EVENT_BINDING);
+    }
+    for operation in &operations {
+        reserved.extend(handler_stream_globals(operation));
+    }
     reserved.extend(super::representation_globals(&model.config.types));
     let (aliases, diagnostics) =
         assign_import_aliases(&declared, &reserved, &component_imports, &source);
@@ -358,7 +372,7 @@ fn emit_paths(
     let extension = import_extension(model);
     let relative_path = format!("{}/paths.ts", model.dirs.msw);
     let mut output = model.header();
-    let has_component_imports = !component_imports.is_empty();
+    let has_component_imports = !component_imports.is_empty() || names_sse_event;
     write_component_imports(
         &mut output,
         component_imports,
@@ -367,6 +381,9 @@ fn emit_paths(
         &relative_path,
         model.dirs.types,
     );
+    if names_sse_event {
+        write_sse_event_import(&mut output, &extension, &relative_path, model.dirs.types);
+    }
     if has_component_imports {
         output.push('\n');
     }
@@ -575,6 +592,10 @@ fn emit_operation(
         emission.diagnostics.extend(response_transform_diagnostics);
         return;
     }
+    if let Some(diagnostic) = response_framing_conflict(operation, projector) {
+        emission.diagnostics.push(diagnostic);
+        return;
+    }
 
     let stem = uppercase_first(allocated_name);
     let response_name = format!("{stem}Response");
@@ -595,7 +616,7 @@ fn emit_operation(
                 renderer.collect_operation_imports(
                     &media.schema,
                     TypePosition::Response,
-                    TypeAxis::Application,
+                    response_body_axis(media, projector),
                     &mut component_imports,
                 );
             }
@@ -618,6 +639,10 @@ fn emit_operation(
         ]);
         let mut reserved = BTreeSet::from(HANDLER_MODULE_IMPORTS);
         reserved.extend(["Record", "requestBody"]);
+        if responses_name_sse_event(operation, projector) {
+            reserved.insert(SSE_EVENT_BINDING);
+        }
+        reserved.extend(handler_stream_globals(operation));
         reserved.extend(super::representation_globals(&model.config.types));
         reserved.extend(super::querystring_globals(model, operation));
         let (aliases, diagnostics) =
@@ -709,6 +734,9 @@ fn emit_operation(
         &relative_path,
         model.dirs.types,
     );
+    if responses_name_sse_event(operation, projector) {
+        write_sse_event_import(&mut output, &extension, &relative_path, model.dirs.types);
+    }
     output.push('\n');
 
     write_source_metadata(&mut output, &operation.source, 0);
@@ -1130,8 +1158,19 @@ fn inspect_body_projection(
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     match plan {
-        BodyPlan::TopLevelStream { media, source } => {
+        BodyPlan::TopLevelStream { media, source, .. } => {
             diagnostics.push(streaming_operation_diagnostic(source, media));
+        }
+        // A JSON sequence is decoded item by item into JSON values, so like a JSON body it cannot reproduce a conversion.
+        BodyPlan::Sequence { items, source, .. } => {
+            if let Some(transform) = unsupported_transform(model, &items.schema) {
+                diagnostics.push(body_projection_diagnostic(
+                    source,
+                    &format!(
+                        "each item's application type applies {transform} transform this artifact does not reproduce: MSW handlers import only the types artifact and their own kernel, so the client's codecs are out of reach"
+                    ),
+                ));
+            }
         }
         BodyPlan::Json {
             schema: Some(schema),
@@ -1269,7 +1308,11 @@ fn response_transform_diagnostics(
     let mut diagnostics = Vec::new();
     for response in &operation.responses {
         for media in &response.media_types {
-            if response_payload_kind(media, projector) != "json" {
+            // Every payload the kernel writes from a typed value: with `JSON.stringify`, which throws on a `bigint`, or as a text event, whose `retry` must be a number.
+            if !matches!(
+                response_payload_kind(media, projector),
+                "json" | "json-lines" | "json-seq" | "sse-json" | "sse-text"
+            ) {
                 continue;
             }
             if model
@@ -1354,6 +1397,7 @@ fn render_request_body_descriptor(
         | BodyPlan::TopLevelText { .. }
         | BodyPlan::TopLevelBinary { .. }
         | BodyPlan::TopLevelStream { .. }
+        | BodyPlan::Sequence { .. }
         | BodyPlan::FormUrlencoded { .. }
         | BodyPlan::Multipart { .. } => {
             output.push_str("    ");
@@ -1376,6 +1420,11 @@ fn write_request_body_media_descriptor(
         BodyPlan::TopLevelBinary { media, source, .. } => (media, "binary", source),
         BodyPlan::FormUrlencoded { media, source, .. } => (media, "urlencoded", source),
         BodyPlan::Multipart { media, source, .. } => (media, "multipart", source),
+        BodyPlan::Sequence {
+            media,
+            items,
+            source,
+        } => (media, items.kind.json_framing().unwrap_or_default(), source),
         BodyPlan::TopLevelStream { source, .. } => {
             // Unreachable from any document: `inspect_body_projection` recurses into
             // content-discriminated arms and refuses a stream — nested or top-level — before the
@@ -1669,6 +1718,16 @@ fn render_request_body_type(
         // Unreachable: a streaming operation is refused before any type is rendered for it. The
         // arm exists so adding a body kind is a compile error here rather than a silent `unknown`.
         BodyPlan::TopLevelStream { .. } => "never".to_owned(),
+        // The kernel decodes the items lazily as the resolver iterates them.
+        BodyPlan::Sequence { items, .. } => format!(
+            "AsyncIterable<{}>",
+            renderer.render_type(
+                &items.schema,
+                TypePosition::Request,
+                TypeAxis::Application,
+                indent
+            )
+        ),
         BodyPlan::FormUrlencoded { fields, .. } => {
             render_projected_form_type(renderer, model, fields, false, indent)
         }
@@ -1739,6 +1798,12 @@ fn collect_request_body_imports(
             ..
         } => renderer.collect_operation_imports(
             schema,
+            TypePosition::Request,
+            TypeAxis::Application,
+            imports,
+        ),
+        BodyPlan::Sequence { items, .. } => renderer.collect_operation_imports(
+            &items.schema,
             TypePosition::Request,
             TypeAxis::Application,
             imports,
@@ -2453,6 +2518,20 @@ fn response_body_type(
     if matches!(response_payload_kind(media, projector), "stream") {
         return "ReadableStream<Uint8Array>".to_owned();
     }
+    // An OpenAPI 3.2 sequential body is either the items, which the kernel frames, or bytes the resolver already framed.
+    if let ResponseMediaKind::Streaming(StreamKind::Sequence(kind)) =
+        classify_response_media(media, projector)
+    {
+        let item = renderer.sequence_item_type(
+            kind,
+            SequenceSide::Sent,
+            &media.schema,
+            TypePosition::Response,
+            response_body_axis(media, projector),
+            4,
+        );
+        return format!("ReadableStream<Uint8Array> | AsyncIterable<{item}> | Iterable<{item}>");
+    }
     if response_body_uses_schema(media, projector) {
         renderer.render_type(
             &media.schema,
@@ -2465,11 +2544,95 @@ fn response_body_type(
     }
 }
 
+/// The TypeScript globals this artifact names for an operation's streams, reserved in its modules so a component of the same name is aliased away from the global instead of shadowing it.
+/// A sequential response body is `ReadableStream<Uint8Array> | AsyncIterable<Item> | Iterable<Item>` and any other streaming one `ReadableStream<Uint8Array>`; a JSON Lines or JSON text sequence request body reaches the resolver as `AsyncIterable<Item>`, and every other streaming request body gets no handler.
+fn handler_stream_globals(operation: &Operation) -> BTreeSet<&'static str> {
+    let mut globals = BTreeSet::new();
+    for kind in operation
+        .responses
+        .iter()
+        .flat_map(|response| &response.media_types)
+        .filter_map(media_stream_kind)
+    {
+        globals.extend(match kind {
+            StreamKind::Sequence(_) => ["AsyncIterable", "Iterable", "ReadableStream"].as_slice(),
+            StreamKind::Sse | StreamKind::Raw => ["ReadableStream"].as_slice(),
+        });
+    }
+    let sequence_body = operation
+        .request_body
+        .iter()
+        .flat_map(|body| &body.media_types)
+        .any(|media| {
+            matches!(
+                media_stream_kind(media),
+                Some(StreamKind::Sequence(
+                    SequenceKind::JsonLines | SequenceKind::JsonSeq
+                ))
+            )
+        });
+    if sequence_body {
+        globals.insert("AsyncIterable");
+    }
+    globals
+}
+
+/// The surface a resolver supplies one response body on.
+///
+/// A JSON writer takes the application form, because `JSON.stringify` writes a converted value back as its wire text. A text-data server-sent event is written field by field as raw text, so each event is supplied in its wire form: a `Date` in its `id` would be refused as a field that is not a string.
+fn response_body_axis(
+    media: &crate::ir::MediaType,
+    projector: &PrimitiveDomainProjector<'_>,
+) -> TypeAxis {
+    match classify_response_media(media, projector) {
+        ResponseMediaKind::Streaming(StreamKind::Sequence(SequenceKind::SseText { .. })) => {
+            TypeAxis::Wire
+        }
+        ResponseMediaKind::Streaming(
+            StreamKind::Sse
+            | StreamKind::Raw
+            | StreamKind::Sequence(
+                SequenceKind::JsonLines | SequenceKind::JsonSeq | SequenceKind::SseJson,
+            ),
+        )
+        | ResponseMediaKind::Json
+        | ResponseMediaKind::Xml
+        | ResponseMediaKind::Multipart
+        | ResponseMediaKind::MultipartUnnamed
+        | ResponseMediaKind::Text
+        | ResponseMediaKind::Binary => TypeAxis::Application,
+    }
+}
+
 fn response_body_uses_schema(
     media: &crate::ir::MediaType,
     projector: &PrimitiveDomainProjector<'_>,
 ) -> bool {
     !matches!(response_payload_kind(media, projector), "binary" | "stream")
+}
+
+/// Whether a response body type this module renders names `SseEvent`: only an OpenAPI 3.2 event stream's items do, since an OpenAPI 3.0/3.1 one is returned as bytes.
+fn responses_name_sse_event(
+    operation: &Operation,
+    projector: &PrimitiveDomainProjector<'_>,
+) -> bool {
+    operation.responses.iter().any(|response| {
+        response
+            .media_types
+            .iter()
+            .any(|media| match classify_response_media(media, projector) {
+                ResponseMediaKind::Streaming(kind @ StreamKind::Sequence(_)) => {
+                    kind.names_sse_event(false)
+                }
+                ResponseMediaKind::Streaming(StreamKind::Sse | StreamKind::Raw)
+                | ResponseMediaKind::Json
+                | ResponseMediaKind::Xml
+                | ResponseMediaKind::Multipart
+                | ResponseMediaKind::MultipartUnnamed
+                | ResponseMediaKind::Text
+                | ResponseMediaKind::Binary => false,
+            })
+    })
 }
 
 /// How a declared response media is written to the wire.
@@ -2486,10 +2649,16 @@ fn response_payload_kind(
     match classify_response_media(media, projector) {
         ResponseMediaKind::Json => "json",
         ResponseMediaKind::Text => "text",
-        // Both streaming families reach the wire the same way here: the resolver returns bytes it
-        // has already framed. The client side is where SSE and raw diverge, because that is the
-        // side that has to decode them.
-        ResponseMediaKind::StreamingSse | ResponseMediaKind::StreamingRaw => "stream",
+        // Both OpenAPI 3.0/3.1 streaming families reach the wire the same way here: the resolver returns bytes it has already framed.
+        // The client side is where SSE and raw diverge, because that is the side that has to decode them.
+        ResponseMediaKind::Streaming(StreamKind::Sse | StreamKind::Raw) => "stream",
+        // An OpenAPI 3.2 sequential body is framed by the kernel from the items the resolver returns, so the kernel is told which framing to write.
+        ResponseMediaKind::Streaming(StreamKind::Sequence(kind)) => match kind {
+            SequenceKind::JsonLines => "json-lines",
+            SequenceKind::JsonSeq => "json-seq",
+            SequenceKind::SseJson => "sse-json",
+            SequenceKind::SseText { .. } => "sse-text",
+        },
         ResponseMediaKind::Xml
         | ResponseMediaKind::Multipart
         | ResponseMediaKind::MultipartUnnamed
@@ -2497,13 +2666,54 @@ fn response_payload_kind(
     }
 }
 
+/// The first response content type an operation writes two different ways, as a refusal: the handler tells the kernel one payload kind per content type, so one of the two would be framed wrongly.
+/// OpenAPI 3.2 JSON-data events under one status and text-data events under another, both `text/event-stream`, are the usual case, and a streaming-marked byte body beside a buffered one of the same content type is another.
+fn response_framing_conflict(
+    operation: &Operation,
+    projector: &PrimitiveDomainProjector<'_>,
+) -> Option<Diagnostic> {
+    let mut first = BTreeMap::new();
+    // A status Fetch delivers with no body is never framed, so its declared media cannot conflict with a framing that is written.
+    for response in operation
+        .responses
+        .iter()
+        .filter(|response| !statically_bodyless(&operation.method, &response.status))
+    {
+        for media in &response.media_types {
+            let kind = response_payload_kind(media, projector);
+            let (first_kind, first_status) = *first
+                .entry(media.full.as_str())
+                .or_insert((kind, &response.status));
+            if first_kind != kind {
+                return Some(warning_diagnostic(
+                    CODE_CONFLICTING_RESPONSE_FRAMING,
+                    format!(
+                        "response media '{}' is written as '{first_kind}' under response '{}' and as '{kind}' under response '{}', but a handler frames each content type one way, so no handler is emitted",
+                        media.full,
+                        response_status_key(first_status),
+                        response_status_key(&response.status)
+                    ),
+                    &media.source,
+                ));
+            }
+        }
+    }
+    None
+}
+
 /// The declared media-to-payload map an operation's handler passes to the kernel, so the kernel
 /// never has to classify a content type itself.
 fn response_payload_map(operation: &Operation, projector: &PrimitiveDomainProjector<'_>) -> String {
     let mut seen = BTreeMap::new();
-    for response in &operation.responses {
+    // Statuses that carry a body decide each content type's framing, which `response_framing_conflict` has already made unique; a status Fetch delivers bodyless only fills in a content type no other status declares.
+    let (bodyless, bodied): (Vec<_>, Vec<_>) = operation
+        .responses
+        .iter()
+        .partition(|response| statically_bodyless(&operation.method, &response.status));
+    for response in bodied.into_iter().chain(bodyless) {
         for media in &response.media_types {
-            seen.insert(media.full.clone(), response_payload_kind(media, projector));
+            seen.entry(media.full.clone())
+                .or_insert_with(|| response_payload_kind(media, projector));
         }
     }
     let entries = seen
@@ -2573,6 +2783,21 @@ fn no_payload_match_union(operation: &Operation) -> String {
     } else {
         matches.join(" | ")
     }
+}
+
+/// The types artifact's event type, which an OpenAPI 3.2 event-stream response body names. A module importing it reserves the name, so a component import is aliased away from it.
+const SSE_EVENT_BINDING: &str = "SseEvent";
+
+fn write_sse_event_import(output: &mut String, extension: &str, from_file: &str, types_dir: &str) {
+    output.push_str("import type { ");
+    output.push_str(SSE_EVENT_BINDING);
+    output.push_str(" } from ");
+    output.push_str(&render_ts_string(&relative_import(
+        from_file,
+        &[types_dir, "stream"],
+        extension,
+    )));
+    output.push_str(";\n");
 }
 
 fn write_component_imports(
@@ -6216,6 +6441,7 @@ components:
         let source = SourceRef::default();
         let stream = BodyPlan::TopLevelStream {
             media: "text/event-stream".to_owned(),
+            items: None,
             source: source.clone(),
         };
 
@@ -6236,6 +6462,420 @@ components:
         assert_eq!(
             render_request_body_type(&renderer, &model, &stream, 2),
             "never"
+        );
+    }
+
+    const SEQUENTIAL_RESPONSES: &str = r#"
+openapi: 3.2.0
+info:
+  title: t
+  version: '1'
+paths:
+  /feed:
+    get:
+      operationId: watchFeed
+      responses:
+        '200':
+          description: streamed
+          content:
+            application/jsonl:
+              itemSchema:
+                type: string
+            application/json-seq:
+              itemSchema:
+                type: integer
+  /ticks:
+    get:
+      operationId: watchTicks
+      responses:
+        '200':
+          description: streamed
+          content:
+            text/event-stream:
+              itemSchema:
+                type: object
+                properties:
+                  data:
+                    type: string
+                    contentMediaType: application/json
+                    contentSchema:
+                      type: boolean
+  /messages:
+    get:
+      operationId: watchMessages
+      responses:
+        '200':
+          description: streamed
+          content:
+            text/event-stream: {}
+"#;
+
+    #[test]
+    fn a_sequential_response_is_items_the_kernel_frames_or_bytes_the_resolver_framed() {
+        let files = generate(SEQUENTIAL_RESPONSES, MSW_CONFIG);
+        let feed = generated(&files, "msw/handlers/watchfeed.ts");
+        assert!(
+            feed.contains("  | { match: 200; status: 200; contentType: \"application/jsonl\"; body: ReadableStream<Uint8Array> | AsyncIterable<string> | Iterable<string> }\n"),
+            "{feed}"
+        );
+        assert!(
+            feed.contains("  | { match: 200; status: 200; contentType: \"application/json-seq\"; body: ReadableStream<Uint8Array> | AsyncIterable<number> | Iterable<number> };\n"),
+            "{feed}"
+        );
+        assert!(
+            feed.contains("const responsePayloads = { [\"application/json-seq\"]: \"json-seq\", [\"application/jsonl\"]: \"json-lines\" } as const;"),
+            "{feed}"
+        );
+        // Only an event item names `SseEvent`, so only those modules import it.
+        assert!(!feed.contains("SseEvent"), "{feed}");
+        let ticks = generated(&files, "msw/handlers/watchticks.ts");
+        assert!(
+            ticks.contains("body: ReadableStream<Uint8Array> | AsyncIterable<SseEvent<boolean>> | Iterable<SseEvent<boolean>> };"),
+            "{ticks}"
+        );
+        assert!(
+            ticks.contains(
+                "const responsePayloads = { [\"text/event-stream\"]: \"sse-json\" } as const;"
+            ),
+            "{ticks}"
+        );
+        assert!(
+            ticks.contains("import type { SseEvent } from \"../../types/stream.js\";\n"),
+            "{ticks}"
+        );
+        let messages = generated(&files, "msw/handlers/watchmessages.ts");
+        assert!(
+            messages.contains("body: ReadableStream<Uint8Array> | AsyncIterable<SseEvent<string>> | Iterable<SseEvent<string>> };"),
+            "{messages}"
+        );
+        assert!(
+            messages.contains(
+                "const responsePayloads = { [\"text/event-stream\"]: \"sse-text\" } as const;"
+            ),
+            "{messages}"
+        );
+        let paths = generated(&files, "msw/paths.ts");
+        assert!(
+            paths.contains("import type { SseEvent } from \"../types/stream.js\";\n"),
+            "{paths}"
+        );
+    }
+
+    #[test]
+    fn a_text_data_event_is_supplied_in_the_wire_form_the_kernel_writes_unconverted() {
+        let document = r#"
+openapi: 3.2.0
+info:
+  title: t
+  version: '1'
+components:
+  schemas:
+    Stamp:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: string
+        id:
+          type: string
+          format: date-time
+paths:
+  /stamps:
+    get:
+      operationId: watchStamps
+      responses:
+        '200':
+          description: streamed
+          content:
+            text/event-stream:
+              itemSchema:
+                $ref: '#/components/schemas/Stamp'
+"#;
+        let (files, diagnostics) = generate_with_config(document, |config| {
+            config.types.date_time = DateTimeRepresentation::Date;
+        });
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        // The wire twin the handler names is declared by the types artifact it imports from.
+        let stamp = generated(&files, "types/components/stamp.ts");
+        assert!(stamp.contains("export interface StampWire {\n"), "{stamp}");
+        let stamps = generated(&files, "msw/handlers/watchstamps.ts");
+        assert!(
+            stamps.contains("body: ReadableStream<Uint8Array> | AsyncIterable<(StampWire) & { data: string; event?: string; id?: string; retry?: number }> | Iterable<(StampWire) & { data: string; event?: string; id?: string; retry?: number }> }"),
+            "{stamps}"
+        );
+        assert!(
+            stamps
+                .contains("import type { StampWire } from \"../../types/components/stamp.js\";\n"),
+            "{stamps}"
+        );
+        let paths = generated(&files, "msw/paths.ts");
+        assert!(
+            paths.contains("\"text/event-stream\": ReadableStream<Uint8Array> | AsyncIterable<(StampWire) & { data: string; event?: string; id?: string; retry?: number }> | Iterable<(StampWire) & { data: string; event?: string; id?: string; retry?: number }>;\n"),
+            "{paths}"
+        );
+        assert!(
+            paths.contains("import type { StampWire } from \"../types/components/stamp.js\";\n"),
+            "{paths}"
+        );
+    }
+
+    #[test]
+    fn one_content_type_framed_two_ways_across_statuses_gets_no_handler() {
+        let document = r#"
+openapi: 3.2.0
+info:
+  title: t
+  version: '1'
+paths:
+  /ticks:
+    get:
+      operationId: watchTicks
+      responses:
+        '200':
+          description: JSON-data events
+          content:
+            text/event-stream:
+              itemSchema:
+                type: object
+                properties:
+                  data:
+                    type: string
+                    contentMediaType: application/json
+                    contentSchema:
+                      type: boolean
+        '202':
+          description: text-data events
+          content:
+            text/event-stream: {}
+  /messages:
+    get:
+      operationId: watchMessages
+      responses:
+        '200':
+          description: text-data events
+          content:
+            text/event-stream: {}
+        '202':
+          description: text-data events again
+          content:
+            text/event-stream: {}
+  /beats:
+    get:
+      operationId: watchBeats
+      responses:
+        '200':
+          description: JSON-data events
+          content:
+            text/event-stream:
+              itemSchema:
+                type: object
+                properties:
+                  data:
+                    type: string
+                    contentMediaType: application/json
+                    contentSchema:
+                      type: boolean
+        '204':
+          description: delivered without a body
+          content:
+            text/event-stream: {}
+"#;
+        let (files, diagnostics) = generate_with_diagnostics(document, MSW_CONFIG);
+        assert_eq!(
+            diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.code != "OASTS5204")
+                .map(|diagnostic| (
+                    diagnostic.code,
+                    diagnostic.message.as_str(),
+                    diagnostic.json_pointer.as_deref()
+                ))
+                .collect::<Vec<_>>(),
+            [(
+                "OASTS6209",
+                "response media 'text/event-stream' is written as 'sse-json' under response '200' and as 'sse-text' under response '202', but a handler frames each content type one way, so no handler is emitted",
+                Some("/paths/~1ticks/get/responses/202/content/text~1event-stream"),
+            )]
+        );
+        assert!(
+            files
+                .iter()
+                .all(|file| file.relative_path != "msw/handlers/watchticks.ts")
+        );
+        // A 204 is delivered without a body, so its declared media never conflicts, and the status that carries a body decides the framing.
+        let beats = generated(&files, "msw/handlers/watchbeats.ts");
+        assert!(
+            beats.contains(
+                "const responsePayloads = { [\"text/event-stream\"]: \"sse-json\" } as const;"
+            ),
+            "{beats}"
+        );
+        // The same framing under two statuses is one payload kind, so that operation keeps its handler.
+        let messages = generated(&files, "msw/handlers/watchmessages.ts");
+        assert!(
+            messages.contains(
+                "const responsePayloads = { [\"text/event-stream\"]: \"sse-text\" } as const;"
+            ),
+            "{messages}"
+        );
+    }
+
+    #[test]
+    fn a_json_sequence_request_body_reaches_the_resolver_as_decoded_items_and_an_event_stream_does_not()
+     {
+        let document = r#"
+openapi: 3.2.0
+info:
+  title: t
+  version: '1'
+paths:
+  /records:
+    post:
+      operationId: putRecords
+      requestBody:
+        required: true
+        content:
+          application/json-seq:
+            itemSchema:
+              type: integer
+      responses:
+        '204':
+          description: stored
+  /publish:
+    post:
+      operationId: publishTicks
+      requestBody:
+        required: true
+        content:
+          text/event-stream: {}
+      responses:
+        '204':
+          description: accepted
+"#;
+        let (files, diagnostics) = generate_with_diagnostics(document, MSW_CONFIG);
+        let records = generated(&files, "msw/handlers/putrecords.ts");
+        assert!(
+            records.contains("  body: AsyncIterable<number>;\n"),
+            "{records}"
+        );
+        assert!(
+            records
+                .contains("{ media: \"application/json-seq\", kind: \"json-seq\", sourcePointer: "),
+            "{records}"
+        );
+        assert!(
+            records.contains(
+                "const body = await projectRequestBody<AsyncIterable<number>>(request, requestBody);"
+            ),
+            "{records}"
+        );
+        assert!(
+            !files
+                .iter()
+                .any(|file| file.relative_path == "msw/handlers/publishticks.ts"),
+            "an event-stream request body gets no handler"
+        );
+        let streaming = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == "OASTS6206")
+            .map(|diagnostic| diagnostic.message.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            streaming,
+            [
+                "operation streams media 'text/event-stream', which has no buffered value a handler could project, so no handler is emitted"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_component_named_like_the_event_type_is_aliased_where_a_module_imports_that_type() {
+        let document = r#"
+openapi: 3.2.0
+info:
+  title: t
+  version: '1'
+components:
+  schemas:
+    SseEvent:
+      type: object
+      properties:
+        n:
+          type: integer
+paths:
+  /ticks:
+    get:
+      operationId: watchTicks
+      responses:
+        '200':
+          description: streamed
+          content:
+            text/event-stream:
+              itemSchema:
+                type: object
+                properties:
+                  data:
+                    type: string
+                    contentMediaType: application/json
+                    contentSchema:
+                      $ref: '#/components/schemas/SseEvent'
+"#;
+        let files = generate(document, MSW_CONFIG);
+        for (path, stream) in [
+            ("msw/handlers/watchticks.ts", "../../types/stream.js"),
+            ("msw/paths.ts", "../types/stream.js"),
+        ] {
+            let module = generated(&files, path);
+            assert!(
+                module.contains(&format!("import type {{ SseEvent }} from \"{stream}\";\n")),
+                "{module}"
+            );
+            assert!(
+                module.contains("SseEvent as "),
+                "the component import is aliased away from the event type: {module}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_json_sequence_request_body_whose_items_convert_gets_no_handler() {
+        let document = r#"
+openapi: 3.2.0
+info:
+  title: t
+  version: '1'
+paths:
+  /records:
+    post:
+      operationId: putRecords
+      requestBody:
+        required: true
+        content:
+          application/jsonl:
+            itemSchema:
+              type: string
+              format: date-time
+      responses:
+        '204':
+          description: stored
+"#;
+        let (files, diagnostics) = generate_with_config(document, |config| {
+            config.types.date_time = crate::config::DateTimeRepresentation::Date;
+        });
+        assert!(
+            !files
+                .iter()
+                .any(|file| file.relative_path == "msw/handlers/putrecords.ts")
+        );
+        let refused = diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.code == CODE_BODY_PROJECTION)
+            .expect("the converting items are refused");
+        assert!(
+            refused
+                .message
+                .contains("each item's application type applies"),
+            "{refused:?}"
         );
     }
 }

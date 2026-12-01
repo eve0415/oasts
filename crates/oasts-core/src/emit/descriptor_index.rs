@@ -82,6 +82,21 @@ pub(super) fn collect_rejects(
     });
 }
 
+/// The rejects with each repeated report dropped. A node shared by reference, such as a Media Type Object or a Response Object several operations name, is a copy in each operation it reaches, so walking every operation reports the same node once per copy.
+pub(super) fn distinct_rejects(rejects: Vec<Diagnostic>) -> impl Iterator<Item = Diagnostic> {
+    let first = {
+        let mut seen = HashSet::with_capacity(rejects.len());
+        rejects
+            .iter()
+            .map(|diagnostic| seen.insert(diagnostic.identity()))
+            .collect::<Vec<_>>()
+    };
+    rejects
+        .into_iter()
+        .zip(first)
+        .filter_map(|(diagnostic, first)| first.then_some(diagnostic))
+}
+
 pub(super) fn collect_operation_rejects(
     emitter: &Emitter<'_, '_>,
     operation: &Operation,
@@ -101,6 +116,10 @@ pub(super) fn collect_operation_rejects(
         for response in &operation.responses {
             for media in &response.media_types {
                 collect_rejects(emitter, &media.schema, diagnostic, out);
+                // The envelope of an OpenAPI 3.2 JSON-data event stream is a checked position of its own.
+                if let Some(envelope) = crate::response_media::sse_envelope(media) {
+                    collect_rejects(emitter, envelope, diagnostic, out);
+                }
             }
             for (_, header) in &response.headers {
                 collect_rejects(emitter, &header.schema, diagnostic, out);

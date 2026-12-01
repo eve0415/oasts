@@ -111,6 +111,12 @@ impl<'ir> CompositionAnalysis<'ir> {
         diagnostics: &mut Vec<Diagnostic>,
     ) {
         self.inspect_schema(&media_type.schema, lowerings, diagnostics);
+        // An OpenAPI 3.2 JSON-data event's envelope is validated on its own, so it is composed like any other checked schema.
+        if let Some(crate::ir::Sequence::EventStream(crate::ir::SseData::Json { envelope })) =
+            &media_type.sequence
+        {
+            self.inspect_schema(envelope, lowerings, diagnostics);
+        }
         for (_, encoding) in &media_type.encodings {
             for (_, header) in &encoding.headers {
                 self.inspect_schema(&header.schema, lowerings, diagnostics);
@@ -527,6 +533,11 @@ fn lower_operation(operation: &mut Operation, lowerings: &HashSet<SchemaRef>) {
 
 fn lower_media_type(media_type: &mut crate::ir::MediaType, lowerings: &HashSet<SchemaRef>) {
     lower_schema(&mut media_type.schema, lowerings);
+    if let Some(crate::ir::Sequence::EventStream(crate::ir::SseData::Json { envelope })) =
+        &mut media_type.sequence
+    {
+        lower_schema(envelope, lowerings);
+    }
     for (_, encoding) in &mut media_type.encodings {
         for (_, header) in &mut encoding.headers {
             lower_schema(&mut header.schema, lowerings);
@@ -821,6 +832,7 @@ mod tests {
             examples: Vec::new(),
             encodings,
             streaming_marked: false,
+            sequence: None,
             oas_version: OasVersion::V3_1,
             source: meta(pointer).source,
         }

@@ -1331,6 +1331,308 @@ export function serializeQuerySpaceDelimitedObject(
 }
 //#endregion
 
+//#region oxs:helper:sequence-decode
+// The response-side decoder for JSON Lines (`application/jsonl`, `application/x-ndjson`) and JSON text sequences (RFC 7464: `application/json-seq` and every `+json-seq` subtype).
+// It is reached only through the response descriptor, so a client that declares no sequential response carries none of it.
+// `oxs:helper:stream-raw` is always selected alongside this region, so `saturatingAdd`, `abortCancel` and `IGNORE_CANCEL_FAILURE` are used from there rather than restated here.
+// The import sits inside the region because a top-level import nothing uses fails a consumer's `noUnusedLocals`.
+import type { SequenceStreamFailure } from "./result.ts";
+
+/**
+ * The framing half of the decoder, split from the JSON stage so each is exercised on its own.
+ * A record is the JSON text of one item before any decoding.
+ */
+export type SequenceFramer = {
+  /** Frames one upstream chunk and returns the records it completed, in order. */
+  push(chunk: Uint8Array): readonly string[];
+  /** Ends the stream and returns the records that only the end of the stream completes. */
+  finish(): readonly string[];
+};
+
+const SEQUENCE_LINE_FEED = "\n";
+const SEQUENCE_RECORD_SEPARATOR = "\u001e";
+// RFC 8259 section 2: JSON whitespace is space, tab, LF and CR, and nothing else.
+const SEQUENCE_BLANK = /^[ \t\n\r]*$/u;
+// RFC 7464 section 2.4: a top-level number, `true`, `false` or `null` is not self-delimited, so one that no whitespace follows may have been cut short.
+// This matches such a record: a number's characters, or a non-empty prefix of one of the three literals, with nothing after it.
+const SEQUENCE_POSSIBLY_TRUNCATED =
+  /^[ \t\n\r]*(?:-|-?[0-9][0-9.eE+-]*|t(?:r(?:ue?)?)?|f(?:a(?:l(?:se?)?)?)?|n(?:u(?:ll?)?)?)$/u;
+
+// A line that is empty or only JSON whitespace carries no item and is skipped.
+// A CR before the LF stays in the record, where JSON.parse reads it as whitespace.
+function keepJsonLine(records: string[], line: string): void {
+  if (!SEQUENCE_BLANK.test(line)) {
+    records.push(line);
+  }
+}
+
+/** A JSON Lines framer: records end at LF, and a final line with no LF is a record at end of stream. */
+export function createJsonLinesFramer(): SequenceFramer {
+  // One decoder for the whole stream, so a multi-byte character may straddle a chunk boundary.
+  const decoder = new TextDecoder();
+  let pending = "";
+
+  return {
+    push(chunk) {
+      const records: string[] = [];
+      // Only the newly decoded text is searched, so a long line arriving in many chunks costs time linear in its length.
+      const text = decoder.decode(chunk, { stream: true });
+      let start = 0;
+      let end = text.indexOf(SEQUENCE_LINE_FEED);
+      while (end >= 0) {
+        keepJsonLine(records, pending + text.slice(start, end));
+        pending = "";
+        start = end + 1;
+        end = text.indexOf(SEQUENCE_LINE_FEED, start);
+      }
+      pending += text.slice(start);
+      return records;
+    },
+    finish() {
+      const records: string[] = [];
+      keepJsonLine(records, pending + decoder.decode());
+      pending = "";
+      return records;
+    },
+  };
+}
+
+/** An RFC 7464 JSON text sequence framer: each record starts at RS and ends at the next RS or at end of stream. */
+export function createJsonSeqFramer(): SequenceFramer {
+  const decoder = new TextDecoder();
+  let started = false;
+  let record = "";
+
+  const complete = (records: string[]): void => {
+    // Section 2.1: consecutive RS octets do not denote empty elements between them.
+    // Section 2.4: an element that may have been truncated MUST be dropped, and it is dropped here without being reported, since it is a value cut short rather than a record that failed to parse.
+    // Every other record is emitted, and the decoder skips and reports one that does not parse, a whitespace-only one included.
+    if (record !== "" && !SEQUENCE_POSSIBLY_TRUNCATED.test(record)) {
+      // Section 2.2: the LF that ends each JSON text belongs to the record, not to the value.
+      records.push(record.endsWith(SEQUENCE_LINE_FEED) ? record.slice(0, -1) : record);
+    }
+    record = "";
+  };
+
+  const consume = (records: string[], text: string): void => {
+    let start = 0;
+    if (!started) {
+      // Section 2.1 starts every element with RS, so anything before the first one that is not whitespace is not a sequence.
+      const first = text.indexOf(SEQUENCE_RECORD_SEPARATOR);
+      if (!SEQUENCE_BLANK.test(first < 0 ? text : text.slice(0, first))) {
+        throw new SyntaxError("JSON text sequence carries content before its first record separator");
+      }
+      if (first < 0) {
+        return;
+      }
+      started = true;
+      start = first + 1;
+    }
+    let end = text.indexOf(SEQUENCE_RECORD_SEPARATOR, start);
+    while (end >= 0) {
+      record += text.slice(start, end);
+      complete(records);
+      start = end + 1;
+      end = text.indexOf(SEQUENCE_RECORD_SEPARATOR, start);
+    }
+    record += text.slice(start);
+  };
+
+  return {
+    push(chunk) {
+      const records: string[] = [];
+      consume(records, decoder.decode(chunk, { stream: true }));
+      return records;
+    },
+    finish() {
+      const records: string[] = [];
+      consume(records, decoder.decode());
+      complete(records);
+      return records;
+    },
+  };
+}
+
+function sequenceStreamFailure(itemsYielded: number, cause: unknown): SequenceStreamFailure {
+  return { kind: "sequence", itemsYielded, cause };
+}
+
+// Distinct from every value `JSON.parse` returns, so a skipped record cannot be mistaken for an item.
+const SKIPPED_RECORD = Symbol("skipped record");
+
+// RFC 7464 sections 2.1 and 2.3: a JSON text sequence parser continues past a record that does not parse, and can report it, so such a record goes to `onSkip` and is passed over.
+// JSON Lines has no such rule, so a line that is not JSON still fails the stream.
+function parsedRecord(
+  record: string,
+  framing: "json-lines" | "json-seq",
+  onSkip: ((record: string, cause: unknown) => void) | null,
+): unknown {
+  if (framing === "json-lines") {
+    return JSON.parse(record);
+  }
+  try {
+    return JSON.parse(record);
+  } catch (cause) {
+    onSkip?.(record, cause);
+    return SKIPPED_RECORD;
+  }
+}
+
+async function* sequenceItems(
+  body: ReadableStream<Uint8Array>,
+  signal: AbortSignal,
+  framing: "json-lines" | "json-seq",
+  onItem: ((item: unknown) => unknown) | null,
+  onSkip: ((record: string, cause: unknown) => void) | null,
+): AsyncGenerator {
+  const framer = framing === "json-lines" ? createJsonLinesFramer() : createJsonSeqFramer();
+  const reader = body.getReader();
+  const abort = abortCancel(signal, reader);
+  let itemsYielded = 0;
+  try {
+    for (;;) {
+      let step: ReadableStreamReadResult<Uint8Array>;
+      try {
+        step = await reader.read();
+      } catch (cause) {
+        // A cancel racing an in-flight read may reject it, and a caller's own cancellation must never reach them as a stream failure.
+        if (signal.aborted) {
+          throw signal.reason;
+        }
+        throw sequenceStreamFailure(itemsYielded, cause);
+      }
+      // Cancelling on abort is what settles the read, so an aborted stream arrives here as a completed one.
+      if (signal.aborted) {
+        throw signal.reason;
+      }
+      let records: readonly string[];
+      try {
+        records = step.done ? framer.finish() : framer.push(step.value);
+      } catch (cause) {
+        throw sequenceStreamFailure(itemsYielded, cause);
+      }
+      for (const record of records) {
+        // Re-checked per record, so a consumer that aborts while handling one item does not receive the rest of the same chunk.
+        if (signal.aborted) {
+          throw signal.reason;
+        }
+        let item: unknown;
+        try {
+          item = parsedRecord(record, framing, onSkip);
+          if (item === SKIPPED_RECORD) {
+            continue;
+          }
+          if (onItem !== null) {
+            item = onItem(item);
+          }
+        } catch (cause) {
+          throw sequenceStreamFailure(itemsYielded, cause);
+        }
+        yield item;
+        // Counted only once the consumer has the item.
+        itemsYielded = saturatingAdd(itemsYielded, 1);
+      }
+      if (step.done) {
+        return;
+      }
+    }
+  } finally {
+    abort.release();
+    // Reached from a normal end, a failure and a `break` alike; a cancel that rejects with an upstream failure must not replace the failure being thrown.
+    await reader.cancel().catch(IGNORE_CANCEL_FAILURE);
+  }
+}
+
+/**
+ * Decodes a JSON Lines or JSON text sequence body into its items.
+ * `onItem` is the generated per-item validate-then-transform pipeline, which throws on failure; `null` means the operation declares no per-item checking.
+ * A JSON text sequence record that does not parse is skipped, as RFC 7464 sections 2.1 and 2.3 recommend, and handed to `onSkip` with the parse error; `null` skips it unreported.
+ * Every read, framing or pipeline failure, an `onSkip` that throws and a JSON Lines line that is not JSON reject with a `SequenceStreamFailure`, and caller cancellation rejects with the signal's own reason.
+ * The iterable is single-consumer: the body is read once and cannot be replayed.
+ */
+export function decodeJsonSequence(
+  body: ReadableStream<Uint8Array>,
+  signal: AbortSignal,
+  framing: "json-lines" | "json-seq",
+  onItem: ((item: unknown) => unknown) | null,
+  onSkip: ((record: string, cause: unknown) => void) | null = null,
+): AsyncIterable<unknown> {
+  let consumed = false;
+  return {
+    [Symbol.asyncIterator](): AsyncIterator<unknown> {
+      if (consumed) {
+        throw new TypeError("a sequential response body can only be consumed once");
+      }
+      consumed = true;
+      return sequenceItems(body, signal, framing, onItem, onSkip);
+    },
+  };
+}
+//#endregion
+
+//#region oxs:helper:sequence-encode
+// The JSON Lines and JSON text sequence encoders, shared by sequential request bodies and the caller's own code.
+// Like the SSE frame encoder, an item is taken and framed only as the stream is read, so a bad item is an exception in the reader rather than a request-encode result.
+// A source that throws on close is reporting its own cleanup, so that failure never replaces the one being reported.
+const IGNORE_SEQUENCE_SOURCE_CLOSE_FAILURE = (): void => {};
+
+// `yield*` over a synchronous iterable forwards `return` to it, so cancelling closes a synchronous source as it closes an asynchronous one.
+async function* sequenceFromSync(items: Iterable<unknown>): AsyncGenerator {
+  yield* items;
+}
+
+function encodeSequence(
+  items: AsyncIterable<unknown> | Iterable<unknown>,
+  separator: string,
+): ReadableStream<Uint8Array> {
+  // Taken here rather than in `start`, so `pull` has no case for an iterator that does not exist yet.
+  const iterator =
+    Symbol.asyncIterator in items ? items[Symbol.asyncIterator]() : sequenceFromSync(items);
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      const step = await iterator.next();
+      if (step.done === true) {
+        controller.close();
+        return;
+      }
+      let text: string | undefined;
+      try {
+        text = JSON.stringify(step.value);
+        if (text === undefined) {
+          throw new TypeError("sequence item is not JSON-serializable");
+        }
+      } catch (cause) {
+        // Erroring the stream does not run `cancel`, so this is what returns the source.
+        // Run inside a promise, so a `return` that throws synchronously or returns a non-promise cannot replace the failure either.
+        await Promise.resolve()
+          .then(() => iterator.return?.(cause))
+          .catch(IGNORE_SEQUENCE_SOURCE_CLOSE_FAILURE);
+        throw cause;
+      }
+      controller.enqueue(UTF8_ENCODER.encode(`${separator}${text}\n`));
+    },
+    async cancel(reason: unknown) {
+      await iterator.return?.(reason);
+    },
+    // No read-ahead, so the first item is taken from the source only when the body is first read.
+  }, { highWaterMark: 0 });
+}
+
+/** Writes each item as one JSON text followed by LF, as `application/jsonl` and `application/x-ndjson` frame it. */
+export function encodeJsonLines(
+  items: AsyncIterable<unknown> | Iterable<unknown>,
+): ReadableStream<Uint8Array> {
+  return encodeSequence(items, "");
+}
+
+/** Writes each item as RS, one JSON text and LF, as RFC 7464 section 2.2 frames a JSON text sequence. */
+export function encodeJsonSeq(
+  items: AsyncIterable<unknown> | Iterable<unknown>,
+): ReadableStream<Uint8Array> {
+  return encodeSequence(items, "\u001e");
+}
+//#endregion
+
 //#region oxs:helper:sse-decode
 // The response-side SSE parser, in its own helper region and reached only through the response
 // descriptor — never through a static transport import — so a client whose operations declare no
@@ -1504,11 +1806,33 @@ function sseStreamFailure(eventsYielded: number, cause: unknown): StreamFailure 
   return { kind: "sse", eventsYielded, cause };
 }
 
+function sseJsonEvent(
+  framed: StreamedSseEvent<string>,
+  onEvent: ((data: unknown) => unknown) | null,
+): StreamedSseEvent<unknown> {
+  // The declared schema describes the decoded value, so JSON decoding runs before the per-event pipeline, and either failing is a mid-stream failure.
+  let data: unknown = JSON.parse(framed.data);
+  if (onEvent !== null) {
+    data = onEvent(data);
+  }
+  return { ...framed, data };
+}
+
+// In text mode the declared schema describes the whole event with `data` as its raw field text, so the pipeline receives the framed event and what it returns is the item.
+function sseTextEvent(
+  framed: StreamedSseEvent<string>,
+  onEvent: ((data: unknown) => unknown) | null,
+): unknown {
+  return onEvent === null ? framed : onEvent(framed);
+}
+
 async function* sseEvents(
   body: ReadableStream<Uint8Array>,
   signal: AbortSignal,
   onEvent: ((data: unknown) => unknown) | null,
-): AsyncGenerator<StreamedSseEvent<unknown>> {
+  dataMode: "json" | "text",
+  onFrame: ((event: StreamedSseEvent<string>) => void) | null,
+): AsyncGenerator {
   const framer = createSseFramer();
   const reader = body.getReader();
   const abort = abortCancel(signal, reader);
@@ -1543,18 +1867,17 @@ async function* sseEvents(
         if (signal.aborted) {
           throw signal.reason;
         }
-        let data: unknown;
+        let event: unknown;
         try {
-          // The declared schema describes the decoded value, so JSON decoding runs before the
-          // per-event pipeline, and either failing is a mid-stream failure.
-          data = JSON.parse(framed.data);
-          if (onEvent !== null) {
-            data = onEvent(data);
+          // The envelope check sees the event as framed, with `data` still its raw text, before anything decodes it.
+          if (onFrame !== null) {
+            onFrame(framed);
           }
+          event = dataMode === "text" ? sseTextEvent(framed, onEvent) : sseJsonEvent(framed, onEvent);
         } catch (cause) {
           throw sseStreamFailure(eventsYielded, cause);
         }
-        yield { ...framed, data };
+        yield event;
         // Counted only once the consumer has the event: framing, decoding and the per-event
         // pipeline all succeeded before this point.
         eventsYielded = saturatingAdd(eventsYielded, 1);
@@ -1573,20 +1896,43 @@ async function* sseEvents(
  * Decodes a `text/event-stream` body into its events. `onEvent` is the generated per-event
  * validate-then-transform pipeline, which throws on failure; `null` means the operation declares no
  * per-event checking. The iterable is single-consumer: the body is read once and cannot be replayed.
+ *
+ * `data` picks how an event's data reaches the pipeline.
+ * `"json"` JSON-decodes it and yields the event with the pipeline's result as its `data`.
+ * `"text"` leaves it as the raw field text, hands the pipeline the whole framed event, and yields what the pipeline returns.
+ *
+ * `onFrame` is the generated check of the event envelope, run on each framed event before `data` is decoded and before `onEvent`, in either mode.
+ * Its return value is ignored, and a throw fails the stream exactly as an `onEvent` failure does.
  */
 export function decodeSseStream(
   body: ReadableStream<Uint8Array>,
   signal: AbortSignal,
   onEvent: ((data: unknown) => unknown) | null,
-): AsyncIterable<StreamedSseEvent<unknown>> {
+  data?: "json",
+  onFrame?: ((event: StreamedSseEvent<string>) => void) | null,
+): AsyncIterable<StreamedSseEvent<unknown>>;
+export function decodeSseStream(
+  body: ReadableStream<Uint8Array>,
+  signal: AbortSignal,
+  onEvent: ((data: unknown) => unknown) | null,
+  data: "json" | "text",
+  onFrame?: ((event: StreamedSseEvent<string>) => void) | null,
+): AsyncIterable<unknown>;
+export function decodeSseStream(
+  body: ReadableStream<Uint8Array>,
+  signal: AbortSignal,
+  onEvent: ((data: unknown) => unknown) | null,
+  data: "json" | "text" = "json",
+  onFrame: ((event: StreamedSseEvent<string>) => void) | null = null,
+): AsyncIterable<unknown> {
   let consumed = false;
   return {
-    [Symbol.asyncIterator](): AsyncIterator<StreamedSseEvent<unknown>> {
+    [Symbol.asyncIterator](): AsyncIterator<unknown> {
       if (consumed) {
         throw new TypeError("an event stream response body can only be consumed once");
       }
       consumed = true;
-      return sseEvents(body, signal, onEvent);
+      return sseEvents(body, signal, onEvent, data, onFrame);
     },
   };
 }
@@ -1600,11 +1946,10 @@ export function decodeSseStream(
 // this resolves wherever the region lands.
 import type { SseEvent } from "./result.ts";
 
-// The Oasts-owned SSE frame encoder, shared by streaming request bodies and the msw stream
-// resolver so both sides of a round trip frame identically. It is a separate export rather than a
-// wrapper the client applies for the caller: every failure it can raise happens while the stream
-// is being read, which is after the request was dispatched, and the result model has no arm for
-// that. Held here, a bad event is an ordinary exception in the caller's own code.
+// The Oasts-owned SSE frame encoders, shared by streaming request bodies and the msw stream resolver so both sides of a round trip frame identically.
+// For an OpenAPI 3.0/3.1 event stream the request body is bytes, and the caller frames them with these exports directly.
+// For an OpenAPI 3.2 event stream the request body is an iterable of events, which `iterableBody` frames with one of them after dispatch.
+// Either way every failure they can raise happens while the stream is being read, which is after the request was dispatched, so it surfaces as fetch's own rejection, which the result reports as a network failure.
 //
 // Field values are checked, never escaped. SSE defines no escape for a line terminator inside a
 // field, so a value carrying one cannot be represented at all — refusing it is the only option
@@ -1627,11 +1972,12 @@ function sseField(name: "event" | "id", value: string): string {
   return `${name}: ${value}\n`;
 }
 
-function encodeSseFrame<TData>(event: SseEvent<TData>): string {
-  const data = JSON.stringify(event.data);
-  if (data === undefined) {
-    throw new TypeError("SSE event data is not JSON-serializable");
-  }
+/** The `event`, `id` and `retry` lines that precede an event's data, in that order. */
+function sseFieldLines(event: {
+  readonly event?: string;
+  readonly id?: string;
+  readonly retry?: number;
+}): string {
   let frame = "";
   if (event.event !== undefined) {
     frame += sseField("event", event.event);
@@ -1645,18 +1991,93 @@ function encodeSseFrame<TData>(event: SseEvent<TData>): string {
     }
     frame += `retry: ${String(event.retry)}\n`;
   }
-  return `${frame}data: ${data}\n\n`;
+  return frame;
 }
 
-/** Frames typed events as a `text/event-stream` byte stream. */
+function encodeSseFrame<TData>(event: SseEvent<TData>): string {
+  const data = JSON.stringify(event.data);
+  if (data === undefined) {
+    throw new TypeError("SSE event data is not JSON-serializable");
+  }
+  return `${sseFieldLines(event)}data: ${data}\n\n`;
+}
+
+// A text event arrives untyped, so each member is checked before it is framed and a fresh event is built from the checked members only.
+function sseTextEventOf(value: unknown): SseEvent<string> {
+  if (
+    typeof value !== "object" ||
+    value === null ||
+    !("data" in value) ||
+    typeof value.data !== "string"
+  ) {
+    throw new TypeError("SSE text event data must be a string");
+  }
+  const event: SseEvent<string> = { data: value.data };
+  if ("event" in value && value.event !== undefined) {
+    if (typeof value.event !== "string") {
+      throw new TypeError("SSE event field must be a string");
+    }
+    event.event = value.event;
+  }
+  if ("id" in value && value.id !== undefined) {
+    if (typeof value.id !== "string") {
+      throw new TypeError("SSE id field must be a string");
+    }
+    event.id = value.id;
+  }
+  if ("retry" in value && value.retry !== undefined) {
+    if (typeof value.retry !== "number") {
+      throw new TypeError("SSE retry field must be a non-negative safe integer");
+    }
+    event.retry = value.retry;
+  }
+  return event;
+}
+
+function encodeSseTextFrame(value: unknown): string {
+  const event = sseTextEventOf(value);
+  // Each LF in the text starts another `data` line, which the parser joins back with LF.
+  // A CR is a line terminator to the parser too and would come back as an LF, so it cannot round-trip.
+  if (event.data.includes("\r")) {
+    throw new TypeError("SSE text data carries a CR, which cannot be framed");
+  }
+  let lines = "";
+  for (const line of event.data.split("\n")) {
+    lines += `data: ${line}\n`;
+  }
+  return `${sseFieldLines(event)}${lines}\n`;
+}
+
+// `yield*` over a synchronous iterable forwards `return` to it, so cancelling closes a synchronous source as it closes an asynchronous one.
+async function* sseFromSync<T>(events: Iterable<T>): AsyncGenerator<T> {
+  yield* events;
+}
+
+/** Frames typed events as a `text/event-stream` byte stream, with each event's data written as JSON. */
 export function encodeSseEvents<TData>(
-  events: AsyncIterable<SseEvent<TData>>,
+  events: AsyncIterable<SseEvent<TData>> | Iterable<SseEvent<TData>>,
+): ReadableStream<Uint8Array> {
+  return sseFrameStream(events, encodeSseFrame);
+}
+
+/**
+ * Frames events as a `text/event-stream` byte stream, with each event's data written as its raw text.
+ * The data must be a string; each LF in it becomes another `data` line, and a CR is refused because it cannot round-trip.
+ */
+export function encodeSseTextEvents(
+  events: AsyncIterable<unknown> | Iterable<unknown>,
+): ReadableStream<Uint8Array> {
+  return sseFrameStream(events, encodeSseTextFrame);
+}
+
+function sseFrameStream<T>(
+  events: AsyncIterable<T> | Iterable<T>,
+  frameOf: (event: T) => string,
 ): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder();
-  // Taken here rather than in `start`, which would leave `pull` with an `undefined` case that the
-  // streams contract says can never happen — `start` always runs first — and therefore a branch no
-  // test could ever reach.
-  const iterator = events[Symbol.asyncIterator]();
+  // Taken here rather than in `start`, which would leave `pull` with an `undefined` case that the streams contract says can never happen — `start` always runs first — and therefore a branch no test could ever reach.
+  const iterator =
+    Symbol.asyncIterator in events ? events[Symbol.asyncIterator]() : sseFromSync(events);
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
       const step = await iterator.next();
@@ -1666,13 +2087,16 @@ export function encodeSseEvents<TData>(
       }
       let frame: string;
       try {
-        frame = encodeSseFrame(step.value);
+        frame = frameOf(step.value);
       } catch (cause) {
         // Erroring the stream does not run `cancel`, so without this the source iterable is never
         // returned and a generator's own cleanup — a `finally`, an open handle — is held for as
         // long as the caller's scope lives. The original failure is what the reader must see, so
         // the close is best-effort and never replaces it.
-        await iterator.return?.(cause).catch(IGNORE_ITERATOR_CLOSE_FAILURE);
+        // Run inside a promise, so a `return` that throws synchronously or returns a non-promise cannot replace the failure either.
+        await Promise.resolve()
+          .then(() => iterator.return?.(cause))
+          .catch(IGNORE_ITERATOR_CLOSE_FAILURE);
         throw cause;
       }
       controller.enqueue(encoder.encode(frame));
@@ -1682,7 +2106,8 @@ export function encodeSseEvents<TData>(
       // for as long as the caller's own scope lives.
       await iterator.return?.(reason);
     },
-  });
+    // No read-ahead, so the first event is taken from the source only when the body is first read.
+  }, { highWaterMark: 0 });
 }
 //#endregion
 

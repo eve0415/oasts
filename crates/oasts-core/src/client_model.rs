@@ -25,9 +25,10 @@ pub use crate::response_media::ResponseMediaKind as DecoderClass;
 use crate::response_media::response_status_name;
 use crate::response_media::{
     ResponseMediaProjector, ResponseSchemaProjection, classify_response_media,
-    diagnose_operation_response_media, diagnose_unchecked_raw_streams,
+    diagnose_operation_response_media, diagnose_unchecked_raw_streams, media_stream_kind,
     xml_requires_structural_mapping,
 };
+pub use crate::response_media::{SequenceKind, StreamKind};
 use crate::semantic::Analyzed;
 
 const CODE_DEEP_OBJECT_FALSE_EXPLODE: &str = "OASTS5005";
@@ -183,7 +184,18 @@ pub enum BodyPlan {
     /// schema on purpose — the bytes are never validated and never transformed, because both are
     /// whole-value operations over a value that does not exist yet at dispatch time, so a schema
     /// here would only invite a check that has no failure branch to report into.
-    TopLevelStream { media: String, source: SourceRef },
+    /// An OpenAPI 3.2 event stream also accepts the events themselves, which `items` then describes: they are framed after dispatch, for the same reason never validated or transformed, and the schema is only what their type renders from.
+    TopLevelStream {
+        media: String,
+        items: Option<StreamItems>,
+        source: SourceRef,
+    },
+    /// An OpenAPI 3.2 JSON Lines or JSON text sequence request body: the caller's items, framed after dispatch, or bytes it already framed. Like a stream, the items are never validated or transformed.
+    Sequence {
+        media: String,
+        items: StreamItems,
+        source: SourceRef,
+    },
     FormUrlencoded {
         media: String,
         fields: Vec<FormFieldPlan>,
@@ -218,6 +230,13 @@ impl BodyPlan {
             None
         }
     }
+}
+
+/// The items an OpenAPI 3.2 sequential request body carries: how they are framed, and the per-item schema their wire type renders from.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StreamItems {
+    pub kind: SequenceKind,
+    pub schema: SchemaNode,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -955,10 +974,31 @@ pub(crate) fn body_plan_for_media(
     // a marked `+json` or `text/*` body must never be silently buffered by the rule that would
     // otherwise claim it. A media class the compiler already refuses never reaches here — the
     // request diagnostics run that refusal first.
-    if media.streaming_marked || media.essence == "text/event-stream" {
-        BodyPlan::TopLevelStream {
-            media: media.full.clone(),
-            source: media.source.clone(),
+    if let Some(stream) = media_stream_kind(media) {
+        let items = |kind| StreamItems {
+            kind,
+            schema: media.schema.clone(),
+        };
+        match stream {
+            StreamKind::Sse | StreamKind::Raw => BodyPlan::TopLevelStream {
+                media: media.full.clone(),
+                items: None,
+                source: media.source.clone(),
+            },
+            StreamKind::Sequence(kind @ (SequenceKind::SseJson | SequenceKind::SseText { .. })) => {
+                BodyPlan::TopLevelStream {
+                    media: media.full.clone(),
+                    items: Some(items(kind)),
+                    source: media.source.clone(),
+                }
+            }
+            StreamKind::Sequence(kind @ (SequenceKind::JsonLines | SequenceKind::JsonSeq)) => {
+                BodyPlan::Sequence {
+                    media: media.full.clone(),
+                    items: items(kind),
+                    source: media.source.clone(),
+                }
+            }
         }
     } else if is_json(&media.essence) {
         BodyPlan::Json {
@@ -3038,7 +3078,7 @@ fn diagnose_request_media(
                 &media.source,
                 Severity::Error,
             ));
-        } else if media.streaming_marked || media.essence == "text/event-stream" {
+        } else if media_stream_kind(media).is_some() {
             // A streaming request body is carried, not classified further: the string-projection
             // rule below is about converting a typed value to text, and a stream has no value to
             // convert. Reaching that rule would refuse a perfectly sendable byte stream over the
@@ -4837,6 +4877,7 @@ mod tests {
             examples: Vec::new(),
             encodings: Vec::new(),
             streaming_marked,
+            sequence: None,
             oas_version: OasVersion::V3_1,
             source: SourceRef::new("openapi.json", "/media"),
         }
@@ -6784,14 +6825,38 @@ mod tests {
         let ir = Ir::default();
         let projector = PrimitiveDomainProjector::new(&ir);
         for (media, marked, expected) in [
-            ("text/event-stream", false, DecoderClass::StreamingSse),
-            ("text/event-stream", true, DecoderClass::StreamingSse),
-            ("application/stream+json", true, DecoderClass::StreamingRaw),
+            (
+                "text/event-stream",
+                false,
+                DecoderClass::Streaming(crate::response_media::StreamKind::Sse),
+            ),
+            (
+                "text/event-stream",
+                true,
+                DecoderClass::Streaming(crate::response_media::StreamKind::Sse),
+            ),
+            (
+                "application/stream+json",
+                true,
+                DecoderClass::Streaming(crate::response_media::StreamKind::Raw),
+            ),
             // The mark makes an eligible media type an opaque byte stream, whatever the buffered
             // classifier would have made of it.
-            ("text/plain", true, DecoderClass::StreamingRaw),
-            ("application/octet-stream", true, DecoderClass::StreamingRaw),
-            ("application/json", true, DecoderClass::StreamingRaw),
+            (
+                "text/plain",
+                true,
+                DecoderClass::Streaming(crate::response_media::StreamKind::Raw),
+            ),
+            (
+                "application/octet-stream",
+                true,
+                DecoderClass::Streaming(crate::response_media::StreamKind::Raw),
+            ),
+            (
+                "application/json",
+                true,
+                DecoderClass::Streaming(crate::response_media::StreamKind::Raw),
+            ),
             // A media class the buffered classifier refuses keeps its own refusal: the mark is not
             // a way to launder an undecodable entry into a byte stream that generates cleanly.
             ("multipart/mixed", true, DecoderClass::MultipartUnnamed),

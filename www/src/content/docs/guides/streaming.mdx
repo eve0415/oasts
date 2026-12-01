@@ -1,13 +1,14 @@
 ---
 title: Streaming
-description: Server-sent events and raw byte bodies, in both directions, with per-event typing on responses.
+description: Server-sent events, OpenAPI 3.2 JSON Lines and JSON text sequences, and raw byte bodies, in both directions, with events and sequence items typed one by one and raw bytes passed through.
 sidebar:
   order: 3
 ---
 
 A response whose media type is `text/event-stream` becomes an async iterable of typed events — no flag needed, the media type decides.
 A byte body becomes a `ReadableStream` only when you mark its media type with `x-oasts-streaming: true`; without the marker `application/octet-stream` and friends are buffered as `Uint8Array`.
-Both kinds work in either direction.
+In an OpenAPI 3.2 document, JSON Lines and JSON text sequences stream too, item by item, and `text/event-stream` takes the 3.2 reading: see [OpenAPI 3.2 sequential media types](#openapi-32-sequential-media-types).
+Every kind works in either direction.
 
 ## Server-sent events
 
@@ -42,14 +43,16 @@ if (result.outcome === 200) {
 
 The declared schema describes the **decoded** data, never the raw field text.
 `event`, `id` and `retry` are the SSE fields the standard makes available to a dispatched event.
+This is how an OpenAPI 3.0 or 3.1 document is read.
+OpenAPI 3.2 reads `schema` on `text/event-stream` as the whole stream instead, and types each event with `itemSchema`: see [Server-sent events in OpenAPI 3.2](#server-sent-events-in-openapi-32).
 
 ## When a streaming call is "successful"
 
 A streaming branch resolves as soon as the response headers arrive.
 `ok: true` attests three things and no more: the matched status, the selected media type, and that the stream handle was created.
 
-Everything else is proved event by event, as you iterate.
-With [validation](/artifacts/validation) enabled, each event is checked against the declared schema at the moment it is yielded — so a stream that goes wrong on its four-hundredth event fails then, rather than having been declared valid at the start.
+Everything else is proved event by event, or item by item, as you iterate.
+With [validation](/artifacts/validation) enabled, each event or sequence item is checked against the declared schema at the moment it is yielded — so a stream that goes wrong on its four-hundredth event fails then, rather than having been declared valid at the start.
 
 <Aside type="caution" title="Mid-stream failures throw from the loop">
   They are not a result branch — the result already resolved.
@@ -61,7 +64,14 @@ type StreamFailure =
   | { kind: "raw"; bytesRead: number; cause: unknown };
 ```
 
-  `eventsYielded` and `bytesRead` tell you how far the consumer actually got, which is what you need to resume or to report.
+  Server-sent events throw the `sse` arm in every OpenAPI version.
+  A JSON Lines or JSON text sequence response throws a `SequenceStreamFailure` instead, for the same causes and for a JSON Lines line that is not JSON (a JSON text sequence skips such a record instead):
+
+```ts
+type SequenceStreamFailure = { kind: "sequence"; itemsYielded: number; cause: unknown };
+```
+
+  `eventsYielded`, `itemsYielded` and `bytesRead` tell you how far the consumer actually got, which is what you need to resume or to report.
 </Aside>
 
 ```ts
@@ -117,21 +127,218 @@ export type UploadBlobInput = {
 await uploadBlob(transport, { body: file.stream() });
 ```
 
-Per-event typing is response-side only.
+In an OpenAPI 3.0 or 3.1 document, per-event typing is response-side only.
 An SSE **request** body is also a `ReadableStream<Uint8Array>`, so frame your events with the generated `encodeSseEvents` helper:
 
 ```ts
 await publishTicks(transport, { body: encodeSseEvents(ticks) });
 ```
 
+A request stream stays bytes there because framing happens after the request is dispatched, and by then the result has no branch left to report a framing failure in.
+An OpenAPI 3.2 sequential request body takes the items themselves and accepts that tradeoff: see [Sending items](#sending-items).
+
+## OpenAPI 3.2 sequential media types
+
+In an OpenAPI 3.2 document the media type alone decides that a request or response body is a sequence, with no `x-oasts-streaming` marker:
+
+- `application/jsonl` and `application/x-ndjson` are JSON Lines, one JSON value per line
+- `application/json-seq`, and any subtype ending in `+json-seq`, are [JSON text sequences](#json-text-sequences)
+- `text/event-stream` is server-sent events, read as [OpenAPI 3.2 describes them](#server-sent-events-in-openapi-32)
+
+`x-oasts-streaming` still turns any other media type into a raw byte stream.
+An OpenAPI 3.0 or 3.1 document reads none of these as a sequence, and its `text/event-stream` keeps the reading at the top of this page.
+Parameter, header and querystring `content` is always read as one value.
+
+### Typing each item
+
+`itemSchema` types each item.
+Without it, `schema` describes the whole sequence as an array, so an array schema's `items` types each item:
+
+```yaml title="openapi.yaml"
+/feed:
+  get:
+    operationId: watchFeed
+    responses:
+      "200":
+        description: One tick per line.
+        content:
+          application/jsonl:
+            itemSchema: { $ref: "#/components/schemas/Tick" }
+/feed/legacy:
+  get:
+    operationId: watchLegacyFeed
+    responses:
+      "200":
+        description: One tick per line, described as the whole array.
+        content:
+          application/x-ndjson:
+            schema:
+              type: array
+              items: { $ref: "#/components/schemas/Tick" }
+```
+
+```ts title="generated/types/operations/watchfeed.ts"
+export type WatchFeedResponse200 = AsyncIterable<Tick>;
+```
+
+```ts title="generated/types/operations/watchlegacyfeed.ts"
+export type WatchLegacyFeedResponse200 = AsyncIterable<Tick>;
+```
+
+A `schema` that is not an array schema leaves each item untyped and gets an `OASTS2118` warning; declare `itemSchema` to type it.
+`schema: true` and `schema: {}` leave the items untyped without one, and so does an array schema with `prefixItems`, which types positions rather than every item alike.
+When both are declared, `itemSchema` types the items and `schema` is still checked for its own diagnostics.
+An entry with only `schema` still streams: its array-level keywords such as `maxItems` are not applied, because the sequence never exists as one array.
+`itemSchema` on any other media type, `multipart/*` included, gets an `OASTS2110` warning and is ignored.
+
+Items render their application form, like events: under [`types.dateTime: date`](/guides/dates) each `Tick` arrives with its `Date`, converted as it is yielded.
+
+```ts
+const result = await watchFeed(transport, {});
+
+if (result.ok) {
+  for await (const tick of result.data) {
+    tick.at; // Date
+  }
+}
+```
+
+### JSON Lines
+
+Each item ends at a line feed, and a carriage return before it is read as JSON whitespace.
+A line that is empty or only whitespace is skipped, and a last line with no line feed is still an item.
+A line that is not JSON fails the stream with a `SequenceStreamFailure`.
+
+### JSON text sequences
+
+An OpenAPI 3.2 `application/json-seq` body, or one of any `+json-seq` type, is read as an RFC 7464 JSON text sequence: each item starts with the record separator (RS, `0x1E`) and ends at the next one.
+A run of record separators carries no empty items between them.
+A record whose value is a number, `true`, `false` or `null` with no whitespace after it is dropped, because RFC 7464 section 2.4 requires a parser to treat it as possibly truncated: `RS 123 RS` might have been `1234` cut short.
+The runtime's encoders write a line feed after every value, so a sequence they produce never meets that rule.
+A record that is not JSON, a whitespace-only one included, is skipped and the items after it still arrive, as RFC 7464 sections 2.1 and 2.3 recommend: `RS {"a" RS {"b":1} LF` yields only `{"b":1}`.
+The generated client skips such a record without reporting it; `decodeJsonSequence` in the emitted `runtime/serialize`, and `decodeSequenceBody` in the MSW runtime, take an optional last argument that is called with each skipped record and its parse error, and a callback that throws fails the stream.
+A record that parses but fails response validation still fails the stream, and so does anything other than whitespace before the first record separator, with a `SequenceStreamFailure`.
+
+### Server-sent events in OpenAPI 3.2
+
+Each event is the event object itself, with its `data`, `event`, `id` and `retry` fields.
+Its `data` is JSON-decoded only when the item schema's `properties.data` declares a JSON `contentMediaType` (`application/json` or a `+json` type) and no `contentEncoding`.
+The event is then typed `SseEvent<T>`, where its `contentSchema` gives `T` for the decoded data, which is `unknown` when there is none:
+
+```yaml title="openapi.yaml"
+/ticks:
+  get:
+    operationId: watchTicks
+    responses:
+      "200":
+        description: One tick per event.
+        content:
+          text/event-stream:
+            itemSchema:
+              type: object
+              required: [data]
+              properties:
+                event: { const: tick }
+                data:
+                  type: string
+                  contentMediaType: application/json
+                  contentSchema: { $ref: "#/components/schemas/Tick" }
+                id: { type: string }
+```
+
+```ts title="generated/types/operations/watchticks.ts"
+export type WatchTicksResponse200 = AsyncIterable<SseEvent<Tick>>;
+```
+
+The rest of the item schema, such as `event: { const: tick }` here, is not reflected in the type.
+With response validation enabled, each framed event is first checked against the whole item schema, with `data` still the field text, and then its decoded data against the `contentSchema`.
+The event itself is never converted; only its decoded data is.
+
+Any other event keeps `data` as the field text and is typed by the item schema, or as `SseEvent<string>` when there is none:
+
+```ts title="generated/types/operations/watchmessages.ts"
+export type WatchMessagesResponse200 = AsyncIterable<{
+  data: string;
+  event?: string;
+}>;
+```
+
+The `properties` that decide are those of the first schema along the item schema's `$ref` chain that declares any `properties`.
+An item schema that declares `properties` without `data` beside its `$ref` therefore reads `data` as text, even when the referenced event schema declares JSON `data`.
+A `data` declared inside an `allOf`, `oneOf` or `anyOf` branch is never consulted, so the specification's own example in section 4.14.6.3, which declares its JSON `data` in one `oneOf` branch beside a `$ref` to a generic event schema, is read as text data.
+
+### Sending items
+
+A 3.2 sequential request body takes the items, synchronous or asynchronous, or bytes you have already framed:
+
+```ts title="generated/types/operations/uploadticks.ts"
+export type UploadTicksRequest = {
+  body: ReadableStream<Uint8Array> | AsyncIterable<TickWire> | Iterable<TickWire>;
+};
+```
+
+```ts title="generated/types/operations/publishticks.ts"
+export type PublishTicksRequest = {
+  body: ReadableStream<Uint8Array> | AsyncIterable<SseEvent<TickWire>> | Iterable<SseEvent<TickWire>>;
+};
+```
+
+```ts
+await uploadTicks(transport, { body: ticks });
+```
+
+An event whose `data` stays text is typed by its item schema joined with `{ data: string; event?: string; id?: string; retry?: number }`, the fields the encoder frames, so an event without a string `data` does not type-check even where the item schema leaves `data` optional.
+An MSW resolver returning such events as a response's items takes the same type.
+
+A `ReadableStream` is sent untouched, and stays yours to cancel.
+An iterable is read only as the body is read, which is `fetch` sending it unless a middleware reads it first: no item is taken before then, so a generator has not started when the request middleware runs.
+An item that cannot be framed therefore errors the body `fetch` is already sending, and the result is the `network` outcome.
+A call that ends before `fetch` resolves, because the signal was aborted, a middleware threw or `fetch` rejected, closes the iterable by calling its iterator's `return()`, so a generator's `finally` runs if it had started.
+Once `fetch` resolves, the rest of the iterable is left to `fetch`.
+For the same reason items are typed and sent in their wire form: no per-item request validation or conversion runs.
+
+### int64 under `bigint`
+
+`JSON.parse` cannot preserve an integer beyond the safe range, and request items are framed after dispatch without conversion, so a `bigint` never reaches the wire in its JSON form.
+Under [`types.integer: bigint`](/artifacts/types#integer-width), an item schema that reaches a `format: int64` is therefore refused with `OASTS4302`, on a JSON Lines or JSON text sequence response, on server-sent events whose `data` is JSON, and on a sequential request body.
+
+### Media Type Object references
+
+An OpenAPI 3.2 `content` entry can be a `$ref` to a Media Type Object under `components.mediaTypes`, and is read exactly as if it were written in place:
+
+```yaml title="openapi.yaml"
+components:
+  mediaTypes:
+    TickLines:
+      itemSchema: { $ref: "#/components/schemas/Tick" }
+paths:
+  /ticks/export:
+    get:
+      operationId: exportTicks
+      responses:
+        "200":
+          description: Every tick, one per line.
+          content:
+            application/jsonl: { $ref: "#/components/mediaTypes/TickLines" }
+```
+
+In an OpenAPI 3.0 or 3.1 document the `$ref` gets an `OASTS2201` warning and is ignored, so the entry is read without a schema.
+`itemSchema` on a Media Type Object there gets the same warning and is not read.
+
 ## What the other artifacts do with streams
 
-- **[Validation](/artifacts/validation)** — SSE events are validated individually, as wire values. Raw streams are not validated.
-- **[MSW](/artifacts/msw)** — an operation with a streaming body has no buffered value to project in either direction, so it gets no handler and an `OASTS6206` warning naming it. The rest of the document still generates handlers.
-- **[TanStack Query](/artifacts/tanstack)** — a streaming operation gets **no** descriptor at all, read or write, and an `OASTS6301` warning says why: a response stream is consumable once and cannot be handed to two cache readers, and a request-body stream cannot be re-sent on a retry. Call the client operation directly.
+- **[Validation](/artifacts/validation)** — on the response side, SSE events and OpenAPI 3.2 sequence items are validated individually, as wire values. Request items and raw streams are not validated.
+- **[MSW](/artifacts/msw)** — a streaming response's handler returns the framed bytes as a `ReadableStream<Uint8Array>`. For an OpenAPI 3.2 sequential response it can return the items instead, as a synchronous or asynchronous iterable, and the handler frames them. A 3.2 JSON Lines or JSON text sequence request body reaches the resolver as an `AsyncIterable` of decoded items; a JSON Lines line that does not parse rejects the iteration with a `body-decode` handler error, and a JSON text sequence record that does not parse is skipped. Any other streaming request body, raw bytes or server-sent events in any version, has no buffered value to project, so its operation gets no handler and an `OASTS6206` warning naming it. The rest of the document still generates handlers.
+- **[TanStack Query](/artifacts/tanstack)** — a streaming operation gets **no** descriptor at all, read or write, and an `OASTS6301` warning says why: a response stream is consumable once and cannot be handed to two cache readers, and a request-body stream cannot be re-sent on a retry. OpenAPI 3.2 sequential bodies count as streams in either direction, since an iterable cannot be re-sent either. Call the client operation directly.
+
+<Aside type="caution" title="One framing per content type in an MSW handler">
+  A handler frames the items it returns by content type, not by status.
+  An operation declaring one content type with two framings, such as `text/event-stream` with JSON `data` on one status and text `data` on another, cannot serve both from one handler, so it gets no handler and an `OASTS6209` warning naming the content type and both statuses.
+  The rest of the document still generates handlers.
+</Aside>
 
 <Aside type="note">
-  A response the document declares as bodyless (`HEAD`, or an exact `204`, `205` or `304`) that also lists `text/event-stream` gets an `OASTS5204` warning.
+  A response the document declares as bodyless (`HEAD`, or an exact `204`, `205` or `304`) that also lists a streaming media type, `text/event-stream` or in OpenAPI 3.2 any sequential media type, gets an `OASTS5204` warning.
   The status wins in the client: the branch delivers `undefined` and no stream is opened.
   The types artifact still names the declared stream type for that key, so read the client's result type as the authority.
 </Aside>

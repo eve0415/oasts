@@ -40,9 +40,9 @@ export type SuccessEnvelope<R> = R extends { readonly ok: true; readonly data: i
   ? { data: D; meta: M }
   : never;
 
-// One dispatched server-sent event. `data` is the event's data buffer after JSON decoding — the
-// declared schema describes that decoded value, never the raw field text — and the three optional
-// members carry the SSE fields the standard makes available to a dispatched event.
+// One dispatched server-sent event, whose three optional members carry the SSE fields the standard makes available to a dispatched event.
+// When the event's data is JSON, `data` is the data buffer after JSON decoding, and the declared schema describes that decoded value.
+// When it is text, as an OpenAPI 3.2 event stream declares unless its `data` names a JSON `contentMediaType`, `data` is the raw field text and the event is an `SseEvent<string>`.
 export type SseEvent<TData> = {
   data: TData;
   event?: string;
@@ -53,6 +53,10 @@ export type SseEvent<TData> = {
 export type StreamFailure =
   | { kind: 'sse'; eventsYielded: number; cause: unknown }
   | { kind: 'raw'; bytesRead: number; cause: unknown };
+
+// What a streamed body throws mid-stream: an event stream throws the `sse` arm of `StreamFailure`, a raw stream errors with its `raw` arm, and a JSON Lines or JSON text sequence throws a `SequenceStreamFailure`.
+// `itemsYielded` counts the items the consumer received before the failure, saturating like the other stream counters.
+export type SequenceStreamFailure = { kind: 'sequence'; itemsYielded: number; cause: unknown };
 
 export type SourcePointer = { readonly logicalSourceId: string; readonly jsonPointer: string };
 export type ApplicationPath = readonly (string | number)[]; // empty array = the root value

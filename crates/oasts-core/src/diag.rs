@@ -106,6 +106,16 @@ pub struct Diagnostic {
 }
 
 impl Diagnostic {
+    /// What makes two diagnostics the same report: one code, at one place, saying one thing.
+    pub(crate) fn identity(&self) -> (&str, Option<&str>, Option<&str>, &str) {
+        (
+            self.code,
+            self.source_id.as_deref(),
+            self.json_pointer.as_deref(),
+            self.message.as_str(),
+        )
+    }
+
     /// Creates a configuration error without source-location metadata.
     #[must_use]
     pub fn config(code: &'static str, message: impl Into<String>) -> Self {

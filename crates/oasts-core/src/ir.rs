@@ -412,8 +412,9 @@ pub struct MediaType {
     pub(crate) range_kind: crate::media::MediaRangeKind,
     /// Content-map key exactly as written in the source document.
     pub raw_name: String,
+    /// The schema of the content. For an OpenAPI 3.2 sequential media type (`sequence` is `Some`) it is the schema of each streamed item instead, the meaning `schema` already has for an OpenAPI 3.0/3.1 `text/event-stream`: the `itemSchema`, or the `items` of an array `schema`, or, for server-sent events whose `data` is JSON, the `contentSchema` of the decoded `data`.
     pub schema: SchemaNode,
-    /// Whether the Media Type Object declared a schema rather than leaving it unconstrained.
+    /// Whether the Media Type Object declared `schema` rather than leaving it unconstrained. For an OpenAPI 3.2 sequential media type it says whether the per-item schema was declared.
     pub schema_present: bool,
     /// Media-type examples paired with a stable source label.
     pub examples: Vec<(String, Value)>,
@@ -421,9 +422,34 @@ pub struct MediaType {
     pub encodings: Vec<(String, EncodingObject)>,
     /// Whether the Media Type Object explicitly opts into streaming semantics.
     pub streaming_marked: bool,
+    /// How an OpenAPI 3.2 request body or response sequential media type frames its items, decided by the canonical essence. Always `None` before OpenAPI 3.2, where `text/event-stream` is still recognised by its essence, and in parameter, header and querystring content, which is read as one value.
+    pub sequence: Option<Sequence>,
     /// Source document line, retained for version-indexed Encoding Object rules.
     pub oas_version: OasVersion,
     pub source: SourceRef,
+}
+
+/// The framing of an OpenAPI 3.2 sequential media type (§4.14.3.1), each item of which `MediaType.schema` describes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Sequence {
+    /// `application/jsonl` or `application/x-ndjson`: one JSON value per line.
+    JsonLines,
+    /// `application/json-seq` or any `+json-seq` subtype: RFC 7464 JSON text sequences.
+    JsonSeq,
+    /// `text/event-stream`: each item is a server-sent event object.
+    EventStream(SseData),
+}
+
+/// How an OpenAPI 3.2 server-sent event's `data` field is read.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SseData {
+    /// The event schema's `data` declares a JSON `contentMediaType` and no `contentEncoding`, so `data` is JSON-decoded and `MediaType.schema` describes the decoded value.
+    Json {
+        /// The event item schema, which applies to each framed event, its `data` still a string, before that `data` is decoded (§4.14.3.1.1).
+        envelope: Box<SchemaNode>,
+    },
+    /// `data` stays the field's raw text and `MediaType.schema` describes the whole event object.
+    Text,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

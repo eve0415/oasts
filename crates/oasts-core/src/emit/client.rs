@@ -8,7 +8,7 @@ use crate::client_model::{
     FieldSerializationPlan, FormFieldPlan, HelperId, MultipartResponsePayload,
     MultipartResponsePlan, MultipartResponseShape, OperationPlan, ParameterPlan, PartMediaPlan,
     PayloadDisposition, PayloadKind, QuerystringEncoding, QuerystringPlan, ResponseMatchKind,
-    ResponseMediaPlan, ResponsePlan,
+    ResponseMediaPlan, ResponsePlan, StreamItems,
 };
 use crate::config::{
     AuthEnforcement, CacheMode, CredentialsMode, DocumentationConfig, FetchDefaults, RedirectMode,
@@ -19,7 +19,7 @@ use crate::ir::{
     QuerystringParam, SchemaNode, SecKind, SegmentPart, ServerVariable,
 };
 use crate::media::media_essence;
-use crate::response_media::StreamKind;
+use crate::response_media::{SequenceKind, StreamKind};
 use crate::transform::TransformKind;
 use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
@@ -31,9 +31,9 @@ use super::validators::{
 };
 use super::{
     ClientDocKind, Emitter as TypesEmitter, GeneratedFile, ParameterGroup, RequestBodyAccess,
-    TypeAxis, TypePosition, assign_import_aliases, encode_comment_text, import_clause,
-    import_extension, push_indent, render_property_key, render_ts_string,
-    request_body_validator_positions, response_media_names, uppercase_first,
+    StreamedUnits, TypeAxis, TypePosition, assign_import_aliases, encode_comment_text,
+    import_clause, import_extension, push_indent, render_property_key, render_ts_string,
+    request_body_validator_positions, response_media_names, sse_envelope_name, uppercase_first,
     write_client_operation_tsdoc, write_source_metadata,
 };
 
@@ -74,11 +74,21 @@ pub(crate) fn emit_client_from_model(
         if plan_decodes_sse(plan) {
             helper_ids.insert(SSE_DECODE_REGION.to_owned());
             helper_ids.insert(RAW_STREAM_REGION.to_owned());
-        } else if plan_reads_raw_stream(plan) {
+        }
+        if plan_decodes_sequence(plan) {
+            helper_ids.insert(SEQUENCE_DECODE_REGION.to_owned());
             helper_ids.insert(RAW_STREAM_REGION.to_owned());
         }
-        if plan.body_plan.as_ref().is_some_and(body_sends_event_stream) {
-            helper_ids.insert(SSE_ENCODE_REGION.to_owned());
+        if plan_reads_raw_stream(plan) {
+            helper_ids.insert(RAW_STREAM_REGION.to_owned());
+        }
+        if let Some(body) = &plan.body_plan {
+            if body_sends_event_stream(body) {
+                helper_ids.insert(SSE_ENCODE_REGION.to_owned());
+            }
+            for_each_stream_items(body, &mut |items| {
+                helper_ids.insert(sequence_encoder(items.kind).0.to_owned());
+            });
         }
         let relative_path = format!("{}/operations/{file_base}.ts", model.dirs.client);
         registrar.register_path(&relative_path, &operation.source);
@@ -373,13 +383,22 @@ fn emit_operation(
     // names its payload through the types artifact, which imports its own copy. Importing it
     // regardless would leave an unused binding in most streaming modules, which is a hard failure
     // under a consumer's `noUnusedLocals`.
+    // An OpenAPI 3.2 event-stream request body renders its events inline in the input, so it writes the word too.
     let uses_sse_event = plan.response_table.iter().any(|response| {
         matches!(response.payload, PayloadDisposition::Payload)
             && renders_payload_inline(response)
-            && response
-                .media
-                .iter()
-                .any(|entry| entry.decoder == DecoderClass::StreamingSse)
+            && response.media.iter().any(|entry| {
+                entry
+                    .decoder
+                    .stream()
+                    .is_some_and(|kind| kind.names_sse_event(false))
+            })
+    }) || plan.body_plan.as_ref().is_some_and(|body| {
+        let mut names = false;
+        for_each_stream_items(body, &mut |items| {
+            names |= StreamKind::Sequence(items.kind).names_sse_event(true);
+        });
+        names
     });
     let mut component_imports = BTreeMap::<String, BTreeSet<String>>::new();
     let documentation = model.config.documentation.clone();
@@ -489,13 +508,16 @@ fn emit_operation(
             let mut globals = super::representation_globals(&model.config.types);
             globals.extend(super::querystring_globals(model, operation));
             let extended;
-            let reserved = if globals.is_empty() {
+            // A module writing `SseEvent` imports it from the runtime, so a component of that name is aliased away from it.
+            globals.extend(super::operation_stream_globals(operation));
+            let reserved = if globals.is_empty() && !uses_sse_event {
                 client_module_bindings()
             } else {
                 extended = client_module_bindings()
                     .iter()
                     .copied()
                     .chain(globals)
+                    .chain(uses_sse_event.then_some("SseEvent"))
                     .collect::<BTreeSet<&str>>();
                 &extended
             };
@@ -583,19 +605,19 @@ fn emit_operation(
         .validation
         .as_ref()
         .is_some_and(|validation| !validation.response);
-    let streaming_response = plan.response_table.iter().any(|response| {
-        matches!(response.payload, PayloadDisposition::Payload)
-            && !matches!(
-                response_body_side(response.kind, &response.match_key),
-                ResponseBody::Error
-            )
-            && response.media.iter().any(|entry| {
-                matches!(
-                    entry.decoder,
-                    DecoderClass::StreamingSse | DecoderClass::StreamingRaw
-                )
+    let streamed = StreamedUnits::of(
+        plan.response_table
+            .iter()
+            .filter(|response| {
+                matches!(response.payload, PayloadDisposition::Payload)
+                    && !matches!(
+                        response_body_side(response.kind, &response.match_key),
+                        ResponseBody::Error
+                    )
             })
-    });
+            .flat_map(|response| &response.media)
+            .filter_map(|entry| entry.decoder.stream()),
+    );
     let decoding_notes = multipart_decoding_notes(plan);
     let (validate_request, validate_response) = validation_flags(model);
     let request_checks = request_validation_checks(
@@ -691,8 +713,16 @@ fn emit_operation(
     if plan_decodes_sse(plan) {
         helper_names.insert(SSE_DECODER);
     }
+    if plan_decodes_sequence(plan) {
+        helper_names.insert(SEQUENCE_DECODER);
+    }
     if plan_reads_raw_stream(plan) {
         helper_names.insert(RAW_STREAM_READER);
+    }
+    if let Some(body) = &plan.body_plan {
+        for_each_stream_items(body, &mut |items| {
+            helper_names.insert(sequence_encoder(items.kind).1);
+        });
     }
     if !helper_names.is_empty() {
         output.push_str("import { ");
@@ -813,7 +843,7 @@ fn emit_operation(
         &model.config.documentation,
         ClientDocKind::Declaration,
         unchecked_response,
-        streaming_response,
+        streamed,
         &decoding_notes,
     );
     output.push_str("export type ");
@@ -839,7 +869,7 @@ fn emit_operation(
         &model.config.documentation,
         ClientDocKind::Declaration,
         unchecked_response,
-        streaming_response,
+        streamed,
         &decoding_notes,
     );
     output.push_str(&result_type);
@@ -849,6 +879,10 @@ fn emit_operation(
     output.push('\n');
 
     for check in &event_checks {
+        if let Some(envelope) = &check.envelope {
+            write_envelope_check(&mut output, envelope);
+            output.push('\n');
+        }
         write_event_check(&mut output, check);
         output.push('\n');
     }
@@ -872,7 +906,7 @@ fn emit_operation(
         &model.config.documentation,
         ClientDocKind::ResultFunction,
         unchecked_response,
-        streaming_response,
+        streamed,
         &decoding_notes,
     );
     output.push_str("export async function ");
@@ -901,7 +935,7 @@ fn emit_operation(
         &model.config.documentation,
         ClientDocKind::ThrowFunction,
         unchecked_response,
-        streaming_response,
+        streamed,
         &decoding_notes,
     );
     output.push_str("export async function ");
@@ -1060,7 +1094,7 @@ pub(super) fn response_conversions(
             // apply. Streaming-marked entries of the JSON family are excluded by the decoder for
             // the same reason they are above: their payload is bytes, not events.
             let converts_events = |entry: &ResponseMediaPlan| {
-                entry.decoder == DecoderClass::StreamingSse
+                entry.decoder.stream().is_some_and(StreamKind::checks_items)
                     && model.transform_facts().reaches(&entry.schema)
             };
             if !response.content_type_discriminated && !response.media.iter().any(&converts_events)
@@ -1092,10 +1126,12 @@ pub(super) fn response_conversions(
                 .filter_map(|(index, (entry, name))| {
                     // `Event` distinguishes the pair from the entry's own payload, which an event
                     // entry still declares wherever the branch renders its arms inline.
-                    if converts_events(entry) {
+                    if let Some(stream) = entry.decoder.stream()
+                        && converts_events(entry)
+                    {
                         Some(EntryConversion {
                             index,
-                            name: format!("{}Event", name.name),
+                            name: format!("{}{}", name.name, stream.item_noun()),
                             per_event: true,
                         })
                     } else if converts(entry) {
@@ -1578,10 +1614,8 @@ fn response_validator_names<'plan>(
         .iter()
         .enumerate()
         .filter(|(_, media)| {
-            matches!(
-                media.decoder,
-                DecoderClass::Json | DecoderClass::StreamingSse
-            )
+            media.decoder == DecoderClass::Json
+                || media.decoder.stream().is_some_and(StreamKind::checks_items)
         })
         .collect::<Vec<_>>();
     if validated.is_empty() {
@@ -1640,6 +1674,13 @@ pub(super) struct EventCheck {
     /// schema reaches. `decode{pair}` is the codec and `{pair}Wire` the value it accepts.
     pub(super) pair: Option<String>,
     pub(super) function: String,
+    /// The check of an OpenAPI 3.2 JSON-data event's envelope, run on each framed event before its `data` is decoded: the validator it calls and the function declared to wrap it. Present only where response validation is on.
+    pub(super) envelope: Option<EnvelopeCheck>,
+}
+
+pub(super) struct EnvelopeCheck {
+    pub(super) validator: String,
+    pub(super) function: String,
 }
 
 /// The per-event pipelines this operation declares: one per event stream that validates its events,
@@ -1669,28 +1710,43 @@ fn event_pipelines(
                 .media
                 .iter()
                 .enumerate()
-                .filter(|(_, media)| media.decoder == DecoderClass::StreamingSse)
-                .filter_map(move |(media_index, _)| {
+                .filter_map(|(media_index, media)| {
+                    let stream = media.decoder.stream()?;
+                    stream.checks_items().then_some((media_index, stream))
+                })
+                .filter_map(move |(media_index, stream)| {
                     let validator = validators
                         .iter()
                         .find(|(index, _, _)| *index == media_index)
                         .map(|(_, _, name)| name.clone());
                     let pair = event_pair_alias(conversions.get(response_index), media_index)
                         .map(str::to_owned);
+                    let noun = stream.item_noun();
                     // The wrapper is named after whichever half is present, and the two agree
                     // wherever both are: each is `response_media_names` over the same status, and
                     // an event entry is in both name spaces.
                     let base = match (&validator, &pair) {
                         (Some(validator), _) => validator.trim_start_matches("validate").to_owned(),
-                        (None, Some(pair)) => pair.trim_suffix("Event").to_owned(),
+                        (None, Some(pair)) => pair.trim_suffix(noun).to_owned(),
                         (None, None) => return None,
+                    };
+                    // The envelope is validated only, never converted, so it is bound exactly where the decoded data is validated.
+                    let envelope = match (stream, &validator) {
+                        (StreamKind::Sequence(SequenceKind::SseJson), Some(validator)) => {
+                            Some(EnvelopeCheck {
+                                validator: sse_envelope_name(validator),
+                                function: format!("check{base}Frame"),
+                            })
+                        }
+                        _ => None,
                     };
                     Some(EventCheck {
                         response_index,
                         media_index,
-                        function: format!("check{base}Event"),
+                        function: format!("check{base}{noun}"),
                         validator,
                         pair,
+                        envelope,
                     })
                 })
                 .collect::<Vec<_>>()
@@ -1778,6 +1834,12 @@ fn write_validator_imports(
                 .filter_map(|check| check.headers_validator.as_deref()),
         )
         .chain(events.iter().filter_map(|check| check.validator.as_deref()))
+        .chain(
+            events
+                .iter()
+                .filter_map(|check| check.envelope.as_ref())
+                .map(|envelope| envelope.validator.as_str()),
+        )
         .collect::<BTreeSet<_>>();
     output.push_str("import { ");
     output.push_str(&validators.into_iter().collect::<Vec<_>>().join(", "));
@@ -2037,6 +2099,21 @@ fn write_event_check(output: &mut String, check: &EventCheck) {
     output.push_str("}\n");
 }
 
+/// The check of each framed OpenAPI 3.2 JSON-data event, its `data` still the field text, against the event schema. The runtime runs it before decoding `data` and ignores what it returns, so it only throws.
+fn write_envelope_check(output: &mut String, envelope: &EnvelopeCheck) {
+    let EnvelopeCheck {
+        validator,
+        function,
+    } = envelope;
+    output.push_str(&format!("function {function}(event: unknown): void {{\n"));
+    output.push_str("  const frameIssues: Issue[] = [];\n");
+    output.push_str(&format!("  {validator}(event, [], frameIssues);\n"));
+    output.push_str("  if (frameIssues.length > 0) {\n");
+    output.push_str("    throw frameIssues;\n");
+    output.push_str("  }\n");
+    output.push_str("}\n");
+}
+
 fn write_body_validator_call(body: &mut String, indent: &str, check: &BodyCheck) {
     let validator = &check.validator;
     match check.body {
@@ -2114,6 +2191,7 @@ const CLIENT_MODULE_BINDINGS: &[&str] = &[
     "executeOrThrow",
     "headerKeyCredential",
     "httpSchemeCredential",
+    "iterableBody",
     "jsonBody",
     "jsonQuerystring",
     "multipartBody",
@@ -2125,7 +2203,12 @@ const CLIENT_MODULE_BINDINGS: &[&str] = &[
     "urlencodedBody",
     "urlencodedQuerystring",
     // runtime/serialize
+    "decodeJsonSequence",
     "decodeMultipartResponse",
+    "encodeJsonLines",
+    "encodeJsonSeq",
+    "encodeSseEvents",
+    "encodeSseTextEvents",
     // validators/runtime
     "Issue",
     // types/headers
@@ -2256,6 +2339,7 @@ fn body_uses_json_alias(plan: &BodyPlan) -> bool {
         BodyPlan::TopLevelText { .. }
         | BodyPlan::TopLevelBinary { .. }
         | BodyPlan::TopLevelStream { .. }
+        | BodyPlan::Sequence { .. }
         | BodyPlan::FormUrlencoded { .. }
         | BodyPlan::Multipart { .. } => false,
     }
@@ -2308,10 +2392,43 @@ fn collect_body_imports(
                 collect_discriminated_body_imports(renderer, &arm.plan, axis, inline_json, imports);
             }
         }
+        // The items of an OpenAPI 3.2 sequential body render on the wire surface on either axis, because no conversion runs on them.
+        BodyPlan::TopLevelStream {
+            items: Some(items), ..
+        }
+        | BodyPlan::Sequence { items, .. } => {
+            renderer.collect_operation_imports(
+                &items.schema,
+                TypePosition::Request,
+                TypeAxis::Wire,
+                imports,
+            );
+        }
         BodyPlan::Json { .. }
         | BodyPlan::TopLevelText { .. }
         | BodyPlan::TopLevelBinary { .. }
-        | BodyPlan::TopLevelStream { .. } => {}
+        | BodyPlan::TopLevelStream { items: None, .. } => {}
+    }
+}
+
+/// Visits the items of every OpenAPI 3.2 sequential arm of a body, a discriminated body's arms included.
+fn for_each_stream_items<'plan>(plan: &'plan BodyPlan, visit: &mut impl FnMut(&'plan StreamItems)) {
+    match plan {
+        BodyPlan::TopLevelStream {
+            items: Some(items), ..
+        }
+        | BodyPlan::Sequence { items, .. } => visit(items),
+        BodyPlan::ContentTypeDiscriminated { arms, .. } => {
+            for arm in arms {
+                for_each_stream_items(&arm.plan, visit);
+            }
+        }
+        BodyPlan::Json { .. }
+        | BodyPlan::TopLevelText { .. }
+        | BodyPlan::TopLevelBinary { .. }
+        | BodyPlan::TopLevelStream { items: None, .. }
+        | BodyPlan::FormUrlencoded { .. }
+        | BodyPlan::Multipart { .. } => {}
     }
 }
 
@@ -2343,6 +2460,7 @@ fn json_body_count(plan: &BodyPlan) -> usize {
         BodyPlan::TopLevelText { .. }
         | BodyPlan::TopLevelBinary { .. }
         | BodyPlan::TopLevelStream { .. }
+        | BodyPlan::Sequence { .. }
         | BodyPlan::FormUrlencoded { .. }
         | BodyPlan::Multipart { .. } => 0,
     }
@@ -2555,7 +2673,19 @@ fn render_body_input(
         }
         BodyPlan::TopLevelText { .. } => "string".to_owned(),
         BodyPlan::TopLevelBinary { .. } => "Uint8Array".to_owned(),
-        BodyPlan::TopLevelStream { .. } => "ReadableStream<Uint8Array>".to_owned(),
+        BodyPlan::TopLevelStream { items: None, .. } => "ReadableStream<Uint8Array>".to_owned(),
+        // The same rule the types artifact renders the body with, so the two cannot disagree.
+        BodyPlan::TopLevelStream {
+            items: Some(items), ..
+        }
+        | BodyPlan::Sequence { items, .. } => renderer.media_payload_type(
+            "",
+            &items.schema,
+            Some(StreamKind::Sequence(items.kind)),
+            TypePosition::Request,
+            axis,
+            indent,
+        ),
         BodyPlan::FormUrlencoded { fields, .. } | BodyPlan::Multipart { fields, .. } => {
             render_form_input(renderer, fields, indent, axis)
         }
@@ -2926,11 +3056,7 @@ fn response_entry_payload_type(
         None => renderer.media_payload_type(
             media_essence(&entry.media),
             &entry.schema,
-            match entry.decoder {
-                DecoderClass::StreamingSse => Some(StreamKind::Sse),
-                DecoderClass::StreamingRaw => Some(StreamKind::Raw),
-                _ => None,
-            },
+            entry.decoder.stream(),
             TypePosition::Response,
             axis,
             indent,
@@ -3352,13 +3478,9 @@ fn write_descriptor(
                 .enumerate()
                 .filter(|(_, media)| !(bodyless && media.decoder.is_streaming()))
                 .map(|(media_index, media)| {
-                    let on_event = event_checks
-                        .iter()
-                        .find(|check| {
-                            check.response_index == response_index
-                                && check.media_index == media_index
-                        })
-                        .map(|check| check.function.as_str());
+                    let on_event = event_checks.iter().find(|check| {
+                        check.response_index == response_index && check.media_index == media_index
+                    });
                     let lossless_int64 = !bodyless
                         && media.decoder == DecoderClass::Json
                         && model
@@ -3690,7 +3812,7 @@ fn auth_kind_param(kind: &AuthKind) -> Option<&str> {
 /// clause; keeping it a fixed sorted table rather than a collected set is what makes the clause
 /// byte-stable across runs without allocating a set per module. `transport_value_imports_are_sorted`
 /// pins the ordering.
-const TRANSPORT_VALUE_IMPORTS: [&str; 21] = [
+const TRANSPORT_VALUE_IMPORTS: [&str; 22] = [
     "authAlternatives",
     "basicCredential",
     "bearerCredential",
@@ -3701,6 +3823,7 @@ const TRANSPORT_VALUE_IMPORTS: [&str; 21] = [
     "executeOrThrow",
     "headerKeyCredential",
     "httpSchemeCredential",
+    "iterableBody",
     "jsonBody",
     "jsonQuerystring",
     "multipartBody",
@@ -3732,7 +3855,10 @@ fn body_encoder_name(plan: &BodyPlan) -> &'static str {
         BodyPlan::Json { .. } => "jsonBody",
         BodyPlan::TopLevelText { .. } => "textBody",
         BodyPlan::TopLevelBinary { .. } => "binaryBody",
-        BodyPlan::TopLevelStream { .. } => "streamBody",
+        BodyPlan::TopLevelStream { items: None, .. } => "streamBody",
+        BodyPlan::TopLevelStream { items: Some(_), .. } | BodyPlan::Sequence { .. } => {
+            "iterableBody"
+        }
         BodyPlan::FormUrlencoded { .. } => "urlencodedBody",
         BodyPlan::Multipart { .. } => "multipartBody",
         BodyPlan::ContentTypeDiscriminated { .. } => "discriminatedBody",
@@ -3770,8 +3896,22 @@ fn write_body_descriptor(
         BodyPlan::Json { media, .. }
         | BodyPlan::TopLevelText { media, .. }
         | BodyPlan::TopLevelBinary { media, .. }
-        | BodyPlan::TopLevelStream { media, .. } => {
+        | BodyPlan::TopLevelStream {
+            media, items: None, ..
+        } => {
             write_simple_body(output, body_encoder_name(plan), media);
+        }
+        BodyPlan::TopLevelStream {
+            media,
+            items: Some(items),
+            ..
+        }
+        | BodyPlan::Sequence { media, items, .. } => {
+            output.push_str("iterableBody(");
+            output.push_str(&render_ts_string(media));
+            output.push_str(", ");
+            output.push_str(sequence_encoder(items.kind).1);
+            output.push(')');
         }
         BodyPlan::FormUrlencoded { media, fields, .. } => {
             output.push_str("urlencodedBody(");
@@ -4135,22 +4275,37 @@ fn style_name(style: ParamStyle) -> &'static str {
 /// transport never names it, so nothing but a multipart operation module pulls it in.
 fn render_response_decoder(
     media: &ResponseMediaPlan,
-    on_event: Option<&str>,
+    check: Option<&EventCheck>,
     int64_reviver: Option<&str>,
 ) -> String {
     // A streaming entry ships its reader the same way, and for the same reason: the transport never
     // names the SSE parser, so only an operation that declares one links it. `onEvent` is the
     // per-event validate-and-convert pipeline; it is null until a later step binds one, and the
     // runtime skips per-event checking when it is.
-    match media.decoder {
-        DecoderClass::StreamingSse => {
-            return format!(
-                "{{ sse: {SSE_DECODER}, onEvent: {} }}",
-                on_event.unwrap_or("null")
-            );
-        }
-        DecoderClass::StreamingRaw => return format!("{{ raw: {RAW_STREAM_READER} }}"),
-        _ => {}
+    let on_event = check.map_or("null", |check| check.function.as_str());
+    if let Some(stream) = media.decoder.stream() {
+        return match stream {
+            StreamKind::Sse => format!("{{ sse: {SSE_DECODER}, onEvent: {on_event} }}"),
+            StreamKind::Sequence(SequenceKind::SseJson) => {
+                match check.and_then(|check| check.envelope.as_ref()) {
+                    Some(envelope) => format!(
+                        "{{ sse: {SSE_DECODER}, onEvent: {on_event}, onFrame: {} }}",
+                        envelope.function
+                    ),
+                    None => format!("{{ sse: {SSE_DECODER}, onEvent: {on_event} }}"),
+                }
+            }
+            StreamKind::Sequence(SequenceKind::SseText { .. }) => {
+                format!("{{ sse: {SSE_DECODER}, onEvent: {on_event}, data: \"text\" }}")
+            }
+            StreamKind::Sequence(kind @ (SequenceKind::JsonLines | SequenceKind::JsonSeq)) => {
+                format!(
+                    "{{ sequence: {SEQUENCE_DECODER}, framing: {}, onItem: {on_event} }}",
+                    render_ts_string(kind.json_framing().unwrap_or_default())
+                )
+            }
+            StreamKind::Raw => format!("{{ raw: {RAW_STREAM_READER} }}"),
+        };
     }
     if let Some(reviver) = int64_reviver {
         return format!("{{ json: \"int64\", revive: {reviver} }}");
@@ -4189,8 +4344,7 @@ fn decoder_name(decoder: DecoderClass) -> &'static str {
         DecoderClass::Json => "json",
         DecoderClass::Text => "text",
         DecoderClass::Binary => "binary",
-        DecoderClass::StreamingSse
-        | DecoderClass::StreamingRaw
+        DecoderClass::Streaming(_)
         | DecoderClass::Xml
         | DecoderClass::Multipart
         | DecoderClass::MultipartUnnamed => {
@@ -4210,10 +4364,14 @@ const MULTIPART_RESPONSE_DECODER: &str = "decodeMultipartResponse";
 /// `stream-raw` alone and never carries the event parser.
 const SSE_DECODE_REGION: &str = "sse-decode";
 const SSE_DECODER: &str = "decodeSseStream";
+/// The OpenAPI 3.2 JSON Lines and JSON text sequence decoder, which builds on `stream-raw` exactly as the event parser does.
+const SEQUENCE_DECODE_REGION: &str = "sequence-decode";
+const SEQUENCE_DECODER: &str = "decodeJsonSequence";
 /// The frame encoder is the caller's half of a streaming request body: the input is a byte stream,
 /// and this is what turns typed events into one. It is emitted for the operations that document
 /// that pairing and for no others — the generated module never imports it, the caller does.
 const SSE_ENCODE_REGION: &str = "sse-encode";
+const SEQUENCE_ENCODE_REGION: &str = "sequence-encode";
 const RAW_STREAM_REGION: &str = "stream-raw";
 const RAW_STREAM_READER: &str = "readRawStream";
 
@@ -4222,40 +4380,85 @@ fn response_decodes_multipart(response: &ResponsePlan) -> bool {
         && response.media.iter().any(|media| media.multipart.is_some())
 }
 
-/// Whether a branch actually creates a stream handle. A statically bodyless branch never does,
-/// however its media is declared — the type says `undefined` because that is what the runtime
-/// delivers — so it must not drag the streaming regions in either.
-fn response_streams(response: &ResponsePlan, kind: DecoderClass) -> bool {
+/// Whether a branch actually creates a stream handle of a family the predicate admits.
+/// A statically bodyless branch never does, however its media is declared — the type says `undefined` because that is what the runtime delivers — so it must not drag the streaming regions in either.
+fn response_streams(response: &ResponsePlan, family: fn(StreamKind) -> bool) -> bool {
     matches!(response.payload, PayloadDisposition::Payload)
-        && response.media.iter().any(|media| media.decoder == kind)
+        && response
+            .media
+            .iter()
+            .any(|media| media.decoder.stream().is_some_and(family))
 }
 
-/// Whether any arm of this body sends `text/event-stream`. Checked arm by arm, because a caller
+/// The reader family one streaming decoder ships: the event parser, the JSON sequence decoder, or the raw byte reader.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum StreamReader {
+    Sse,
+    Sequence,
+    Raw,
+}
+
+fn stream_reader(kind: StreamKind) -> StreamReader {
+    match kind {
+        StreamKind::Sse
+        | StreamKind::Sequence(SequenceKind::SseJson | SequenceKind::SseText { .. }) => {
+            StreamReader::Sse
+        }
+        StreamKind::Sequence(SequenceKind::JsonLines | SequenceKind::JsonSeq) => {
+            StreamReader::Sequence
+        }
+        StreamKind::Raw => StreamReader::Raw,
+    }
+}
+
+/// Whether any arm of this body sends an OpenAPI 3.0/3.1 `text/event-stream`, whose frame encoder the caller composes itself. Checked arm by arm, because a caller
 /// picking that arm out of several needs the encoder just as much as one with no choice.
 fn body_sends_event_stream(plan: &BodyPlan) -> bool {
     match plan {
-        BodyPlan::TopLevelStream { media, .. } => media_essence(media) == "text/event-stream",
+        BodyPlan::TopLevelStream {
+            media, items: None, ..
+        } => media_essence(media) == "text/event-stream",
         BodyPlan::ContentTypeDiscriminated { arms, .. } => {
             arms.iter().any(|arm| body_sends_event_stream(&arm.plan))
         }
         BodyPlan::Json { .. }
         | BodyPlan::TopLevelText { .. }
         | BodyPlan::TopLevelBinary { .. }
+        | BodyPlan::TopLevelStream { items: Some(_), .. }
+        | BodyPlan::Sequence { .. }
         | BodyPlan::FormUrlencoded { .. }
         | BodyPlan::Multipart { .. } => false,
+    }
+}
+
+/// The `serialize.ts` region and export that frame one OpenAPI 3.2 sequential request body's items. Unlike the caller-composed encoder above, the operation module imports this one, because `iterableBody` calls it.
+fn sequence_encoder(kind: SequenceKind) -> (&'static str, &'static str) {
+    match kind {
+        SequenceKind::JsonLines => (SEQUENCE_ENCODE_REGION, "encodeJsonLines"),
+        SequenceKind::JsonSeq => (SEQUENCE_ENCODE_REGION, "encodeJsonSeq"),
+        SequenceKind::SseJson => (SSE_ENCODE_REGION, "encodeSseEvents"),
+        SequenceKind::SseText { .. } => (SSE_ENCODE_REGION, "encodeSseTextEvents"),
     }
 }
 
 fn plan_decodes_sse(plan: &OperationPlan) -> bool {
     plan.response_table
         .iter()
-        .any(|response| response_streams(response, DecoderClass::StreamingSse))
+        .any(|response| response_streams(response, |kind| stream_reader(kind) == StreamReader::Sse))
+}
+
+fn plan_decodes_sequence(plan: &OperationPlan) -> bool {
+    plan.response_table.iter().any(|response| {
+        response_streams(response, |kind| {
+            stream_reader(kind) == StreamReader::Sequence
+        })
+    })
 }
 
 fn plan_reads_raw_stream(plan: &OperationPlan) -> bool {
     plan.response_table
         .iter()
-        .any(|response| response_streams(response, DecoderClass::StreamingRaw))
+        .any(|response| response_streams(response, |kind| stream_reader(kind) == StreamReader::Raw))
 }
 
 /// Whether a response branch renders its payload type in the operation module instead of reading
@@ -5783,7 +5986,7 @@ mod tests {
             &config.documentation,
             ClientDocKind::ResultFunction,
             false,
-            false,
+            StreamedUnits::None,
             &[],
         );
         assert!(flat_parameter_docs.contains("@param X-Trace - Line one."));
@@ -6080,7 +6283,7 @@ mod tests {
                             "200": {
                                 "description": "ok",
                                 "content": {
-                                    "application/json": { "$ref": "#/components/schemas/Manifest" },
+                                    "application/json": { "schema": { "$ref": "#/components/schemas/Manifest" } },
                                     "multipart/form-data": {
                                         "schema": {
                                             "type": "object",
@@ -6309,8 +6512,8 @@ mod tests {
             "binary"
         );
         for decoder in [
-            DecoderClass::StreamingSse,
-            DecoderClass::StreamingRaw,
+            DecoderClass::Streaming(crate::response_media::StreamKind::Sse),
+            DecoderClass::Streaming(crate::response_media::StreamKind::Raw),
             DecoderClass::Xml,
             DecoderClass::Multipart,
             DecoderClass::MultipartUnnamed,
@@ -9768,6 +9971,59 @@ mod tests {
     }
 
     #[test]
+    fn a_streaming_remark_names_the_unit_each_branch_streams() {
+        const HEAD: &str = "A streaming branch resolves when the response headers arrive, so `ok: true` attests only the matched status, the selected media type, and that the stream handle was created.";
+        let events = json!({ "text/event-stream": { "itemSchema": { "type": "object", "properties": { "data": { "type": "string" } } } } });
+        let items = json!({ "application/jsonl": { "itemSchema": { "type": "integer" } } });
+        let records = json!({ "application/json-seq": { "itemSchema": { "type": "integer" } } });
+        for (version, responses, sentence) in [
+            (
+                "3.1.0",
+                json!({ "200": { "description": "events", "content": { "text/event-stream": { "schema": { "type": "integer" } } } } }),
+                "Each server-sent event proves its own framing and decoding as it is yielded, and carries the wire form of its schema; a raw byte stream is never checked against a schema at all.",
+            ),
+            (
+                "3.2.0",
+                json!({ "200": { "description": "events", "content": events.clone() } }),
+                "Each server-sent event proves its own framing and decoding as it is yielded; a raw byte stream is never checked against a schema at all.",
+            ),
+            (
+                "3.2.0",
+                json!({ "200": { "description": "items", "content": items.clone() } }),
+                "Each sequence item proves its own framing and decoding as it is yielded; a raw byte stream is never checked against a schema at all.",
+            ),
+            (
+                "3.2.0",
+                json!({ "200": { "description": "records", "content": records.clone() } }),
+                "Each sequence item proves its own framing and decoding as it is yielded; a raw byte stream is never checked against a schema at all.",
+            ),
+            (
+                "3.2.0",
+                json!({
+                    "200": { "description": "events", "content": events.clone() },
+                    "201": { "description": "items", "content": items.clone() }
+                }),
+                "Each server-sent event and each sequence item proves its own framing and decoding as it is yielded; a raw byte stream is never checked against a schema at all.",
+            ),
+        ] {
+            let document = json!({
+                "openapi": version,
+                "info": { "title": "t", "version": "1" },
+                "paths": { "/ticks": { "get": { "operationId": "watchTicks", "responses": responses.clone() } } }
+            });
+            let (files, diagnostics) = emit_all_client_files(&document);
+            assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+            let module = operation_module(&files, "watchticks");
+            let remark = format!(" * @remarks\n * {HEAD} {sentence}\n");
+            assert_eq!(
+                module.matches(&remark).count(),
+                2,
+                "{version} {responses}: {module}"
+            );
+        }
+    }
+
+    #[test]
     fn a_streaming_request_body_is_bytes_on_the_input_and_ships_the_stream_encoder() {
         let document = json!({
             "openapi": "3.1.0",
@@ -10176,5 +10432,280 @@ mod tests {
         );
         assert!(!raw.contains("Filter"), "{raw}");
         assert!(!raw.contains("requestIssues"), "{raw}");
+    }
+
+    // --- OpenAPI 3.2 sequential media ------------------------------------------------------------
+
+    /// One operation per OpenAPI 3.2 sequential framing, as a response and as a request body.
+    fn sequential_document() -> Value {
+        let tick = json!({ "$ref": "#/components/schemas/Tick" });
+        let sse_json = json!({
+            "type": "object",
+            "properties": {
+                "event": { "const": "tick" },
+                "data": {
+                    "type": "string",
+                    "contentMediaType": "application/json",
+                    "contentSchema": tick
+                }
+            }
+        });
+        let sse_text = json!({
+            "type": "object",
+            "required": ["data"],
+            "properties": { "data": { "type": "string" } }
+        });
+        let get = |operation_id: &str, media: &str, content: Value| {
+            json!({ "get": {
+                "operationId": operation_id,
+                "responses": { "200": { "description": "streamed", "content": { media: content } } }
+            } })
+        };
+        let post = |operation_id: &str, media: &str, content: Value| {
+            json!({ "post": {
+                "operationId": operation_id,
+                "requestBody": { "required": true, "content": { media: content } },
+                "responses": { "204": { "description": "accepted" } }
+            } })
+        };
+        json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "components": { "schemas": { "Tick": {
+                "type": "object",
+                "required": ["seq"],
+                "properties": { "seq": { "type": "integer" } }
+            } } },
+            "paths": {
+                "/feed": get("watchFeed", "application/jsonl", json!({ "itemSchema": tick })),
+                "/notices": get("watchNotices", "application/json-seq", json!({ "itemSchema": tick })),
+                "/ticks": get("watchTicks", "text/event-stream", json!({ "itemSchema": sse_json })),
+                "/messages": get("watchMessages", "text/event-stream", json!({ "itemSchema": sse_text })),
+                "/upload": post("uploadTicks", "application/jsonl", json!({ "itemSchema": tick })),
+                "/records": post("recordTicks", "application/json-seq", json!({ "itemSchema": tick })),
+                "/publish": post("publishTicks", "text/event-stream", json!({ "itemSchema": sse_json })),
+                "/say": post("sayMessages", "text/event-stream", json!({ "itemSchema": sse_text }))
+            }
+        })
+    }
+
+    #[test]
+    fn each_sequential_response_ships_the_decoder_for_its_framing_with_its_per_item_check() {
+        let (files, diagnostics) = emit_validated_files(&sequential_document(), false, true);
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let feed = operation_file(&files, "watchfeed");
+        assert!(
+            feed.contains("media: [[\"application/jsonl\", { sequence: decodeJsonSequence, framing: \"json-lines\", onItem: checkWatchFeedResponse200Item }]]"),
+            "{feed}"
+        );
+        assert!(
+            feed.contains("import { decodeJsonSequence } from \"../../runtime/serialize.js\";"),
+            "{feed}"
+        );
+        assert!(
+            feed.contains("function checkWatchFeedResponse200Item(data: unknown): unknown {\n  const eventIssues: Issue[] = [];\n  validateWatchFeedResponse200(data, [], eventIssues);"),
+            "{feed}"
+        );
+        let notices = operation_file(&files, "watchnotices");
+        assert!(
+            notices.contains("media: [[\"application/json-seq\", { sequence: decodeJsonSequence, framing: \"json-seq\", onItem: checkWatchNoticesResponse200Item }]]"),
+            "{notices}"
+        );
+        let messages = operation_file(&files, "watchmessages");
+        assert!(
+            messages.contains("media: [[\"text/event-stream\", { sse: decodeSseStream, onEvent: checkWatchMessagesResponse200Event, data: \"text\" }]]"),
+            "{messages}"
+        );
+        // A JSON-data event is checked twice: its envelope as framed, then its decoded data.
+        let ticks = operation_file(&files, "watchticks");
+        assert!(
+            ticks.contains("media: [[\"text/event-stream\", { sse: decodeSseStream, onEvent: checkWatchTicksResponse200Event, onFrame: checkWatchTicksResponse200Frame }]]"),
+            "{ticks}"
+        );
+        assert!(
+            ticks.contains(
+                "function checkWatchTicksResponse200Frame(event: unknown): void {\n  const frameIssues: Issue[] = [];\n  validateWatchTicksResponse200Envelope(event, [], frameIssues);\n  if (frameIssues.length > 0) {\n    throw frameIssues;\n  }\n}\n"
+            ),
+            "{ticks}"
+        );
+        assert!(
+            ticks.contains("import { validateWatchTicksResponse200, validateWatchTicksResponse200Envelope } from \"../../validators/operations/watchticks.js\";"),
+            "{ticks}"
+        );
+        let serialize = runtime_file(&files, "serialize.ts");
+        for export in [
+            "export function decodeJsonSequence(",
+            "export function readRawStream(",
+            "export function decodeSseStream(",
+        ] {
+            assert!(serialize.contains(export), "{export}");
+        }
+    }
+
+    #[test]
+    fn an_unvalidated_json_data_event_stream_binds_no_envelope_check() {
+        let (files, diagnostics) = emit_all_client_files(&sequential_document());
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let ticks = operation_file(&files, "watchticks");
+        assert!(
+            ticks.contains(
+                "media: [[\"text/event-stream\", { sse: decodeSseStream, onEvent: null }]]"
+            ),
+            "{ticks}"
+        );
+        assert!(!ticks.contains("Frame"), "{ticks}");
+        let feed = operation_file(&files, "watchfeed");
+        assert!(
+            feed.contains(
+                "{ sequence: decodeJsonSequence, framing: \"json-lines\", onItem: null }"
+            ),
+            "{feed}"
+        );
+    }
+
+    #[test]
+    fn a_sequential_request_body_takes_iterable_items_framed_by_the_encoder_for_its_framing() {
+        let (files, diagnostics) = emit_all_client_files(&sequential_document());
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let cases = [
+            ("uploadticks", "application/jsonl", "encodeJsonLines"),
+            ("recordticks", "application/json-seq", "encodeJsonSeq"),
+            ("publishticks", "text/event-stream", "encodeSseEvents"),
+            ("saymessages", "text/event-stream", "encodeSseTextEvents"),
+        ];
+        for (file, media, encoder) in cases {
+            let operation = operation_file(&files, file);
+            assert!(
+                operation.contains(&format!("  body: iterableBody(\"{media}\", {encoder}),\n")),
+                "{operation}"
+            );
+            assert!(
+                operation.contains(&format!(
+                    "import {{ {encoder} }} from \"../../runtime/serialize.js\";"
+                )),
+                "{operation}"
+            );
+            assert!(
+                operation.contains("import { execute, executeOrThrow, iterableBody, type CallOptions, type OperationDescriptor, type Transport } from \"../../runtime/transport.js\";"),
+                "{operation}"
+            );
+        }
+        let upload = operation_file(&files, "uploadticks");
+        assert!(
+            upload.contains(
+                "  body: ReadableStream<Uint8Array> | AsyncIterable<Tick> | Iterable<Tick>;\n"
+            ),
+            "{upload}"
+        );
+        // Only the event items name `SseEvent`, and only those modules import it.
+        let publish = operation_file(&files, "publishticks");
+        assert!(
+            publish.contains("  body: ReadableStream<Uint8Array> | AsyncIterable<SseEvent<Tick>> | Iterable<SseEvent<Tick>>;\n"),
+            "{publish}"
+        );
+        assert!(
+            publish.contains("import type { RequestPhaseFailure, ResponseMeta, ResponsePhaseFailure, SseEvent, UnknownHttpError } from"),
+            "{publish}"
+        );
+        assert!(!upload.contains("SseEvent"), "{upload}");
+        let serialize = runtime_file(&files, "serialize.ts");
+        for export in [
+            "export function encodeJsonLines(",
+            "export function encodeJsonSeq(",
+            "export function encodeSseEvents<TData>(",
+            "export function encodeSseTextEvents(",
+        ] {
+            assert!(serialize.contains(export), "{export}");
+        }
+    }
+
+    #[test]
+    fn a_json_sequence_reader_links_neither_the_event_parser_nor_any_encoder() {
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": { "/feed": { "get": {
+                "operationId": "watchFeed",
+                "responses": { "200": { "description": "streamed", "content": {
+                    "application/jsonl": { "itemSchema": { "type": "string" } }
+                } } }
+            } } }
+        });
+        let (files, diagnostics) = emit_all_client_files(&document);
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let serialize = runtime_file(&files, "serialize.ts");
+        // The sequence decoder is written against `stream-raw`'s helpers, so that region comes along.
+        assert!(
+            serialize.contains("export function decodeJsonSequence("),
+            "{serialize}"
+        );
+        assert!(serialize.contains("function saturatingAdd("), "{serialize}");
+        assert!(
+            !serialize.contains("export function decodeSseStream("),
+            "{serialize}"
+        );
+        assert!(
+            !serialize.contains("export function encodeJsonLines("),
+            "{serialize}"
+        );
+    }
+
+    #[test]
+    fn a_component_named_like_the_event_type_is_aliased_where_the_client_names_that_type() {
+        let mut document = sequential_document();
+        document["components"]["schemas"]["SseEvent"] = json!({ "type": "object" });
+        document["paths"]["/publish"]["post"]["requestBody"]["content"]["text/event-stream"]["itemSchema"]
+            ["properties"]["data"]["contentSchema"] =
+            json!({ "$ref": "#/components/schemas/SseEvent" });
+        let (files, diagnostics) = emit_all_client_files(&document);
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let publish = operation_file(&files, "publishticks");
+        assert!(
+            publish.contains(
+                "import type { SseEvent as SseEventBody } from \"../../types/components/sseevent.js\";"
+            ),
+            "{publish}"
+        );
+        assert!(
+            publish.contains("  body: ReadableStream<Uint8Array> | AsyncIterable<SseEvent<SseEventBody>> | Iterable<SseEvent<SseEventBody>>;\n"),
+            "{publish}"
+        );
+    }
+
+    #[test]
+    fn a_discriminated_body_frames_its_sequential_arm_with_the_encoder_it_imports() {
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": { "/mixed": { "post": {
+                "operationId": "sendMixed",
+                "requestBody": { "required": true, "content": {
+                    "application/json": { "schema": { "type": "string" } },
+                    "application/jsonl": { "itemSchema": { "type": "string" } }
+                } },
+                "responses": { "204": { "description": "accepted" } }
+            } } }
+        });
+        let (files, diagnostics) = emit_all_client_files(&document);
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let mixed = operation_file(&files, "sendmixed");
+        assert!(
+            mixed.contains(
+                "[\"application/jsonl\", iterableBody(\"application/jsonl\", encodeJsonLines)],"
+            ),
+            "{mixed}"
+        );
+        assert!(
+            mixed.contains("import { encodeJsonLines } from \"../../runtime/serialize.js\";"),
+            "{mixed}"
+        );
+        assert!(
+            mixed.contains("{ contentType: \"application/jsonl\"; body: ReadableStream<Uint8Array> | AsyncIterable<string> | Iterable<string> }"),
+            "{mixed}"
+        );
+        assert!(
+            runtime_file(&files, "serialize.ts").contains("export function encodeJsonLines("),
+            "the arm's encoder region is selected"
+        );
     }
 }

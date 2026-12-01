@@ -17,11 +17,12 @@ use crate::ir::{
     SchemaMeta, SchemaNode, SourceRef, TupleRest, finite_parts,
 };
 use crate::num::render_number_value;
-use crate::response_media::media_has_validatable_schema;
+use crate::response_media::{media_has_validatable_schema, sse_envelope};
 
 use super::descriptor_index::{
     DescriptorTarget, Reject, SiblingImports, collect_operation_rejects, collect_rejects,
-    embedded_asset, emit_callbacks_index, emit_webhooks_index, render_sibling_imports,
+    distinct_rejects, embedded_asset, emit_callbacks_index, emit_webhooks_index,
+    render_sibling_imports,
 };
 use super::form_field_positions;
 use super::model::{EmissionModel, Registrar};
@@ -34,7 +35,7 @@ use super::{
     TypePosition, callback_operation, emit_in_parallel, import_extension, lowercase_first,
     merge_emission, property_in_position, render_json_compact, render_ts_string,
     request_body_validator_positions, response_media_names, response_status_type_suffix,
-    source_diagnostic, uppercase_first, warning_diagnostic,
+    source_diagnostic, sse_envelope_name, uppercase_first, warning_diagnostic,
 };
 use crate::client_model::{PrimitiveDomainProjector, build_body_plan};
 use crate::semantic::{AllocatedOperationName, AllocatedSchemaName};
@@ -145,7 +146,7 @@ pub(crate) fn emit_zod_from_model(
             collect_operation_rejects(&emitter, operation, false, reject_diagnostic, &mut rejects);
         }
     }
-    registrar.sink.extend(rejects);
+    registrar.sink.extend(distinct_rejects(rejects));
     model.reserve_names(ZOD_RESERVED_NAMES);
     // Every rename this artifact performs is done. From here the allocation is frozen, so the model
     // is reborrowed shared for the whole emission — which is what lets one emitter factory span the
@@ -2115,7 +2116,7 @@ fn response_body_schemas<'ir>(
     let json = response
         .media_types
         .iter()
-        .filter(|media| media_has_validatable_schema(&media.essence, media.streaming_marked))
+        .filter(|media| media_has_validatable_schema(media))
         .collect::<Vec<_>>();
     if json.is_empty() {
         return Vec::new();
@@ -2136,6 +2137,10 @@ fn response_body_schemas<'ir>(
                 ),
                 &media.source,
             ));
+        }
+        // An OpenAPI 3.2 JSON-data event stream also checks each framed event, its `data` still text, against the event schema before `data` is decoded.
+        if let Some(envelope) = sse_envelope(media) {
+            named.push((sse_envelope_name(&name.name), envelope));
         }
         named.push((name.name, &media.schema));
     }
@@ -4070,6 +4075,48 @@ mod tests {
     }
 
     #[test]
+    fn a_schema_shared_by_reference_is_rejected_once() {
+        let operation = |operation_id: &str| {
+            json!({
+                "operationId": operation_id,
+                "responses": {
+                    "200": { "description": "ok", "content": {
+                        "application/jsonl": { "$ref": "#/components/mediaTypes/Feed" }
+                    } },
+                    "201": { "$ref": "#/components/responses/Shared" }
+                }
+            })
+        };
+        let (_, diagnostics) = compile(json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": {
+                "/a": { "get": operation("getA") },
+                "/b": { "get": operation("getB") }
+            },
+            "components": {
+                "mediaTypes": { "Feed": { "itemSchema": { "type": "mystery" } } },
+                "responses": { "Shared": { "description": "ok", "content": {
+                    "application/json": { "schema": { "type": "mystery" } }
+                } } }
+            }
+        }));
+        let unknown = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == CODE_UNKNOWN_LEAF)
+            .filter_map(|diagnostic| diagnostic.json_pointer.as_deref())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            unknown,
+            [
+                "/components/mediaTypes/Feed/itemSchema",
+                "/components/responses/Shared/content/application~1json/schema"
+            ],
+            "{diagnostics:#?}"
+        );
+    }
+
+    #[test]
     fn colliding_json_response_media_tags_warn_and_emit_the_alias() {
         let document = json!({
             "openapi": "3.1.0",
@@ -4742,5 +4789,48 @@ mod tests {
             "{plain}"
         );
         assert!(!plain.contains("QuerystringLimit"), "{plain}");
+    }
+
+    #[test]
+    fn a_json_data_event_stream_declares_its_envelope_schema_beside_its_data_schema() {
+        let (files, diagnostics) = compile(json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": { "/ticks": { "get": {
+                "operationId": "watchTicks",
+                "responses": { "200": { "description": "streamed", "content": {
+                    "text/event-stream": { "itemSchema": {
+                        "type": "object",
+                        "properties": { "data": {
+                            "type": "string",
+                            "contentMediaType": "application/json",
+                            "contentSchema": { "type": "integer" }
+                        } }
+                    } }
+                } } }
+            } } }
+        }));
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let operation = &files
+            .iter()
+            .find(|file| file.relative_path == "zod/operations/watchticks.ts")
+            .expect("operation zod file")
+            .content;
+        assert!(
+            operation.contains(
+                "export const watchTicksResponse200Schema = z.number().check(integer());"
+            ),
+            "{operation}"
+        );
+        assert!(
+            operation.contains("export function validateWatchTicksResponse200Envelope(value: unknown, path: readonly (string | number)[], issues: Issue[]): void {"),
+            "{operation}"
+        );
+        assert!(
+            operation.contains(
+                "export const watchTicksResponse200EnvelopeSchema = z.looseObject({\"data\":z.optional(z.string())});"
+            ),
+            "{operation}"
+        );
     }
 }

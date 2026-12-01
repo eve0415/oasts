@@ -16,8 +16,8 @@ use crate::ir::{
     ParamStyle, PatternProperty, PatternPropertyKey, PrimitiveType, PropMeta, QUERY_METHOD,
     QuerystringParam, RemovedDeclarations, ResponseEntry, ResponseHeader, ResponseStatus,
     SchemaDocs, SchemaMeta, SchemaNode, SchemaRef, SecKind, SecurityRequirement, Segment,
-    SegmentPart, ServerEntry, ServerVariable, SourceRef, StringConstraints, TupleRest,
-    ValidationApplicators, Webhook, box_if_populated, is_root_component_pointer,
+    SegmentPart, Sequence, ServerEntry, ServerVariable, SourceRef, SseData, StringConstraints,
+    TupleRest, ValidationApplicators, Webhook, box_if_populated, is_root_component_pointer,
     mapping_schema_ref,
 };
 use crate::loader::{
@@ -40,6 +40,8 @@ const CODE_RESPONSE_STATUS_CASE: &str = "OASTS2105";
 const CODE_RESPONSE_STATUS_DUPLICATE: &str = "OASTS2106";
 /// A referenced OpenAPI document declaring a different minor line from the entry document. One compile reads every document under one line, so it is interpreted under the entry's.
 const CODE_VERSION_MISMATCH: &str = "OASTS2108";
+/// An OpenAPI 3.2 `itemSchema` this compiler does not apply: on a request body or response media type that is not sequential, or in parameter, header or querystring `content`, which is read as one value.
+const CODE_ITEM_SCHEMA_IGNORED: &str = "OASTS2110";
 const CODE_MEDIA_TYPE: &str = "OASTS2111";
 const CODE_DUPLICATE_MEDIA_TYPE: &str = "OASTS2112";
 const CODE_RESERVED_HEADER_PARAMETER: &str = "OASTS2113";
@@ -49,6 +51,8 @@ const CODE_HEADER_DUPLICATE: &str = "OASTS2115";
 const CODE_QUERYSTRING_SHAPE: &str = "OASTS2116";
 /// An operation whose parameters, merged with its path item's, hold more than one querystring parameter, or a querystring parameter beside an `in: query` one.
 const CODE_QUERYSTRING_CONFLICT: &str = "OASTS2117";
+/// An OpenAPI 3.2 sequential media type whose `schema`, which describes the whole sequence as an array, is not an array schema, so it cannot type each item.
+const CODE_SEQUENCE_SCHEMA_NOT_ARRAY: &str = "OASTS2118";
 /// An OpenAPI 3.2 component security scheme name that looks like a URI reference. A requirement key equal to a component name is read as that name, so such a name can capture a key meant as a URI (OAS 3.2 §4.30, §6.3).
 const CODE_SECURITY_SCHEME_URI_NAME: &str = "OASTS2119";
 /// A Security Scheme Object field that is ignored: a non-boolean OpenAPI 3.2 `deprecated`, an `oauth2MetadataUrl` on a scheme that is not `oauth2`, or one that is not an absolute `https` URL.
@@ -302,6 +306,8 @@ struct Parser<'graph, 'sink> {
     version: OasVersion,
     sink: &'sink mut DiagnosticSink,
     entry_defs_referenced: bool,
+    /// Diagnostics from parsing the per-item schemas of sequential media types and the Media Type Objects a `content` entry references. Those subtrees are often parsed elsewhere too, as the enclosing array schema, a named schema, or another use of the same component, so these are reported at the end of parsing, each only if no other parse reported it.
+    held_diagnostics: Vec<Diagnostic>,
     /// Set by a dispatch branch that has proven the schema it is parsing admits no instance, and
     /// read by `parse_schema` once the dispatch returns. It is a one-schema channel: `parse_schema`
     /// saves and restores it around the call, so a nested subschema's emptiness cannot escape into
@@ -328,6 +334,84 @@ struct ParsedParameters {
 enum ParsedParameter {
     Param(Param),
     Querystring(QuerystringParam),
+}
+
+/// What a `content` map belongs to: a request body or response, whose sequential media types stream their items, or a parameter, header or querystring, whose content is read as one value.
+#[derive(Clone, Copy)]
+enum ContentOwner {
+    Payload,
+    WholeValue,
+}
+
+/// The OpenAPI 3.2 sequential media types (§4.14.3.1), by the framing of their items.
+#[derive(Clone, Copy)]
+enum SequentialEssence {
+    JsonLines,
+    JsonSeq,
+    EventStream,
+}
+
+/// The framing of a canonical essence an OpenAPI 3.2 document declares, or `None` when it is not sequential. The specification also lists `multipart/mixed`, whose parts are not typed one at a time here.
+fn sequential_essence(essence: &str) -> Option<SequentialEssence> {
+    match essence {
+        "application/jsonl" | "application/x-ndjson" => Some(SequentialEssence::JsonLines),
+        "text/event-stream" => Some(SequentialEssence::EventStream),
+        _ if essence == "application/json-seq"
+            || essence
+                .split_once('/')
+                .is_some_and(|(_, subtype)| subtype.ends_with("+json-seq")) =>
+        {
+            Some(SequentialEssence::JsonSeq)
+        }
+        _ => None,
+    }
+}
+
+/// Whether a raw schema object's own keywords decide whether it is an array, so a `$ref` beside them is not followed to decide it.
+fn declares_array_shape(object: &Map<String, Value>) -> bool {
+    ["type", "items", "prefixItems"]
+        .iter()
+        .any(|keyword| object.contains_key(*keyword))
+}
+
+/// Whether a raw schema object describes an array: `type: array`, a `type` list naming `array`, or an `items` or `prefixItems` keyword.
+fn is_array_schema(object: &Map<String, Value>) -> bool {
+    object.contains_key("items")
+        || object.contains_key("prefixItems")
+        || match object.get("type") {
+            Some(Value::String(ty)) => ty == "array",
+            Some(Value::Array(types)) => types.iter().any(|ty| ty == "array"),
+            _ => false,
+        }
+}
+
+/// Keywords that describe a value without constraining it: JSON Schema 2020-12's meta-data vocabulary, `$comment`, and OpenAPI's `example` and `externalDocs`.
+const ANNOTATION_KEYWORDS: [&str; 10] = [
+    "title",
+    "description",
+    "default",
+    "deprecated",
+    "readOnly",
+    "writeOnly",
+    "examples",
+    "example",
+    "$comment",
+    "externalDocs",
+];
+
+/// Whether a raw schema object carries nothing but annotations and `x-` extensions, and so admits every value as `{}` does.
+fn is_annotation_only(object: &Map<String, Value>) -> bool {
+    object.keys().all(|key| is_annotation_key(key))
+}
+
+fn is_annotation_key(key: &str) -> bool {
+    key.starts_with("x-") || ANNOTATION_KEYWORDS.contains(&key)
+}
+
+/// How a server-sent event's `data` is read, with the raw `contentSchema` of JSON data.
+enum SseDataSchema<'graph> {
+    Json(Option<NodeView<'graph>>),
+    Text,
 }
 
 enum ContentSchema {
@@ -515,6 +599,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             version,
             sink,
             entry_defs_referenced: false,
+            held_diagnostics: Vec::new(),
             admits_no_instance: false,
         }
     }
@@ -570,6 +655,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
         }
         let mut schemas = self.parse_named_schemas(root);
         self.materialize_external_schemas(&mut schemas, &operations, &webhooks);
+        self.report_held_diagnostics();
         Ir {
             operations,
             webhooks,
@@ -796,14 +882,21 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 let mut parser = Parser::new(self.graph, self.version, &mut sink);
                 let operations = parser.parse_path_operations(root.doc_id, path, raw_path_item);
                 let entry_defs_referenced = parser.entry_defs_referenced;
-                (operations, sink.into_vec(), entry_defs_referenced)
+                let held_diagnostics = std::mem::take(&mut parser.held_diagnostics);
+                (
+                    operations,
+                    sink.into_vec(),
+                    entry_defs_referenced,
+                    held_diagnostics,
+                )
             })
             .collect::<Vec<_>>();
         let mut operations = Vec::new();
-        for (mut path_operations, diagnostics, entry_defs_referenced) in parsed {
+        for (mut path_operations, diagnostics, entry_defs_referenced, held_diagnostics) in parsed {
             operations.append(&mut path_operations);
             self.sink.extend(diagnostics);
             self.entry_defs_referenced |= entry_defs_referenced;
+            self.held_diagnostics.extend(held_diagnostics);
         }
         operations
     }
@@ -1437,6 +1530,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                         value,
                     },
                     true,
+                    ContentOwner::WholeValue,
                 )
                 .pop(),
         };
@@ -1486,7 +1580,20 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
         let Some(canonical) = self.parse_content_key(node.doc_id, &media_pointer, raw_name) else {
             return ContentSchema::Invalid;
         };
-        let (schema, _) = self.parse_media_schema(node.doc_id, &media_pointer, value);
+        let media = self.resolve_media_type(NodeView {
+            doc_id: node.doc_id,
+            pointer: media_pointer,
+            value,
+        });
+        let parse = |parser: &mut Self| {
+            parser.parse_media_object_schema(&media, &canonical.essence, ContentOwner::WholeValue)
+        };
+        // A referenced Media Type Object is parsed once for each place that names it.
+        let (schema, _, _) = if std::ptr::eq(media.value, value) {
+            parse(self)
+        } else {
+            self.parse_held(parse)
+        };
         ContentSchema::Parsed {
             media_type: canonical.full,
             schema: Box::new(schema),
@@ -1550,6 +1657,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                         value,
                     },
                     true,
+                    ContentOwner::Payload,
                 )
             }),
             source: self.source(node.doc_id, &node.pointer),
@@ -1660,6 +1768,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                                 value: content,
                             },
                             self.version >= OasVersion::V3_2,
+                            ContentOwner::Payload,
                         )
                     }),
                     headers: response.get("headers").map_or_else(Vec::new, |headers| {
@@ -1879,6 +1988,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
         &mut self,
         node: NodeView<'graph>,
         parse_encodings: bool,
+        owner: ContentOwner,
     ) -> Vec<MediaType> {
         let Some(object) = node.value.as_object() else {
             self.shape_error(node.doc_id, &node.pointer, "content must be an object");
@@ -1893,6 +2003,11 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             let Some(canonical) = self.parse_content_key(node.doc_id, &pointer, raw_name) else {
                 continue;
             };
+            let media = self.resolve_media_type(NodeView {
+                doc_id: node.doc_id,
+                pointer: pointer.clone(),
+                value,
+            });
             if let Some((first_index, first_raw_name)) = canonical_keys.get(&canonical.full) {
                 parsed[*first_index] = None;
                 self.sink.push(self.input_diagnostic(
@@ -1907,20 +2022,34 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 continue;
             }
             canonical_keys.insert(canonical.full.clone(), (parsed.len(), raw_name.clone()));
-            let (schema, schema_present) = self.parse_media_schema(node.doc_id, &pointer, value);
-            let encodings = if parse_encodings
-                && (canonical.essence == "application/x-www-form-urlencoded"
-                    || canonical.essence.starts_with("multipart/"))
+            let parse = |parser: &mut Self| {
+                let (schema, schema_present, sequence) =
+                    parser.parse_media_object_schema(&media, &canonical.essence, owner);
+                let encodings = if parse_encodings
+                    && (canonical.essence == "application/x-www-form-urlencoded"
+                        || canonical.essence.starts_with("multipart/"))
+                {
+                    media
+                        .value
+                        .get("encoding")
+                        .map_or_else(Vec::new, |encoding| {
+                            parser.parse_encodings(NodeView {
+                                doc_id: media.doc_id,
+                                pointer: append_pointer(&media.pointer, "encoding"),
+                                value: encoding,
+                            })
+                        })
+                } else {
+                    Vec::new()
+                };
+                (schema, schema_present, sequence, encodings)
+            };
+            // A referenced Media Type Object is parsed once for each place that names it.
+            let (schema, schema_present, sequence, encodings) = if std::ptr::eq(media.value, value)
             {
-                value.get("encoding").map_or_else(Vec::new, |encoding| {
-                    self.parse_encodings(NodeView {
-                        doc_id: node.doc_id,
-                        pointer: append_pointer(&pointer, "encoding"),
-                        value: encoding,
-                    })
-                })
+                parse(self)
             } else {
-                Vec::new()
+                self.parse_held(parse)
             };
             parsed.push(Some(MediaType {
                 essence: canonical.essence,
@@ -1929,17 +2058,288 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 raw_name: raw_name.clone(),
                 schema,
                 schema_present,
-                examples: media_type_examples(value),
+                examples: media_type_examples(media.value),
                 encodings,
-                streaming_marked: value
+                streaming_marked: media
+                    .value
                     .get("x-oasts-streaming")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
+                sequence,
                 oas_version: self.version,
                 source: self.source(node.doc_id, &pointer),
             }));
         }
         parsed.into_iter().flatten().collect()
+    }
+
+    /// The Media Type Object a `content` map value names. OpenAPI 3.2 admits a Reference Object there, typically to `components/mediaTypes`. An earlier document does not define one, so its `$ref` is reported and the value read as written, as a Media Type Object without a schema. A reference that does not resolve is reported by the loader before parsing, and is read the same way.
+    fn resolve_media_type(&mut self, node: NodeView<'graph>) -> NodeView<'graph> {
+        if node.value.get("$ref").and_then(Value::as_str).is_none() {
+            return node;
+        }
+        if self.version < OasVersion::V3_2 {
+            self.sink.push(self.unsupported_diagnostic(
+                node.doc_id,
+                &node.pointer,
+                "a Reference Object as a Media Type Object requires OpenAPI 3.2; its '$ref' is ignored",
+            ));
+            return node;
+        }
+        self.resolve_object(node.clone(), "media type")
+            .unwrap_or(node)
+    }
+
+    /// The schema a resolved Media Type Object gives its content, with the framing of an OpenAPI 3.2 sequential media type in a request body or response.
+    fn parse_media_object_schema(
+        &mut self,
+        media: &NodeView<'graph>,
+        essence: &str,
+        owner: ContentOwner,
+    ) -> (SchemaNode, bool, Option<Sequence>) {
+        let sequential = match owner {
+            ContentOwner::Payload if self.version >= OasVersion::V3_2 => {
+                sequential_essence(essence)
+            }
+            ContentOwner::Payload | ContentOwner::WholeValue => None,
+        };
+        if media.value.get("itemSchema").is_some() {
+            let ignored = if self.version < OasVersion::V3_2 {
+                Some((
+                    CODE_UNSUPPORTED,
+                    "media type 'itemSchema' requires OpenAPI 3.2 and is ignored".to_owned(),
+                ))
+            } else if sequential.is_none() {
+                Some((
+                    CODE_ITEM_SCHEMA_IGNORED,
+                    format!("'itemSchema' is not supported on '{essence}' and is ignored"),
+                ))
+            } else {
+                None
+            };
+            if let Some((code, message)) = ignored {
+                self.sink.push(self.warning_diagnostic(
+                    code,
+                    media.doc_id,
+                    &append_pointer(&media.pointer, "itemSchema"),
+                    message,
+                ));
+            }
+        }
+        if let Some(framing) = sequential {
+            return self.parse_sequential_media(media, essence, framing);
+        }
+        let (schema, present) = self.parse_media_schema(media.doc_id, &media.pointer, media.value);
+        (schema, present, None)
+    }
+
+    /// The per-item schema of an OpenAPI 3.2 sequential media type (§4.14.3.1.1). `itemSchema` types each item; failing that, `schema` describes the whole sequence as an array, so its `items` do. For server-sent events whose `data` the item schema declares as JSON (§4.14.4), the `contentSchema` of that `data` is the per-item schema instead, and the item schema is kept as the envelope each framed event is checked against.
+    fn parse_sequential_media(
+        &mut self,
+        media: &NodeView<'graph>,
+        essence: &str,
+        framing: SequentialEssence,
+    ) -> (SchemaNode, bool, Option<Sequence>) {
+        let schema_pointer = append_pointer(&media.pointer, "schema");
+        let whole = media.value.get("schema").map(|value| NodeView {
+            doc_id: media.doc_id,
+            pointer: schema_pointer.clone(),
+            value,
+        });
+        // The whole-sequence schema is parsed wherever it is declared, so its own diagnostics stand even where it does not type the items.
+        if let Some(whole) = &whole {
+            self.parse_schema(whole.clone());
+        }
+        let item = match (media.value.get("itemSchema"), whole) {
+            (Some(value), _) => {
+                let node = NodeView {
+                    doc_id: media.doc_id,
+                    pointer: append_pointer(&media.pointer, "itemSchema"),
+                    value,
+                };
+                Some((node.clone(), self.parse_item_schema(node)))
+            }
+            (None, Some(whole)) => self.array_schema_items(&whole, essence),
+            (None, None) => None,
+        };
+        let sequence = match framing {
+            SequentialEssence::JsonLines => Sequence::JsonLines,
+            SequentialEssence::JsonSeq => Sequence::JsonSeq,
+            SequentialEssence::EventStream => {
+                if let Some((node, envelope)) = &item
+                    && let SseDataSchema::Json(content_schema) = self.sse_data_schema(node)
+                {
+                    let sequence = Some(Sequence::EventStream(SseData::Json {
+                        envelope: Box::new(envelope.clone()),
+                    }));
+                    return match content_schema {
+                        Some(node) => (self.parse_item_schema(node), true, sequence),
+                        None => (self.any_at(media.doc_id, &schema_pointer), false, sequence),
+                    };
+                }
+                Sequence::EventStream(SseData::Text)
+            }
+        };
+        match item {
+            Some((_, schema)) => (schema, true, Some(sequence)),
+            None => (
+                self.any_at(media.doc_id, &schema_pointer),
+                false,
+                Some(sequence),
+            ),
+        }
+    }
+
+    /// The `items` of a sequential media type's whole-sequence `schema`, parsed as the per-item schema, or `None` when the items are untyped. A schema that is not an array cannot type the items and is reported unless it admits everything anyway.
+    fn array_schema_items(
+        &mut self,
+        whole: &NodeView<'graph>,
+        essence: &str,
+    ) -> Option<(NodeView<'graph>, SchemaNode)> {
+        let array = self.follow_schema_refs(whole, declares_array_shape)?;
+        if !array.value.as_object().is_some_and(is_array_schema) {
+            let referenced = !std::ptr::eq(array.value, whole.value);
+            // Since OpenAPI 3.1 a keyword beside `$ref` constrains as well, so a reference to a schema admitting everything still narrows when one is written beside it.
+            let constrained_beside_ref = referenced
+                && whole.value.as_object().is_some_and(|object| {
+                    object
+                        .keys()
+                        .any(|key| key != "$ref" && !is_annotation_key(key))
+                });
+            let restrictive = constrained_beside_ref
+                || match array.value {
+                    Value::Bool(admits) => !*admits,
+                    Value::Object(object) => !is_annotation_only(object),
+                    // A value that is not a schema at all was already reported as such when it is written in place, but parsing a `$ref` does not parse its target, so one reached through a reference is reported here.
+                    _ => referenced,
+                };
+            if restrictive {
+                self.sink.push(self.warning_diagnostic(
+                    CODE_SEQUENCE_SCHEMA_NOT_ARRAY,
+                    whole.doc_id,
+                    &whole.pointer,
+                    format!(
+                        "in OpenAPI 3.2, 'schema' on sequential media '{essence}' describes the whole sequence as an array, and this schema is not an array schema, so each item is untyped; declare 'itemSchema' to type each item"
+                    ),
+                ));
+            }
+            return None;
+        }
+        // `prefixItems` types positions rather than every item alike, so no one schema describes each item.
+        if array.value.get("prefixItems").is_some() {
+            return None;
+        }
+        let node = NodeView {
+            doc_id: array.doc_id,
+            pointer: append_pointer(&array.pointer, "items"),
+            value: array.value.get("items")?,
+        };
+        Some((node.clone(), self.parse_item_schema(node)))
+    }
+
+    /// Parses a per-item schema, holding its diagnostics back for `report_held_diagnostics`.
+    fn parse_item_schema(&mut self, node: NodeView<'graph>) -> SchemaNode {
+        self.parse_held(|parser| parser.parse_schema(node))
+    }
+
+    /// Runs a parse of a node that may be parsed more than once, holding its diagnostics back for `report_held_diagnostics`.
+    fn parse_held<T>(&mut self, parse: impl FnOnce(&mut Self) -> T) -> T {
+        let reported = std::mem::take(&mut *self.sink);
+        let parsed = parse(self);
+        let held = std::mem::replace(&mut *self.sink, reported);
+        self.held_diagnostics.extend(held.into_vec());
+        parsed
+    }
+
+    /// Reports each held-back diagnostic that no other parse reported.
+    fn report_held_diagnostics(&mut self) {
+        let held = std::mem::take(&mut self.held_diagnostics);
+        let fresh = {
+            let mut seen = self
+                .sink
+                .as_slice()
+                .iter()
+                .map(Diagnostic::identity)
+                .collect::<HashSet<_>>();
+            held.iter()
+                .map(|diagnostic| seen.insert(diagnostic.identity()))
+                .collect::<Vec<_>>()
+        };
+        self.sink.extend(
+            held.into_iter()
+                .zip(fresh)
+                .filter_map(|(diagnostic, fresh)| fresh.then_some(diagnostic)),
+        );
+    }
+
+    /// How a server-sent event schema's `data` is read: JSON-decoded when its `properties.data` declares a JSON `contentMediaType` and no `contentEncoding`, described by that `data`'s `contentSchema` if any, and the raw field text otherwise.
+    fn sse_data_schema(&self, item: &NodeView<'graph>) -> SseDataSchema<'graph> {
+        let data = self
+            .follow_schema_refs(item, |object| object.contains_key("properties"))
+            .and_then(|event| {
+                let value = event.value.get("properties")?.get("data")?;
+                Some(NodeView {
+                    doc_id: event.doc_id,
+                    pointer: append_pointer(&append_pointer(&event.pointer, "properties"), "data"),
+                    value,
+                })
+            });
+        let Some(data) = data.filter(|data| {
+            data.value.get("contentEncoding").is_none()
+                && data
+                    .value
+                    .get("contentMediaType")
+                    .and_then(Value::as_str)
+                    .and_then(|media| canonical_content_key(media).ok())
+                    .is_some_and(|media| crate::media::is_json(&media.essence))
+        }) else {
+            return SseDataSchema::Text;
+        };
+        SseDataSchema::Json(data.value.get("contentSchema").map(|value| NodeView {
+            doc_id: data.doc_id,
+            pointer: append_pointer(&data.pointer, "contentSchema"),
+            value,
+        }))
+    }
+
+    /// Follows a schema's `$ref` chain over the raw documents until `found` accepts an object or the chain ends, at a node that is not an object or carries no `$ref`. A dangling, cyclic or too-deep chain yields `None` without a diagnostic, because parsing the schema reports it.
+    fn follow_schema_refs(
+        &self,
+        node: &NodeView<'graph>,
+        found: impl Fn(&Map<String, Value>) -> bool,
+    ) -> Option<NodeView<'graph>> {
+        let mut current = node.clone();
+        let mut budget = self.graph.max_ref_depth();
+        loop {
+            let Some(reference) = current
+                .value
+                .as_object()
+                .filter(|object| !found(object))
+                .and_then(|object| object.get("$ref"))
+                .and_then(Value::as_str)
+            else {
+                return Some(current);
+            };
+            budget = budget.checked_sub(1)?;
+            let target = self
+                .graph
+                .resolve_from(current.doc_id, &current.pointer, reference)
+                .ok()?;
+            current = NodeView {
+                doc_id: target.doc_id,
+                pointer: target.json_pointer,
+                value: target.value,
+            };
+        }
+    }
+
+    fn any_at(&self, doc_id: DocId, pointer: &str) -> SchemaNode {
+        SchemaNode::Any {
+            meta: SchemaMeta {
+                source: self.source(doc_id, pointer),
+                ..SchemaMeta::default()
+            },
+        }
     }
 
     fn parse_media_schema(
@@ -1950,15 +2350,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
     ) -> (SchemaNode, bool) {
         let schema_pointer = append_pointer(pointer, "schema");
         match value.get("schema") {
-            None => (
-                SchemaNode::Any {
-                    meta: SchemaMeta {
-                        source: self.source(doc_id, &schema_pointer),
-                        ..SchemaMeta::default()
-                    },
-                },
-                false,
-            ),
+            None => (self.any_at(doc_id, &schema_pointer), false),
             Some(schema) => (
                 self.parse_schema(NodeView {
                     doc_id,
@@ -4703,6 +5095,19 @@ pub(crate) fn collect_schema_refs(schema: &SchemaNode, out: &mut Vec<(SchemaRef,
     }
 }
 
+/// Collects the `$ref` targets of one media type: its schema, the event envelope of JSON-data server-sent events, and its Encoding Object header schemas.
+fn collect_media_type_refs(media_type: &MediaType, out: &mut Vec<(SchemaRef, RefOrigin)>) {
+    collect_schema_refs(&media_type.schema, out);
+    if let Some(Sequence::EventStream(SseData::Json { envelope })) = &media_type.sequence {
+        collect_schema_refs(envelope, out);
+    }
+    for (_, encoding) in &media_type.encodings {
+        for (_, header) in &encoding.headers {
+            collect_schema_refs(&header.schema, out);
+        }
+    }
+}
+
 /// Collects the `$ref` targets of an operation's schemas, and of its callbacks' operations, so every schema they name is materialized and survives pruning: parameters, response headers, and request-body and response media types including their Encoding Object header schemas.
 /// Emission renders and validates only the request-body encoding headers (`validate_model`, `prewarm_all_of`, `resolve_positions_used`); response encoding headers describe part headers the response decoder never surfaces, so their targets are collected only to keep them resolvable.
 pub(crate) fn collect_operation_refs(operation: &Operation, out: &mut Vec<(SchemaRef, RefOrigin)>) {
@@ -4711,22 +5116,12 @@ pub(crate) fn collect_operation_refs(operation: &Operation, out: &mut Vec<(Schem
     }
     if let Some(body) = &operation.request_body {
         for media_type in &body.media_types {
-            collect_schema_refs(&media_type.schema, out);
-            for (_, encoding) in &media_type.encodings {
-                for (_, header) in &encoding.headers {
-                    collect_schema_refs(&header.schema, out);
-                }
-            }
+            collect_media_type_refs(media_type, out);
         }
     }
     for response in &operation.responses {
         for media_type in &response.media_types {
-            collect_schema_refs(&media_type.schema, out);
-            for (_, encoding) in &media_type.encodings {
-                for (_, header) in &encoding.headers {
-                    collect_schema_refs(&header.schema, out);
-                }
-            }
+            collect_media_type_refs(media_type, out);
         }
         for (_, header) in &response.headers {
             collect_schema_refs(&header.schema, out);
@@ -8016,6 +8411,7 @@ mod tests {
             "methods-3.2",
             "params-3.2",
             "security-3.2",
+            "streaming-3.2",
         ] {
             let (_config, graph) = load_fixture(name);
             let mut sink = DiagnosticSink::new();
@@ -13084,6 +13480,1225 @@ mod tests {
                 Severity::Error,
                 "/paths/~1items/post/requestBody/content/application~1x-www-form-urlencoded/encoding/color/style"
             )]
+        );
+    }
+
+    fn sites_and_messages(sink: &DiagnosticSink) -> Vec<(&str, Severity, &str, &str)> {
+        sink.as_slice()
+            .iter()
+            .map(|diagnostic| {
+                (
+                    diagnostic.code,
+                    diagnostic.severity,
+                    diagnostic.json_pointer.as_deref().unwrap_or(""),
+                    diagnostic.message.as_str(),
+                )
+            })
+            .collect()
+    }
+
+    /// A compact rendering of a schema node: its variant and the pointer it was read from.
+    fn schema_shape(schema: &SchemaNode) -> String {
+        let kind = match schema {
+            SchemaNode::Ref { target, .. } => format!("ref {}", target.json_pointer),
+            SchemaNode::Primitive { ty, .. } => format!("{ty:?}"),
+            // Every other variant is named by the first word of its debug form, lowercased.
+            other => format!("{other:?}")
+                .split(' ')
+                .next()
+                .unwrap_or_default()
+                .to_lowercase(),
+        };
+        format!("{kind} @{}", schema.meta().source.json_pointer)
+    }
+
+    /// A compact rendering of a media type's framing, with the envelope of server-sent events whose `data` is JSON.
+    fn sequence_shape(sequence: Option<&Sequence>) -> String {
+        match sequence {
+            None => "none".to_owned(),
+            Some(Sequence::JsonLines) => "json-lines".to_owned(),
+            Some(Sequence::JsonSeq) => "json-seq".to_owned(),
+            Some(Sequence::EventStream(SseData::Text)) => "sse text".to_owned(),
+            Some(Sequence::EventStream(SseData::Json { envelope })) => {
+                format!("sse json, envelope {}", schema_shape(envelope))
+            }
+        }
+    }
+
+    fn streamed_response_document(version: &str, content: Value, schemas: Value) -> Value {
+        json!({
+            "openapi": version,
+            "paths": {
+                "/events": { "get": { "responses": { "200": { "description": "ok", "content": content } } } }
+            },
+            "components": { "schemas": schemas }
+        })
+    }
+
+    type Owned = (String, Severity, String, String);
+
+    /// `(framing, schema shape, schema_present)` of the one response media type, with every diagnostic.
+    fn streamed_response(
+        version: &str,
+        content: Value,
+        schemas: Value,
+    ) -> ((String, String, bool), Vec<Owned>) {
+        let (_temp, ir, sink) = parse_value(&streamed_response_document(version, content, schemas));
+        let media = &ir.operations[0].responses[0].media_types[0];
+        (
+            (
+                sequence_shape(media.sequence.as_ref()),
+                schema_shape(&media.schema),
+                media.schema_present,
+            ),
+            sites_and_messages(&sink)
+                .into_iter()
+                .map(|(code, severity, pointer, message)| {
+                    (
+                        code.to_owned(),
+                        severity,
+                        pointer.to_owned(),
+                        message.to_owned(),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    fn owned(code: &str, pointer: &str, message: &str) -> Owned {
+        (
+            code.to_owned(),
+            Severity::Warning,
+            pointer.to_owned(),
+            message.to_owned(),
+        )
+    }
+
+    const EVENTS: &str = "/paths/~1events/get/responses/200/content";
+
+    #[test]
+    fn media_type_references_resolve_in_3_2() {
+        let (_temp, ir, sink) = parse_value(&json!({
+            "openapi": "3.2.0",
+            "paths": {
+                "/pets": {
+                    "post": {
+                        "parameters": [
+                            {
+                                "name": "filter",
+                                "in": "query",
+                                "content": { "application/json": { "$ref": "#/components/mediaTypes/PetJson" } }
+                            }
+                        ],
+                        "requestBody": {
+                            "content": {
+                                "multipart/form-data": { "$ref": "#/components/mediaTypes/Upload" }
+                            }
+                        },
+                        "responses": {
+                            "200": {
+                                "description": "ok",
+                                "headers": {
+                                    "X-Pet": {
+                                        "content": { "application/json": { "$ref": "#/components/mediaTypes/PetJson" } }
+                                    }
+                                },
+                                "content": {
+                                    "application/json": {
+                                        "$ref": "#/components/mediaTypes/Chained",
+                                        "description": "a Reference Object sibling"
+                                    },
+                                    "application/octet-stream": { "$ref": "#/components/mediaTypes/Bytes" }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "components": {
+                "schemas": { "Pet": { "type": "object" } },
+                "mediaTypes": {
+                    "PetJson": {
+                        "schema": { "$ref": "#/components/schemas/Pet" },
+                        "example": { "name": "Rex" }
+                    },
+                    "Chained": { "$ref": "#/components/mediaTypes/PetJson" },
+                    "Upload": {
+                        "schema": { "type": "object", "properties": { "photo": { "type": "string" } } },
+                        "encoding": { "photo": { "contentType": "image/png" } }
+                    },
+                    "Bytes": { "x-oasts-streaming": true }
+                }
+            }
+        }));
+        assert!(sink.as_slice().is_empty(), "{:#?}", sink.as_slice());
+        let operation = &ir.operations[0];
+
+        let parameter = &operation.parameters[0];
+        assert_eq!(
+            parameter.content_media_type.as_deref(),
+            Some("application/json")
+        );
+        assert_eq!(
+            schema_shape(&parameter.schema),
+            "ref /components/schemas/Pet @/components/mediaTypes/PetJson/schema"
+        );
+
+        let body = &operation
+            .request_body
+            .as_ref()
+            .expect("request body")
+            .media_types[0];
+        assert_eq!(
+            body.source.json_pointer,
+            "/paths/~1pets/post/requestBody/content/multipart~1form-data"
+        );
+        assert_eq!(
+            schema_shape(&body.schema),
+            "object @/components/mediaTypes/Upload/schema"
+        );
+        assert_eq!(
+            body.encodings
+                .iter()
+                .map(|(name, encoding)| (
+                    name.as_str(),
+                    encoding.content_type.clone(),
+                    encoding.source.json_pointer.as_str()
+                ))
+                .collect::<Vec<_>>(),
+            [(
+                "photo",
+                Some(vec!["image/png".to_owned()]),
+                "/components/mediaTypes/Upload/encoding/photo"
+            )]
+        );
+
+        let response = &operation.responses[0];
+        let (_, header) = &response.headers[0];
+        assert_eq!(
+            header.content_media_type.as_deref(),
+            Some("application/json")
+        );
+        assert_eq!(
+            schema_shape(&header.schema),
+            "ref /components/schemas/Pet @/components/mediaTypes/PetJson/schema"
+        );
+        let chained = &response.media_types[0];
+        assert_eq!(
+            chained.source.json_pointer,
+            "/paths/~1pets/post/responses/200/content/application~1json"
+        );
+        assert_eq!(
+            schema_shape(&chained.schema),
+            "ref /components/schemas/Pet @/components/mediaTypes/PetJson/schema"
+        );
+        assert!(chained.schema_present);
+        assert_eq!(
+            chained.examples,
+            [("example".to_owned(), json!({ "name": "Rex" }))]
+        );
+        assert!(!chained.streaming_marked);
+        let bytes = &response.media_types[1];
+        assert!(bytes.streaming_marked);
+        assert!(!bytes.schema_present);
+        assert_eq!(
+            schema_shape(&bytes.schema),
+            "any @/components/mediaTypes/Bytes/schema"
+        );
+    }
+
+    /// Loads a document without asserting the load succeeded, for references the loader itself refuses.
+    fn load_diagnostics(document: &Value) -> (bool, DiagnosticSink) {
+        let temp = TempDir::new().expect("temp directory");
+        std::fs::write(
+            temp.path().join("oasts.json"),
+            serde_json::to_vec(&json!({
+                "schemaVersion": 1,
+                "input": { "path": "openapi.json" },
+                "output": "generated"
+            }))
+            .expect("config json"),
+        )
+        .expect("write config");
+        std::fs::write(
+            temp.path().join("openapi.json"),
+            serde_json::to_vec(document).expect("document json"),
+        )
+        .expect("write document");
+        let resolved =
+            load_single(Some(Path::new("oasts.json")), temp.path()).expect("resolved config");
+        let mut sink = DiagnosticSink::new();
+        let loaded = load_graph(&resolved, &mut InputRecorder::off(), &mut sink).is_some();
+        (loaded, sink)
+    }
+
+    #[test]
+    fn an_unresolvable_media_type_reference_is_diagnosed() {
+        let (loaded, sink) = load_diagnostics(&streamed_response_document(
+            "3.2.0",
+            json!({ "application/json": { "$ref": "#/components/mediaTypes/Missing" } }),
+            json!({}),
+        ));
+        assert!(!loaded);
+        assert_eq!(
+            diagnostic_sites(&sink),
+            [(
+                "OASTS2005",
+                Severity::Error,
+                "/components/mediaTypes/Missing"
+            )]
+        );
+    }
+
+    #[test]
+    fn a_media_type_referenced_from_several_places_reports_each_diagnostic_once() {
+        let operation = |operation_id: &str| {
+            json!({
+                "operationId": operation_id,
+                "parameters": [
+                    { "name": "q", "in": "query", "content": { "application/json": { "$ref": "#/components/mediaTypes/Query" } } }
+                ],
+                "responses": { "200": { "description": "ok", "content": {
+                    "application/jsonl": { "$ref": "#/components/mediaTypes/Feed" },
+                    "application/json": { "$ref": "#/components/mediaTypes/Body" }
+                } } }
+            })
+        };
+        let (_temp, _ir, sink) = parse_value(&json!({
+            "openapi": "3.2.0",
+            "paths": {
+                "/a": { "get": operation("getA") },
+                "/b": { "get": operation("getB") }
+            },
+            "components": { "mediaTypes": {
+                "Feed": { "schema": { "type": "object" } },
+                "Body": { "schema": 5 },
+                "Query": { "schema": 5 }
+            } }
+        }));
+        assert_eq!(
+            diagnostic_sites(&sink),
+            [
+                (
+                    "OASTS2201",
+                    Severity::Warning,
+                    "/components/mediaTypes/Query/schema"
+                ),
+                (
+                    "OASTS2118",
+                    Severity::Warning,
+                    "/components/mediaTypes/Feed/schema"
+                ),
+                (
+                    "OASTS2201",
+                    Severity::Warning,
+                    "/components/mediaTypes/Body/schema"
+                )
+            ]
+        );
+    }
+
+    #[test]
+    fn a_cyclic_media_type_reference_is_diagnosed() {
+        let (loaded, sink) = load_diagnostics(&json!({
+            "openapi": "3.2.0",
+            "paths": {
+                "/events": { "get": {
+                    "responses": { "200": { "description": "ok", "content": {
+                        "application/json": { "$ref": "#/components/mediaTypes/A" }
+                    } } }
+                } }
+            },
+            "components": { "mediaTypes": {
+                "A": { "$ref": "#/components/mediaTypes/B" },
+                "B": { "$ref": "#/components/mediaTypes/A" }
+            } }
+        }));
+        assert!(!loaded);
+        assert_eq!(
+            diagnostic_sites(&sink),
+            [("OASTS2006", Severity::Error, "/components/mediaTypes/A")]
+        );
+    }
+
+    #[test]
+    fn media_type_references_are_refused_before_3_2() {
+        for version in ["3.0.3", "3.1.1"] {
+            let (_temp, ir, sink) = parse_value(&json!({
+                "openapi": version,
+                "paths": {
+                    "/pets": { "get": {
+                        "parameters": [
+                            { "name": "q", "in": "query", "content": { "application/json": { "$ref": "#/components/schemas/Pet" } } }
+                        ],
+                        "responses": { "200": { "description": "ok", "content": {
+                            "application/json": { "$ref": "#/components/schemas/Pet" }
+                        } } }
+                    } }
+                },
+                "components": { "schemas": { "Pet": { "type": "object" } } }
+            }));
+            let message = "a Reference Object as a Media Type Object requires OpenAPI 3.2; its '$ref' is ignored";
+            assert_eq!(
+                sites_and_messages(&sink),
+                [
+                    (
+                        CODE_UNSUPPORTED,
+                        Severity::Warning,
+                        "/paths/~1pets/get/parameters/0/content/application~1json",
+                        message
+                    ),
+                    (
+                        CODE_UNSUPPORTED,
+                        Severity::Warning,
+                        "/paths/~1pets/get/responses/200/content/application~1json",
+                        message
+                    ),
+                ],
+                "{version}"
+            );
+            let operation = &ir.operations[0];
+            let parameter = &operation.parameters[0];
+            assert_eq!(
+                (
+                    parameter.content_media_type.as_deref(),
+                    schema_shape(&parameter.schema)
+                ),
+                (
+                    Some("application/json"),
+                    "any @/paths/~1pets/get/parameters/0/content/application~1json/schema"
+                        .to_owned()
+                ),
+                "{version}"
+            );
+            let media = &operation.responses[0].media_types[0];
+            assert_eq!(
+                (
+                    media.full.as_str(),
+                    schema_shape(&media.schema),
+                    media.schema_present
+                ),
+                (
+                    "application/json",
+                    "any @/paths/~1pets/get/responses/200/content/application~1json/schema"
+                        .to_owned(),
+                    false
+                ),
+                "{version}"
+            );
+        }
+    }
+
+    #[test]
+    fn item_schema_is_refused_before_3_2() {
+        for version in ["3.0.3", "3.1.1"] {
+            let (actual, diagnostics) = streamed_response(
+                version,
+                json!({
+                    "application/jsonl": {
+                        "itemSchema": { "type": "string" },
+                        "schema": { "type": "array", "items": { "type": "integer" } }
+                    }
+                }),
+                json!({}),
+            );
+            assert_eq!(
+                diagnostics,
+                [owned(
+                    CODE_UNSUPPORTED,
+                    &format!("{EVENTS}/application~1jsonl/itemSchema"),
+                    "media type 'itemSchema' requires OpenAPI 3.2 and is ignored"
+                )],
+                "{version}"
+            );
+            assert_eq!(
+                actual,
+                (
+                    "none".to_owned(),
+                    format!("array @{EVENTS}/application~1jsonl/schema"),
+                    true
+                ),
+                "{version}"
+            );
+        }
+    }
+
+    #[test]
+    fn sequential_media_keeps_its_meaning_before_3_2() {
+        for version in ["3.0.3", "3.1.1"] {
+            for (essence, schema, expected) in [
+                (
+                    "application/jsonl",
+                    json!({ "type": "array", "items": { "type": "string" } }),
+                    "array",
+                ),
+                ("text/event-stream", json!({ "type": "object" }), "object"),
+            ] {
+                let (actual, diagnostics) =
+                    streamed_response(version, json!({ essence: { "schema": schema } }), json!({}));
+                assert!(
+                    diagnostics.is_empty(),
+                    "{version} {essence}: {diagnostics:#?}"
+                );
+                assert_eq!(
+                    actual,
+                    (
+                        "none".to_owned(),
+                        format!("{expected} @{EVENTS}/{}/schema", essence.replace('/', "~1")),
+                        true
+                    ),
+                    "{version} {essence}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn json_sequences_take_their_item_schema_from_item_schema_or_array_items() {
+        let schemas = json!({
+            "Event": { "type": "object" },
+            "Events": { "type": "array", "items": { "$ref": "#/components/schemas/Event" } },
+            "Untyped": { "type": ["array", "null"] }
+        });
+        for (essence, media, expected) in [
+            (
+                "application/jsonl",
+                json!({ "itemSchema": { "type": "string" } }),
+                (
+                    "json-lines",
+                    format!("String @{EVENTS}/application~1jsonl/itemSchema"),
+                    true,
+                ),
+            ),
+            (
+                "application/x-ndjson",
+                json!({ "schema": { "type": "array", "items": { "type": "integer" } } }),
+                (
+                    "json-lines",
+                    format!("Integer @{EVENTS}/application~1x-ndjson/schema/items"),
+                    true,
+                ),
+            ),
+            (
+                "application/x-ndjson",
+                json!({ "schema": { "$ref": "#/components/schemas/Events" } }),
+                (
+                    "json-lines",
+                    "ref /components/schemas/Event @/components/schemas/Events/items".to_owned(),
+                    true,
+                ),
+            ),
+            (
+                "application/x-ndjson",
+                json!({ "schema": { "$ref": "#/components/schemas/Events", "maxItems": 10 } }),
+                (
+                    "json-lines",
+                    "ref /components/schemas/Event @/components/schemas/Events/items".to_owned(),
+                    true,
+                ),
+            ),
+            (
+                "application/json-seq",
+                json!({ "schema": { "items": { "type": "boolean" } } }),
+                (
+                    "json-seq",
+                    format!("Boolean @{EVENTS}/application~1json-seq/schema/items"),
+                    true,
+                ),
+            ),
+            (
+                "application/geo+json-seq",
+                json!({ "schema": { "$ref": "#/components/schemas/Untyped" } }),
+                (
+                    "json-seq",
+                    format!("any @{EVENTS}/application~1geo+json-seq/schema"),
+                    false,
+                ),
+            ),
+            (
+                "application/jsonl",
+                json!({ "schema": { "type": "array", "prefixItems": [{ "type": "string" }], "items": { "type": "integer" } } }),
+                (
+                    "json-lines",
+                    format!("any @{EVENTS}/application~1jsonl/schema"),
+                    false,
+                ),
+            ),
+            (
+                "application/jsonl",
+                json!({}),
+                (
+                    "json-lines",
+                    format!("any @{EVENTS}/application~1jsonl/schema"),
+                    false,
+                ),
+            ),
+            (
+                "application/jsonl",
+                json!({ "schema": true }),
+                (
+                    "json-lines",
+                    format!("any @{EVENTS}/application~1jsonl/schema"),
+                    false,
+                ),
+            ),
+            (
+                "application/jsonl",
+                json!({ "schema": {} }),
+                (
+                    "json-lines",
+                    format!("any @{EVENTS}/application~1jsonl/schema"),
+                    false,
+                ),
+            ),
+        ] {
+            let (actual, diagnostics) =
+                streamed_response("3.2.0", json!({ essence: media.clone() }), schemas.clone());
+            assert!(
+                diagnostics.is_empty(),
+                "{essence} {media}: {diagnostics:#?}"
+            );
+            assert_eq!(
+                actual,
+                (expected.0.to_owned(), expected.1, expected.2),
+                "{essence} {media}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_marked_json_lines_media_stays_marked() {
+        let (_temp, ir, sink) = parse_value(&streamed_response_document(
+            "3.2.0",
+            json!({ "application/jsonl": { "x-oasts-streaming": true, "itemSchema": { "type": "string" } } }),
+            json!({}),
+        ));
+        assert!(sink.as_slice().is_empty(), "{:#?}", sink.as_slice());
+        let media = &ir.operations[0].responses[0].media_types[0];
+        assert_eq!(
+            (
+                sequence_shape(media.sequence.as_ref()),
+                media.streaming_marked,
+                schema_shape(&media.schema)
+            ),
+            (
+                "json-lines".to_owned(),
+                true,
+                format!("String @{EVENTS}/application~1jsonl/itemSchema")
+            )
+        );
+    }
+
+    #[test]
+    fn a_non_array_schema_on_a_sequential_media_leaves_items_untyped() {
+        for (essence, schema, framing) in [
+            (
+                "text/event-stream",
+                json!({ "type": "object", "properties": { "data": { "type": "string" } } }),
+                "sse text",
+            ),
+            (
+                "application/jsonl",
+                json!({ "type": "string" }),
+                "json-lines",
+            ),
+            (
+                "application/jsonl",
+                json!({ "$ref": "#/components/schemas/Events", "type": "object" }),
+                "json-lines",
+            ),
+            ("application/jsonl", json!(false), "json-lines"),
+        ] {
+            let escaped = essence.replace('/', "~1");
+            let (actual, diagnostics) = streamed_response(
+                "3.2.0",
+                json!({ essence: { "schema": schema.clone() } }),
+                json!({ "Events": { "type": "array", "items": { "type": "string" } } }),
+            );
+            assert_eq!(
+                diagnostics,
+                [owned(
+                    CODE_SEQUENCE_SCHEMA_NOT_ARRAY,
+                    &format!("{EVENTS}/{escaped}/schema"),
+                    &format!(
+                        "in OpenAPI 3.2, 'schema' on sequential media '{essence}' describes the whole sequence as an array, and this schema is not an array schema, so each item is untyped; declare 'itemSchema' to type each item"
+                    )
+                )],
+                "{essence} {schema}"
+            );
+            assert_eq!(
+                actual,
+                (
+                    framing.to_owned(),
+                    format!("any @{EVENTS}/{escaped}/schema"),
+                    false
+                ),
+                "{essence} {schema}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_sequential_schema_referring_to_a_value_that_is_not_a_schema_is_reported() {
+        let (actual, diagnostics) = streamed_response(
+            "3.2.0",
+            json!({ "application/jsonl": { "schema": { "$ref": "#/openapi" } } }),
+            json!({}),
+        );
+        assert_eq!(
+            diagnostics,
+            [owned(
+                "OASTS2118",
+                &format!("{EVENTS}/application~1jsonl/schema"),
+                "in OpenAPI 3.2, 'schema' on sequential media 'application/jsonl' describes the whole sequence as an array, and this schema is not an array schema, so each item is untyped; declare 'itemSchema' to type each item"
+            )]
+        );
+        assert_eq!(
+            actual,
+            (
+                "json-lines".to_owned(),
+                format!("any @{EVENTS}/application~1jsonl/schema"),
+                false
+            )
+        );
+    }
+
+    #[test]
+    fn a_sequential_schema_that_is_not_a_schema_is_reported_once() {
+        for schema in [json!(5), json!("array")] {
+            let (actual, diagnostics) = streamed_response(
+                "3.2.0",
+                json!({ "application/jsonl": { "schema": schema.clone() } }),
+                json!({}),
+            );
+            assert_eq!(
+                diagnostics,
+                [owned(
+                    "OASTS2201",
+                    &format!("{EVENTS}/application~1jsonl/schema"),
+                    "unsupported schema construct: schema must be an object or a boolean schema (OpenAPI 3.1 or later); using unknown"
+                )],
+                "{schema}"
+            );
+            assert_eq!(
+                actual,
+                (
+                    "json-lines".to_owned(),
+                    format!("any @{EVENTS}/application~1jsonl/schema"),
+                    false
+                ),
+                "{schema}"
+            );
+        }
+    }
+
+    #[test]
+    fn item_schema_wins_over_schema_whose_diagnostics_still_stand() {
+        let (actual, diagnostics) = streamed_response(
+            "3.2.0",
+            json!({ "application/jsonl": {
+                "itemSchema": { "type": "string" },
+                "schema": { "type": "object", "propertyNames": { "pattern": "^a" } }
+            } }),
+            json!({}),
+        );
+        assert_eq!(
+            diagnostics,
+            [owned(
+                CODE_UNAPPLIED_NARROWING,
+                &format!("{EVENTS}/application~1jsonl/schema/propertyNames"),
+                "schema keyword 'propertyNames' narrows validation but its constraint is not applied to the emitted type; the validators artifact enforces it instead"
+            )]
+        );
+        assert_eq!(
+            actual,
+            (
+                "json-lines".to_owned(),
+                format!("String @{EVENTS}/application~1jsonl/itemSchema"),
+                true
+            )
+        );
+    }
+
+    #[test]
+    fn array_items_diagnostics_are_reported_once() {
+        let narrowed = json!({ "type": "object", "propertyNames": { "pattern": "^a" } });
+        for (media, schemas, pointer) in [
+            (
+                json!({ "schema": { "type": "array", "items": narrowed.clone() } }),
+                json!({}),
+                format!("{EVENTS}/application~1jsonl/schema/items/propertyNames"),
+            ),
+            (
+                json!({ "schema": { "$ref": "#/components/schemas/Events" } }),
+                json!({ "Events": { "type": "array", "items": narrowed.clone() } }),
+                "/components/schemas/Events/items/propertyNames".to_owned(),
+            ),
+            (
+                json!({ "schema": { "$ref": "#/components/schemas/Events/$defs/list" } }),
+                json!({ "Events": { "$defs": { "list": { "type": "array", "items": narrowed.clone() } } } }),
+                "/components/schemas/Events/$defs/list/items/propertyNames".to_owned(),
+            ),
+        ] {
+            let ((_, shape, _), diagnostics) = streamed_response(
+                "3.2.0",
+                json!({ "application/jsonl": media.clone() }),
+                schemas,
+            );
+            assert_eq!(
+                diagnostics
+                    .iter()
+                    .map(|(code, _, pointer, _)| (code.as_str(), pointer.as_str()))
+                    .collect::<Vec<_>>(),
+                [(CODE_UNAPPLIED_NARROWING, pointer.as_str())],
+                "{media}"
+            );
+            assert_eq!(
+                shape,
+                format!("object @{}", pointer.trim_end_matches("/propertyNames")),
+                "{media}"
+            );
+        }
+    }
+
+    #[test]
+    fn server_sent_events_read_data_as_json_only_when_declared() {
+        let schemas = json!({
+            "Payload": { "type": "object" },
+            "Event": {
+                "type": "object",
+                "properties": {
+                    "data": {
+                        "type": "string",
+                        "contentMediaType": "application/json",
+                        "contentSchema": { "$ref": "#/components/schemas/Payload" }
+                    }
+                }
+            },
+            "EventAlias": { "$ref": "#/components/schemas/Event" }
+        });
+        let sse = format!("{EVENTS}/text~1event-stream");
+        let event_with = |data: Value| json!({ "type": "object", "properties": { "data": data, "id": { "type": "string" } } });
+        let inline_envelope = format!("sse json, envelope object @{sse}/itemSchema");
+        for (media, expected) in [
+            (
+                json!({ "itemSchema": event_with(json!({
+                    "type": "string",
+                    "contentMediaType": "application/json",
+                    "contentSchema": { "type": "integer" }
+                })) }),
+                (
+                    inline_envelope.clone(),
+                    format!("Integer @{sse}/itemSchema/properties/data/contentSchema"),
+                    true,
+                ),
+            ),
+            (
+                json!({ "itemSchema": event_with(json!({
+                    "type": "string",
+                    "contentMediaType": "Application/Problem+JSON; charset=utf-8",
+                    "contentSchema": { "type": "boolean" }
+                })) }),
+                (
+                    inline_envelope.clone(),
+                    format!("Boolean @{sse}/itemSchema/properties/data/contentSchema"),
+                    true,
+                ),
+            ),
+            (
+                json!({ "itemSchema": event_with(json!({
+                    "type": "string",
+                    "contentMediaType": "application/json"
+                })) }),
+                (inline_envelope.clone(), format!("any @{sse}/schema"), false),
+            ),
+            (
+                json!({ "itemSchema": event_with(json!({
+                    "type": "string",
+                    "contentMediaType": "application/json",
+                    "contentEncoding": "base64",
+                    "contentSchema": { "type": "integer" }
+                })) }),
+                ("sse text".to_owned(), format!("object @{sse}/itemSchema"), true),
+            ),
+            (
+                json!({ "itemSchema": event_with(json!({
+                    "type": "string",
+                    "contentMediaType": "text/plain",
+                    "contentSchema": { "type": "integer" }
+                })) }),
+                ("sse text".to_owned(), format!("object @{sse}/itemSchema"), true),
+            ),
+            (
+                json!({ "itemSchema": event_with(json!({ "type": "string" })) }),
+                ("sse text".to_owned(), format!("object @{sse}/itemSchema"), true),
+            ),
+            (
+                json!({ "itemSchema": { "type": "object" } }),
+                ("sse text".to_owned(), format!("object @{sse}/itemSchema"), true),
+            ),
+            (
+                json!({ "itemSchema": { "$ref": "#/components/schemas/EventAlias" } }),
+                (
+                    format!("sse json, envelope ref /components/schemas/EventAlias @{sse}/itemSchema"),
+                    "ref /components/schemas/Payload @/components/schemas/Event/properties/data/contentSchema".to_owned(),
+                    true,
+                ),
+            ),
+            (
+                json!({ "schema": { "type": "array", "items": { "$ref": "#/components/schemas/Event" } } }),
+                (
+                    format!("sse json, envelope ref /components/schemas/Event @{sse}/schema/items"),
+                    "ref /components/schemas/Payload @/components/schemas/Event/properties/data/contentSchema".to_owned(),
+                    true,
+                ),
+            ),
+            (
+                json!({ "schema": { "type": "array", "items": { "type": "object" } } }),
+                ("sse text".to_owned(), format!("object @{sse}/schema/items"), true),
+            ),
+            (
+                json!({}),
+                ("sse text".to_owned(), format!("any @{sse}/schema"), false),
+            ),
+        ] {
+            let (actual, diagnostics) = streamed_response(
+                "3.2.0",
+                json!({ "text/event-stream": media.clone() }),
+                schemas.clone(),
+            );
+            assert!(diagnostics.is_empty(), "{media}: {diagnostics:#?}");
+            assert_eq!(actual, expected, "{media}");
+        }
+    }
+
+    #[test]
+    fn item_schema_on_a_media_type_that_is_not_sequential_is_ignored() {
+        for essence in ["application/json", "multipart/mixed"] {
+            let escaped = essence.replace('/', "~1");
+            let (actual, diagnostics) = streamed_response(
+                "3.2.0",
+                json!({ essence: { "itemSchema": { "type": "string" }, "schema": { "type": "object" } } }),
+                json!({}),
+            );
+            assert_eq!(
+                diagnostics,
+                [owned(
+                    CODE_ITEM_SCHEMA_IGNORED,
+                    &format!("{EVENTS}/{escaped}/itemSchema"),
+                    &format!("'itemSchema' is not supported on '{essence}' and is ignored")
+                )],
+                "{essence}"
+            );
+            assert_eq!(
+                actual,
+                (
+                    "none".to_owned(),
+                    format!("object @{EVENTS}/{escaped}/schema"),
+                    true
+                ),
+                "{essence}"
+            );
+        }
+    }
+
+    #[test]
+    fn content_read_as_one_value_is_never_sequential() {
+        let jsonl = json!({
+            "application/jsonl": {
+                "itemSchema": { "type": "string" },
+                "schema": { "type": "array", "items": { "type": "string" } }
+            }
+        });
+        let (_temp, ir, sink) = parse_value(&json!({
+            "openapi": "3.2.0",
+            "paths": { "/events": { "get": {
+                "parameters": [
+                    { "name": "X-Filter", "in": "header", "content": jsonl.clone() },
+                    { "name": "all", "in": "querystring", "content": jsonl.clone() }
+                ],
+                "responses": { "200": { "description": "ok", "headers": {
+                    "X-Tags": { "content": jsonl.clone() }
+                } } }
+            } } }
+        }));
+        let message = "'itemSchema' is not supported on 'application/jsonl' and is ignored";
+        assert_eq!(
+            sites_and_messages(&sink),
+            [
+                (
+                    CODE_ITEM_SCHEMA_IGNORED,
+                    Severity::Warning,
+                    "/paths/~1events/get/parameters/0/content/application~1jsonl/itemSchema",
+                    message
+                ),
+                (
+                    CODE_ITEM_SCHEMA_IGNORED,
+                    Severity::Warning,
+                    "/paths/~1events/get/parameters/1/content/application~1jsonl/itemSchema",
+                    message
+                ),
+                (
+                    CODE_ITEM_SCHEMA_IGNORED,
+                    Severity::Warning,
+                    "/paths/~1events/get/responses/200/headers/X-Tags/content/application~1jsonl/itemSchema",
+                    message
+                ),
+            ]
+        );
+        let operation = &ir.operations[0];
+        assert_eq!(
+            schema_shape(&operation.parameters[0].schema),
+            "array @/paths/~1events/get/parameters/0/content/application~1jsonl/schema"
+        );
+        let querystring = &operation.querystring.as_ref().expect("querystring").media;
+        assert_eq!(
+            (
+                sequence_shape(querystring.sequence.as_ref()),
+                schema_shape(&querystring.schema)
+            ),
+            (
+                "none".to_owned(),
+                "array @/paths/~1events/get/parameters/1/content/application~1jsonl/schema"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            schema_shape(&operation.responses[0].headers[0].1.schema),
+            "array @/paths/~1events/get/responses/200/headers/X-Tags/content/application~1jsonl/schema"
+        );
+    }
+
+    #[test]
+    fn a_sequential_request_body_reads_its_item_schema() {
+        let (_temp, ir, sink) = parse_value(&json!({
+            "openapi": "3.2.0",
+            "paths": { "/events": { "post": {
+                "requestBody": { "content": { "application/jsonl": { "itemSchema": { "type": "string" } } } },
+                "responses": { "204": { "description": "ok" } }
+            } } }
+        }));
+        assert!(sink.as_slice().is_empty(), "{:#?}", sink.as_slice());
+        let media = &ir.operations[0]
+            .request_body
+            .as_ref()
+            .expect("request body")
+            .media_types[0];
+        assert_eq!(
+            (
+                sequence_shape(media.sequence.as_ref()),
+                schema_shape(&media.schema)
+            ),
+            (
+                "json-lines".to_owned(),
+                "String @/paths/~1events/post/requestBody/content/application~1jsonl/itemSchema"
+                    .to_owned()
+            )
+        );
+    }
+
+    /// Parses an entry document `openapi.json` together with the other documents it references.
+    fn parse_documents(documents: &[(&str, Value)]) -> (TempDir, Ir, DiagnosticSink) {
+        let temp = TempDir::new().expect("temp directory");
+        std::fs::write(
+            temp.path().join("oasts.json"),
+            serde_json::to_vec(&json!({
+                "schemaVersion": 1,
+                "input": { "path": "openapi.json" },
+                "output": "generated"
+            }))
+            .expect("config json"),
+        )
+        .expect("write config");
+        for (name, document) in documents {
+            std::fs::write(
+                temp.path().join(name),
+                serde_json::to_vec(document).expect("document json"),
+            )
+            .expect("write document");
+        }
+        let resolved =
+            load_single(Some(Path::new("oasts.json")), temp.path()).expect("resolved config");
+        let mut sink = DiagnosticSink::new();
+        let graph = load_graph(&resolved, &mut InputRecorder::off(), &mut sink).expect("graph");
+        assert!(!sink.has_errors(), "{:#?}", sink.as_slice());
+        let mut sink = DiagnosticSink::new();
+        let ir = parse(&graph, &mut sink).expect("supported OpenAPI version");
+        (temp, ir, sink)
+    }
+
+    #[test]
+    fn an_external_array_component_reports_its_items_once() {
+        let narrowed = json!({ "type": "object", "propertyNames": { "pattern": "^a" } });
+        let library = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "lib", "version": "1" },
+            "components": { "schemas": { "Arr": { "type": "array", "items": narrowed } } }
+        });
+        let arr = json!({ "schema": { "$ref": "lib.json#/components/schemas/Arr" } });
+        for content in [
+            json!({ "application/jsonl": arr.clone() }),
+            json!({ "application/jsonl": arr.clone(), "application/json": arr.clone() }),
+        ] {
+            let (_temp, _ir, sink) = parse_documents(&[
+                (
+                    "openapi.json",
+                    streamed_response_document("3.2.0", content.clone(), json!({})),
+                ),
+                ("lib.json", library.clone()),
+            ]);
+            assert_eq!(
+                diagnostic_sites(&sink),
+                [(
+                    CODE_UNAPPLIED_NARROWING,
+                    Severity::Warning,
+                    "/components/schemas/Arr/items/propertyNames"
+                )],
+                "{content}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_shared_event_content_schema_reports_its_diagnostics_once() {
+        let event = json!({ "itemSchema": { "$ref": "#/components/schemas/Event" } });
+        let (_temp, ir, sink) = parse_value(&json!({
+            "openapi": "3.2.0",
+            "paths": { "/events": { "get": { "responses": {
+                "200": { "description": "ok", "content": { "text/event-stream": event.clone() } },
+                "201": { "description": "ok", "content": { "text/event-stream": event.clone() } }
+            } } } },
+            "components": { "schemas": { "Event": {
+                "type": "object",
+                "properties": { "data": {
+                    "type": "string",
+                    "contentMediaType": "application/json",
+                    "contentSchema": { "type": "object", "propertyNames": { "pattern": "^a" } }
+                } }
+            } } }
+        }));
+        assert_eq!(
+            diagnostic_sites(&sink),
+            [(
+                CODE_UNAPPLIED_NARROWING,
+                Severity::Warning,
+                "/components/schemas/Event/properties/data/contentSchema/propertyNames"
+            )]
+        );
+        assert_eq!(
+            ir.operations[0].responses[1]
+                .media_types
+                .iter()
+                .map(|media| schema_shape(&media.schema))
+                .collect::<Vec<_>>(),
+            ["object @/components/schemas/Event/properties/data/contentSchema"]
+        );
+    }
+
+    #[test]
+    fn a_reference_to_a_schema_admitting_everything_is_not_reported() {
+        for target in ["Empty", "True"] {
+            let (actual, diagnostics) = streamed_response(
+                "3.2.0",
+                json!({ "application/jsonl": { "schema": { "$ref": format!("#/components/schemas/{target}") } } }),
+                json!({ "Empty": {}, "True": true }),
+            );
+            assert!(diagnostics.is_empty(), "{target}: {diagnostics:#?}");
+            assert_eq!(
+                actual,
+                (
+                    "json-lines".to_owned(),
+                    format!("any @{EVENTS}/application~1jsonl/schema"),
+                    false
+                ),
+                "{target}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_sequential_schema_of_annotations_only_admits_every_value_and_is_not_reported() {
+        let annotations = json!({
+            "title": "Feed",
+            "description": "anything",
+            "default": [],
+            "deprecated": true,
+            "readOnly": true,
+            "writeOnly": false,
+            "examples": [[1]],
+            "example": [1],
+            "$comment": "untyped",
+            "externalDocs": { "url": "https://example.com" },
+            "x-note": 1
+        });
+        for schema in [
+            annotations.clone(),
+            json!({ "$ref": "#/components/schemas/Annotated" }),
+        ] {
+            let (actual, diagnostics) = streamed_response(
+                "3.2.0",
+                json!({ "application/jsonl": { "schema": schema.clone() } }),
+                json!({ "Annotated": annotations.clone() }),
+            );
+            assert!(diagnostics.is_empty(), "{schema}: {diagnostics:#?}");
+            assert_eq!(
+                actual,
+                (
+                    "json-lines".to_owned(),
+                    format!("any @{EVENTS}/application~1jsonl/schema"),
+                    false
+                ),
+                "{schema}"
+            );
+        }
+        // One constraint beside the annotations, or beside a reference to a schema admitting everything, is enough to narrow what the schema admits.
+        for schema in [
+            json!({ "description": "text", "minLength": 1 }),
+            json!({ "$ref": "#/components/schemas/Annotated", "minLength": 1 }),
+            json!({ "$ref": "#/components/schemas/Empty", "const": 5, "description": "five" }),
+        ] {
+            let (_, diagnostics) = streamed_response(
+                "3.2.0",
+                json!({ "application/jsonl": { "schema": schema.clone() } }),
+                json!({ "Annotated": annotations.clone(), "Empty": {} }),
+            );
+            assert_eq!(
+                diagnostics
+                    .iter()
+                    .map(|(code, ..)| code.as_str())
+                    .collect::<Vec<_>>(),
+                [CODE_SEQUENCE_SCHEMA_NOT_ARRAY],
+                "{schema}"
+            );
+        }
+    }
+
+    #[test]
+    fn item_schema_identifiers_claim_nothing_before_3_2() {
+        let document = |version: &str| {
+            streamed_response_document(
+                version,
+                json!({ "application/jsonl": { "itemSchema": { "$anchor": "Item", "type": "object" } } }),
+                json!({ "T": { "$anchor": "Item", "type": "string" } }),
+            )
+        };
+        let (_temp, _ir, sink) = parse_value(&document("3.1.1"));
+        assert_eq!(
+            diagnostic_sites(&sink),
+            [(
+                CODE_UNSUPPORTED,
+                Severity::Warning,
+                "/paths/~1events/get/responses/200/content/application~1jsonl/itemSchema"
+            )]
+        );
+        let (loaded, sink) = load_diagnostics(&document("3.2.0"));
+        assert!(!loaded);
+        assert_eq!(
+            sink.as_slice()
+                .iter()
+                .map(|diagnostic| (diagnostic.code, diagnostic.severity))
+                .collect::<Vec<_>>(),
+            [("OASTS2004", Severity::Error)]
         );
     }
 }

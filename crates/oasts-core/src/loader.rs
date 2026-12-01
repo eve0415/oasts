@@ -87,6 +87,8 @@ struct AnchorScan<'a> {
     doc_id: DocId,
     source_id: &'a str,
     claims: ResourceClaims<'a>,
+    /// Whether the compile reads `itemSchema` as a schema; see [`reads_item_schema`].
+    item_schema: bool,
 }
 
 /// What a document may claim as a schema resource identity.
@@ -1203,6 +1205,12 @@ impl<'a> GraphBuilder<'a> {
                     pinned: &self.config.remote.integrity,
                     own_uri: location.retrieved_from(),
                 },
+                // The entry is admitted first, so a document admitted into an empty graph is the entry.
+                item_schema: reads_item_schema(
+                    self.documents
+                        .first()
+                        .map_or(oas_version, |entry| entry.oas_version),
+                ),
             };
             collect_anchors(&value, base, scan, &mut self.identifiers)?;
         }
@@ -1395,7 +1403,8 @@ impl<'a> GraphBuilder<'a> {
                     {
                         continue;
                     }
-                    let child_context = child_context(context, json_pointer, name, child);
+                    let child_context =
+                        child_context(context, json_pointer, name, child, self.reads_item_schema());
                     if child_context == WalkContext::Skip {
                         continue;
                     }
@@ -1741,7 +1750,12 @@ impl<'a> GraphBuilder<'a> {
             &self.documents[target.doc_id.0],
             &target.json_pointer,
             expected_position,
+            self.reads_item_schema(),
         )
+    }
+
+    fn reads_item_schema(&self) -> bool {
+        reads_item_schema(self.documents.first().and_then(|entry| entry.oas_version))
     }
 
     fn source_id(&self, id: DocId) -> Option<&str> {
@@ -1763,13 +1777,19 @@ fn base_at(
     expected_position: PositionKind,
 ) -> Result<Url, Diagnostic> {
     let document = &documents[doc_id.0];
-    base_at_document(document, json_pointer, expected_position)
+    base_at_document(
+        document,
+        json_pointer,
+        expected_position,
+        reads_item_schema(documents.first().and_then(|entry| entry.oas_version)),
+    )
 }
 
 fn base_at_document(
     document: &Document,
     json_pointer: &str,
     expected_position: PositionKind,
+    item_schema: bool,
 ) -> Result<Url, Diagnostic> {
     let mut base = document.location.retrieval_url().map_err(|message| {
         input_error(
@@ -1831,7 +1851,7 @@ fn base_at_document(
                 let child = object.get(token.as_ref()).ok_or_else(pointer_error)?;
                 (
                     child,
-                    child_context(context, &pointer, token.as_ref(), child),
+                    child_context(context, &pointer, token.as_ref(), child, item_schema),
                 )
             }
             Value::Array(array) => {
@@ -2115,7 +2135,7 @@ fn collect_anchors_at(
     match value {
         Value::Object(object) => {
             for (name, child) in object {
-                let child_context = child_context(context, pointer, name, child);
+                let child_context = child_context(context, pointer, name, child, scan.item_schema);
                 if child_context != WalkContext::Skip {
                     collect_anchors_at(
                         child,
@@ -3110,13 +3130,24 @@ fn array_child_context(context: WalkContext) -> WalkContext {
     }
 }
 
-fn child_context(context: WalkContext, pointer: &str, name: &str, value: &Value) -> WalkContext {
+/// Whether a compile under the entry document's OpenAPI line reads a Media Type Object's `itemSchema` as a schema. It is an OpenAPI 3.2 field, and an earlier document's `itemSchema` is an ordinary value the parser reports and ignores, so its `$id`s and anchors claim nothing.
+fn reads_item_schema(entry_version: Option<OasVersion>) -> bool {
+    entry_version.is_some_and(|version| version >= OasVersion::V3_2)
+}
+
+fn child_context(
+    context: WalkContext,
+    pointer: &str,
+    name: &str,
+    value: &Value,
+    item_schema: bool,
+) -> WalkContext {
     match context {
         WalkContext::SchemaMap => WalkContext::Schema,
         WalkContext::SchemaArray => WalkContext::Schema,
         WalkContext::Skip => WalkContext::Skip,
         WalkContext::NonSchema => {
-            if name == "schema" {
+            if name == "schema" || (item_schema && name == "itemSchema") {
                 WalkContext::Schema
             } else if name == "schemas" && pointer == "/components" {
                 WalkContext::SchemaMap
@@ -5773,29 +5804,47 @@ mod tests {
             assert_eq!(context.position(), expected);
         }
         assert_eq!(
-            child_context(WalkContext::SchemaMap, "", "x", &object),
+            child_context(WalkContext::SchemaMap, "", "x", &object, true),
             WalkContext::Schema
         );
         assert_eq!(
-            child_context(WalkContext::SchemaArray, "", "x", &object),
+            child_context(WalkContext::SchemaArray, "", "x", &object, true),
             WalkContext::Schema
         );
         assert_eq!(
-            child_context(WalkContext::Skip, "", "x", &object),
+            child_context(WalkContext::Skip, "", "x", &object, true),
             WalkContext::Skip
         );
         for (pointer, name, expected) in [
             ("", "schema", WalkContext::Schema),
+            (
+                "/paths/~1events/get/responses/200/content/application~1jsonl",
+                "itemSchema",
+                WalkContext::Schema,
+            ),
             ("/components", "schemas", WalkContext::SchemaMap),
             ("", "example", WalkContext::Skip),
             ("", "value", WalkContext::Skip),
             ("", "other", WalkContext::NonSchema),
         ] {
             assert_eq!(
-                child_context(WalkContext::NonSchema, pointer, name, &object),
+                child_context(WalkContext::NonSchema, pointer, name, &object, true),
                 expected
             );
         }
+        assert_eq!(
+            child_context(
+                WalkContext::NonSchema,
+                "/paths/~1events/get/responses/200/content/application~1jsonl",
+                "itemSchema",
+                &object,
+                false
+            ),
+            WalkContext::NonSchema
+        );
+        assert!(!reads_item_schema(None));
+        assert!(!reads_item_schema(Some(OasVersion::V3_1)));
+        assert!(reads_item_schema(Some(OasVersion::V3_2)));
         for name in [
             "properties",
             "patternProperties",
@@ -5804,13 +5853,13 @@ mod tests {
             "definitions",
         ] {
             assert_eq!(
-                child_context(WalkContext::Schema, "", name, &object),
+                child_context(WalkContext::Schema, "", name, &object, true),
                 WalkContext::SchemaMap
             );
         }
         for name in ["allOf", "anyOf", "oneOf", "prefixItems"] {
             assert_eq!(
-                child_context(WalkContext::Schema, "", name, &array),
+                child_context(WalkContext::Schema, "", name, &array, true),
                 WalkContext::SchemaArray
             );
         }
@@ -5828,20 +5877,20 @@ mod tests {
             "contentSchema",
         ] {
             assert_eq!(
-                child_context(WalkContext::Schema, "", name, &object),
+                child_context(WalkContext::Schema, "", name, &object, true),
                 WalkContext::Schema
             );
             assert_eq!(
-                child_context(WalkContext::Schema, "", name, &array),
+                child_context(WalkContext::Schema, "", name, &array, true),
                 WalkContext::SchemaArray
             );
         }
         assert_eq!(
-            child_context(WalkContext::Schema, "", "items", &boolean),
+            child_context(WalkContext::Schema, "", "items", &boolean, true),
             WalkContext::Schema
         );
         assert_eq!(
-            child_context(WalkContext::Schema, "", "title", &object),
+            child_context(WalkContext::Schema, "", "title", &object, true),
             WalkContext::Skip
         );
 
@@ -6063,6 +6112,7 @@ mod tests {
                 pinned: pins,
                 own_uri: None,
             },
+            item_schema: true,
         }
     }
 

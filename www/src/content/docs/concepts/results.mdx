@@ -8,8 +8,8 @@ sidebar:
 A generated call resolves; it does not throw.
 What it resolves to is a discriminated union keyed by `outcome`, and that union is **complete**: every documented response and every way the call can fail is a branch you can handle.
 
-One exception: a streaming body (`AsyncIterable<SseEvent<T>>` or `ReadableStream<Uint8Array>`) resolves successfully and can then fail mid-iteration.
-That surfaces as a `StreamFailure` — `{ kind: "sse"; eventsYielded; cause }` or `{ kind: "raw"; bytesRead; cause }` — thrown from the iterator, not as a result branch.
+One exception: a streaming body (`AsyncIterable<SseEvent<T>>`, `ReadableStream<Uint8Array>`, or in OpenAPI 3.2 an `AsyncIterable<T>` of sequential media items) resolves successfully and can then fail mid-iteration.
+That surfaces as a `StreamFailure` — `{ kind: "sse"; eventsYielded; cause }` or `{ kind: "raw"; bytesRead; cause }` — or, for a JSON Lines or JSON text sequence, a `SequenceStreamFailure` — `{ kind: "sequence"; itemsYielded; cause }` — thrown from the iterator, not as a result branch.
 See [Streaming](/guides/streaming).
 
 ```ts

@@ -22,12 +22,12 @@ Any `3.0.x`, `3.1.x` or `3.2.x` patch release is accepted, and any other `openap
 A 3.2 document is compiled under the 3.1 rules plus the rules 3.2 changes for existing objects: an optional response `description` and its `summary`, response encodings, `allowReserved` on path and cookie parameters, a cookie's `explode: false` refused, a discriminator's `defaultMapping`, a server variable named once per URL, and the default content type of a nested multipart array.
 The `query` method and `additionalOperations` generate operations in every artifact, and the `querystring` parameter location and the `cookie` parameter style are read.
 The `deviceAuthorization` OAuth flow, a security scheme's `oauth2MetadataUrl` and `deprecated`, and security requirements keyed by URI references are read too (see [Auth](/artifacts/client#auth)).
+Media Type Objects written as a `$ref` to `components.mediaTypes` are followed, and the sequential media types (JSON Lines, JSON text sequences and server-sent events) stream item by item, typed by `itemSchema`: see [Streaming](/guides/streaming#openapi-32-sequential-media-types).
 What else 3.2 adds is not read yet.
 These are currently ignored, with no diagnostic:
 
 - `$self`
-- a Media Type Object written as a `$ref`, whose schema is not followed, so the body is typed `unknown`
-- `itemSchema`, and the positional `prefixEncoding` and `itemEncoding`
+- the positional `prefixEncoding` and `itemEncoding`
 - an example's `dataValue` and `serializedValue`
 
 Every document one compile reads is interpreted under the entry document's version, so a referenced document declaring a different one gets an `OASTS2108` warning saying so.
@@ -122,7 +122,7 @@ A typed slot you fill is worth more than a plausible body nobody reviewed.
 ## Server-sent events? Streaming?
 
 Both directions, no flag needed — the document's media types decide.
-An SSE response is `AsyncIterable<SseEvent<T>>` with per-event validation; a raw body is a `ReadableStream<Uint8Array>`.
+An SSE response is `AsyncIterable<SseEvent<T>>` with per-event validation, or in OpenAPI 3.2 an async iterable of the declared event objects when their `data` stays text; an OpenAPI 3.2 JSON Lines or JSON text sequence is an `AsyncIterable` of typed items; a raw body is a `ReadableStream<Uint8Array>`.
 See [Streaming](/guides/streaming).
 
 ## Infinite queries / pagination?

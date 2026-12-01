@@ -2238,4 +2238,72 @@ mod tests {
         assert_ne!(compiled("/^get/"), compiled("/^get/i"));
         assert_eq!(compiled("listPets"), compiled("listPets"));
     }
+
+    #[test]
+    fn sequential_item_schemas_keep_their_components() {
+        let (_temp, ir) = ir_from(json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": {
+                "/events": {
+                    "get": {
+                        "responses": {
+                            "200": {
+                                "description": "item schema",
+                                "content": {
+                                    "application/jsonl": {
+                                        "itemSchema": { "$ref": "#/components/schemas/ItemOnly" }
+                                    }
+                                }
+                            },
+                            "201": {
+                                "description": "array items",
+                                "content": {
+                                    "application/x-ndjson": {
+                                        "schema": { "$ref": "#/components/schemas/Wrapper" }
+                                    }
+                                }
+                            },
+                            "202": {
+                                "description": "event data",
+                                "content": {
+                                    "text/event-stream": {
+                                        "itemSchema": {
+                                            "type": "object",
+                                            "properties": {
+                                                "data": {
+                                                    "type": "string",
+                                                    "contentMediaType": "application/json",
+                                                    "contentSchema": { "$ref": "#/components/schemas/Payload" }
+                                                },
+                                                "meta": { "$ref": "#/components/schemas/EnvelopeOnly" }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "components": {
+                "schemas": {
+                    "ItemOnly": { "type": "string" },
+                    "Wrapper": { "type": "array", "items": { "$ref": "#/components/schemas/ArrayItem" } },
+                    "ArrayItem": { "type": "integer" },
+                    "Payload": { "type": "object" },
+                    "EnvelopeOnly": { "type": "string" },
+                    "Unused": { "type": "boolean" }
+                }
+            }
+        }));
+        let mut sink = DiagnosticSink::new();
+        let pruned = apply(ir, None, std::path::Path::new("oasts.yaml"), &mut sink);
+        assert!(!sink.has_errors(), "{:#?}", sink.as_slice());
+        assert_eq!(
+            schema_names(&pruned),
+            vec!["ItemOnly", "ArrayItem", "Payload", "EnvelopeOnly"],
+            "the array wrapper no longer types any item, so it goes with Unused"
+        );
+    }
 }

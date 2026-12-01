@@ -51,7 +51,10 @@ use crate::ir::{
 };
 use crate::media::{is_json, is_xml};
 use crate::num::{first_number_outside_binary64, render_number_value};
-use crate::response_media::{StreamKind, media_carries_json_value, media_stream_kind};
+use crate::response_media::{
+    SequenceKind, StreamKind, media_carries_json_value, media_has_validatable_schema,
+    media_stream_kind, sse_envelope,
+};
 use crate::semantic::{
     AllocatedCallbackName, AllocatedSchemaName, Analyzed, CallbackParent, EnumMember, ResolvedLink,
     TargetCase, normalize_identifier,
@@ -534,6 +537,16 @@ pub(super) enum TypeAxis {
     Wire,
 }
 
+/// Which end of an OpenAPI 3.2 sequential stream an item type describes: the items a sender hands to a frame encoder, or the items a decoder yields.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum SequenceSide {
+    Sent,
+    Received,
+}
+
+/// The event members the text-data frame encoders check: a string `data`, and `event`, `id` and `retry` of their framed types when present.
+const SSE_TEXT_EVENT_SHAPE: &str = "{ data: string; event?: string; id?: string; retry?: number }";
+
 /// The discriminators, by source, whose property an `allOf` sibling of their union requires.
 struct ConjoinedRequirements(HashSet<SourceRef>);
 
@@ -698,14 +711,48 @@ fn merge_emission(
     files.extend(emission.files);
 }
 
-/// Whether this operation's rendered types name `SseEvent` — that is, whether any response declares
-/// an SSE branch. The request side never does: a streaming request body renders as bytes.
+/// The TypeScript globals the types and client artifacts name for a stream: bytes are `ReadableStream<Uint8Array>`, a response stream of items is `AsyncIterable<Item>`, and an OpenAPI 3.2 sequential request body takes all three, `ReadableStream<Uint8Array> | AsyncIterable<Item> | Iterable<Item>`.
+pub(super) fn stream_payload_globals(kind: StreamKind, request: bool) -> &'static [&'static str] {
+    match (kind, request) {
+        (StreamKind::Sequence(_), true) => &["AsyncIterable", "Iterable", "ReadableStream"],
+        (StreamKind::Sse | StreamKind::Raw, true) | (StreamKind::Raw, false) => &["ReadableStream"],
+        (StreamKind::Sse | StreamKind::Sequence(_), false) => &["AsyncIterable"],
+    }
+}
+
+/// Every TypeScript global the stream payload types of this operation name in the types and client artifacts, reserved in its modules so a component of the same name is aliased away from the global instead of shadowing it.
+/// Only the globals a module names are reserved, so a component that shadows none keeps its own name.
+pub(super) fn operation_stream_globals(operation: &Operation) -> BTreeSet<&'static str> {
+    let mut globals = BTreeSet::new();
+    let mut collect = |media: &[MediaType], request: bool| {
+        for kind in media.iter().filter_map(media_stream_kind) {
+            globals.extend(stream_payload_globals(kind, request));
+        }
+    };
+    if let Some(body) = &operation.request_body {
+        collect(&body.media_types, true);
+    }
+    for response in &operation.responses {
+        collect(&response.media_types, false);
+    }
+    globals
+}
+
+/// Whether this operation's rendered types name `SseEvent`: a response event stream whose item renders as an event, or an OpenAPI 3.2 event-stream request body, whose items are events the caller hands over. An OpenAPI 3.0/3.1 streaming request body renders as bytes and names nothing.
 fn operation_names_sse_event(operation: &Operation) -> bool {
-    operation.responses.iter().any(|response| {
-        response.media_types.iter().any(|media| {
-            media_stream_kind(&media.essence, media.streaming_marked) == Some(StreamKind::Sse)
-        })
-    })
+    let response = operation.responses.iter().any(|response| {
+        response
+            .media_types
+            .iter()
+            .any(|media| media_stream_kind(media).is_some_and(|kind| kind.names_sse_event(false)))
+    });
+    response
+        || operation
+            .request_body
+            .as_ref()
+            .and_then(|body| select_request_media(&body.media_types))
+            .and_then(media_stream_kind)
+            .is_some_and(|kind| kind.names_sse_event(true))
 }
 
 fn append_operation_emissions(
@@ -3545,14 +3592,23 @@ impl Emitter<'_, '_> {
         }
         if let Some(body) = &operation.request_body
             && let Some(media_type) = select_request_media(&body.media_types)
-            && media_carries_json_value(&media_type.essence, media_type.streaming_marked)
         {
-            self.collect_operation_imports(
-                &media_type.schema,
-                TypePosition::Request,
-                TypeAxis::Application,
-                &mut imports,
-            );
+            // An OpenAPI 3.2 sequential body renders its item on the wire surface, because the item is framed after dispatch where no conversion runs.
+            if media_carries_json_value(media_type) {
+                self.collect_operation_imports(
+                    &media_type.schema,
+                    TypePosition::Request,
+                    TypeAxis::Application,
+                    &mut imports,
+                );
+            } else if let Some(StreamKind::Sequence(_)) = media_stream_kind(media_type) {
+                self.collect_operation_imports(
+                    &media_type.schema,
+                    TypePosition::Request,
+                    TypeAxis::Wire,
+                    &mut imports,
+                );
+            }
         }
         // The request twin names the wire form of every component its payload reaches.
         if self.request_transforms(operation) {
@@ -3577,14 +3633,10 @@ impl Emitter<'_, '_> {
         }
         for response in &operation.responses {
             for media_type in &response.media_types {
-                // An SSE entry renders its schema too — as the event's decoded `data` — so it names
-                // the same components a JSON entry would. A raw stream renders as bytes and names
-                // nothing, which is why this asks for the family rather than for "is it streaming".
-                let sse = media_stream_kind(&media_type.essence, media_type.streaming_marked)
-                    == Some(StreamKind::Sse);
-                if !sse
-                    && !media_carries_json_value(&media_type.essence, media_type.streaming_marked)
-                {
+                // An item stream renders its schema too — as an event's decoded `data`, or as each item — so it names the same components a JSON entry would.
+                // A raw stream renders as bytes and names nothing, which is why this asks for the family rather than for "is it streaming".
+                let sse = media_stream_kind(media_type).is_some_and(StreamKind::checks_items);
+                if !sse && !media_carries_json_value(media_type) {
                     continue;
                 }
                 // An event is rendered on the application surface whatever the configured
@@ -3599,6 +3651,15 @@ impl Emitter<'_, '_> {
                         TypeAxis::Application,
                         &mut imports,
                     );
+                    // The event schema is checked against the framed event before its `data` is decoded, unconverted, so it names the wire components.
+                    if let Some(envelope) = sse_envelope(media_type) {
+                        self.collect_operation_imports(
+                            envelope,
+                            TypePosition::Response,
+                            TypeAxis::Wire,
+                            &mut imports,
+                        );
+                    }
                     continue;
                 }
                 self.collect_operation_imports(
@@ -3649,10 +3710,20 @@ impl Emitter<'_, '_> {
                 if !response.headers.is_empty() {
                     declared.insert(format!("{response_name}Headers"));
                 }
+                declared.extend(
+                    response_envelopes(response_name, response)
+                        .into_iter()
+                        .map(|(name, _, _)| name),
+                );
             }
-            let mut globals = representation_globals(&self.model.config.types);
-            globals.extend(querystring_globals(self.model, operation));
-            assign_import_aliases(&declared, &globals, &imports, &operation.source)
+            // A module naming `SseEvent` imports it from `../stream`, so a component of that name is aliased away from it.
+            let mut reserved = representation_globals(&self.model.config.types);
+            reserved.extend(querystring_globals(self.model, operation));
+            if operation_names_sse_event(operation) {
+                reserved.insert("SseEvent");
+            }
+            reserved.extend(operation_stream_globals(operation));
+            assign_import_aliases(&declared, &reserved, &imports, &operation.source)
         };
         self.set_import_aliases(aliases);
         self.deferred_diagnostics
@@ -3709,6 +3780,20 @@ impl Emitter<'_, '_> {
                     response,
                     TypeAxis::Application,
                 );
+            }
+            // The event schema each framed event of a JSON-data event stream is checked against, its `data` still text, under the name the validators and Zod artifacts give that check. The framed event is never converted, so it is declared in its wire form only.
+            for (name, envelope, source) in response_envelopes(&response_name, response) {
+                write_source_metadata(&mut content, source, 0);
+                content.push_str("export type ");
+                content.push_str(&name);
+                content.push_str(" = ");
+                content.push_str(&self.render_type(
+                    envelope,
+                    TypePosition::Response,
+                    TypeAxis::Wire,
+                    0,
+                ));
+                content.push_str(";\n\n");
             }
         }
         write_source_metadata(&mut content, &operation.source, 0);
@@ -3873,7 +3958,7 @@ impl Emitter<'_, '_> {
             let body_type = self.media_payload_type(
                 &media_type.essence,
                 &media_type.schema,
-                media_stream_kind(&media_type.essence, media_type.streaming_marked),
+                media_stream_kind(media_type),
                 TypePosition::Request,
                 axis,
                 indent + 2,
@@ -4016,7 +4101,7 @@ impl Emitter<'_, '_> {
     /// Whether any JSON media entry of this response converts, and so declares a payload twin.
     pub(super) fn response_transforms(&self, response: &ResponseEntry) -> bool {
         response.media_types.iter().any(|media_type| {
-            media_carries_json_value(&media_type.essence, media_type.streaming_marked)
+            media_carries_json_value(media_type)
                 && self.model.transform_facts().reaches(&media_type.schema)
         })
     }
@@ -4048,7 +4133,7 @@ impl Emitter<'_, '_> {
                 .as_ref()
                 .and_then(|body| select_request_media(&body.media_types))
                 .is_some_and(|media_type| {
-                    media_carries_json_value(&media_type.essence, media_type.streaming_marked)
+                    media_carries_json_value(media_type)
                         && self.model.transform_facts().reaches(&media_type.schema)
                 })
     }
@@ -4061,7 +4146,7 @@ impl Emitter<'_, '_> {
             let rendered = self.media_payload_type(
                 &media_type.essence,
                 &media_type.schema,
-                media_stream_kind(&media_type.essence, media_type.streaming_marked),
+                media_stream_kind(media_type),
                 TypePosition::Response,
                 TypeAxis::Wire,
                 0,
@@ -4082,7 +4167,7 @@ impl Emitter<'_, '_> {
             let rendered = self.media_payload_type(
                 &media_type.essence,
                 &media_type.schema,
-                media_stream_kind(&media_type.essence, media_type.streaming_marked),
+                media_stream_kind(media_type),
                 TypePosition::Response,
                 TypeAxis::Application,
                 0,
@@ -4107,15 +4192,27 @@ impl Emitter<'_, '_> {
         axis: TypeAxis,
         indent: usize,
     ) -> String {
-        // The two directions deliberately disagree, and this is the one place that says so. A
-        // response stream is the thing the client hands back, so SSE arrives as typed events; a
-        // request stream is bytes in both families, because framing typed events would put every
-        // framing, transform and validation failure after the request was already dispatched,
-        // where the result model has no arm to report it in. The frame encoder is a separate
-        // export the caller composes instead.
+        // The two directions deliberately disagree, and this is the one place that says so.
+        // A response stream is the thing the client hands back, so SSE arrives as typed events.
+        // An OpenAPI 3.0/3.1 request stream is bytes in both families, because framing typed events would put every framing, transform and validation failure after the request was already dispatched, where the result model has no arm to report it in; the frame encoder is a separate export the caller composes instead.
+        // An OpenAPI 3.2 sequential request body takes that tradeoff the other way: it accepts the items themselves, framed only as fetch reads the body, with no per-item transform or validation, so they are typed on the wire surface, and a framing failure surfaces as fetch's own rejection, which the result reports as the `network` outcome.
+        // A byte stream is still accepted as items the caller already framed.
         match (stream, position) {
-            (Some(_), TypePosition::Request) => {
+            (Some(StreamKind::Sse | StreamKind::Raw), TypePosition::Request) => {
                 return "ReadableStream<Uint8Array>".to_owned();
+            }
+            (Some(StreamKind::Sequence(kind)), TypePosition::Request) => {
+                let item = self.sequence_item_type(
+                    kind,
+                    SequenceSide::Sent,
+                    schema,
+                    position,
+                    TypeAxis::Wire,
+                    indent,
+                );
+                return format!(
+                    "ReadableStream<Uint8Array> | AsyncIterable<{item}> | Iterable<{item}>"
+                );
             }
             (Some(StreamKind::Sse), TypePosition::Response | TypePosition::Neutral) => {
                 // Always the application surface, whichever axis was asked for. The runtime
@@ -4128,6 +4225,20 @@ impl Emitter<'_, '_> {
                 return format!(
                     "AsyncIterable<SseEvent<{}>>",
                     self.render_type(schema, position, TypeAxis::Application, indent)
+                );
+            }
+            (Some(StreamKind::Sequence(kind)), TypePosition::Response | TypePosition::Neutral) => {
+                // Always the application surface, for the reason an OpenAPI 3.0/3.1 event is.
+                return format!(
+                    "AsyncIterable<{}>",
+                    self.sequence_item_type(
+                        kind,
+                        SequenceSide::Received,
+                        schema,
+                        position,
+                        TypeAxis::Application,
+                        indent
+                    )
                 );
             }
             (Some(StreamKind::Raw), TypePosition::Response | TypePosition::Neutral) => {
@@ -4143,6 +4254,34 @@ impl Emitter<'_, '_> {
             // Binary and custom media stay unknown in the types-only artifact;
             // the client runtime owns byte-container choices.
             "unknown".to_owned()
+        }
+    }
+
+    /// The type of one item of an OpenAPI 3.2 sequential media type, whose `schema` is the per-item schema: an event whose decoded `data` it describes, the event object it describes itself, or the bare event when it declares none, and for a JSON sequence the item it describes.
+    /// A text-data event a sender hands to the frame encoder also takes the event shape the encoder requires, because the schema alone may leave `data` optional or untyped while the encoder refuses an event without a string `data`.
+    pub(super) fn sequence_item_type(
+        &self,
+        kind: SequenceKind,
+        side: SequenceSide,
+        schema: &SchemaNode,
+        position: TypePosition,
+        axis: TypeAxis,
+        indent: usize,
+    ) -> String {
+        match (kind, side) {
+            (SequenceKind::SseJson, _) => format!(
+                "SseEvent<{}>",
+                self.render_type(schema, position, axis, indent)
+            ),
+            (SequenceKind::SseText { typed: false }, _) => "SseEvent<string>".to_owned(),
+            (SequenceKind::SseText { typed: true }, SequenceSide::Sent) => format!(
+                "({}) & {SSE_TEXT_EVENT_SHAPE}",
+                self.render_type(schema, position, axis, indent)
+            ),
+            (SequenceKind::SseText { typed: true }, SequenceSide::Received)
+            | (SequenceKind::JsonLines | SequenceKind::JsonSeq, _) => {
+                self.render_type(schema, position, axis, indent)
+            }
         }
     }
 
@@ -4215,8 +4354,11 @@ fn select_request_media(media_types: &[crate::ir::MediaType]) -> Option<&crate::
         .or_else(|| media_types.first())
 }
 
-fn media_is_unknown(name: &str) -> bool {
-    !is_json(name) && !name.starts_with("text/")
+/// Whether the types artifact renders this entry's payload as `unknown`. An OpenAPI 3.2 sequential entry renders its items whatever the essence.
+fn media_is_unknown(media: &crate::ir::MediaType) -> bool {
+    !matches!(media_stream_kind(media), Some(StreamKind::Sequence(_)))
+        && !is_json(&media.essence)
+        && !media.essence.starts_with("text/")
 }
 
 pub(super) fn response_status_type_suffix(status: &ResponseStatus) -> String {
@@ -4789,7 +4931,7 @@ fn write_operation_tsdoc(
         let mut media_notes = Vec::new();
         if let Some(body) = &operation.request_body
             && let Some(media_type) = select_request_media(&body.media_types)
-            && media_is_unknown(&media_type.essence)
+            && media_is_unknown(media_type)
         {
             media_notes.push(format!(
                 "- request body {}: represented as unknown in the types artifact.",
@@ -4798,7 +4940,7 @@ fn write_operation_tsdoc(
         }
         for response in &operation.responses {
             for media_type in &response.media_types {
-                if media_is_unknown(&media_type.essence) {
+                if media_is_unknown(media_type) {
                     media_notes.push(format!(
                         "- response {} {}: represented as unknown in the types artifact.",
                         response_status_label(&response.status),
@@ -4848,16 +4990,76 @@ pub(super) enum ClientDocKind {
     ThrowFunction,
 }
 
+/// What an operation's success branches stream, which decides how the streaming remark names each streamed unit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum StreamedUnits {
+    /// No success branch streams.
+    None,
+    /// Server-sent events as OpenAPI 3.0/3.1 reads them, or raw byte streams, and no OpenAPI 3.2 sequential media.
+    Unsequenced,
+    /// OpenAPI 3.2 server-sent events.
+    Events,
+    /// OpenAPI 3.2 JSON Lines or JSON text sequence items.
+    Items,
+    /// Both OpenAPI 3.2 server-sent events and JSON sequence items, on different branches or media types.
+    EventsAndItems,
+}
+
+impl StreamedUnits {
+    /// The units of the given streaming success branches; a raw stream names no unit of its own.
+    pub(super) fn of(kinds: impl IntoIterator<Item = StreamKind>) -> Self {
+        let (mut streams, mut events, mut items) = (false, false, false);
+        for kind in kinds {
+            streams = true;
+            match kind {
+                StreamKind::Sequence(SequenceKind::SseJson | SequenceKind::SseText { .. }) => {
+                    events = true;
+                }
+                StreamKind::Sequence(SequenceKind::JsonLines | SequenceKind::JsonSeq) => {
+                    items = true;
+                }
+                StreamKind::Sse | StreamKind::Raw => {}
+            }
+        }
+        match (streams, events, items) {
+            (false, ..) => Self::None,
+            (true, false, false) => Self::Unsequenced,
+            (true, true, false) => Self::Events,
+            (true, false, true) => Self::Items,
+            (true, true, true) => Self::EventsAndItems,
+        }
+    }
+
+    /// The streaming remark, or `None` when nothing streams.
+    fn remark(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Unsequenced => Some(
+                "A streaming branch resolves when the response headers arrive, so `ok: true` attests only the matched status, the selected media type, and that the stream handle was created. Each server-sent event proves its own framing and decoding as it is yielded, and carries the wire form of its schema; a raw byte stream is never checked against a schema at all.",
+            ),
+            Self::Events => Some(
+                "A streaming branch resolves when the response headers arrive, so `ok: true` attests only the matched status, the selected media type, and that the stream handle was created. Each server-sent event proves its own framing and decoding as it is yielded; a raw byte stream is never checked against a schema at all.",
+            ),
+            Self::Items => Some(
+                "A streaming branch resolves when the response headers arrive, so `ok: true` attests only the matched status, the selected media type, and that the stream handle was created. Each sequence item proves its own framing and decoding as it is yielded; a raw byte stream is never checked against a schema at all.",
+            ),
+            Self::EventsAndItems => Some(
+                "A streaming branch resolves when the response headers arrive, so `ok: true` attests only the matched status, the selected media type, and that the stream handle was created. Each server-sent event and each sequence item proves its own framing and decoding as it is yielded; a raw byte stream is never checked against a schema at all.",
+            ),
+        }
+    }
+}
+
 pub(super) fn write_client_operation_tsdoc(
     output: &mut String,
     operation: &Operation,
     config: &DocumentationConfig,
     kind: ClientDocKind,
     unchecked_response: bool,
-    // Whether any success branch resolves as a stream. Independent of `unchecked_response`: a
+    // What the success branches stream, if anything. Independent of `unchecked_response`: a
     // stream's proof is weaker whatever the validation setting, because the result resolves before
     // a single body byte has been read.
-    streaming_response: bool,
+    streamed: StreamedUnits,
     // Per-response notes the client emitter owns because they describe runtime decoding, not the
     // declared schema — the multipart part-mapping rules, whose behaviour the specification leaves
     // undefined and which therefore has to be readable at the call site.
@@ -4906,13 +5108,8 @@ pub(super) fn write_client_operation_tsdoc(
                     ),
                 );
             }
-            if streaming_response {
-                tsdoc.remarks.insert(
-                    0,
-                    Cow::Borrowed(
-                        "A streaming branch resolves when the response headers arrive, so `ok: true` attests only the matched status, the selected media type, and that the stream handle was created. Each server-sent event proves its own framing and decoding as it is yielded, and carries the wire form of its schema; a raw byte stream is never checked against a schema at all.",
-                    ),
-                );
+            if let Some(remark) = streamed.remark() {
+                tsdoc.remarks.insert(0, Cow::Borrowed(remark));
             }
             if config.enabled && config.description {
                 tsdoc.params = operation
@@ -5658,6 +5855,43 @@ pub(super) fn response_media_names<'media>(
         .collect()
 }
 
+/// The event schemas of a response's OpenAPI 3.2 JSON-data event streams, each with the name its check is declared under and the media entry it belongs to.
+/// Named over the response's checked entries exactly as the validators name their checks, so the types artifact declares each one under the same name.
+pub(super) fn response_envelopes<'response>(
+    response_name: &str,
+    response: &'response ResponseEntry,
+) -> Vec<(String, &'response SchemaNode, &'response SourceRef)> {
+    if response
+        .media_types
+        .iter()
+        .all(|media| sse_envelope(media).is_none())
+    {
+        return Vec::new();
+    }
+    let checked = response
+        .media_types
+        .iter()
+        .filter(|media| media_has_validatable_schema(media))
+        .collect::<Vec<_>>();
+    let media = checked
+        .iter()
+        .map(|media| media.full.as_str())
+        .collect::<Vec<_>>();
+    checked
+        .into_iter()
+        .zip(response_media_names(response_name, &media))
+        .filter_map(|(media, name)| {
+            sse_envelope(media)
+                .map(|envelope| (sse_envelope_name(&name.name), envelope, &media.source))
+        })
+        .collect()
+}
+
+/// The name the envelope check of an OpenAPI 3.2 JSON-data event stream is declared under, derived from the name `response_media_names` gave that entry's decoded-data check so every artifact derives the same one.
+pub(super) fn sse_envelope_name(name: &str) -> String {
+    format!("{name}Envelope")
+}
+
 /// The exported-name fragment identifying one media entry, mangled from its canonical full media
 /// string: `*` becomes `Wildcard`, every other non-alphanumeric ASCII byte is a token separator,
 /// and each token is uppercase-first and concatenated (`application/vnd.api+json` →
@@ -5757,12 +5991,13 @@ pub(super) fn request_body_validator_positions<'a>(
                 }]
             })
             .unwrap_or_default(),
-        // None of the three carries a schema value a validator or a transform could bind to: a text
+        // None of these carries a schema value a validator or a transform could bind to: a text
         // body renders `string` whatever its schema says, binary bodies are opaque bytes, and a
-        // streaming body has no whole value at all.
+        // streaming or sequential body has no whole value at all.
         BodyPlan::TopLevelText { .. }
         | BodyPlan::TopLevelBinary { .. }
-        | BodyPlan::TopLevelStream { .. } => Vec::new(),
+        | BodyPlan::TopLevelStream { .. }
+        | BodyPlan::Sequence { .. } => Vec::new(),
         BodyPlan::FormUrlencoded { fields, .. } | BodyPlan::Multipart { fields, .. } => {
             form_field_positions(fields, &base, body.required)
         }
@@ -5968,6 +6203,7 @@ mod tests {
         "Pick",
         "Promise",
         "PromiseLike",
+        "ReadableStream",
         "Readonly",
         "ReadonlyArray",
         "ReadonlyMap",
@@ -6142,9 +6378,36 @@ mod tests {
                     }
                 }),
             );
+            // An OpenAPI 3.2 JSON Lines body and response of the bare component, whose payload types name `ReadableStream`, `AsyncIterable` and `Iterable` beside it: `AsyncIterable<Iterable>` is the shape that breaks when the import is not aliased.
+            paths.insert(
+                format!("/stream/{}", name.to_lowercase()),
+                json!({
+                    "post": {
+                        "operationId": format!("stream{name}"),
+                        "parameters": [{
+                            "name": "mode",
+                            "in": "query",
+                            "required": true,
+                            "schema": { "$ref": format!("#/components/schemas/{name}") }
+                        }],
+                        "requestBody": {
+                            "required": true,
+                            "content": { "application/jsonl": {
+                                "itemSchema": { "$ref": format!("#/components/schemas/{name}") }
+                            } }
+                        },
+                        "responses": { "200": {
+                            "description": "ok",
+                            "content": { "application/jsonl": {
+                                "itemSchema": { "$ref": format!("#/components/schemas/{name}") }
+                            } }
+                        } }
+                    }
+                }),
+            );
         }
         json!({
-            "openapi": "3.1.0",
+            "openapi": "3.2.0",
             "info": { "title": "builtin names", "version": "1" },
             "servers": [{ "url": "https://api.example.test" }],
             "paths": Value::Object(paths),
@@ -6211,12 +6474,23 @@ mod tests {
     /// that names every global generic, so a regression fails here rather than on a user's corpus.
     #[test]
     fn no_builtin_generics_in_schema_bearing_modules() {
-        let (files, diagnostics) = compile_all_artifacts(builtin_named_document(), |config| {
+        let (mut files, diagnostics) = compile_all_artifacts(builtin_named_document(), |config| {
             config.types.date_time = crate::config::DateTimeRepresentation::Date;
         });
         // Asserted as "no diagnostics at all" rather than "no errors": a predicate over an empty
         // list never runs its closure, and the coverage gate reads that as a dead line.
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        // The MSW artifact refuses a body whose application type converts, so its modules are compiled apart, on the string representation, where every handler is emitted.
+        let (msw_files, msw_diagnostics) =
+            compile_all_artifacts(builtin_named_document(), |config| {
+                config.artifacts.msw.enabled = true;
+            });
+        assert!(msw_diagnostics.is_empty(), "{msw_diagnostics:?}");
+        files.extend(
+            msw_files
+                .into_iter()
+                .filter(|file| file.relative_path.starts_with("msw/")),
+        );
 
         // One report line per module that names a global generic at all, listing the ones it also
         // binds. Built for every such module rather than only for offenders, so the reporting path
@@ -7826,6 +8100,7 @@ mod tests {
                     examples: vec![("sample".to_owned(), json!({ "bytes": 2 }))],
                     encodings: Vec::new(),
                     streaming_marked: false,
+                    sequence: None,
                     oas_version: crate::ir::OasVersion::V3_1,
                     source: source("/request/media"),
                 }],
@@ -7846,6 +8121,7 @@ mod tests {
                         examples: vec![("sample".to_owned(), json!({ "bytes": 3 }))],
                         encodings: Vec::new(),
                         streaming_marked: false,
+                        sequence: None,
                         oas_version: crate::ir::OasVersion::V3_1,
                         source: source("/response/media"),
                     }],
@@ -13349,6 +13625,325 @@ mod tests {
             find_file(&files, "types/operations/textsearch.ts")
                 .content
                 .contains("Request = {\n  readonly querystring: string;\n  readonly header?: {\n")
+        );
+    }
+
+    #[test]
+    fn an_openapi_3_2_sequential_media_renders_its_items_on_each_side() {
+        let tick = json!({ "$ref": "#/components/schemas/Tick" });
+        let get = |operation_id: &str, media: &str, content: Value| {
+            json!({ "get": {
+                "operationId": operation_id,
+                "responses": { "200": { "description": "streamed", "content": { media: content } } }
+            } })
+        };
+        let post = |operation_id: &str, media: &str, content: Value| {
+            json!({ "post": {
+                "operationId": operation_id,
+                "requestBody": { "required": true, "content": { media: content } },
+                "responses": { "204": { "description": "accepted" } }
+            } })
+        };
+        let sse_json = json!({ "itemSchema": { "type": "object", "properties": { "data": {
+            "type": "string",
+            "contentMediaType": "application/json",
+            "contentSchema": tick
+        } } } });
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "test", "version": "1" },
+            "components": { "schemas": { "Tick": {
+                "type": "object",
+                "required": ["at"],
+                "properties": { "at": { "type": "string", "format": "date-time" } }
+            } } },
+            "paths": {
+                "/feed": get("watchFeed", "application/jsonl", json!({ "itemSchema": tick })),
+                "/ticks": get("watchTicks", "text/event-stream", sse_json.clone()),
+                // An array schema with no `items` leaves each event untyped.
+                "/messages": get("watchMessages", "text/event-stream", json!({ "schema": { "type": "array" } })),
+                "/upload": post("uploadTicks", "application/jsonl", json!({ "itemSchema": tick })),
+                "/publish": post("publishTicks", "text/event-stream", sse_json)
+            }
+        });
+        let (files, diagnostics) = compile(
+            document,
+            json!({
+                "types": { "dateTime": "date" },
+                "artifacts": { "types": true, "client": true },
+                "client": { "authEnforcement": "types", "baseUrl": { "source": "runtime" } },
+                "validation": { "engine": "off", "request": false, "response": false, "unchecked": "allow" }
+            }),
+        );
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        let file = |path: &str| {
+            files
+                .iter()
+                .find(|file| file.relative_path == format!("types/operations/{path}.ts"))
+                .expect("types operation file")
+                .content
+                .clone()
+        };
+        // A response yields each item in its application form.
+        let feed = file("watchfeed");
+        assert!(
+            feed.contains("export type WatchFeedResponse200 = AsyncIterable<Tick>;\n"),
+            "{feed}"
+        );
+        assert!(!feed.contains("SseEvent"), "{feed}");
+        let ticks = file("watchticks");
+        assert!(
+            ticks.contains("export type WatchTicksResponse200 = AsyncIterable<SseEvent<Tick>>;\n"),
+            "{ticks}"
+        );
+        assert!(
+            ticks.contains("import type { SseEvent } from \"../stream.js\";"),
+            "{ticks}"
+        );
+        let messages = file("watchmessages");
+        assert!(
+            messages.contains(
+                "export type WatchMessagesResponse200 = AsyncIterable<SseEvent<string>>;\n"
+            ),
+            "{messages}"
+        );
+        // A request body takes the items on the wire surface, because nothing converts them after dispatch.
+        let upload = file("uploadticks");
+        assert!(
+            upload.contains(
+                "  body: ReadableStream<Uint8Array> | AsyncIterable<TickWire> | Iterable<TickWire>;\n"
+            ),
+            "{upload}"
+        );
+        assert!(
+            upload.contains("import type { TickWire } from \"../components/tick.js\";"),
+            "{upload}"
+        );
+        assert!(!upload.contains("UploadTicksRequestWire"), "{upload}");
+        let publish = file("publishticks");
+        assert!(
+            publish.contains(
+                "  body: ReadableStream<Uint8Array> | AsyncIterable<SseEvent<TickWire>> | Iterable<SseEvent<TickWire>>;\n"
+            ),
+            "{publish}"
+        );
+        assert!(
+            publish.contains("import type { SseEvent } from \"../stream.js\";"),
+            "{publish}"
+        );
+    }
+
+    #[test]
+    fn a_text_data_event_sent_takes_the_encoders_event_shape_and_one_received_keeps_its_schema() {
+        let event = json!({ "itemSchema": { "type": "object", "properties": { "data": { "type": "string" } } } });
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "test", "version": "1" },
+            "paths": {
+                "/messages": {
+                    "get": {
+                        "operationId": "watchMessages",
+                        "responses": { "200": { "description": "streamed", "content": { "text/event-stream": event.clone() } } }
+                    },
+                    "post": {
+                        "operationId": "publishMessages",
+                        "requestBody": { "required": true, "content": { "text/event-stream": event } },
+                        "responses": { "204": { "description": "accepted" } }
+                    }
+                }
+            }
+        });
+        let (files, diagnostics) = compile(document, json!({ "artifacts": { "types": true } }));
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        let file = |path: &str| {
+            files
+                .iter()
+                .find(|file| file.relative_path == format!("types/operations/{path}.ts"))
+                .expect("types operation file")
+                .content
+                .clone()
+        };
+        let publish = file("publishmessages");
+        assert!(
+            publish.contains(
+                "  body: ReadableStream<Uint8Array> | AsyncIterable<({\n    data?: string;\n  }) & { data: string; event?: string; id?: string; retry?: number }> | Iterable<({\n    data?: string;\n  }) & { data: string; event?: string; id?: string; retry?: number }>;\n"
+            ),
+            "{publish}"
+        );
+        let watch = file("watchmessages");
+        assert!(
+            watch.contains(
+                "export type WatchMessagesResponse200 = AsyncIterable<{\n  data?: string;\n}>;\n"
+            ),
+            "{watch}"
+        );
+    }
+
+    #[test]
+    fn a_component_named_like_the_event_type_is_aliased_where_the_types_name_that_type() {
+        let event = json!({ "itemSchema": { "type": "object", "properties": { "data": {
+            "type": "string",
+            "contentMediaType": "application/json",
+            "contentSchema": { "$ref": "#/components/schemas/SseEvent" }
+        } } } });
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "test", "version": "1" },
+            "components": { "schemas": { "SseEvent": { "type": "object" } } },
+            "paths": { "/publish": { "post": {
+                "operationId": "publishTicks",
+                "requestBody": { "required": true, "content": { "text/event-stream": event } },
+                "responses": { "204": { "description": "accepted" } }
+            } } }
+        });
+        let (files, diagnostics) = compile(document, json!({}));
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        let publish = &files
+            .iter()
+            .find(|file| file.relative_path == "types/operations/publishticks.ts")
+            .expect("types operation file")
+            .content;
+        assert!(
+            publish.contains(
+                "import type { SseEvent as SseEventBody } from \"../components/sseevent.js\";"
+            ),
+            "{publish}"
+        );
+        assert!(
+            publish.contains("AsyncIterable<SseEvent<SseEventBody>>"),
+            "{publish}"
+        );
+    }
+
+    #[test]
+    fn a_stream_reserves_only_the_globals_its_payload_type_names() {
+        let (files, diagnostics) = compile(
+            json!({
+                "openapi": "3.1.0",
+                "info": { "title": "t", "version": "1" },
+                "components": { "schemas": {
+                    "Iterable": { "type": "object", "properties": { "b": { "type": "string" } } },
+                    "IterableBody": { "type": "object", "properties": { "d": { "type": "string" } } }
+                } },
+                "paths": { "/events": { "get": {
+                    "operationId": "events",
+                    "parameters": [{
+                        "name": "q",
+                        "in": "query",
+                        "schema": { "$ref": "#/components/schemas/IterableBody" }
+                    }],
+                    "responses": { "200": { "description": "ok", "content": {
+                        "text/event-stream": { "schema": { "$ref": "#/components/schemas/Iterable" } }
+                    } } }
+                } } }
+            }),
+            json!({}),
+        );
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        // An event-stream response names `AsyncIterable` and nothing else, so a component named `Iterable` keeps its own name.
+        let events = &find_file(&files, "types/operations/events.ts").content;
+        assert!(
+            events.contains("import type { Iterable } from \"../components/iterable.js\";\n"),
+            "{events}"
+        );
+        assert!(
+            events.contains("export type EventsResponse200 = AsyncIterable<SseEvent<Iterable>>;\n"),
+            "{events}"
+        );
+    }
+
+    #[test]
+    fn a_json_data_event_stream_declares_its_event_schema_beside_the_decoded_data() {
+        let (files, diagnostics) = compile(
+            json!({
+                "openapi": "3.2.0",
+                "info": { "title": "t", "version": "1" },
+                "components": { "schemas": {
+                    "Tick": { "type": "object", "properties": { "seq": { "type": "integer" } } },
+                    "Meta": { "type": "object", "properties": {
+                        "origin": { "type": "string", "readOnly": true },
+                        "token": { "type": "string", "writeOnly": true }
+                    } },
+                    "TickEvent": {
+                        "type": "object",
+                        "required": ["data"],
+                        "properties": {
+                            "id": { "type": "string", "format": "date-time" },
+                            "meta": { "$ref": "#/components/schemas/Meta" },
+                            "data": {
+                                "type": "string",
+                                "contentMediaType": "application/json",
+                                "contentSchema": { "$ref": "#/components/schemas/Tick" }
+                            }
+                        }
+                    }
+                } },
+                "paths": { "/ticks": { "get": {
+                    "operationId": "watchTicks",
+                    "responses": { "200": { "description": "ok", "content": {
+                        "text/event-stream": { "itemSchema": { "$ref": "#/components/schemas/TickEvent" } }
+                    } } }
+                } } }
+            }),
+            json!({
+                "types": { "dateTime": "date" },
+                "artifacts": { "types": true, "client": true },
+                "client": { "authEnforcement": "types", "baseUrl": { "source": "runtime" } },
+                "validation": { "engine": "off", "request": false, "response": false, "unchecked": "allow" }
+            }),
+        );
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        let ticks = &find_file(&files, "types/operations/watchticks.ts").content;
+        // Each yielded event is the decoded data, and the event schema is declared under the name its check takes in the validators, in the response position it is checked at.
+        assert!(
+            ticks.contains("export type WatchTicksResponse200 = AsyncIterable<SseEvent<Tick>>;\n"),
+            "{ticks}"
+        );
+        // The framed event is checked before anything converts, so its `id` stays the string it is on the wire.
+        assert!(
+            ticks.contains("export type WatchTicksResponse200Envelope = TickEventResponseWire;\n"),
+            "{ticks}"
+        );
+        assert!(
+            ticks.contains(
+                "import type { TickEventResponseWire } from \"../components/tickevent.js\";\n"
+            ),
+            "{ticks}"
+        );
+        let tick_event = &find_file(&files, "types/components/tickevent.ts").content;
+        assert!(
+            tick_event.contains("export interface TickEventResponseWire {\n  id?: string;\n"),
+            "{tick_event}"
+        );
+    }
+
+    #[test]
+    fn a_sequential_media_is_not_documented_as_unknown() {
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "test", "version": "1" },
+            "paths": { "/feed": { "post": {
+                "operationId": "syncFeed",
+                "requestBody": { "required": true, "content": {
+                    "application/jsonl": { "itemSchema": { "type": "string" } }
+                } },
+                "responses": { "200": { "description": "streamed", "content": {
+                    "application/json-seq": { "itemSchema": { "type": "string" } },
+                    "application/octet-stream": {}
+                } } }
+            } } }
+        });
+        let (files, diagnostics) = compile(document, json!({}));
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        let feed = &files
+            .iter()
+            .find(|file| file.relative_path == "types/operations/syncfeed.ts")
+            .expect("types operation file")
+            .content;
+        // Only the opaque entry is documented as unknown, because only it renders so.
+        assert!(
+            feed.contains(" * Media type constraints\n * \n * - response 200 application/octet-stream: represented as unknown in the types artifact.\n"),
+            "{feed}"
         );
     }
 }

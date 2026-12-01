@@ -4,7 +4,6 @@ import {
   type RequestPhaseFailure,
   type ResponseMeta,
   type ResponsePhaseFailure,
-  type SseEvent,
   type SuccessEnvelope,
   type UnknownHttpError,
 } from './result.ts';
@@ -227,14 +226,34 @@ type SseEventHookHost = {
 export type SseEventHook = SseEventHookHost['hook'];
 
 export type SseResponseDecoder = {
+  // In text mode the parser yields whatever the hook returns for the whole event, so the item type is not an event in general.
   readonly sse: (
     body: ReadableStream<Uint8Array>,
     signal: AbortSignal,
     onEvent: SseEventHook | null,
-  ) => AsyncIterable<SseEvent<unknown>>;
+    data: 'json' | 'text',
+    onFrame: SseEventHook | null,
+  ) => AsyncIterable<unknown>;
   // The generated per-event validate-then-convert pipeline, or null when the operation declares
   // neither. It rides the descriptor because the parser knows nothing of schemas.
   readonly onEvent: SseEventHook | null;
+  // Present when each event's data is the raw field text rather than a JSON document; absent means JSON.
+  readonly data?: 'text';
+  // The check of each framed event's envelope, run before its data is decoded; absent means none, and its return value is ignored.
+  readonly onFrame?: SseEventHook | null;
+};
+
+// A JSON Lines or JSON text sequence response, shipped as its decoder for the reason an SSE one is.
+// `sequence` is always `decodeJsonSequence`, and `onItem` is the per-item hook, compared bivariantly like the SSE one.
+export type SequenceResponseDecoder = {
+  readonly sequence: (
+    body: ReadableStream<Uint8Array>,
+    signal: AbortSignal,
+    framing: 'json-lines' | 'json-seq',
+    onItem: SseEventHook | null,
+  ) => AsyncIterable<unknown>;
+  readonly framing: 'json-lines' | 'json-seq';
+  readonly onItem: SseEventHook | null;
 };
 
 export type RawResponseDecoder = {
@@ -265,6 +284,7 @@ export type ResponseMediaDecoder =
   | LosslessJsonResponseDecoder
   | MultipartResponseDecoder
   | SseResponseDecoder
+  | SequenceResponseDecoder
   | RawResponseDecoder;
 
 // The decoders that need the whole body in hand. Naming the complement as its own type is what lets
@@ -278,8 +298,10 @@ type BufferedResponseDecoder =
 
 function isStreamingResponseDecoder(
   decoder: ResponseMediaDecoder,
-): decoder is SseResponseDecoder | RawResponseDecoder {
-  return typeof decoder !== 'string' && ('sse' in decoder || 'raw' in decoder);
+): decoder is SseResponseDecoder | SequenceResponseDecoder | RawResponseDecoder {
+  return (
+    typeof decoder !== 'string' && ('sse' in decoder || 'sequence' in decoder || 'raw' in decoder)
+  );
 }
 
 export type ResponsePlan = {
@@ -384,6 +406,8 @@ export type SerializedBody = {
   // Set only by a streaming body. Fetch requires `duplex` exactly when the body is a stream, so it
   // travels with the body that needs it rather than being something a caller has to know to pass.
   readonly duplex?: 'half';
+  // Set only by a body framed from the caller's items: closes their source, for a call that ends before fetch resolves.
+  readonly release?: () => void;
 };
 
 type MultipartWrapper = {
@@ -1504,10 +1528,9 @@ export function textBody(contentType: string): BodyEncoder {
   };
 }
 
-// The bytes are passed to fetch untouched: a streaming body is never validated and never
-// transformed, because both are whole-value operations over a value that does not exist yet at
-// dispatch time, and a per-chunk check would have no branch to report into once the request has
-// been sent. A stream that errors mid-flight surfaces as fetch's own rejection.
+// The bytes are passed to fetch untouched: a streaming body is never validated and never transformed, because both are whole-value operations over a value that does not exist yet at dispatch time, and a per-chunk check would have no branch to report into once the request has been sent.
+// A stream that errors mid-flight surfaces as fetch's own rejection.
+// This is the raw byte stream of an OpenAPI 3.0/3.1 event stream or a marked streaming media; an OpenAPI 3.2 sequential body is framed from an iterable by `iterableBody` below instead.
 /** A streaming request body under the declared media type. */
 export function streamBody(contentType: string): BodyEncoder {
   return (input) => {
@@ -1515,6 +1538,102 @@ export function streamBody(contentType: string): BodyEncoder {
       throw new TypeError('streaming body must be a ReadableStream');
     }
     return Promise.resolve({ body: input, contentType, duplex: 'half' });
+  };
+}
+
+// The encoder's declaration lives on a method, so its parameter is compared bivariantly: the body arrives here as any iterable, while an encoder such as `encodeSseEvents` names the item type it frames.
+type SequenceBodyEncoderHost = {
+  encode(items: AsyncIterable<unknown> | Iterable<unknown>): ReadableStream<Uint8Array>;
+};
+
+export type SequenceBodyEncoder = SequenceBodyEncoderHost['encode'];
+
+function isItemIterable(value: unknown): value is AsyncIterable<unknown> | Iterable<unknown> {
+  // `typeof` excludes a string, which is iterable but is never a sequence of items.
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    // The encoders take the asynchronous iterator whenever the key is present, so the check follows the same choice.
+    (Symbol.asyncIterator in value
+      ? typeof value[Symbol.asyncIterator] === 'function'
+      : Symbol.iterator in value && typeof value[Symbol.iterator] === 'function')
+  );
+}
+
+const IGNORE_SOURCE_CLOSE_FAILURE = (): void => {};
+
+type ClosableItems = {
+  readonly items: AsyncIterable<unknown>;
+  readonly close: (reason?: unknown) => Promise<void>;
+};
+
+// The caller's items behind an iterator this client can close on its own.
+// Once fetch holds the body stream nothing else can cancel it, and fetch can reject without cancelling it, so the source is closed here rather than through the stream.
+// Both kinds of iterator are taken now, the synchronous one included, so a source closed before its first item is still told.
+function closableItems(input: AsyncIterable<unknown> | Iterable<unknown>): ClosableItems {
+  const fromSync = !(Symbol.asyncIterator in input);
+  const source: AsyncIterator<unknown> | Iterator<unknown> =
+    Symbol.asyncIterator in input ? input[Symbol.asyncIterator]() : input[Symbol.iterator]();
+  let open = true;
+  // `return` is called before the first `await`, so the source is told during the call that closes it.
+  const close = async (reason?: unknown): Promise<void> => {
+    if (open) {
+      open = false;
+      await source.return?.(reason);
+    }
+  };
+  const iterator: AsyncIterator<unknown> = {
+    async next() {
+      if (!open) {
+        return { done: true, value: undefined };
+      }
+      const step = await source.next();
+      // An item that arrives after the close is dropped, since nothing is left to send it to.
+      if (!open || step.done === true) {
+        open = false;
+        return { done: true, value: undefined };
+      }
+      if (!fromSync) {
+        return step;
+      }
+      // A synchronous source is read the way `for await` reads one: each value is awaited, and a value that rejects closes the source.
+      try {
+        return { done: false, value: await step.value };
+      } catch (cause) {
+        await close().catch(IGNORE_SOURCE_CLOSE_FAILURE);
+        throw cause;
+      }
+    },
+    async return(reason?: unknown) {
+      await close(reason);
+      return { done: true, value: undefined };
+    },
+  };
+  return { items: { [Symbol.asyncIterator]: () => iterator }, close };
+}
+
+// Each item is taken and framed only as the stream is read, which is normally fetch sending it, so like `streamBody` no per-item validation or transform runs here.
+// A framing failure therefore errors the body fetch is reading, and surfaces as fetch's own rejection, which the result reports as a network failure.
+// A call that ends before fetch resolves closes the caller's source through `release`, so a generator's own cleanup runs.
+// A `ReadableStream` is taken as bytes the caller already framed, which is checked first because a stream is itself async-iterable, and it stays the caller's to cancel.
+/** A sequential request body (JSON Lines, JSON text sequence or event stream) under the declared media type. */
+export function iterableBody(contentType: string, encode: SequenceBodyEncoder): BodyEncoder {
+  return (input) => {
+    if (input instanceof ReadableStream) {
+      return Promise.resolve({ body: input, contentType, duplex: 'half' });
+    }
+    if (!isItemIterable(input)) {
+      throw new TypeError('sequential body must be an iterable of items or a ReadableStream');
+    }
+    const source = closableItems(input);
+    return Promise.resolve({
+      body: encode(source.items),
+      contentType,
+      duplex: 'half',
+      release: (): void => {
+        void source.close().catch(IGNORE_SOURCE_CLOSE_FAILURE);
+      },
+    });
   };
 }
 
@@ -1541,10 +1660,8 @@ export function discriminatedBody(
     const selected = selectedMediaType(input.contentType, arms, ([contentType]) => contentType);
     const encoded = await selected.entry[1](input.body);
     // The selected concrete type replaces the arm's declared one, but everything else the arm
-    // decided about the body — `duplex` for a streaming arm — has to survive the swap.
-    return encoded.duplex === undefined
-      ? { body: encoded.body, contentType: selected.concrete }
-      : { body: encoded.body, contentType: selected.concrete, duplex: encoded.duplex };
+    // decided about the body — `duplex` and `release` for a streaming arm — has to survive the swap.
+    return { ...encoded, contentType: selected.concrete };
   };
 }
 
@@ -1989,8 +2106,16 @@ async function assembleResponse(
           plan,
           response.status,
           'sse' in decoder
-            ? decoder.sse(response.body, signal, decoder.onEvent)
-            : decoder.raw(response.body, signal),
+            ? decoder.sse(
+                response.body,
+                signal,
+                decoder.onEvent,
+                decoder.data ?? 'json',
+                decoder.onFrame ?? null,
+              )
+            : 'sequence' in decoder
+              ? decoder.sequence(response.body, signal, decoder.framing, decoder.onItem)
+              : decoder.raw(response.body, signal),
           selected.entry[0],
           responseMeta(provenanceUrl, response),
         );
@@ -2269,6 +2394,27 @@ export async function execute<S extends string = never>(
   input: Readonly<Record<string, unknown>>,
   options?: CallOptions,
 ): Promise<ExecutionResult> {
+  const body: BodySourceHold = { release: NO_BODY_SOURCE };
+  try {
+    return await executeHolding(transport, descriptor, input, options, body);
+  } finally {
+    // Still set only when the call ended before fetch resolved, so the caller's source is closed on every such exit at once.
+    body.release();
+  }
+}
+
+// What closes the caller's item source while it is still this client's: from when the body is encoded until fetch resolves.
+type BodySourceHold = { release: () => void };
+
+const NO_BODY_SOURCE = (): void => {};
+
+async function executeHolding<S extends string = never>(
+  transport: Transport<S>,
+  descriptor: OperationDescriptor,
+  input: Readonly<Record<string, unknown>>,
+  options: CallOptions | undefined,
+  body: BodySourceHold,
+): Promise<ExecutionResult> {
   let url: URL;
   try {
     url = operationUrl(transport, descriptor, input);
@@ -2297,6 +2443,7 @@ export async function execute<S extends string = never>(
     const serialized: SerializedBody = descriptor.body === null
       ? { body: null, contentType: null }
       : await descriptor.body(input.body);
+    body.release = serialized.release ?? NO_BODY_SOURCE;
     const headers = mergedHeaders(
       transport,
       descriptor,
@@ -2384,6 +2531,8 @@ export async function execute<S extends string = never>(
     }
     return networkFailure(cause);
   }
+  // Fetch has the body now and reads the rest of it, or cancels it, on its own.
+  body.release = NO_BODY_SOURCE;
 
   const provenanceUrl = fetchedResponse.url || finalRequest.url;
   let finalResponse = fetchedResponse;
