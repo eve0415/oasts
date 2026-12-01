@@ -349,11 +349,6 @@ struct ParsedParameters {
     querystrings: Vec<QuerystringParam>,
 }
 
-enum ParsedParameter {
-    Param(Param),
-    Querystring(QuerystringParam),
-}
-
 /// What a `content` map belongs to: a request body or response, whose sequential media types stream their items, or a parameter, header or querystring, whose content is read as one value.
 #[derive(Clone, Copy)]
 enum ContentOwner {
@@ -1395,22 +1390,24 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
         };
         for (index, value) in values.iter().enumerate() {
             let pointer = append_pointer_index(&node.pointer, index);
-            match self.parse_parameter(NodeView {
-                doc_id: node.doc_id,
-                pointer,
-                value,
-            }) {
-                Some(ParsedParameter::Param(parameter)) => parsed.parameters.push(parameter),
-                Some(ParsedParameter::Querystring(querystring)) => {
-                    parsed.querystrings.push(querystring);
-                }
-                None => {}
-            }
+            self.parse_parameter(
+                NodeView {
+                    doc_id: node.doc_id,
+                    pointer,
+                    value,
+                },
+                &mut parsed,
+            );
         }
         parsed
     }
 
-    fn parse_parameter(&mut self, node: NodeView<'graph>) -> Option<ParsedParameter> {
+    /// Parses one parameter into `parsed`, or reports why it is dropped.
+    fn parse_parameter(
+        &mut self,
+        node: NodeView<'graph>,
+        parsed: &mut ParsedParameters,
+    ) -> Option<()> {
         let node = self.resolve_object(node, "parameter")?;
         let object = node.value.as_object()?;
         let Some(name) = object.get("name").and_then(Value::as_str) else {
@@ -1427,9 +1424,9 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             Some("header") => ParamLocation::Header,
             Some("cookie") => ParamLocation::Cookie,
             Some("querystring") if self.version >= OasVersion::V3_2 => {
-                return self
-                    .parse_querystring(&node, object, name)
-                    .map(ParsedParameter::Querystring);
+                let querystring = self.parse_querystring(&node, object, name)?;
+                parsed.querystrings.push(querystring);
+                return Some(());
             }
             _ => {
                 self.shape_error(
@@ -1505,7 +1502,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 bool_field(object, "allowReserved"),
             )
         };
-        Some(ParsedParameter::Param(Param {
+        parsed.parameters.push(Param {
             name: name.to_owned(),
             location,
             required: bool_field(object, "required"),
@@ -1517,7 +1514,8 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             explode,
             allow_reserved,
             source: self.source(node.doc_id, &node.pointer),
-        }))
+        });
+        Some(())
     }
 
     /// An OpenAPI 3.2 `in: querystring` parameter (§4.12.1, §4.12.2.2). Its single `content` entry is parsed as a Media Type Object, `encoding` included, because an `application/x-www-form-urlencoded` querystring is encoded the way a request body of that media type is. Every violation is reported before the parameter is dropped.
