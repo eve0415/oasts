@@ -966,7 +966,7 @@ function decodePositionalPart(
 ): unknown {
   const label = String(index);
   if (slot.naming.kind === "unnamed") {
-    const { headers, body } = multipartPartHeaders(encapsulation);
+    const { headers, body } = multipartPartHeaders(encapsulation, true);
     return decodePartContent(slot, label, headers.get("content-type"), body);
   }
   const part = parseMultipartPart(encapsulation);
@@ -1060,7 +1060,11 @@ function bodyBytesMatchAt(haystack: Uint8Array, needle: Uint8Array, start: numbe
 }
 
 // A part's header fields, by lowercased name, and its body. A part with no header fields at all starts with the blank line that ends them.
-function multipartPartHeaders(encapsulation: Uint8Array): {
+// Where any header is accepted, a repeated one other than Content-Type keeps its first value, since only Content-Type is read.
+function multipartPartHeaders(
+  encapsulation: Uint8Array,
+  anyHeaders = false,
+): {
   readonly headers: ReadonlyMap<string, string>;
   readonly body: Uint8Array;
 } {
@@ -1081,6 +1085,9 @@ function multipartPartHeaders(encapsulation: Uint8Array): {
       throw new TypeError("multipart part header is malformed");
     }
     if (headers.has(name)) {
+      if (anyHeaders && name !== "content-type") {
+        continue;
+      }
       throw new TypeError(`multipart part repeats header ${name}`);
     }
     headers.set(name, line.slice(colon + 1).trim());

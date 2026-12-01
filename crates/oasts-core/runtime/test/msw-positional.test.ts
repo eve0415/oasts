@@ -223,7 +223,7 @@ describe("MSW request bodies ordered by position", () => {
 
     const extra = framed(
       [
-        "Content-Disposition: attachment; filename=page.html\r\nX-Anything: 1\r\nContent-Type: text/html\r\n\r\n",
+        "Content-Disposition: attachment; filename=page.html\r\nX-Anything: 1\r\nX-Anything: 2\r\nContent-Type: text/html\r\n\r\n",
         "<b/>",
       ],
       ["\r\n", "plain"],
@@ -539,6 +539,14 @@ describe("MSW request bodies ordered by position refuse", () => {
       framed(json, png, png),
       descriptor(DOCUMENT_PARTS),
       /^positional multipart body takes at most 2 parts, got 3$/u,
+    );
+  });
+
+  test("an unnamed part that repeats its Content-Type", async () => {
+    await refused(
+      framed(["Content-Type: application/json\r\nContent-Type: text/plain\r\n\r\n", "{}"], png),
+      descriptor(DOCUMENT_PARTS),
+      /^multipart part repeats header content-type$/u,
     );
   });
 
