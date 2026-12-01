@@ -2881,8 +2881,9 @@ fn render_positional_input(
     indent: usize,
     axis: TypeAxis,
 ) -> String {
+    // `?` and `[]` bind tighter than `|` and `&`, so a slot rendering a top-level union or intersection (a nullable or composed schema included) is parenthesized there.
     let parenthesized = |rendered: String| {
-        if renders_top_level_union(&rendered) {
+        if renders_top_level_union(&rendered) || renders_top_level_intersection(&rendered) {
             format!("({rendered})")
         } else {
             rendered
@@ -2905,6 +2906,27 @@ fn render_positional_input(
         slots.push(format!("...{}[]", parenthesized(rendered)));
     }
     format!("[{}]", slots.join(", "))
+}
+
+/// Whether `rendered` is an intersection at bracket depth zero, an ` & ` outside every `()`/`[]`/`{}` pair.
+fn renders_top_level_intersection(rendered: &str) -> bool {
+    let mut depth = 0usize;
+    let bytes = rendered.as_bytes();
+    for (index, &byte) in bytes.iter().enumerate() {
+        match byte {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b'&' if depth == 0
+                && index > 0
+                && bytes[index - 1] == b' '
+                && bytes.get(index + 1) == Some(&b' ') =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// One element of a body encoded by position: the part's value, or a `{ body }` wrapper that adds the selected `contentType` where the caller chooses the media and `headers` where the part declares headers.
@@ -11497,6 +11519,33 @@ mod tests {
             ),
             "{content}"
         );
+    }
+
+    #[test]
+    fn a_positional_body_parenthesizes_an_intersection_slot() {
+        let both = || json!({ "allOf": [{ "$ref": "#/components/schemas/A" }, { "$ref": "#/components/schemas/B" }] });
+        let document = positional_document(
+            json!({ "multipart/mixed": {
+                "schema": { "type": "array", "prefixItems": [{ "type": "string" }], "items": both() },
+                "prefixEncoding": [{}, {}]
+            } }),
+            json!({ "schemas": {
+                "A": { "type": "object", "properties": { "a": { "type": "string" } } },
+                "B": { "type": "object", "properties": { "b": { "type": "string" } } }
+            } }),
+        );
+        let content = emit_validated_operation(document, "upload", true, false);
+        assert!(
+            content.contains("body: [string, (A & B)?, ...(A & B)[]];"),
+            "{content}"
+        );
+        assert!(renders_top_level_intersection("A & B"));
+        assert!(!renders_top_level_intersection("{ both?: A & B }"));
+        assert!(!renders_top_level_intersection("(A & B)[]"));
+        assert!(!renders_top_level_intersection("&"));
+        assert!(!renders_top_level_intersection("& b"));
+        assert!(!renders_top_level_intersection("a& b"));
+        assert!(!renders_top_level_intersection("\"a&b\""));
     }
 
     #[test]
