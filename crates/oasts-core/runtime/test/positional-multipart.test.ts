@@ -104,7 +104,7 @@ const orderedUnnamed: PositionalMultipartPlan = {
 
 const contentLocation = [{ name: "Content-Location", required: true }] as const;
 
-// OAS 3.2 §4.15.4.7: the root HTML part, then resources of a selected media, each with a required Content-Location.
+// OAS 3.2 §4.15.4.7: the root HTML part, then resources of a selected media, each with a required Content-Location, whose stylesheets and scripts are text and whose images are bytes.
 const orderedWithHeader: PositionalMultipartPlan = {
   prefix: [
     {
@@ -118,13 +118,17 @@ const orderedWithHeader: PositionalMultipartPlan = {
   rest: {
     naming: { kind: "unnamed" },
     payload: "text",
-    payloads: ["text", "text", "text"],
+    payloads: ["text", "text", "binary"],
     contentType: { kind: "selected", admitted: ["text/css", "text/javascript", "image/*"] },
     wrapper: true,
     headers: contentLocation,
   },
   required: 1,
 };
+
+function location(path: string): { readonly "Content-Location": string } {
+  return { "Content-Location": `https://example.test/${path}` };
+}
 
 describe("positional multipart request body", () => {
   test("sends the parts of an ordered, unnamed multipart body in order, with no Content-Disposition", async () => {
@@ -171,6 +175,57 @@ describe("positional multipart request body", () => {
       "--oxb-9f3d11e51c5098c20cb28908\r\nContent-Type: text/html\r\nContent-Location: https://example.test/index.html\r\n\r\n<html/>\r\n" +
         "--oxb-9f3d11e51c5098c20cb28908\r\nContent-Type: text/css\r\nContent-Location: https://example.test/site.css\r\n\r\np{}\r\n" +
         "--oxb-9f3d11e51c5098c20cb28908--",
+    );
+  });
+
+  test("sends each part of a list mixing text and bytes with the payload of the media its caller names", async () => {
+    const body = positionalMultipartBody(orderedWithHeader, 'multipart/related;type="text/html"');
+    const request = await sent(body, [
+      { body: "<html/>", headers: location("index.html") },
+      { body: "p{}", contentType: "text/css", headers: location("site.css") },
+      {
+        body: new Blob([Uint8Array.of(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)]),
+        contentType: "image/png",
+        headers: location("logo.png"),
+      },
+    ]);
+    const media = 'multipart/related; type="text/html"; boundary=';
+    const contentType = String(request.contentType);
+    assert.ok(contentType.startsWith(media), contentType);
+    const boundary = contentType.slice(media.length);
+    assert.deepEqual(
+      request.bytes,
+      Uint8Array.from([
+        ...new TextEncoder().encode(
+          `--${boundary}\r\nContent-Type: text/html\r\nContent-Location: https://example.test/index.html\r\n\r\n<html/>\r\n` +
+            `--${boundary}\r\nContent-Type: text/css\r\nContent-Location: https://example.test/site.css\r\n\r\np{}\r\n` +
+            `--${boundary}\r\nContent-Type: image/png\r\nContent-Location: https://example.test/logo.png\r\n\r\n`,
+        ),
+        0x89,
+        0x50,
+        0x4e,
+        0x47,
+        0x0d,
+        0x0a,
+        0x1a,
+        0x0a,
+        ...new TextEncoder().encode(`\r\n--${boundary}--`),
+      ]),
+    );
+    // A string named as an image and bytes named as a stylesheet are each refused, before anything is sent.
+    assert.equal(
+      await encodeFailure(body, [
+        { body: "<html/>", headers: location("index.html") },
+        { body: "not bytes", contentType: "image/png", headers: location("logo.png") },
+      ]),
+      "binary multipart fields require Uint8Array, Blob, or File",
+    );
+    assert.equal(
+      await encodeFailure(body, [
+        { body: "<html/>", headers: location("index.html") },
+        { body: new Blob(["p{}"]), contentType: "text/css", headers: location("site.css") },
+      ]),
+      "text multipart fields require a string or bigint",
     );
   });
 

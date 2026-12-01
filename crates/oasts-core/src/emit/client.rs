@@ -20,7 +20,7 @@ use crate::ir::{
     NamedSecurityScheme, Operation, Param, ParamLocation, ParamStyle, PrimitiveType,
     QuerystringParam, SchemaNode, SecKind, SegmentPart, ServerVariable,
 };
-use crate::media::media_essence;
+use crate::media::{MediaRangeKind, media_essence};
 use crate::response_media::{SequenceKind, StreamKind};
 use crate::transform::TransformKind;
 use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
@@ -2997,6 +2997,25 @@ fn render_form_field_input(
     if !field.wrapper.wrapped {
         return repeat(body);
     }
+    if let Some(members) =
+        mixed_wrapper_members(renderer, field, rendered.schema, field_axis, indent)
+    {
+        let members = members
+            .into_iter()
+            .map(|member| {
+                let filename = if member.upload && field.wrapper.filename {
+                    "; filename?: string"
+                } else {
+                    ""
+                };
+                format!(
+                    "{{ body: {}; contentType: {}{filename} }}",
+                    member.body, member.content_type
+                )
+            })
+            .collect::<Vec<_>>();
+        return repeat(members.join(" | "));
+    }
     let mut output = format!("{{ body: {body}; contentType: ");
     output.push_str(&wrapper_content_type(field));
     if field.wrapper.filename {
@@ -3004,6 +3023,74 @@ fn render_form_field_input(
     }
     output.push_str(" }");
     repeat(output)
+}
+
+/// One member of the wrapper union a part whose admitted media mix text and bytes takes: the value its media take and the `contentType` that selects them.
+struct MixedWrapperMember {
+    body: String,
+    content_type: String,
+    /// Whether the member's body is an upload handle, which a filename may accompany.
+    upload: bool,
+}
+
+/// The wrapper members of an OpenAPI 3.2 part whose admitted media mix text and byte media (`FieldFraming::PerMedia`), or `None` for any other part.
+/// Its text media share one member whose body is a string, its JSON media one whose body is the value it serializes, and each byte media takes a member of its own whose body is an upload, so the caller names the media and passes the payload it takes.
+/// A member's `contentType` is the literal union of its media when every one is concrete, and any string when one is a range, as a wrapper renders a range.
+fn mixed_wrapper_members(
+    renderer: &TypesEmitter<'_, '_>,
+    field: &FormFieldPlan,
+    schema: Option<&SchemaNode>,
+    axis: TypeAxis,
+    indent: usize,
+) -> Option<Vec<MixedWrapperMember>> {
+    if field.is_binary_upload() || !field.admits_upload() {
+        return None;
+    }
+    // A part that admits an upload under some media but not all is content-serialized, and a field that is no binary upload renders its schema.
+    let media = field
+        .serialization
+        .content_media()
+        .expect("a part admitting an upload is content-serialized");
+    let mut groups: Vec<(PayloadKind, Vec<&str>)> = Vec::new();
+    for (value, payload) in media.values.iter().zip(&media.payloads) {
+        match groups
+            .iter_mut()
+            .find(|(kind, _)| *kind == *payload && *payload != PayloadKind::Binary)
+        {
+            Some((_, values)) => values.push(value),
+            None => groups.push((*payload, vec![value])),
+        }
+    }
+    Some(
+        groups
+            .into_iter()
+            .map(|(payload, values)| {
+                let concrete = values.iter().all(|value| {
+                    crate::media::canonical_encoding_content_type(value)
+                        .is_ok_and(|parsed| parsed.range_kind == MediaRangeKind::Concrete)
+                });
+                let content_type = if concrete {
+                    values
+                        .iter()
+                        .map(|value| render_ts_string(value))
+                        .collect::<Vec<_>>()
+                        .join(" | ")
+                } else {
+                    "string".to_owned()
+                };
+                let body = match payload {
+                    PayloadKind::Binary => "Blob | File".to_owned(),
+                    PayloadKind::Text => "string".to_owned(),
+                    PayloadKind::Json => field_value_input(renderer, field, schema, axis, indent),
+                };
+                MixedWrapperMember {
+                    body,
+                    content_type,
+                    upload: payload == PayloadKind::Binary,
+                }
+            })
+            .collect(),
+    )
 }
 
 /// The value one part of a form field or a positional slot takes: its schema's type, `Blob | File` for an upload, or, for a nested multipart part, the tuple or object its own parts make up.
@@ -3136,11 +3223,42 @@ fn render_positional_part_input(
     if !field.wrapper.wrapped && part.headers.is_empty() {
         return body;
     }
+    let headers = render_part_headers_member(renderer, part, indent);
+    if let Some(members) = mixed_wrapper_members(
+        renderer,
+        field,
+        form_field_render_schema(renderer.model, field).schema,
+        field_axis,
+        indent,
+    ) {
+        return members
+            .into_iter()
+            .map(|member| {
+                format!(
+                    "{{ body: {}; contentType: {}{headers} }}",
+                    member.body, member.content_type
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" | ");
+    }
     let mut output = format!("{{ body: {body}");
     if field.wrapper.wrapped {
         output.push_str("; contentType: ");
         output.push_str(&wrapper_content_type(field));
     }
+    output.push_str(&headers);
+    output.push_str(" }");
+    output
+}
+
+/// The `; headers: { … }` member of an unnamed part's wrapper, or nothing when the part declares no header.
+fn render_part_headers_member(
+    renderer: &TypesEmitter<'_, '_>,
+    part: &PositionalPartPlan,
+    indent: usize,
+) -> String {
+    let mut output = String::new();
     if !part.headers.is_empty() {
         // A header value is sent as its string form, so it renders its wire type.
         let headers = part
@@ -3165,7 +3283,6 @@ fn render_positional_part_input(
         output.push_str(&headers);
         output.push_str(" }");
     }
-    output.push_str(" }");
     output
 }
 
@@ -12155,10 +12272,10 @@ mod tests {
             } }),
         );
         let content = emit_validated_operation(document, "upload", true, false);
-        // The rest's `anyOf` renders as every union does; `string | unknown` admits what `unknown` admits.
+        // The rest's `anyOf` constrains nothing, so the caller picks its media per part: a string for CSS or JavaScript, or an upload under a type it names from `image/*`, each with the declared headers.
         assert!(
             content.contains(
-                r#"body: [{ body: string; headers: { "Content-Location": string } }, ...{ body: string | unknown; contentType: string; headers: { "Content-Location": string } }[]];"#
+                r#"body: [{ body: string; headers: { "Content-Location": string } }, ...({ body: string; contentType: "text/css" | "text/javascript"; headers: { "Content-Location": string } } | { body: Blob | File; contentType: string; headers: { "Content-Location": string } })[]];"#
             ),
             "{content}"
         );
@@ -12195,6 +12312,50 @@ mod tests {
         assert!(
             content.contains(
                 r#"body: [string, (string | number)?, { body: string | number; headers: { "X-Seq"?: number } }?, ...(string | number)[]];"#
+            ),
+            "{content}"
+        );
+    }
+
+    #[test]
+    fn a_part_mixing_text_and_byte_media_takes_a_wrapper_per_media() {
+        let document = positional_document(
+            json!({ "multipart/form-data": {
+                "schema": {
+                    "type": "array",
+                    "prefixItems": [
+                        { "type": "object", "properties": { "doc": {} } },
+                        { "type": "object", "properties": { "data": {} } },
+                        { "type": "object", "properties": { "parts": {
+                            "type": "object",
+                            "properties": { "pages": { "type": "array", "items": {} } }
+                        } } }
+                    ],
+                    "items": {}
+                },
+                "prefixEncoding": [
+                    { "contentType": "text/plain, image/png, text/markdown, image/*" },
+                    { "contentType": "application/json, image/png" },
+                    { "contentType": "multipart/form-data", "encoding": { "pages": { "contentType": "text/html, application/pdf" } } }
+                ],
+                "itemEncoding": { "contentType": "text/*, image/png" }
+            } }),
+            json!({}),
+        );
+        let content = emit_validated_operation(document, "upload", true, false);
+        // Text media share a member taking a string, JSON media one taking the value, and each byte media its own taking an upload, with a filename where a Content-Disposition can carry one; a range makes its member's contentType any string; a nested repeated part repeats the union.
+        assert!(
+            content.contains(
+                r#"body: [{ doc: { body: string; contentType: "text/plain" | "text/markdown" } | { body: Blob | File; contentType: "image/png"; filename?: string } | { body: Blob | File; contentType: string; filename?: string } }, { data: { body: unknown; contentType: "application/json" } | { body: Blob | File; contentType: "image/png"; filename?: string } }, { parts: {
+    pages?: ({ body: string; contentType: "text/html" } | { body: Blob | File; contentType: "application/pdf"; filename?: string })[];
+  } }, ...{ [name: string]: { body: string; contentType: string } | { body: Blob | File; contentType: "image/png"; filename?: string } }[]];"#
+            ),
+            "{content}"
+        );
+        // The runtime picks the payload of the media the caller names, and a filename travels with an upload.
+        assert!(
+            content.contains(
+                r#"{ naming: { kind: "named", name: "doc" }, payload: "text", contentType: { kind: "selected", admitted: ["text/plain", "image/png", "text/markdown", "image/*"] }, payloads: ["text", "binary", "text", "binary"], wrapper: true, filename: true },"#
             ),
             "{content}"
         );
