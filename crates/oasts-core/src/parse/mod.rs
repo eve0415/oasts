@@ -15436,4 +15436,51 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn a_link_reads_its_parameters_and_request_body_as_data() {
+        for version in ["3.0.3", "3.1.0", "3.2.0"] {
+            let entry = json!({
+                "openapi": version,
+                "info": { "title": "t", "version": "1" },
+                "paths": { "/a": { "get": {
+                    "operationId": "getA",
+                    "parameters": [
+                        { "name": "example", "in": "query", "schema": { "type": "string" } },
+                        { "name": "value", "in": "query", "schema": { "type": "string" } },
+                        { "name": "other", "in": "query", "schema": { "type": "string" } }
+                    ],
+                    "responses": { "200": {
+                        "description": "ok",
+                        "links": { "L": {
+                            "operationId": "getA",
+                            "parameters": {
+                                "example": { "$ref": "./missing.json" },
+                                "value": { "$ref": "#/paths/~1a" },
+                                "other": { "schema": { "$anchor": "not valid!" } }
+                            },
+                            "requestBody": { "$ref": "./missing.json" }
+                        } }
+                    } }
+                } } }
+            });
+            let (_temp, ir, sink) = parse_documents(&[("openapi.json", entry)]);
+            assert!(
+                sink.as_slice().is_empty(),
+                "{version}: {:?}",
+                sink.as_slice()
+            );
+            let links = &ir.operations[0].responses[0].links;
+            assert_eq!(links.len(), 1, "{version}");
+            assert_eq!(
+                links[0]
+                    .parameters
+                    .iter()
+                    .map(|(name, _)| name.as_str())
+                    .collect::<Vec<_>>(),
+                ["example", "value", "other"],
+                "{version}"
+            );
+        }
+    }
 }

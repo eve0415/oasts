@@ -752,6 +752,10 @@ enum WalkContext {
     ExampleMap,
     /// A `callbacks` map: each member is a Callback Object, itself a map of runtime expressions to Path Item Objects.
     CallbackMap,
+    /// A `links` map: each member is a Link Object.
+    LinkMap,
+    /// A Link Object: walked as any other OpenAPI object, except that its `parameters` and `requestBody` hold data, which may look like a `$ref` without being one.
+    Link,
     SchemaMap,
     SchemaArray,
     Skip,
@@ -766,6 +770,8 @@ impl WalkContext {
             | Self::NonSchemaMap
             | Self::ExampleMap
             | Self::CallbackMap
+            | Self::LinkMap
+            | Self::Link
             | Self::SchemaMap
             | Self::SchemaArray
             | Self::Skip => PositionKind::NonSchema,
@@ -3444,7 +3450,9 @@ fn array_child_context(context: WalkContext) -> WalkContext {
         | WalkContext::Example
         | WalkContext::NonSchemaMap
         | WalkContext::ExampleMap
-        | WalkContext::CallbackMap => WalkContext::NonSchema,
+        | WalkContext::CallbackMap
+        | WalkContext::LinkMap
+        | WalkContext::Link => WalkContext::NonSchema,
         WalkContext::SchemaMap | WalkContext::Skip => WalkContext::Skip,
     }
 }
@@ -3468,9 +3476,11 @@ fn child_context(
         WalkContext::NonSchemaMap => WalkContext::NonSchema,
         WalkContext::ExampleMap => WalkContext::Example,
         WalkContext::CallbackMap => WalkContext::NonSchemaMap,
+        WalkContext::LinkMap => WalkContext::Link,
         // `serializedValue` is data too, but a string, which the walk never descends into.
         WalkContext::Example if name == "dataValue" => WalkContext::Skip,
-        WalkContext::NonSchema | WalkContext::Example => {
+        WalkContext::Link if matches!(name, "parameters" | "requestBody") => WalkContext::Skip,
+        WalkContext::NonSchema | WalkContext::Example | WalkContext::Link => {
             if name == "schema" || (item_schema && name == "itemSchema") {
                 WalkContext::Schema
             } else if name == "schemas" && pointer == "/components" {
@@ -3483,6 +3493,8 @@ fn child_context(
                 WalkContext::ExampleMap
             } else if name == "callbacks" {
                 WalkContext::CallbackMap
+            } else if name == "links" {
+                WalkContext::LinkMap
             } else if matches!(
                 name,
                 "paths"
@@ -3492,7 +3504,6 @@ fn child_context(
                     | "requestBodies"
                     | "headers"
                     | "securitySchemes"
-                    | "links"
                     | "pathItems"
                     | "mediaTypes"
                     | "content"
@@ -6145,6 +6156,8 @@ mod tests {
             WalkContext::NonSchemaMap,
             WalkContext::ExampleMap,
             WalkContext::CallbackMap,
+            WalkContext::LinkMap,
+            WalkContext::Link,
             WalkContext::SchemaMap,
             WalkContext::SchemaArray,
             WalkContext::Skip,
@@ -6171,6 +6184,8 @@ mod tests {
             (WalkContext::NonSchemaMap, WalkContext::NonSchema),
             (WalkContext::ExampleMap, WalkContext::NonSchema),
             (WalkContext::CallbackMap, WalkContext::NonSchema),
+            (WalkContext::LinkMap, WalkContext::NonSchema),
+            (WalkContext::Link, WalkContext::NonSchema),
             (WalkContext::SchemaMap, WalkContext::Skip),
             (WalkContext::Skip, WalkContext::Skip),
         ] {
@@ -6202,6 +6217,7 @@ mod tests {
                 (WalkContext::NonSchemaMap, WalkContext::NonSchema),
                 (WalkContext::ExampleMap, WalkContext::Example),
                 (WalkContext::CallbackMap, WalkContext::NonSchemaMap),
+                (WalkContext::LinkMap, WalkContext::Link),
             ] {
                 assert_eq!(
                     child_context(context, "/components/headers", name, &object, true),
@@ -6316,6 +6332,41 @@ mod tests {
                 &object,
                 WalkContext::NonSchema,
             ),
+            (
+                WalkContext::Link,
+                "",
+                "parameters",
+                &object,
+                WalkContext::Skip,
+            ),
+            (
+                WalkContext::Link,
+                "",
+                "requestBody",
+                &object,
+                WalkContext::Skip,
+            ),
+            (
+                WalkContext::Link,
+                "",
+                "server",
+                &object,
+                WalkContext::NonSchema,
+            ),
+            (
+                WalkContext::NonSchema,
+                "",
+                "links",
+                &object,
+                WalkContext::LinkMap,
+            ),
+            (
+                WalkContext::NonSchema,
+                "",
+                "parameters",
+                &array,
+                WalkContext::NonSchema,
+            ),
         ] {
             assert_eq!(
                 child_context(context, pointer, name, value, true),
@@ -6331,7 +6382,6 @@ mod tests {
             "requestBodies",
             "headers",
             "securitySchemes",
-            "links",
             "pathItems",
             "mediaTypes",
             "content",
