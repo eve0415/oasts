@@ -3322,6 +3322,8 @@ mod tests {
                 schema_present: false,
                 examples: Vec::new(),
                 encodings: Vec::new(),
+                prefix_encodings: Vec::new(),
+                item_encoding: None,
                 streaming_marked: false,
                 sequence: None,
                 oas_version: crate::ir::OasVersion::V3_2,

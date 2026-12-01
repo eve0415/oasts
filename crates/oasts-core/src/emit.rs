@@ -855,7 +855,7 @@ impl<'model, 'input> Emitter<'model, 'input> {
             if let Some(body) = &operation.request_body {
                 for media_type in &body.media_types {
                     self.prewarm_all_of(&media_type.schema);
-                    for (_, encoding) in &media_type.encodings {
+                    for encoding in media_type.encoding_objects() {
                         for (_, header) in &encoding.headers {
                             self.prewarm_all_of(&header.schema);
                         }
@@ -1232,7 +1232,7 @@ impl<'model, 'input> Emitter<'model, 'input> {
             if let Some(body) = &operation.request_body {
                 for media_type in &body.media_types {
                     self.validate_schema(&media_type.schema, &mut conjoined, &mut diagnostics);
-                    for (_, encoding) in &media_type.encodings {
+                    for encoding in media_type.encoding_objects() {
                         for (_, header) in &encoding.headers {
                             self.validate_schema(&header.schema, &mut conjoined, &mut diagnostics);
                         }
@@ -8138,6 +8138,8 @@ mod tests {
                         ExampleValue::Data(json!({ "bytes": 2 })),
                     )],
                     encodings: Vec::new(),
+                    prefix_encodings: Vec::new(),
+                    item_encoding: None,
                     streaming_marked: false,
                     sequence: None,
                     oas_version: crate::ir::OasVersion::V3_1,
@@ -8162,6 +8164,8 @@ mod tests {
                             ExampleValue::Data(json!({ "bytes": 3 })),
                         )],
                         encodings: Vec::new(),
+                        prefix_encodings: Vec::new(),
+                        item_encoding: None,
                         streaming_marked: false,
                         sequence: None,
                         oas_version: crate::ir::OasVersion::V3_1,

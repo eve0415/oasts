@@ -117,7 +117,7 @@ impl<'ir> CompositionAnalysis<'ir> {
         {
             self.inspect_schema(envelope, lowerings, diagnostics);
         }
-        for (_, encoding) in &media_type.encodings {
+        for encoding in media_type.encoding_objects() {
             for (_, header) in &encoding.headers {
                 self.inspect_schema(&header.schema, lowerings, diagnostics);
             }
@@ -538,11 +538,11 @@ fn lower_media_type(media_type: &mut crate::ir::MediaType, lowerings: &HashSet<S
     {
         lower_schema(envelope, lowerings);
     }
-    for (_, encoding) in &mut media_type.encodings {
+    media_type.for_each_encoding_object_mut(|encoding| {
         for (_, header) in &mut encoding.headers {
             lower_schema(&mut header.schema, lowerings);
         }
-    }
+    });
 }
 
 fn lower_schema(schema: &mut SchemaNode, lowerings: &HashSet<SchemaRef>) {
@@ -816,6 +816,9 @@ mod tests {
                     explode: None,
                     allow_reserved: false,
                     allow_reserved_explicit: false,
+                    encodings: Vec::new(),
+                    prefix_encodings: Vec::new(),
+                    item_encoding: None,
                     source: meta(&format!("{pointer}/encoding")).source,
                 },
             )]
@@ -831,6 +834,8 @@ mod tests {
             schema_present: true,
             examples: Vec::new(),
             encodings,
+            prefix_encodings: Vec::new(),
+            item_encoding: None,
             streaming_marked: false,
             sequence: None,
             oas_version: OasVersion::V3_1,

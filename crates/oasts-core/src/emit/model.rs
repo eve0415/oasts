@@ -549,7 +549,7 @@ impl<'input> EmissionModel<'input> {
             if let Some(body) = &operation.request_body {
                 for media in &body.media_types {
                     self.seed_position(&media.schema, TypePosition::Request, &mut request);
-                    for (_, encoding) in &media.encodings {
+                    for encoding in media.encoding_objects() {
                         for (_, header) in &encoding.headers {
                             self.seed_position(&header.schema, TypePosition::Request, &mut request);
                         }

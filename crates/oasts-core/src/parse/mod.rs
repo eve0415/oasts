@@ -2100,6 +2100,8 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 schema_present,
                 examples,
                 encodings,
+                prefix_encodings: Vec::new(),
+                item_encoding: None,
                 streaming_marked: media
                     .value
                     .get("x-oasts-streaming")
@@ -2622,6 +2624,9 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                         allow_reserved_explicit: encoding
                             .get("allowReserved")
                             .is_some_and(Value::is_boolean),
+                        encodings: Vec::new(),
+                        prefix_encodings: Vec::new(),
+                        item_encoding: None,
                         source: self.source(encoding_node.doc_id, &encoding_node.pointer),
                     },
                 ))
@@ -5354,7 +5359,7 @@ fn collect_media_type_refs(media_type: &MediaType, out: &mut Vec<(SchemaRef, Ref
     if let Some(Sequence::EventStream(SseData::Json { envelope })) = &media_type.sequence {
         collect_schema_refs(envelope, out);
     }
-    for (_, encoding) in &media_type.encodings {
+    for encoding in media_type.encoding_objects() {
         for (_, header) in &encoding.headers {
             collect_schema_refs(&header.schema, out);
         }

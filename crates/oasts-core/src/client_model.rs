@@ -5028,6 +5028,8 @@ mod tests {
             schema_present: false,
             examples: Vec::new(),
             encodings: Vec::new(),
+            prefix_encodings: Vec::new(),
+            item_encoding: None,
             streaming_marked,
             sequence: None,
             oas_version: OasVersion::V3_1,
