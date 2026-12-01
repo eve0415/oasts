@@ -20,7 +20,7 @@ archive="kache-$arch-unknown-linux-musl.tar.gz"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-curl -fsSL -o "$work/$archive" "https://github.com/kunobi-ninja/kache/releases/download/v$version/$archive"
+curl -fsSL --retry 3 -o "$work/$archive" "https://github.com/kunobi-ninja/kache/releases/download/v$version/$archive"
 echo "$sha256  $work/$archive" | sha256sum --check --quiet -
 
 mkdir -p "$bin_dir"
