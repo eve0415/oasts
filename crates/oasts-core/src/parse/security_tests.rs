@@ -1307,3 +1307,34 @@ fn a_uri_key_naming_a_read_document_by_its_self_follows_the_scheme_reference() {
         [requirement(&[("partner", &[])])]
     );
 }
+
+#[test]
+fn a_uri_key_naming_a_document_by_a_self_read_later_follows_the_scheme_reference() {
+    let mut entry = document("3.2.0", json!({}), operations(&[("plain", json!([]))]));
+    entry["$self"] = json!("api/openapi");
+    entry["security"] = json!([{ "shared#/components/securitySchemes/partner": [] }]);
+    entry["components"]["schemas"] =
+        json!({ "Animal": { "$ref": "../shared.json#/components/schemas/Pet" } });
+    let shared = json!({
+        "openapi": "3.2.0",
+        "$self": "api/shared",
+        "info": { "title": "shared", "version": "1" },
+        "components": {
+            "schemas": { "Pet": { "type": "string" } },
+            "securitySchemes": {
+                "partner": { "$ref": "../schemes.json#/components/securitySchemes/partner" }
+            }
+        }
+    });
+    let schemes =
+        json!({ "components": { "securitySchemes": { "partner": header_key("X-Partner") } } });
+    let (_temp, graph, ir, sink) = parse_documents(&[
+        ("openapi.json", entry),
+        ("shared.json", shared),
+        ("schemes.json", schemes),
+    ]);
+    assert!(sink.as_slice().is_empty(), "{:?}", sink.as_slice());
+    assert_eq!(graph.documents().len(), 3);
+    assert_eq!(scheme_names(&ir), ["partner"]);
+    assert_eq!(ir.root_security, [requirement(&[("partner", &[])])]);
+}

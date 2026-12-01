@@ -793,6 +793,22 @@ struct TraversalState {
     active_references: Vec<ActiveReference>,
 }
 
+/// What a URI-shaped security requirement key names when the loader reads it.
+enum SecurityKeyTarget {
+    /// A document in the graph, which may hold the Security Scheme Object the key reaches.
+    Read(DocId),
+    /// A schema resource or anchor, never a Security Scheme Object.
+    Schema,
+    /// Nothing read so far.
+    Unread,
+}
+
+/// A security requirement key whose URI named no document when it was read.
+struct PendingSecurityKey {
+    target_url: Url,
+    ref_depth: u64,
+}
+
 struct ResolvedWalkNode<'value> {
     document: &'value Document,
     value: &'value Value,
@@ -818,6 +834,8 @@ struct GraphBuilder<'a> {
     total_bytes: u64,
     visited: HashSet<VisitKey>,
     warnings: Vec<Diagnostic>,
+    /// URI-shaped security requirement keys that named no document when they were read, which a document read later may name by its `$self`.
+    pending_security_keys: Vec<PendingSecurityKey>,
 }
 
 impl<'a> GraphBuilder<'a> {
@@ -878,6 +896,7 @@ impl<'a> GraphBuilder<'a> {
             total_bytes: 0,
             visited: HashSet::new(),
             warnings: Vec::new(),
+            pending_security_keys: Vec::new(),
         })
     }
 
@@ -902,6 +921,7 @@ impl<'a> GraphBuilder<'a> {
             0,
             &mut state,
         )?;
+        self.follow_pending_security_keys()?;
         self.report_unused_pins();
         let documents = self
             .documents
@@ -1802,12 +1822,66 @@ impl<'a> GraphBuilder<'a> {
         let Ok(target_url) = base.join(key) else {
             return Ok(());
         };
-        let Some(target_id) =
-            self.read_security_requirement_target(doc_id, key_pointer, &target_url)?
-        else {
-            return Ok(());
-        };
-        let Ok(json_pointer) = pointer_from_url(&target_url, None, None) else {
+        match self.read_security_requirement_target(doc_id, key_pointer, &target_url)? {
+            SecurityKeyTarget::Read(target_id) => {
+                self.walk_security_scheme(target_id, &target_url, ref_depth, state)
+            }
+            SecurityKeyTarget::Schema => Ok(()),
+            SecurityKeyTarget::Unread => {
+                self.pending_security_keys.push(PendingSecurityKey {
+                    target_url,
+                    ref_depth,
+                });
+                Ok(())
+            }
+        }
+    }
+
+    /// Follows each pending security requirement key that now names a document by its `$self`, until a pass follows none.
+    ///
+    /// The parser resolves keys once every document is read, so a key written before the document it names by `$self` is reached still reaches that document's scheme, and whatever that scheme references has to be loaded too.
+    fn follow_pending_security_keys(&mut self) -> Result<(), Diagnostic> {
+        loop {
+            let mut named = Vec::new();
+            for key in std::mem::take(&mut self.pending_security_keys) {
+                match self.self_named_document(&key.target_url) {
+                    Some(target_id) => named.push((target_id, key)),
+                    None => self.pending_security_keys.push(key),
+                }
+            }
+            if named.is_empty() {
+                return Ok(());
+            }
+            for (target_id, key) in named {
+                self.walk_security_scheme(
+                    target_id,
+                    &key.target_url,
+                    key.ref_depth,
+                    &mut TraversalState::default(),
+                )?;
+            }
+        }
+    }
+
+    /// The document that names itself `url` by its `$self`, if one has been read.
+    fn self_named_document(&self, url: &Url) -> Option<DocId> {
+        registered_resource(&self.identifiers, url)
+            .filter(|resource| {
+                resource.json_pointer.is_empty()
+                    && self.documents[resource.doc_id.0].self_uri.is_some()
+            })
+            .map(|resource| resource.doc_id)
+    }
+
+    /// Walks the Security Scheme Object a requirement key at `target_url` reaches in `target_id`, as a `$ref` written at the key would.
+    fn walk_security_scheme(
+        &mut self,
+        target_id: DocId,
+        target_url: &Url,
+        ref_depth: u64,
+        state: &mut TraversalState,
+    ) -> Result<(), Diagnostic> {
+        let Ok(json_pointer) = pointer_from_url(target_url, None, None) else {
             return Ok(());
         };
         let target_document = &self.documents[target_id.0];
@@ -1846,53 +1920,49 @@ impl<'a> GraphBuilder<'a> {
         )
     }
 
-    /// The document a URI-shaped security requirement key names, read the way a `$ref` to it would be, or `None` when it names nothing that can hold a Security Scheme Object.
+    /// The document a URI-shaped security requirement key names, read the way a `$ref` to it would be.
     fn read_security_requirement_target(
         &mut self,
         doc_id: DocId,
         key_pointer: &str,
         target_url: &Url,
-    ) -> Result<Option<DocId>, Diagnostic> {
-        match registered_resource(&self.identifiers, target_url) {
-            // A document already read can be named by its `$self`, and the scheme the key reaches in it still has to be walked.
-            Some(resource)
-                if resource.json_pointer.is_empty()
-                    && self.documents[resource.doc_id.0].self_uri.is_some() =>
-            {
-                return Ok(Some(resource.doc_id));
-            }
-            // A schema resource is never a Security Scheme Object, and is already in the graph.
-            Some(_) => return Ok(None),
-            None => {}
+    ) -> Result<SecurityKeyTarget, Diagnostic> {
+        // A document already read can be named by its `$self`, and the scheme the key reaches in it still has to be walked.
+        if let Some(target_id) = self.self_named_document(target_url) {
+            return Ok(SecurityKeyTarget::Read(target_id));
         }
-        // A schema anchor is never one either.
-        if !matches!(
-            registered_anchor_location(target_url, &self.identifiers.anchors, None, None),
-            Ok(None)
-        ) {
-            return Ok(None);
+        // A schema resource or anchor is never a Security Scheme Object, and is already in the graph.
+        if registered_resource(&self.identifiers, target_url).is_some()
+            || !matches!(
+                registered_anchor_location(target_url, &self.identifiers.anchors, None, None),
+                Ok(None)
+            )
+        {
+            return Ok(SecurityKeyTarget::Schema);
         }
         let origin = self.documents[doc_id.0].location.origin();
         let Ok(retrieval) = retrieval_from_url(target_url, origin, None, None) else {
-            return Ok(None);
+            return Ok(SecurityKeyTarget::Unread);
         };
         let loaded = match retrieval {
             Retrieval::File(path) => {
                 if self.source.canonicalize(&path).is_err() {
                     // The document named here does not exist yet, and its appearance is what would make the key resolve.
                     self.inputs.record(&path);
-                    return Ok(None);
+                    return Ok(SecurityKeyTarget::Unread);
                 }
                 self.load_document(&path)
             }
             Retrieval::Remote(url) => self.load_remote_document(&url),
         };
-        loaded.map(Some).map_err(|failure| match failure {
-            LoadFailure::Retrieval(diagnostic) => diagnostic
-                .with_source(self.documents[doc_id.0].source_id.as_str())
-                .with_json_pointer(key_pointer),
-            LoadFailure::Content(diagnostic) => diagnostic,
-        })
+        loaded
+            .map(SecurityKeyTarget::Read)
+            .map_err(|failure| match failure {
+                LoadFailure::Retrieval(diagnostic) => diagnostic
+                    .with_source(self.documents[doc_id.0].source_id.as_str())
+                    .with_json_pointer(key_pointer),
+                LoadFailure::Content(diagnostic) => diagnostic,
+            })
     }
 
     fn base_at_target(
