@@ -4,6 +4,9 @@ use crate::diag::{Diagnostic, DiagnosticSink, Severity};
 use crate::ir::{MediaType, Operation, ResponseStatus, SchemaNode, Sequence, SourceRef, SseData};
 use crate::media::{is_json, is_xml};
 
+/// OpenAPI 3.2 array-modelled `multipart/form-data` response whose item schema names no part, which keeps its by-name decoding.
+pub(crate) const CODE_ARRAY_FORM_DATA_RESPONSE_DECODED_BY_NAME: &str = "OASTS5207";
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ResponseMediaKind {
     /// A streaming branch, decoded at the runtime per item or per chunk rather than buffered.
@@ -11,7 +14,7 @@ pub enum ResponseMediaKind {
     Json,
     Xml,
     Multipart,
-    /// An OpenAPI 3.2 multipart media type other than `multipart/form-data` decoded by position (§4.14.5.2): its array schema, or the lack of one, orders the parts.
+    /// An OpenAPI 3.2 multipart media type decoded by position (§4.14.5.2): its array schema orders the parts, `multipart/form-data` included when its array schema names every part (§4.14.5.3).
     MultipartPositional,
     MultipartUnnamed,
     Text,
@@ -191,8 +194,10 @@ pub(crate) enum MultipartLayout {
     NotPositional,
     /// The parts are decoded by position.
     Positional,
-    /// An OpenAPI 3.2 multipart media type other than `multipart/form-data` whose schema is neither an array schema nor unconstrained.
+    /// An OpenAPI 3.2 media type whose schema decoding by position cannot read: for `multipart/form-data` anything but an array schema, and for any other multipart media type a schema that is neither an array schema nor unconstrained.
     NotArray,
+    /// Array-modelled `multipart/form-data` whose item `index` (the first position of the rest, for the items after `prefixItems`) is neither an object with exactly one property nor a caller-named slot.
+    UnnamedFormDataItem { index: usize },
 }
 
 pub(crate) trait ResponseMediaProjector {
@@ -300,7 +305,21 @@ fn response_media_diagnostic(
     projector: &impl ResponseMediaProjector,
 ) -> Option<Diagnostic> {
     let projection = projector.response_schema_projection(&media.schema);
-    let (code, message) = match classify_response_media(media, projector) {
+    let kind = classify_response_media(media, projector);
+    if kind == ResponseMediaKind::Multipart
+        && let MultipartLayout::UnnamedFormDataItem { index } = projector.multipart_layout(media)
+    {
+        return Some(source_diagnostic(
+            CODE_ARRAY_FORM_DATA_RESPONSE_DECODED_BY_NAME,
+            format!(
+                "OpenAPI 3.2 array-modelled multipart/form-data needs each item schema to be an object with exactly one property, which names the part; item {index} of response media '{}' is not, so the response is decoded by part name into an object instead",
+                media.essence
+            ),
+            &media.source,
+            Severity::Warning,
+        ));
+    }
+    let (code, message) = match kind {
         ResponseMediaKind::Xml => (
             "OASTS5201",
             format!(

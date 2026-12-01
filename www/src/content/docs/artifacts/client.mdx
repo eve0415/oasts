@@ -173,6 +173,7 @@ In OpenAPI 3.2, a multipart response other than `multipart/form-data` whose sche
 A part whose type is `unknown` decodes by its own Content-Type, JSON, text or bytes, and a nested multipart part among them is its raw bytes.
 A part whose Encoding Object declares headers decodes to `{ body, headers }`, with those headers as the strings received.
 A response with fewer parts than its `prefixItems`, a part past an `items: false` tuple, or a part missing a required header fails with `outcome: "response-decode"`.
+A 3.2 `multipart/form-data` response whose schema is an array schema is array-modelled the same way as a request body: it decodes to one-member objects such as `[{ meta: Meta }, { file: Uint8Array }]`, and a part whose name differs from its item's property fails the decode; when an item schema names no part, the response keeps decoding by part name into an object, with an `OASTS5207` warning.
 
 When a request body offers several media types and you select its `multipart/form-data` one, the Content-Type sent is your selected type plus the boundary the encoder used for the bytes.
 A `boundary` parameter on the selected type is dropped, so only one is ever sent, and a `multipart/form-data` key that declares one gets an `OASTS5117` warning.

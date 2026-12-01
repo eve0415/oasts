@@ -12137,4 +12137,105 @@ mod tests {
             "decodePositionalMultipartResponseBody[]"
         );
     }
+
+    #[test]
+    fn an_array_modelled_form_data_response_decodes_to_a_tuple_of_one_member_objects() {
+        // `readForm`: a metadata component, an image that `{}` with a byte-only contentType makes bytes, then any number of notes.
+        let named = emit_validated_operation(
+            positional_response_document(
+                json!({ "multipart/form-data": {
+                    "schema": {
+                        "type": "array",
+                        "prefixItems": [
+                            { "type": "object", "properties": { "meta": { "$ref": "#/components/schemas/Meta" } } },
+                            { "type": "object", "properties": { "file": {} } }
+                        ],
+                        "items": { "type": "object", "properties": { "note": { "type": "string" } } }
+                    },
+                    "prefixEncoding": [{}, { "contentType": "image/png" }]
+                } }),
+                json!({ "schemas": { "Meta": { "type": "object", "properties": { "title": { "type": "string" } } } } }),
+            ),
+            "read",
+            true,
+            false,
+        );
+        assert_eq!(
+            read_data_type(&named),
+            "[{ meta: Meta }, { file: Uint8Array }, ...{ note: string }[]]"
+        );
+        assert!(
+            named.contains(r#"plan: { prefix: [{ naming: { kind: "named", name: "meta" }, payload: "json" }, { naming: { kind: "named", name: "file" }, payload: "binary" }], rest: { naming: { kind: "named", name: "note" }, payload: "text" }, required: 2 }"#),
+            "{named}"
+        );
+        assert!(
+            named.contains(" * - response 200 multipart/form-data: the parts decode in order into the array, part i as item i, each to a one-member object keyed by its Content-Disposition name, which must be the property name wherever its item schema declares one. A response with fewer parts than the 2 its schema requires fails to decode. A binary part decodes to Uint8Array.\n"),
+            "{named}"
+        );
+        // The generic name/value pair, then parts named by the caller's server, each decoded by its own Content-Type.
+        let caller = emit_validated_operation(
+            positional_response_document(
+                json!({ "multipart/form-data": { "schema": {
+                    "type": "array",
+                    "prefixItems": [{
+                        "type": "object",
+                        "additionalProperties": { "type": "object", "properties": { "n": { "type": "integer" } } },
+                        "maxProperties": 1
+                    }]
+                } } }),
+                json!({}),
+            ),
+            "read",
+            true,
+            false,
+        );
+        assert_eq!(
+            read_data_type(&caller),
+            "[{ [name: string]: {\n    n?: number;\n  } }, ...{ [name: string]: unknown }[]]"
+        );
+        assert!(
+            caller.contains(r#"plan: { prefix: [{ naming: { kind: "caller" }, payload: "json" }], rest: { naming: { kind: "caller" }, payload: "wire" }, required: 1 }"#),
+            "{caller}"
+        );
+    }
+
+    #[test]
+    fn array_modelled_form_data_response_whose_item_names_no_part_keeps_its_object_decoding() {
+        // Recorded from the client built at the commit before array-modelled form-data responses: such a response decoded as an object by part name, and only the warning is new.
+        let document = positional_response_document(
+            json!({ "multipart/form-data": { "schema": {
+                "type": "array",
+                "prefixItems": [
+                    { "type": "object", "properties": { "a": { "type": "string" } } },
+                    { "type": "object", "properties": { "b": { "type": "string" }, "c": { "type": "string" } } }
+                ]
+            } } }),
+            json!({}),
+        );
+        let (files, diagnostics) = emit_validated_files(&document, true, false);
+        let codes = diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.code)
+            .collect::<Vec<_>>();
+        assert_eq!(codes, ["OASTS5207"]);
+        let content = operation_file(&files, "read");
+        assert_eq!(
+            read_data_type(&content),
+            "{\n    [key: string]: unknown;\n  }"
+        );
+        assert!(
+            content.contains(r#"media: [["multipart/form-data", { decode: decodeMultipartResponse, plan: { parts: [], additional: { payload: "wire", repeated: false } } }]]"#),
+            "{content}"
+        );
+        assert!(
+            content.contains(
+                "import { decodeMultipartResponse } from \"../../runtime/serialize.js\";\n"
+            ),
+            "{content}"
+        );
+        assert!(
+            content.contains(" * - response 200 multipart/form-data: each part maps to the property named by its Content-Disposition name. A part naming no declared property is kept; a declared property with no part is absent; a repeated name is collected into an array property and rejected for any other property; a binary part decodes to Uint8Array. Part filenames and per-part headers are not surfaced.\n"),
+            "{content}"
+        );
+    }
 }

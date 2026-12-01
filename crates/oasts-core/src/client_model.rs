@@ -2476,21 +2476,36 @@ fn multipart_response_plan(
 /// Plans the slots of an OpenAPI 3.2 multipart response decoded by position, or `None` when it is not.
 ///
 /// A slot's declared `contentType` comes from its Encoding Object, `prefixEncoding[i]` or `itemEncoding`, and replaces the schema-derived decoding where `declared_response_payload` lets it, with OASTS5114 for a refused `text/*` value, reported once per Encoding Object.
-/// A slot surfaces the part headers its Encoding Object declares and a request part could send (`part_headers`).
+/// A slot of array-modelled `multipart/form-data` decodes its item's single property, ignoring the `contentType` of an Encoding Object whose RFC 6570 fields make it ignored, and surfaces no part header (RFC 7578 §4.8).
+/// A slot of any other multipart media type surfaces the part headers its Encoding Object declares and a request part could send (`part_headers`).
 fn positional_response_plan(
     media: &MediaType,
     projector: &PrimitiveDomainProjector<'_>,
     sink: &mut DiagnosticSink,
 ) -> Option<PositionalResponsePlan> {
     let slots = positional_decision(media, projector, PositionalDirection::Response)?.ok()?;
+    let form_data = media.essence == "multipart/form-data";
     let mut reported: Vec<SourceRef> = Vec::new();
     let mut part = |index: usize, slot: &PositionalSlot<'_>| -> Option<PositionalResponsePart> {
-        let (naming, value, encoding, headers) = (
-            PartNaming::Unnamed,
-            slot.schema.clone(),
-            slot.encoding,
-            part_headers(slot.encoding, projector).sent,
-        );
+        let (naming, value, encoding, headers) = if form_data {
+            let named = form_data_slot(slot, projector)?;
+            let naming = match named.naming {
+                FormDataSlotNaming::Named(name) => PartNaming::Named(name.to_owned()),
+                FormDataSlotNaming::Caller => PartNaming::Caller,
+            };
+            let encoding = slot
+                .encoding
+                .filter(|encoding| !encoding.has_rfc6570_fields());
+            (naming, named.value, encoding, Vec::new())
+        } else {
+            let headers = part_headers(slot.encoding, projector).sent;
+            (
+                PartNaming::Unnamed,
+                slot.schema.clone(),
+                slot.encoding,
+                headers,
+            )
+        };
         let declared = encoding.and_then(|encoding| encoding.content_type.as_deref());
         let (shape, refused) = multipart_response_shape(
             &value,
@@ -3909,6 +3924,7 @@ fn positional_fields(media: &MediaType) -> Option<(&'static str, &'static str)> 
 }
 
 /// Reports `prefixEncoding` and `itemEncoding` on an OpenAPI 3.2 multipart response that is not decoded by position (OASTS5116), with the first reason that applies: the reasons a request body shares, or the `x-oasts-streaming` mark, which makes a response a byte stream after it is classified.
+/// Array-modelled `multipart/form-data` whose item names no part is left to OASTS5207, which already says it is decoded by name instead.
 fn diagnose_positional_response_media(
     media: &MediaType,
     projector: &PrimitiveDomainProjector<'_>,
@@ -4332,9 +4348,19 @@ impl ResponseMediaProjector for PrimitiveDomainProjector<'_> {
             return MultipartLayout::NotPositional;
         };
         match decision {
-            // Array-modelled `multipart/form-data` responses are not decoded by position yet.
-            Ok(_) if media.essence == "multipart/form-data" => MultipartLayout::NotPositional,
-            Ok(_) => MultipartLayout::Positional,
+            Ok(slots) => {
+                let unnamed = (media.essence == "multipart/form-data")
+                    .then(|| {
+                        slots
+                            .indexed()
+                            .find(|(_, slot)| form_data_slot(slot, self).is_none())
+                    })
+                    .flatten();
+                match unnamed {
+                    Some((index, _)) => MultipartLayout::UnnamedFormDataItem { index },
+                    None => MultipartLayout::Positional,
+                }
+            }
             Err(
                 NotPositional::FormDataUnconstrained
                 | NotPositional::Unconstrained
@@ -13723,7 +13749,7 @@ mod tests {
                 ("composed", DecoderClass::MultipartUnnamed),
                 ("empty", DecoderClass::MultipartPositional),
                 ("formAbsent", DecoderClass::Multipart),
-                ("formArray", DecoderClass::Multipart),
+                ("formArray", DecoderClass::MultipartPositional),
                 ("formObject", DecoderClass::Multipart),
                 ("itemSchema", DecoderClass::MultipartUnnamed),
                 ("object", DecoderClass::MultipartUnnamed),
@@ -14123,6 +14149,201 @@ mod tests {
                     Severity::Warning,
                     "/paths/~1streamed/get/responses/200/content/multipart~1mixed",
                     "itemEncoding on response media 'multipart/mixed' is ignored: the response is marked x-oasts-streaming, so it is read as a byte stream, not decoded by position",
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn array_modelled_form_data_response_names_each_part_after_its_item_property() {
+        let one =
+            |name: &str, schema: Value| json!({ "type": "object", "properties": { name: schema } });
+        let document = response_document(
+            "3.2.0",
+            &[
+                (
+                    "readForm",
+                    json!({ "multipart/form-data": {
+                        "schema": {
+                            "type": "array",
+                            "prefixItems": [one("meta", json!({ "$ref": "#/components/schemas/Meta" })), one("file", json!({}))],
+                            "items": one("note", json!({ "type": "string" }))
+                        },
+                        // `style` makes the note's contentType ignored, so it keeps the text its schema implies; a form-data part surfaces no header.
+                        "prefixEncoding": [{ "headers": { "X-Trace": { "schema": { "type": "string" } } } }, { "contentType": "image/png" }],
+                        "itemEncoding": { "contentType": "application/json", "style": "form" }
+                    } }),
+                ),
+                // `items: {}`, the generic name/value pair, and the rest `prefixItems` alone leaves open are caller-named.
+                (
+                    "readCaller",
+                    json!({ "multipart/form-data": { "schema": {
+                        "type": "array",
+                        "prefixItems": [{ "type": "object", "additionalProperties": { "type": "object" }, "maxProperties": 1 }],
+                        "items": {}
+                    } } }),
+                ),
+                (
+                    "readOpen",
+                    json!({ "multipart/form-data": { "schema": {
+                        "type": "array",
+                        "prefixItems": [one("a", json!({ "type": "string" }))]
+                    } } }),
+                ),
+                (
+                    "readClosed",
+                    json!({ "multipart/form-data": { "schema": {
+                        "type": "array",
+                        "prefixItems": [one("a", json!({ "type": "string" }))],
+                        "items": false
+                    } } }),
+                ),
+            ],
+        );
+        let (plans, diagnostics) = response_plans(&document);
+        assert_eq!(diagnostics, Vec::<ReportedDiagnostic>::new());
+        let named = |name: &str, payload| (PartNaming::Named(name.to_owned()), payload, Vec::new());
+        let caller = |payload| (PartNaming::Caller, payload, Vec::new());
+        assert_eq!(
+            positional_response_summary(&plans["readForm"]),
+            (
+                vec![
+                    named("meta", MultipartResponsePayload::Json),
+                    named("file", MultipartResponsePayload::Binary)
+                ],
+                Some(named("note", MultipartResponsePayload::Text)),
+                2,
+                false
+            )
+        );
+        assert_eq!(
+            positional_response_summary(&plans["readCaller"]),
+            (
+                vec![caller(MultipartResponsePayload::Json)],
+                Some(caller(MultipartResponsePayload::Wire)),
+                1,
+                false
+            )
+        );
+        assert_eq!(
+            positional_response_summary(&plans["readOpen"]),
+            (
+                vec![named("a", MultipartResponsePayload::Text)],
+                Some(caller(MultipartResponsePayload::Wire)),
+                1,
+                false
+            )
+        );
+        assert_eq!(
+            positional_response_summary(&plans["readClosed"]),
+            (
+                vec![named("a", MultipartResponsePayload::Text)],
+                None,
+                1,
+                true
+            )
+        );
+        // Decoded by position, it has no by-name plan.
+        assert_eq!(
+            plans["readForm"]
+                .multipart
+                .as_ref()
+                .and_then(MultipartResponsePlan::as_named),
+            None
+        );
+        assert_eq!(
+            plans["readForm"]
+                .multipart
+                .clone()
+                .and_then(MultipartResponsePlan::into_named),
+            None
+        );
+    }
+
+    #[test]
+    fn array_modelled_form_data_response_whose_item_names_no_part_is_decoded_by_name() {
+        let one =
+            |name: &str| json!({ "type": "object", "properties": { name: { "type": "string" } } });
+        let document = response_document(
+            "3.2.0",
+            &[
+                (
+                    "twoProperties",
+                    json!({ "multipart/form-data": {
+                        "schema": {
+                            "type": "array",
+                            "prefixItems": [one("a"), { "type": "object", "properties": { "b": {}, "c": {} } }]
+                        },
+                        "prefixEncoding": [{}, {}]
+                    } }),
+                ),
+                // Only the rest can be an unconstrained caller-named slot.
+                (
+                    "emptyPrefix",
+                    json!({ "multipart/form-data": { "schema": { "type": "array", "prefixItems": [{}] } } }),
+                ),
+                // A union of single-property objects is not one.
+                (
+                    "unionRest",
+                    json!({ "multipart/form-data": { "schema": {
+                        "type": "array",
+                        "prefixItems": [one("a")],
+                        "items": { "oneOf": [one("b"), one("c")] }
+                    } } }),
+                ),
+                (
+                    "pairOfTwo",
+                    json!({ "multipart/form-data": { "schema": {
+                        "type": "array",
+                        "items": { "type": "object", "additionalProperties": { "type": "string" }, "maxProperties": 2 }
+                    } } }),
+                ),
+            ],
+        );
+        let (plans, diagnostics) = response_plans(&document);
+        for plan in plans.values() {
+            assert_eq!(plan.decoder, DecoderClass::Multipart);
+            assert!(
+                plan.multipart
+                    .as_ref()
+                    .and_then(MultipartResponsePlan::as_positional)
+                    .is_none()
+            );
+        }
+        let message = |index: usize| {
+            format!(
+                "OpenAPI 3.2 array-modelled multipart/form-data needs each item schema to be an object with exactly one property, which names the part; item {index} of response media 'multipart/form-data' is not, so the response is decoded by part name into an object instead"
+            )
+        };
+        let pointer =
+            |id: &str| format!("/paths/~1{id}/get/responses/200/content/multipart~1form-data");
+        // Its positional Encoding Objects get no OASTS5116 beside it.
+        assert_eq!(
+            diagnostics,
+            vec![
+                (
+                    "OASTS5207".to_owned(),
+                    Severity::Warning,
+                    pointer("twoProperties"),
+                    message(1)
+                ),
+                (
+                    "OASTS5207".to_owned(),
+                    Severity::Warning,
+                    pointer("emptyPrefix"),
+                    message(0)
+                ),
+                (
+                    "OASTS5207".to_owned(),
+                    Severity::Warning,
+                    pointer("unionRest"),
+                    message(1)
+                ),
+                (
+                    "OASTS5207".to_owned(),
+                    Severity::Warning,
+                    pointer("pairOfTwo"),
+                    message(0)
                 ),
             ]
         );
