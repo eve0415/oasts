@@ -8428,6 +8428,75 @@ mod sequence_tests {
     }
 
     #[test]
+    fn a_converting_slot_of_array_modelled_form_data_or_a_nested_part_is_refused() {
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": {
+                "/form": { "post": {
+                    "operationId": "form",
+                    "requestBody": { "required": true, "content": { "multipart/form-data": {
+                        "schema": {
+                            "type": "array",
+                            "prefixItems": [
+                                { "type": "object", "properties": { "at": { "type": "string", "format": "date-time" } } },
+                                { "type": "object", "properties": { "note": { "type": "string" } } }
+                            ],
+                            "items": { "type": "object", "properties": { "when": { "type": "string", "format": "date-time" } } }
+                        }
+                    } } },
+                    "responses": { "204": { "description": "accepted" } }
+                } },
+                "/bundle": { "post": {
+                    "operationId": "bundle",
+                    "requestBody": { "required": true, "content": { "multipart/mixed": {
+                        "schema": { "type": "array", "prefixItems": [{ "type": "array", "prefixItems": [{ "type": "string" }, { "type": "string", "format": "date-time" }] }] },
+                        "prefixEncoding": [{ "contentType": "multipart/mixed", "prefixEncoding": [{}, {}] }]
+                    } } },
+                    "responses": { "204": { "description": "accepted" } }
+                } }
+            }
+        });
+        let (_files, diagnostics, has_errors) = compile_document(document, |config| {
+            config.types.date_time = DateTimeRepresentation::Date;
+        });
+        assert!(has_errors);
+        let mut refused = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == "OASTS4302")
+            .map(|diagnostic| {
+                (
+                    diagnostic
+                        .json_pointer
+                        .as_deref()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    diagnostic.message.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        refused.sort_unstable();
+        let reason = "applies a date/time or bigint conversion its encoder does not carry through; set the representation back to string, or the integer representation back to number";
+        assert_eq!(
+            refused,
+            vec![
+                (
+                    "/paths/~1bundle/post/requestBody/content/multipart~1mixed/schema/prefixItems/0".to_owned(),
+                    format!("request body 'multipart/mixed' is encoded by position, and part 0 {reason}"),
+                ),
+                (
+                    "/paths/~1form/post/requestBody/content/multipart~1form-data/schema/items/properties/when".to_owned(),
+                    format!("request body 'multipart/form-data' is encoded by position, and every part past the prefix {reason}"),
+                ),
+                (
+                    "/paths/~1form/post/requestBody/content/multipart~1form-data/schema/prefixItems/0/properties/at".to_owned(),
+                    format!("request body 'multipart/form-data' is encoded by position, and part 0 {reason}"),
+                ),
+            ]
+        );
+    }
+
+    #[test]
     fn a_converting_nested_part_of_a_body_encoded_by_name_is_refused() {
         let document = json!({
             "openapi": "3.2.0",
