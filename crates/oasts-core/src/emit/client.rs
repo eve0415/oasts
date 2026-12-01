@@ -8992,6 +8992,34 @@ mod tests {
     }
 
     #[test]
+    fn a_typeless_byte_format_part_stays_an_encoded_string() {
+        // `format: byte` is the base64-encoded string spelling, so like `contentEncoding` it keeps a typeless part a value sent as text.
+        for version in ["3.0.3", "3.1.0"] {
+            let document = declared_part_upload_document(
+                version,
+                &[
+                    ("logo", json!({ "format": "byte" }), "image/png"),
+                    // Reached through a conjunction's branch, as `contentEncoding` is.
+                    (
+                        "wrapped",
+                        json!({ "allOf": [{ "format": "byte" }, { "description": "logo" }] }),
+                        "image/png",
+                    ),
+                ],
+            );
+            let content = emit_validated_operation(document, "upload", true, false);
+            assert!(
+                content.contains("    logo?: unknown;\n    wrapped?: unknown;\n")
+                    && content.contains(
+                        r#"    { name: "logo", required: false, repeated: false, wrapper: false, payload: "text", contentType: { kind: "fixed", value: "image/png" }, filename: false },
+    { name: "wrapped", required: false, repeated: false, wrapper: false, payload: "text", contentType: { kind: "fixed", value: "image/png" }, filename: false },"#
+                    ),
+                "{version}:\n{content}"
+            );
+        }
+    }
+
+    #[test]
     fn a_byte_media_part_is_a_binary_upload_in_every_version() {
         for version in ["3.0.3", "3.1.0", "3.2.0"] {
             let document =

@@ -1558,7 +1558,7 @@ fn part_schema<'a>(
     }
 }
 
-/// Whether an unconstrained multipart part is carried as bytes because of its declared media alone: its schema is known to admit every JSON type, it has no `contentEncoding` (an encoded string stays text), and every media type its `contentType` admits is binary-only (`binary_only_media`).
+/// Whether an unconstrained multipart part is carried as bytes because of its declared media alone: its schema is known to admit every JSON type, it has no `contentEncoding` or typeless `format: byte` (an encoded string stays text), and every media type its `contentType` admits is binary-only (`binary_only_media`).
 /// A schema the projection cannot read, such as one with a branch lowered to `unknown`, is not known to be unconstrained, so it keeps its value type.
 fn binary_only_part(
     schema: &SchemaNode,
@@ -1568,6 +1568,7 @@ fn binary_only_part(
     let resolved = projector.resolve_schema(schema).unwrap_or(schema);
     projector.project(resolved) == Projection::Known(Domain::FULL)
         && resolved_content_encoding(schema, projector).is_none()
+        && !resolved_byte_format(schema, projector)
         && binary_only_media(declared)
 }
 
@@ -1599,6 +1600,13 @@ fn binary_only_media(declared: &[String]) -> bool {
                     || essence == "application/x-www-form-urlencoded")
             })
         })
+}
+
+/// Whether a part schema declares the typeless `format: byte`, resolved through `$ref` chains and a lowered conjunction's branches as `resolved_content_encoding` resolves its annotation.
+fn resolved_byte_format(schema: &SchemaNode, projector: &PrimitiveDomainProjector<'_>) -> bool {
+    let resolved = projector.resolve_schema(schema).unwrap_or(schema);
+    resolved.meta().byte_format
+        || matches!(resolved, SchemaNode::AllOf { branches, .. } if branches.iter().any(|branch| resolved_byte_format(branch, projector)))
 }
 
 /// The `contentEncoding` in effect for a part schema, resolved through `$ref` chains and the

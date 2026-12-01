@@ -801,6 +801,8 @@ pub struct SchemaMeta {
     pub write_only: bool,
     /// OpenAPI 3.1 `contentEncoding`, retained for multipart composition.
     pub content_encoding: Option<String>,
+    /// `format: byte`, the base64-encoded string spelling, on a schema with no `type`, where no `Primitive` node carries the format. Read by multipart part classification, which keeps such a part an encoded string.
+    pub byte_format: bool,
     pub docs: SchemaDocs,
     pub enum_extensions: Option<Box<EnumExtensionData>>,
     pub numeric_constraints: Option<Box<NumericConstraints>>,
@@ -937,6 +939,7 @@ impl SchemaMeta {
             });
         let typed = SchemaMeta {
             content_encoding: self.content_encoding,
+            byte_format: self.byte_format,
             additional_properties_present: self.additional_properties_present,
             items_present: self.items_present,
             enum_extensions: self.enum_extensions,
