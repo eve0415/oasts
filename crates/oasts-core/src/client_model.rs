@@ -716,6 +716,7 @@ pub fn build_client_model(
             for response in &operation.responses {
                 for media in &response.media_types {
                     diagnose_positional_response_media(media, &projector, sink);
+                    diagnose_array_form_data_response(media, &projector, sink);
                 }
             }
             let response_table = response_table(operation, oas_version, &projector, sink);
@@ -3951,6 +3952,31 @@ fn diagnose_positional_response_media(
         &media.source,
         Severity::Warning,
     ));
+}
+
+/// Reports each by-name `encoding` entry on an OpenAPI 3.2 array-modelled `multipart/form-data` response decoded by position (OASTS5118): its parts are described by `prefixEncoding` and `itemEncoding`, so a by-name entry describes none.
+/// A response decoded by name instead (OASTS5207) or read as a byte stream is left alone, since by name the entries still apply and a stream decodes no part.
+fn diagnose_array_form_data_response(
+    media: &MediaType,
+    projector: &PrimitiveDomainProjector<'_>,
+    sink: &mut DiagnosticSink,
+) {
+    if media_stream_kind(media).is_some()
+        || projector.multipart_layout(media) != MultipartLayout::Positional
+    {
+        return;
+    }
+    for (name, encoding) in &media.encodings {
+        sink.push(source_diagnostic(
+            CODE_ARRAY_FORM_DATA_ENCODING_IGNORED,
+            format!(
+                "encoding '{name}' on response media '{}' is ignored: array-modelled multipart/form-data is decoded by position, so only prefixEncoding and itemEncoding apply",
+                media.full
+            ),
+            &encoding.source,
+            Severity::Warning,
+        ));
+    }
 }
 
 fn form_properties_diagnostic(media: &MediaType, error: FormPropertiesError) -> Diagnostic {
@@ -14257,6 +14283,70 @@ mod tests {
                 .clone()
                 .and_then(MultipartResponsePlan::into_named),
             None
+        );
+    }
+
+    #[test]
+    fn by_name_encoding_on_an_array_modelled_form_data_response_is_reported_as_ignored() {
+        let one =
+            |name: &str| json!({ "type": "object", "properties": { name: { "type": "string" } } });
+        let encoding = || json!({ "a": { "contentType": "text/plain" }, "b": {} });
+        let document = response_document(
+            "3.2.0",
+            &[
+                (
+                    "positional",
+                    json!({ "multipart/form-data": {
+                        "schema": { "type": "array", "prefixItems": [one("a"), one("b")] },
+                        "encoding": encoding()
+                    } }),
+                ),
+                // Decoded by name, the entries describe its parts.
+                (
+                    "object",
+                    json!({ "multipart/form-data": {
+                        "schema": { "type": "object", "properties": { "a": { "type": "string" } } },
+                        "encoding": encoding()
+                    } }),
+                ),
+                (
+                    "unnamedItem",
+                    json!({ "multipart/form-data": {
+                        "schema": { "type": "array", "prefixItems": [{ "type": "object", "properties": { "a": {}, "b": {} } }] },
+                        "encoding": encoding()
+                    } }),
+                ),
+                // A byte stream decodes no part at all.
+                (
+                    "streamed",
+                    json!({ "multipart/form-data": {
+                        "schema": { "type": "array", "prefixItems": [one("a")] },
+                        "x-oasts-streaming": true,
+                        "encoding": encoding()
+                    } }),
+                ),
+            ],
+        );
+        let (_, diagnostics) = response_plans(&document);
+        let ignored = diagnostics
+            .iter()
+            .filter(|(code, ..)| code == CODE_ARRAY_FORM_DATA_ENCODING_IGNORED)
+            .map(|(_, severity, pointer, message)| (*severity, pointer.as_str(), message.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ignored,
+            vec![
+                (
+                    Severity::Warning,
+                    "/paths/~1positional/get/responses/200/content/multipart~1form-data/encoding/a",
+                    "encoding 'a' on response media 'multipart/form-data' is ignored: array-modelled multipart/form-data is decoded by position, so only prefixEncoding and itemEncoding apply",
+                ),
+                (
+                    Severity::Warning,
+                    "/paths/~1positional/get/responses/200/content/multipart~1form-data/encoding/b",
+                    "encoding 'b' on response media 'multipart/form-data' is ignored: array-modelled multipart/form-data is decoded by position, so only prefixEncoding and itemEncoding apply",
+                ),
+            ]
         );
     }
 
