@@ -3481,7 +3481,10 @@ fn child_context(
         WalkContext::Example if name == "dataValue" => WalkContext::Skip,
         WalkContext::Link if matches!(name, "parameters" | "requestBody") => WalkContext::Skip,
         WalkContext::NonSchema | WalkContext::Example | WalkContext::Link => {
-            if name == "schema" || (item_schema && name == "itemSchema") {
+            // A Specification Extension's value is data; one a `$ref` names is walked through that reference. A map member named `x-…` is the object the map holds, so this applies to fixed fields only.
+            if name.starts_with("x-") {
+                WalkContext::Skip
+            } else if name == "schema" || (item_schema && name == "itemSchema") {
                 WalkContext::Schema
             } else if name == "schemas" && pointer == "/components" {
                 WalkContext::SchemaMap
@@ -6212,6 +6215,7 @@ mod tests {
             "examples",
             "dataValue",
             "headers",
+            "x-extension",
         ] {
             for (context, expected) in [
                 (WalkContext::NonSchemaMap, WalkContext::NonSchema),
@@ -6330,7 +6334,21 @@ mod tests {
                 "",
                 "x-extension",
                 &object,
+                WalkContext::Skip,
+            ),
+            (
                 WalkContext::NonSchema,
+                "",
+                "x-schema",
+                &object,
+                WalkContext::Skip,
+            ),
+            (
+                WalkContext::Link,
+                "",
+                "x-extension",
+                &object,
+                WalkContext::Skip,
             ),
             (
                 WalkContext::Link,

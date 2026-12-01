@@ -15483,4 +15483,45 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn an_extension_value_is_data_while_a_map_member_named_like_one_is_walked() {
+        for version in ["3.0.3", "3.1.0", "3.2.0"] {
+            let entry = json!({
+                "openapi": version,
+                "info": { "title": "t", "version": "1" },
+                "servers": [{
+                    "url": "https://{value}.example.test",
+                    "variables": { "value": { "default": "api", "x-r": { "$ref": "./missing.json" } } }
+                }],
+                "x-cycle": { "content": { "schema": { "$ref": "#/x-cycle" } } },
+                "x-named": { "headers": { "example": { "schema": { "$ref": "./missing.json" } } } },
+                "x-plain": { "bar": { "$ref": "#/x-plain" } },
+                "paths": { "/r": { "get": {
+                    "x-operation": { "$ref": "./missing.json" },
+                    "responses": { "200": {
+                        "description": "ok",
+                        "headers": { "x-next": { "schema": { "$ref": "schemas.json#/S" } } }
+                    } }
+                } } }
+            });
+            let schemas = json!({ "S": { "type": "string" } });
+            let (_temp, ir, sink) =
+                parse_documents(&[("openapi.json", entry), ("schemas.json", schemas)]);
+            assert!(
+                sink.as_slice().is_empty(),
+                "{version}: {:?}",
+                sink.as_slice()
+            );
+            assert_eq!(
+                ir.operations[0].responses[0]
+                    .headers
+                    .iter()
+                    .map(|(name, _)| name.as_str())
+                    .collect::<Vec<_>>(),
+                ["x-next"],
+                "{version}"
+            );
+        }
+    }
 }
