@@ -188,7 +188,8 @@ export type MultipartFieldPlan = {
 // name every branch statically, so every generated client — JSON body, no body at all — would carry
 // the multipart and urlencoded encoders. Reached only through the descriptor, an operation links the
 // one encoder it declares and a bodyless operation links none.
-export type BodyEncoder = (input: unknown) => Promise<SerializedBody>;
+// A content-discriminated body passes the caller's selected concrete media type as `mediaType`; an encoder that frames the body itself builds its Content-Type from it, and every other encoder ignores it.
+export type BodyEncoder = (input: unknown, mediaType?: string) => Promise<SerializedBody>;
 
 // The non-exact half of the response-key space, statically known to the runtime. Keeping it a
 // literal space rather than plain `string` is what keeps an `outcome` check narrowing: no failure
@@ -1469,13 +1470,35 @@ async function multipartPart(plan: MultipartFieldPlan, value: unknown): Promise<
 
 /** A `multipart/form-data` request body over the declared fields. */
 export function multipartBody(fields: readonly MultipartFieldPlan[]): BodyEncoder {
-  return (input) => serializeMultipart(fields, input);
+  return (input, mediaType) => serializeMultipart(fields, input, mediaType);
+}
+
+// The encoder chooses the boundary, so a `boundary` parameter already on the selected media type is dropped rather than sent beside the encoder's own.
+function multipartMediaWithoutBoundary(mediaType: string | undefined): string {
+  if (mediaType === undefined) {
+    return 'multipart/form-data';
+  }
+  const parsed = parseMediaType(mediaType);
+  if (parsed === null) {
+    throw new TypeError('multipart body media type must be well-formed');
+  }
+  return serializeMediaType({
+    ...parsed,
+    parameters: parsed.parameters.filter(([name]) => name !== 'boundary'),
+  });
+}
+
+function boundaryParameter(mediaType: string | null): string | undefined {
+  const parsed = mediaType === null ? null : parseMediaType(mediaType);
+  return parsed?.parameters.find(([name]) => name === 'boundary')?.[1];
 }
 
 async function serializeMultipart(
   plan: readonly MultipartFieldPlan[],
   input: unknown,
+  mediaType: string | undefined,
 ): Promise<SerializedBody> {
+  const media = multipartMediaWithoutBoundary(mediaType);
   if (!isRecord(input)) {
     throw new TypeError('multipart body must be an object');
   }
@@ -1504,7 +1527,7 @@ async function serializeMultipart(
     }
   }
   const encoded = await encodeMultipart(parts);
-  return { body: Uint8Array.from(encoded.body), contentType: encoded.contentTypeHeader };
+  return { body: Uint8Array.from(encoded.body), contentType: `${media}; boundary=${encoded.boundary}` };
 }
 
 /** A JSON request body under the declared media type. */
@@ -1658,10 +1681,17 @@ export function discriminatedBody(
       throw new TypeError('content-discriminated body requires a wrapper');
     }
     const selected = selectedMediaType(input.contentType, arms, ([contentType]) => contentType);
-    const encoded = await selected.entry[1](input.body);
+    const encoded = await selected.entry[1](input.body, selected.concrete);
     // The selected concrete type replaces the arm's declared one, but everything else the arm
     // decided about the body — `duplex` and `release` for a streaming arm — has to survive the swap.
-    return { ...encoded, contentType: selected.concrete };
+    // A multipart arm frames its own bytes, so it built its Content-Type from the selected type plus a boundary the selected type does not carry, and that one stands.
+    // An arm sending the caller's bytes under the caller's own boundary sends the selected type, as every other arm does.
+    const boundary = boundaryParameter(encoded.contentType);
+    const contentType =
+      boundary === undefined || boundary === boundaryParameter(selected.concrete)
+        ? selected.concrete
+        : encoded.contentType;
+    return { ...encoded, contentType };
   };
 }
 
