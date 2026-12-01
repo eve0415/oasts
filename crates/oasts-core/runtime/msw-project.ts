@@ -423,10 +423,15 @@ function requestMediaScore(
   if (declared.type !== actual.type || declared.subtype !== actual.subtype) {
     return -1;
   }
-  const actualParameters = multipart
-    ? actual.parameters.filter(([name]) => name !== "boundary")
-    : actual.parameters;
-  return sameBodyParameters(declared.parameters, actualParameters) ? 2 : -1;
+  // The sender chooses a multipart boundary, so a boundary on either side takes no part in matching.
+  const withoutBoundary = (parameters: ParsedBodyMediaType["parameters"]) =>
+    multipart ? parameters.filter(([name]) => name !== "boundary") : parameters;
+  return sameBodyParameters(
+    withoutBoundary(declared.parameters),
+    withoutBoundary(actual.parameters),
+  )
+    ? 2
+    : -1;
 }
 
 function sameBodyParameters(
