@@ -989,6 +989,16 @@ struct RequestCheck {
     /// that selects this check. The test doubles as the presence guard, so such a check is never
     /// additionally `guarded`.
     content_type: Option<(String, String)>,
+    /// For every slot past the prefix of a body ordered by position: the elements the check runs once per element of, `access` and `base_path` reading `item` and its `index` among them.
+    each: Option<EachElement>,
+}
+
+/// The elements past the prefix of a body ordered by position. A tuple's `slice` widens its element type to every slot's, so they are taken by rest destructuring, which keeps the rest slot's type.
+struct EachElement {
+    /// `const [, , ...bodyItems] = input.body;`, absent when the prefix is empty and the body is the array itself.
+    declaration: Option<String>,
+    /// The array the check iterates.
+    elements: String,
 }
 
 /// One JSON body validator call inside a documented branch: which `contentType` selects it (absent
@@ -1413,6 +1423,7 @@ fn request_validation_checks(
             ),
             guarded: true,
             content_type: None,
+            each: None,
         });
     }
     // Called exactly where the validator artifacts export one, which is only for a typed value.
@@ -1436,11 +1447,13 @@ fn request_validation_checks(
                             *required,
                             repeated_wrapper,
                             optional_repeated_wrapper,
+                            position.guarded,
                         ),
                         base_path: body_member_path(&position.access, group, repeated_wrapper),
                         validator: format!("validate{}", position.name),
                         guarded: position.guarded,
                         content_type: None,
+                        each: None,
                     });
                 }
             }
@@ -1450,6 +1463,7 @@ fn request_validation_checks(
                 base_path: format!("[{}]", render_ts_string(group)),
                 guarded: true,
                 content_type: None,
+                each: None,
             }),
         }
     }
@@ -1475,7 +1489,39 @@ fn request_validation_checks(
                     );
                     Some((discriminant, media.clone()))
                 }
-                RequestBodyAccess::Whole | RequestBodyAccess::Field { .. } => None,
+                RequestBodyAccess::Whole
+                | RequestBodyAccess::Field { .. }
+                | RequestBodyAccess::Item { .. }
+                | RequestBodyAccess::Items { .. } => None,
+            };
+            let each = match &access {
+                RequestBodyAccess::Items { from, .. } => {
+                    let body_access = input_member(InputMember::Body, root);
+                    // An absent body has no elements.
+                    let array = if body.required {
+                        body_access
+                    } else {
+                        format!("({body_access} ?? [])")
+                    };
+                    Some(if *from == 0 {
+                        EachElement {
+                            declaration: None,
+                            elements: array,
+                        }
+                    } else {
+                        EachElement {
+                            declaration: Some(format!(
+                                "const [{}...bodyItems] = {array};",
+                                ", ".repeat(*from)
+                            )),
+                            elements: "bodyItems".to_owned(),
+                        }
+                    })
+                }
+                RequestBodyAccess::Whole
+                | RequestBodyAccess::Field { .. }
+                | RequestBodyAccess::Arm { .. }
+                | RequestBodyAccess::Item { .. } => None,
             };
             checks.push(RequestCheck {
                 access: body_member_access(
@@ -1485,11 +1531,13 @@ fn request_validation_checks(
                     body.required,
                     repeated_wrapper,
                     optional_repeated_wrapper,
+                    position.guarded,
                 ),
                 base_path: body_member_path(&access, "body", repeated_wrapper),
                 validator: format!("validate{}", position.name),
                 guarded: position.guarded,
                 content_type,
+                each,
             });
         }
     }
@@ -1508,6 +1556,7 @@ fn body_member_access(
     body_required: bool,
     repeated_wrapper: bool,
     optional_repeated_wrapper: bool,
+    guarded: bool,
 ) -> String {
     let base = input_member(member, root);
     let chain = if body_required { "." } else { "?." };
@@ -1536,7 +1585,47 @@ fn body_member_access(
             access
         }
         RequestBodyAccess::Arm { .. } => format!("{base}{chain}body"),
+        RequestBodyAccess::Item {
+            index,
+            wrapped,
+            key,
+        } => {
+            let element = if body_required {
+                format!("{base}[{index}]")
+            } else {
+                format!("{base}?.[{index}]")
+            };
+            slot_member_access(element, key.as_deref(), *wrapped, guarded)
+        }
+        RequestBodyAccess::Items { wrapped, key, .. } => {
+            slot_member_access("item".to_owned(), key.as_deref(), *wrapped, false)
+        }
     }
+}
+
+/// The value a slot's schema describes, read from its element: the member a named part of array-modelled form data keys, then the wrapper's `body`, each hop optional-chained when the element may be absent.
+fn slot_member_access(element: String, key: Option<&str>, wrapped: bool, optional: bool) -> String {
+    let hop = if optional { "?." } else { "." };
+    let mut access = element;
+    if let Some(key) = key {
+        let property = render_property_key(key);
+        if property == key {
+            access.push_str(hop);
+            access.push_str(key);
+        } else {
+            if optional {
+                access.push_str("?.");
+            }
+            access.push('[');
+            access.push_str(&property);
+            access.push(']');
+        }
+    }
+    if wrapped {
+        access.push_str(hop);
+        access.push_str("body");
+    }
+    access
 }
 
 /// Whether a wrapped form field repeats its wrapper, and whether that repetition is optional, so the accessor unwraps each item's `.body`.
@@ -1571,7 +1660,34 @@ fn body_member_path(access: &RequestBodyAccess, group: &str, repeated_wrapper: b
             }
         }
         RequestBodyAccess::Arm { .. } => format!("[{group}, \"body\"]"),
+        RequestBodyAccess::Item {
+            index,
+            wrapped,
+            key,
+        } => slot_member_path(&group, &index.to_string(), key.as_deref(), *wrapped),
+        RequestBodyAccess::Items { from, wrapped, key } => {
+            let index = if *from == 0 {
+                "index".to_owned()
+            } else {
+                format!("{from} + index")
+            };
+            slot_member_path(&group, &index, key.as_deref(), *wrapped)
+        }
     }
+}
+
+/// The issue path of a slot's value, rooted at its rendered `group`: its index, the member key of a named part, and `"body"` for a wrapper.
+fn slot_member_path(group: &str, index: &str, key: Option<&str>, wrapped: bool) -> String {
+    let mut path = format!("[{group}, {index}");
+    if let Some(key) = key {
+        path.push_str(", ");
+        path.push_str(&render_ts_string(key));
+    }
+    if wrapped {
+        path.push_str(", \"body\"");
+    }
+    path.push(']');
+    path
 }
 
 /// The response-side checks: each documented branch whose decoded body is JSON and carries an
@@ -1904,6 +2020,21 @@ fn result_function_body(
     if !request.is_empty() {
         body.push_str("  const requestIssues: Issue[] = [];\n");
         for check in request {
+            if let Some(each) = &check.each {
+                if let Some(declaration) = &each.declaration {
+                    body.push_str(&format!("  {declaration}\n"));
+                }
+                body.push_str(&format!(
+                    "  for (const [index, item] of {}.entries()) {{\n",
+                    each.elements
+                ));
+                body.push_str(&format!(
+                    "    {}({}, {}, requestIssues);\n",
+                    check.validator, check.access, check.base_path
+                ));
+                body.push_str("  }\n");
+                continue;
+            }
             let condition = match (&check.content_type, check.guarded) {
                 (Some((discriminant, media)), _) => {
                     Some(format!("{discriminant} === {}", render_ts_string(media)))
@@ -9073,6 +9204,146 @@ mod tests {
         assert!(!content.contains("unwrap"));
     }
 
+    fn positional_validation_document() -> Value {
+        let accepted = json!({ "204": { "description": "accepted" } });
+        json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": {
+                "/document": { "post": {
+                    "operationId": "uploaddocument",
+                    "requestBody": { "required": true, "content": { "multipart/mixed": {
+                        "schema": { "type": "array", "prefixItems": [{ "type": "object", "required": ["id"], "properties": { "id": { "type": "integer" } } }, {}, { "type": "integer" }] },
+                        "prefixEncoding": [{ "contentType": "application/json" }, { "contentType": "image/png" }, { "contentType": "text/plain", "headers": { "X-Seq": { "schema": { "type": "string" } } } }]
+                    } } },
+                    "responses": accepted.clone()
+                } },
+                "/page": { "post": {
+                    "operationId": "publishpage",
+                    "requestBody": { "required": false, "content": { "multipart/related": {
+                        "schema": { "type": "array", "prefixItems": [{ "type": "string" }], "items": { "type": "string", "minLength": 1 } },
+                        "prefixEncoding": [{ "contentType": "text/html" }, { "contentType": "text/css", "headers": { "X-Seq": { "schema": { "type": "string" } } } }],
+                        "itemEncoding": { "contentType": "text/css,text/plain" }
+                    } } },
+                    "responses": accepted.clone()
+                } },
+                "/form": { "post": {
+                    "operationId": "submitform",
+                    "requestBody": { "required": true, "content": { "multipart/form-data": {
+                        "schema": { "type": "array",
+                            "prefixItems": [{ "type": "object", "properties": { "x-meta": { "type": "string" } } }, { "type": "object", "properties": { "file": {} } }],
+                            "items": { "type": "object", "properties": { "note": { "type": "string", "maxLength": 3 } } } },
+                        "prefixEncoding": [{}, { "contentType": "image/png" }]
+                    } } },
+                    "responses": accepted.clone()
+                } },
+                "/optional-form": { "post": {
+                    "operationId": "optionalform",
+                    "requestBody": { "required": false, "content": { "multipart/form-data": {
+                        "schema": { "type": "array", "prefixItems": [{ "type": "object", "properties": { "x-a": { "type": "string" } } }] }
+                    } } },
+                    "responses": accepted.clone()
+                } },
+                "/anything": { "post": {
+                    "operationId": "submitanything",
+                    "requestBody": { "required": true, "content": { "multipart/form-data": {
+                        "schema": { "type": "array", "items": { "type": "object", "maxProperties": 1, "additionalProperties": { "type": "string", "minLength": 1 } } }
+                    } } },
+                    "responses": accepted.clone()
+                } },
+                "/bundle": { "post": {
+                    "operationId": "sendbundle",
+                    "requestBody": { "required": true, "content": { "multipart/mixed": {
+                        "schema": { "type": "array", "items": { "type": "array", "prefixItems": [{ "type": "string" }] } },
+                        "itemEncoding": { "contentType": "multipart/mixed", "prefixEncoding": [{}] }
+                    } } },
+                    "responses": accepted
+                } }
+            }
+        })
+    }
+
+    #[test]
+    fn a_body_ordered_by_position_is_validated_slot_by_slot() {
+        // A binary slot, a nested slot and a caller-named slot carry nothing their schema describes, so they get no check; a wrapper is read through its `body`, a named part through its key, and every element past the prefix with its own index.
+        for (engine, directory) in [("generated", "validators"), ("zod", "zod")] {
+            let (files, diagnostics) =
+                emit_validation_files(&positional_validation_document(), true, false, engine);
+            assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+            let checks = |suffix: &str| {
+                let content = operation_file(&files, suffix);
+                let start = content
+                    .find("  const requestIssues: Issue[] = [];\n")
+                    .map(|start| start + "  const requestIssues: Issue[] = [];\n".len());
+                let end = content.find("  if (requestIssues.length > 0) {");
+                start
+                    .zip(end)
+                    .map(|(start, end)| content[start..end].to_owned())
+            };
+            assert_eq!(
+                checks("uploaddocument").as_deref(),
+                Some(concat!(
+                    "  validateUploaddocumentRequestBodyItem0(input.body[0], [\"body\", 0], requestIssues);\n",
+                    "  validateUploaddocumentRequestBodyItem2(input.body[2].body, [\"body\", 2, \"body\"], requestIssues);\n",
+                )),
+                "{engine}"
+            );
+            assert_eq!(
+                checks("publishpage").as_deref(),
+                Some(concat!(
+                    "  if (input.body?.[0] !== undefined) {\n",
+                    "    validatePublishpageRequestBodyItem0(input.body?.[0], [\"body\", 0], requestIssues);\n",
+                    "  }\n",
+                    "  if (input.body?.[1]?.body !== undefined) {\n",
+                    "    validatePublishpageRequestBodyItem1(input.body?.[1]?.body, [\"body\", 1, \"body\"], requestIssues);\n",
+                    "  }\n",
+                    "  const [, , ...bodyItems] = (input.body ?? []);\n",
+                    "  for (const [index, item] of bodyItems.entries()) {\n",
+                    "    validatePublishpageRequestBodyItems(item.body, [\"body\", 2 + index, \"body\"], requestIssues);\n",
+                    "  }\n",
+                )),
+                "{engine}"
+            );
+            assert_eq!(
+                checks("submitform").as_deref(),
+                Some(concat!(
+                    "  validateSubmitformRequestBodyItem0(input.body[0][\"x-meta\"], [\"body\", 0, \"x-meta\"], requestIssues);\n",
+                    "  const [, , ...bodyItems] = input.body;\n",
+                    "  for (const [index, item] of bodyItems.entries()) {\n",
+                    "    validateSubmitformRequestBodyItems(item.note, [\"body\", 2 + index, \"note\"], requestIssues);\n",
+                    "  }\n",
+                )),
+                "{engine}"
+            );
+            assert_eq!(
+                checks("optionalform").as_deref(),
+                Some(concat!(
+                    "  if (input.body?.[0]?.[\"x-a\"] !== undefined) {\n",
+                    "    validateOptionalformRequestBodyItem0(input.body?.[0]?.[\"x-a\"], [\"body\", 0, \"x-a\"], requestIssues);\n",
+                    "  }\n",
+                )),
+                "{engine}"
+            );
+            assert_eq!(checks("submitanything"), None, "{engine}");
+            assert_eq!(checks("sendbundle"), None, "{engine}");
+            let declarations =
+                generated_file(&files, &format!("{directory}/operations/submitform.ts"));
+            for name in [
+                "validateSubmitformRequestBodyItem0",
+                "validateSubmitformRequestBodyItems",
+            ] {
+                assert!(
+                    declarations.contains(&format!("export function {name}(")),
+                    "{engine} {name}\n{declarations}"
+                );
+            }
+            assert!(
+                !declarations.contains("validateSubmitformRequestBodyItem1"),
+                "{engine}\n{declarations}"
+            );
+        }
+    }
+
     #[test]
     fn request_validation_guards_parameters_across_locations_and_omits_the_response_block() {
         let content =
@@ -11766,8 +12037,13 @@ mod tests {
             ),
             "{content}"
         );
+        // The metadata slot is checked on its own; the image is an upload, with no schema value to check.
         assert!(
-            content.contains("import { execute, executeOrThrow, positionalMultipartBody, type CallOptions, type OperationDescriptor, type Transport } from \"../../runtime/transport.js\";"),
+            content.contains("import { execute, positionalMultipartBody, type CallOptions, type OperationDescriptor, type Transport } from \"../../runtime/transport.js\";"),
+            "{content}"
+        );
+        assert!(
+            content.contains("  const requestIssues: Issue[] = [];\n  validateUploadRequestBodyItem0(input.body[0], [\"body\", 0], requestIssues);\n  if (requestIssues.length > 0) {\n"),
             "{content}"
         );
     }

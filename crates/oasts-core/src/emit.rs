@@ -33,7 +33,10 @@ use sha2::{Digest, Sha256};
 use unicode_general_category::{GeneralCategory, get_general_category};
 use unicode_normalization::UnicodeNormalization;
 
-use crate::client_model::{BodyPlan, BodyPlanArm, ClientModel, FormFieldPlan};
+use crate::client_model::{
+    BodyPlan, BodyPlanArm, ClientModel, FormFieldPlan, PartNaming, PositionalPartPlan,
+    PositionalPartsPlan,
+};
 #[cfg(test)]
 use crate::composition::{CODE_COMPOSITION, CODE_CONFLICTING_PROPERTY};
 use crate::composition::{finite_values, json_equal};
@@ -5948,6 +5951,18 @@ pub(super) enum RequestBodyAccess {
     /// One content-type arm: `<root>.body.body`, selected by testing `<root>.body.contentType`
     /// against `media` rather than by a presence guard.
     Arm { media: String },
+    /// One prefix slot of an OpenAPI 3.2 body ordered by position: `<root>.body[index]`, then `[key]` for a named part of array-modelled form data, then `.body` when the element is a wrapper, because the slot schema describes the part's value.
+    Item {
+        index: usize,
+        wrapped: bool,
+        key: Option<String>,
+    },
+    /// Every slot past the prefix, each element from `from` on read as an `Item` is.
+    Items {
+        from: usize,
+        wrapped: bool,
+        key: Option<String>,
+    },
 }
 
 /// One request-body position: a validator the validators/zod artifacts declare, and — when the
@@ -6014,12 +6029,14 @@ pub(super) fn request_body_validator_positions<'a>(
         // None of these carries a schema value a validator or a transform could bind to: a text
         // body renders `string` whatever its schema says, binary bodies are opaque bytes, and a
         // streaming or sequential body has no whole value at all.
-        // A body encoded by position is not checked part by part yet, and a check of the whole value would see the caller's part wrappers and files rather than the items its schema describes.
         BodyPlan::TopLevelText { .. }
         | BodyPlan::TopLevelBinary { .. }
         | BodyPlan::TopLevelStream { .. }
-        | BodyPlan::Sequence { .. }
-        | BodyPlan::PositionalMultipart { .. } => Vec::new(),
+        | BodyPlan::Sequence { .. } => Vec::new(),
+        // Checked part by part, because a check of the whole value would see the caller's part wrappers and files rather than the items its schema describes.
+        BodyPlan::PositionalMultipart { parts, .. } => {
+            positional_part_positions(parts, &base, body.required)
+        }
         BodyPlan::FormUrlencoded { fields, .. } | BodyPlan::Multipart { fields, .. } => {
             form_field_positions(fields, &base, body.required)
         }
@@ -6065,6 +6082,58 @@ pub(super) fn form_field_positions<'a>(
             // An absent body makes every field access absent too, so a required field still needs
             // the guard when the body itself is optional.
             guarded: !field.required || !body_required,
+        });
+    }
+    positions
+}
+
+/// One position per slot of a body ordered by position whose value its schema describes: `{base}Item{index}` for a prefix slot and `{base}Items` for the rest.
+/// A binary upload renders `Blob | File` and a nested part the tuple or object of its own parts, wrappers and uploads included, so neither is checked; nor is a caller-named part of array-modelled form data, whose member key is the caller's.
+pub(super) fn positional_part_positions<'a>(
+    parts: &'a PositionalPartsPlan,
+    base: &str,
+    body_required: bool,
+) -> Vec<RequestBodyPosition<'a>> {
+    let checked = |part: &PositionalPartPlan| {
+        let key = match &part.naming {
+            PartNaming::Unnamed => None,
+            PartNaming::Named(name) => Some(name.clone()),
+            PartNaming::Caller => return None,
+        };
+        (!part.value.is_binary_upload() && part.value.nested.is_none()).then(|| {
+            // An unnamed element is a wrapper when the caller selects its media or supplies part headers; a named part's value wraps only to select its media.
+            let wrapped = part.value.wrapper.wrapped || !part.headers.is_empty();
+            (key, wrapped)
+        })
+    };
+    let mut positions = Vec::new();
+    for (index, part) in parts.prefix.iter().enumerate() {
+        if let Some((key, wrapped)) = checked(part) {
+            positions.push(RequestBodyPosition {
+                name: format!("{base}Item{index}"),
+                schema: &part.value.schema,
+                access: RequestBodyAccess::Item {
+                    index,
+                    wrapped,
+                    key,
+                },
+                guarded: !part.value.required || !body_required,
+            });
+        }
+    }
+    if let Some(rest) = &parts.rest
+        && let Some((key, wrapped)) = checked(rest)
+    {
+        positions.push(RequestBodyPosition {
+            name: format!("{base}Items"),
+            schema: &rest.value.schema,
+            access: RequestBodyAccess::Items {
+                from: parts.prefix.len(),
+                wrapped,
+                key,
+            },
+            // The client walks the elements that are present, through an absent body as through none.
+            guarded: false,
         });
     }
     positions
