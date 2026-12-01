@@ -36,7 +36,7 @@ use super::{
     write_source_metadata,
 };
 use crate::client_model::{
-    BodyPlan, FieldSerializationPlan, FormFieldPlan, FormPropertiesError, HelperId,
+    BodyPlan, FieldFraming, FieldSerializationPlan, FormFieldPlan, FormPropertiesError, HelperId,
     NestedPartsPlan, ParameterPlan, PartMediaPlan, PartNaming, PartPosition, PayloadKind,
     PositionalPartPlan, PositionalPartsPlan, PrimitiveDomainProjector, QuerystringMediaClass,
     body_plan_for_media, build_body_plan, classify_querystring_media, collect_form_properties,
@@ -1053,7 +1053,7 @@ fn plan_projected_querystring(
                 &format!("querystring media '{}' {reason}", media.essence),
             )]);
         }
-        let fields = form_fields(media, false, projector);
+        let fields = form_fields(media, FieldFraming::Urlencoded, projector);
         let mut diagnostics = Vec::new();
         inspect_urlencoded_fields(model, &fields, &mut diagnostics, refuse);
         for field in &fields {

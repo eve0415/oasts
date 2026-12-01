@@ -51,7 +51,7 @@ use super::{
     source_diagnostic, sse_envelope_name, uppercase_first, warning_diagnostic,
 };
 use crate::client_model::{
-    FormFieldPlan, PrimitiveDomainProjector, QuerystringMediaClass, build_body_plan,
+    FieldFraming, FormFieldPlan, PrimitiveDomainProjector, QuerystringMediaClass, build_body_plan,
     classify_querystring_media, form_fields,
 };
 use crate::response_media::{media_has_validatable_schema, sse_envelope};
@@ -4247,7 +4247,7 @@ pub(super) fn querystring_form_fields(
 ) -> Option<Vec<FormFieldPlan>> {
     let media = &operation.querystring.as_ref()?.media;
     (classify_querystring_media(media, projector) == QuerystringMediaClass::FormUrlencoded)
-        .then(|| form_fields(media, false, projector))
+        .then(|| form_fields(media, FieldFraming::Urlencoded, projector))
         .filter(|fields| has_wrapped_field(fields))
 }
 

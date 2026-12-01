@@ -306,6 +306,17 @@ pub enum PartPosition {
     ByPosition,
 }
 
+/// How a form field is framed on the wire, which decides the payloads its admitted media take.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FieldFraming {
+    /// A field of a urlencoded body or querystring, which is text.
+    Urlencoded,
+    /// A part of a `multipart/form-data` body encoded by name, in every OpenAPI version: one payload serves every media type its `contentType` admits.
+    ByName,
+    /// An OpenAPI 3.2 part that only a multipart body ordered by position, array-modelled `multipart/form-data` or a nested multipart part carries: each admitted media type takes its own payload, so an unconstrained part whose list mixes text and byte media takes a string or an upload by the media the caller picks.
+    PerMedia,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FormFieldPlan {
     pub name: String,
@@ -339,6 +350,15 @@ impl FormFieldPlan {
         matches!(
             &self.serialization,
             FieldSerializationPlan::Content { media, .. } if media.binary_upload
+        )
+    }
+
+    /// Whether some media this field admits sends an upload handle: every one for a binary upload, and the byte media alone of a part whose admitted media mix text and bytes (`FieldFraming::PerMedia`).
+    #[must_use]
+    pub fn admits_upload(&self) -> bool {
+        matches!(
+            &self.serialization,
+            FieldSerializationPlan::Content { media, .. } if media.payloads.contains(&PayloadKind::Binary)
         )
     }
 }
@@ -1028,7 +1048,7 @@ fn plan_querystring(
         QuerystringMediaClass::FormUrlencoded => {
             diagnose_form_media(media, projector, deep_object, sink);
             QuerystringEncoding::FormUrlencoded {
-                fields: form_fields(media, false, projector),
+                fields: form_fields(media, FieldFraming::Urlencoded, projector),
             }
         }
         QuerystringMediaClass::Json => QuerystringEncoding::Json,
@@ -1135,7 +1155,7 @@ pub(crate) fn body_plan_for_media(
     } else if media.essence == "application/x-www-form-urlencoded" {
         BodyPlan::FormUrlencoded {
             media: media.full.clone(),
-            fields: form_fields(media, false, projector),
+            fields: form_fields(media, FieldFraming::Urlencoded, projector),
             source: media.source.clone(),
         }
     } else if let Some(parts) = positional_parts_plan(media, projector) {
@@ -1147,7 +1167,7 @@ pub(crate) fn body_plan_for_media(
     } else if media.essence == "multipart/form-data" {
         BodyPlan::Multipart {
             media: media.full.clone(),
-            fields: form_fields(media, true, projector),
+            fields: form_fields(media, FieldFraming::ByName, projector),
             source: media.source.clone(),
         }
     } else if media.essence.starts_with("text/") {
@@ -1167,7 +1187,7 @@ pub(crate) fn body_plan_for_media(
 
 pub(crate) fn form_fields(
     media: &MediaType,
-    multipart: bool,
+    framing: FieldFraming,
     projector: &PrimitiveDomainProjector<'_>,
 ) -> Vec<FormFieldPlan> {
     let Ok(properties) = collect_form_properties(&media.schema, projector) else {
@@ -1185,7 +1205,7 @@ pub(crate) fn form_fields(
                 &property,
                 encoding,
                 media,
-                multipart,
+                framing,
                 PartPosition::ByName,
                 projector,
             )
@@ -1577,7 +1597,7 @@ fn positional_parts_from(
                 &property,
                 slot.encoding,
                 media,
-                true,
+                FieldFraming::PerMedia,
                 PartPosition::ByPosition,
                 projector,
             );
@@ -1607,7 +1627,7 @@ fn positional_parts_from(
                 &property,
                 encoding.as_deref(),
                 media,
-                true,
+                FieldFraming::PerMedia,
                 PartPosition::ByPosition,
                 projector,
             ),
@@ -2058,10 +2078,11 @@ fn field_plan(
     property: &FormProperty<'_>,
     encoding: Option<&EncodingObject>,
     media: &MediaType,
-    multipart: bool,
+    framing: FieldFraming,
     position: PartPosition,
     projector: &PrimitiveDomainProjector<'_>,
 ) -> FormFieldPlan {
+    let multipart = framing != FieldFraming::Urlencoded;
     let schema = property.schema.as_ref();
     let style_applicable = encoding.is_some_and(|encoding| {
         (!multipart || media.oas_version >= OasVersion::V3_1) && encoding.has_rfc6570_fields()
@@ -2088,12 +2109,13 @@ fn field_plan(
             schema,
             encoding,
             media.oas_version,
-            multipart,
+            framing,
             position,
             projector,
         );
         let wrapped = part_media.values.len() > 1 || !part_media.all_concrete;
-        let filename = part_media.binary_upload;
+        // A filename travels with an upload, so a part that admits one under some media can carry it.
+        let filename = part_media.payloads.contains(&PayloadKind::Binary);
         let all_concrete = part_media.all_concrete;
         (
             FieldSerializationPlan::Content {
@@ -2251,7 +2273,9 @@ fn nested_request_decision<'a>(
                 && collect_form_properties(&nested.schema, projector).is_ok() =>
         {
             Ok(Some(NestedPartsPlan::Named(form_fields(
-                &nested, true, projector,
+                &nested,
+                FieldFraming::PerMedia,
+                projector,
             ))))
         }
         Err(reason) => Err((source, NotNested::Shape(reason))),
@@ -2273,25 +2297,27 @@ fn nested_request_parts(
 ///
 /// A field is a binary upload when its schema says so (`format: binary`, or the version's binary default), or, in a multipart body only, when its schema constrains nothing and its Encoding Object's `contentType` admits only byte media (`binary_only_part`): in every OpenAPI version that media type is then the one thing the document says about the payload.
 /// Urlencoded body and querystring fields never take the second rule, because those formats are text.
+/// Under `FieldFraming::PerMedia` the rule applies per admitted media type instead: a part whose schema constrains nothing and whose list mixes text and byte media takes bytes for each byte-only media type and keeps the payload of the others, so it is not a binary upload as a whole.
 fn content_field_parts(
     schema: &SchemaNode,
     encoding: Option<&EncodingObject>,
     version: OasVersion,
-    multipart: bool,
+    framing: FieldFraming,
     position: PartPosition,
     projector: &PrimitiveDomainProjector<'_>,
 ) -> (PartMediaPlan, Option<SourceRef>) {
+    let multipart = framing != FieldFraming::Urlencoded;
     let resolved = projector.resolve_schema(schema).unwrap_or(schema);
     // Parse each declared media once, taking both facets from that single parse: the canonical
     // string and whether it is a concrete media (not a range). The default-media branch is always a
     // concrete literal, so it needs no parse.
-    let (values, all_concrete, binary_upload, declared) = match encoding
+    let (values, all_concrete, binary_upload, declared, byte_arms) = match encoding
         .and_then(|encoding| encoding.content_type.as_ref())
     {
         None => {
             let (media, binary) =
                 default_part_media(schema, version, position, projector, &mut HashSet::new());
-            (vec![media.to_owned()], true, binary, false)
+            (vec![media.to_owned()], true, binary, false, Vec::new())
         }
         Some(values) => {
             let mut canonicals = Vec::with_capacity(values.len());
@@ -2316,7 +2342,18 @@ fn content_field_parts(
                 &mut HashSet::new(),
             ) || (multipart
                 && binary_only_part(part_schema(schema, position, projector), values, projector));
-            (canonicals, all_concrete, binary_upload, true)
+            let byte_arms = if framing == FieldFraming::PerMedia
+                && !binary_upload
+                && unconstrained_part(part_schema(schema, position, projector), projector)
+            {
+                values
+                    .iter()
+                    .map(|value| binary_only_media(std::slice::from_ref(value)))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            (canonicals, all_concrete, binary_upload, true, byte_arms)
         }
     };
     // A binary upload is binary for every admitted media, independent of the media string, so it
@@ -2327,8 +2364,13 @@ fn content_field_parts(
     } else {
         values
             .iter()
-            .map(|value| {
-                content_payload_kind(resolved, value, position, projector, &mut HashSet::new())
+            .enumerate()
+            .map(|(index, value)| {
+                if byte_arms.get(index).copied().unwrap_or(false) {
+                    PayloadKind::Binary
+                } else {
+                    content_payload_kind(resolved, value, position, projector, &mut HashSet::new())
+                }
             })
             .collect()
     };
@@ -2419,11 +2461,15 @@ fn binary_only_part(
     declared: &[String],
     projector: &PrimitiveDomainProjector<'_>,
 ) -> bool {
+    unconstrained_part(schema, projector) && binary_only_media(declared)
+}
+
+/// The schema half of `binary_only_part`: the part schema is known to admit every JSON type and has no `contentEncoding` or typeless `format: byte`, so its declared media alone say what the part carries.
+fn unconstrained_part(schema: &SchemaNode, projector: &PrimitiveDomainProjector<'_>) -> bool {
     let resolved = projector.resolve_schema(schema).unwrap_or(schema);
     projector.project(resolved) == Projection::Known(Domain::FULL)
         && resolved_content_encoding(schema, projector, &mut HashSet::new()).is_none()
         && !resolved_byte_format(schema, projector, &mut HashSet::new())
-        && binary_only_media(declared)
 }
 
 /// Whether every media type in an Encoding Object's `contentType` list carries bytes rather than a string: none is JSON, a JSON text sequence (`application/jsonl`, `application/x-ndjson`, `application/json-seq`, `+json-seq`), `text/*`, XML, YAML (`application/yaml`, `application/x-yaml`, `+yaml`), another textual application type (`application/javascript`, `application/ecmascript`, `application/sql`, `application/graphql`, `application/toml`, `application/xml-dtd`), `application/x-www-form-urlencoded`, `message/*` or `multipart/*`.
@@ -8577,7 +8623,7 @@ mod tests {
         let projector = PrimitiveDomainProjector::new(&empty_ir);
         assert!(build_body_plan(&[], &projector).is_none());
         let any_media = classifier_media("multipart/form-data", false);
-        assert!(form_fields(&any_media, true, &projector).is_empty());
+        assert!(form_fields(&any_media, FieldFraming::ByName, &projector).is_empty());
         let mut diagnostic_sink = DiagnosticSink::new();
         diagnose_form_media(
             &any_media,
@@ -13713,11 +13759,11 @@ mod tests {
                     wrapper(false, true),
                     location(),
                 )],
-                // The rest admits every value, but its media list mixes text with images, so it is not an upload.
+                // The rest admits every value and its media list mixes text with images, so the image range alone takes bytes, and the part as a whole is not an upload.
                 Some((
                     false,
                     strings(&["text/css", "text/javascript", "image/*"]),
-                    vec![PayloadKind::Text, PayloadKind::Text, PayloadKind::Text],
+                    vec![PayloadKind::Text, PayloadKind::Text, PayloadKind::Binary],
                     false,
                     wrapper(true, false),
                     location(),
@@ -13727,6 +13773,172 @@ mod tests {
         );
         // A forbidden header is left out silently.
         assert_eq!(diagnostics, vec![]);
+    }
+
+    /// The `(values, payloads, binary_upload, filename)` a part's value is planned with.
+    fn part_media_summary(field: &FormFieldPlan) -> (Vec<String>, Vec<PayloadKind>, bool, bool) {
+        let media = field
+            .serialization
+            .content_media()
+            .expect("a content-serialized part");
+        (
+            media.values.clone(),
+            media.payloads.clone(),
+            media.binary_upload,
+            field.wrapper.filename,
+        )
+    }
+
+    #[test]
+    fn a_part_mixing_text_and_byte_media_takes_a_payload_per_media_where_it_is_ordered_by_position()
+    {
+        let mixed = || json!({ "contentType": "text/plain, image/png" });
+        let document = operation_document(&[
+            (
+                "unnamed",
+                json!({ "multipart/mixed": {
+                    "schema": { "type": "array", "prefixItems": [
+                        {},
+                        { "type": "string" },
+                        { "contentEncoding": "base64" },
+                        { "format": "byte" },
+                        {}
+                    ] },
+                    "prefixEncoding": [
+                        mixed(),
+                        mixed(),
+                        mixed(),
+                        mixed(),
+                        { "contentType": "application/json, image/*, text/*" }
+                    ]
+                } }),
+            ),
+            (
+                "form",
+                json!({ "multipart/form-data": {
+                    "schema": { "type": "array", "prefixItems": [
+                        { "type": "object", "properties": { "file": {} } }
+                    ], "items": {} },
+                    "prefixEncoding": [mixed()],
+                    "itemEncoding": { "contentType": "image/png, text/plain" }
+                } }),
+            ),
+            (
+                "nested",
+                json!({ "multipart/mixed": {
+                    "schema": { "type": "array", "prefixItems": [
+                        { "type": "array", "prefixItems": [{}] },
+                        { "type": "object", "properties": { "inner": {} } }
+                    ] },
+                    "prefixEncoding": [
+                        { "contentType": "multipart/mixed", "prefixEncoding": [mixed()] },
+                        { "contentType": "multipart/form-data", "encoding": { "inner": mixed() } }
+                    ]
+                } }),
+            ),
+        ]);
+        let (bodies, diagnostics) = positional_bodies(&document);
+        let parts = |id: &str| -> PositionalPartsPlan {
+            bodies[id]
+                .as_ref()
+                .and_then(BodyPlan::positional_parts)
+                .expect("a body encoded by position")
+                .1
+                .clone()
+        };
+        let text_and_png = |payloads: [PayloadKind; 2], filename: bool| {
+            (
+                strings(&["text/plain", "image/png"]),
+                payloads.to_vec(),
+                false,
+                filename,
+            )
+        };
+        let unnamed = parts("unnamed");
+        assert_eq!(
+            unnamed
+                .prefix
+                .iter()
+                .map(|part| part_media_summary(&part.value))
+                .collect::<Vec<_>>(),
+            vec![
+                // An unconstrained part sends bytes for the byte-only media alone, and an unnamed part carries no filename.
+                text_and_png([PayloadKind::Text, PayloadKind::Binary], false),
+                // A string, a contentEncoding and a typeless `format: byte` each constrain the part to text.
+                text_and_png([PayloadKind::Text, PayloadKind::Text], false),
+                text_and_png([PayloadKind::Text, PayloadKind::Text], false),
+                text_and_png([PayloadKind::Text, PayloadKind::Text], false),
+                // A range takes bytes when it can match only byte media, and a textual range keeps its payload.
+                (
+                    strings(&["application/json", "image/*", "text/*"]),
+                    vec![PayloadKind::Json, PayloadKind::Binary, PayloadKind::Text],
+                    false,
+                    false,
+                ),
+            ]
+        );
+        // A part of array-modelled form data carries a Content-Disposition, so an upload under a byte media can carry a filename.
+        let form = parts("form");
+        assert_eq!(
+            part_media_summary(&form.prefix[0].value),
+            text_and_png([PayloadKind::Text, PayloadKind::Binary], true)
+        );
+        assert_eq!(
+            part_media_summary(&form.rest.as_ref().expect("an open rest").value),
+            (
+                strings(&["image/png", "text/plain"]),
+                vec![PayloadKind::Binary, PayloadKind::Text],
+                false,
+                true,
+            )
+        );
+        // A nested part takes the same rule, by position and, under nested form data, by name.
+        let nested = parts("nested");
+        let Some(NestedPartsPlan::Positional(inner)) = &nested.prefix[0].value.nested else {
+            panic!("a nested part ordered by position");
+        };
+        assert_eq!(
+            part_media_summary(&inner.prefix[0].value),
+            text_and_png([PayloadKind::Text, PayloadKind::Binary], false)
+        );
+        let Some(NestedPartsPlan::Named(fields)) = &nested.prefix[1].value.nested else {
+            panic!("a nested form-data part");
+        };
+        assert_eq!(
+            part_media_summary(&fields[0]),
+            text_and_png([PayloadKind::Text, PayloadKind::Binary], true)
+        );
+        assert_eq!(diagnostics, vec![]);
+    }
+
+    #[test]
+    fn a_part_mixing_text_and_byte_media_stays_text_by_name() {
+        // A `multipart/form-data` body encoded by name keeps one payload for every media its list admits, in every version.
+        for version in ["3.0.3", "3.1.1", "3.2.0"] {
+            let (model, _) = cyclic_composition_model(
+                version,
+                form_data_operation(
+                    json!({}),
+                    json!({ "p": { "contentType": "text/plain, image/png" } }),
+                ),
+            );
+            assert_eq!(
+                field_p_media(&model),
+                (
+                    strings(&["text/plain", "image/png"]),
+                    vec![PayloadKind::Text, PayloadKind::Text],
+                    false
+                ),
+                "{version}"
+            );
+            let fields = model.operations[0]
+                .body_plan
+                .as_ref()
+                .and_then(BodyPlan::multipart_fields)
+                .expect("multipart body");
+            assert!(!fields[0].wrapper.filename, "{version}");
+            assert!(!fields[0].admits_upload(), "{version}");
+        }
     }
 
     #[test]

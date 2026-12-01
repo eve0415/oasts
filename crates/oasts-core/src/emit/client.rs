@@ -12168,7 +12168,7 @@ mod tests {
     prefix: [
       { naming: { kind: "unnamed" }, payload: "text", contentType: { kind: "fixed", value: "text/html" }, wrapper: true, headers: [{ name: "Content-Location", required: true }] },
     ],
-    rest: { naming: { kind: "unnamed" }, payload: "text", contentType: { kind: "selected", admitted: ["text/css", "text/javascript", "image/*"] }, payloads: ["text", "text", "text"], wrapper: true, headers: [{ name: "Content-Location", required: true }] },
+    rest: { naming: { kind: "unnamed" }, payload: "text", contentType: { kind: "selected", admitted: ["text/css", "text/javascript", "image/*"] }, payloads: ["text", "text", "binary"], wrapper: true, headers: [{ name: "Content-Location", required: true }] },
     required: 1,
   }, "multipart/related;type=\"text/html\""),"#
             ),
