@@ -11840,14 +11840,24 @@ mod tests {
         )
     }
 
+    impl BodyPlan {
+        fn positional_parts(&self) -> Option<(&str, &PositionalPartsPlan)> {
+            if let Self::PositionalMultipart { media, parts, .. } = self {
+                Some((media, parts))
+            } else {
+                None
+            }
+        }
+    }
+
     fn positional_summary(
         plan: Option<&BodyPlan>,
     ) -> (String, Vec<SlotSummary>, Option<SlotSummary>, usize) {
-        let Some(BodyPlan::PositionalMultipart { media, parts, .. }) = plan else {
-            panic!("expected a positional body, got {plan:#?}");
-        };
+        let (media, parts) = plan
+            .and_then(BodyPlan::positional_parts)
+            .expect("a body encoded by position");
         (
-            media.clone(),
+            media.to_owned(),
             parts.prefix.iter().map(slot_summary).collect(),
             parts.rest.as_ref().map(slot_summary),
             parts.required,
@@ -12076,6 +12086,12 @@ mod tests {
             ),
             "{:#?}",
             bodies["unconstrained"]
+        );
+        assert_eq!(
+            bodies["unconstrained"]
+                .as_ref()
+                .and_then(BodyPlan::positional_parts),
+            None
         );
         assert_eq!(
             positional_summary(bodies["positional"].as_ref()).3,
