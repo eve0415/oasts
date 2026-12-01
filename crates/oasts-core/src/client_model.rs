@@ -3424,7 +3424,8 @@ fn diagnose_positional_media(
     ));
 }
 
-/// Why the positional Encoding Objects of a request body media type that is not encoded by position describe no part, or `None` where a positional plan is built for it elsewhere or the case is left to the body it already is.
+/// Why the positional Encoding Objects of a request body media type that is not encoded by position describe no part, or `None` where a positional plan is built for it elsewhere.
+/// The reasons are tried in order, so the first that applies is the one reported.
 fn ignored_positional_encoding_reason(
     media: &MediaType,
     projector: &PrimitiveDomainProjector<'_>,
@@ -3434,14 +3435,22 @@ fn ignored_positional_encoding_reason(
             "itemSchema is not supported on a multipart media type, which is then sent as it would be without one, not encoded by position",
         );
     }
-    let form_data = media.essence == "multipart/form-data" && media_stream_kind(media).is_none();
-    if !form_data && !positional_media(media) {
-        return None;
+    if media.range_kind != MediaRangeKind::Concrete {
+        return Some(
+            "the media type is a range, so the body is sent as the caller's raw bytes, not encoded by position",
+        );
     }
+    if media_stream_kind(media).is_some() {
+        return Some(
+            "the body is marked x-oasts-streaming, so it is sent as the caller's byte stream, not encoded by position",
+        );
+    }
+    let form_data = media.essence == "multipart/form-data";
     match positional_shape(&media.schema, projector) {
         PositionalShape::Slots { .. } => None,
-        // A form-data body with no schema keeps its by-name encoder.
-        PositionalShape::Unconstrained if form_data => None,
+        PositionalShape::Unconstrained if form_data => {
+            Some("the body has no array schema, so it is encoded by name, not by position")
+        }
         PositionalShape::Unconstrained => {
             Some("the body has no array schema, so it is sent as the caller's raw bytes")
         }
@@ -12382,27 +12391,37 @@ mod tests {
                 "itemSchema",
                 json!({ "multipart/mixed": { "schema": array(), "itemSchema": { "type": "string" }, "prefixEncoding": [{}] } }),
             ),
-            // Array-modelled form data and a body encoded by position use them; form data with no schema keeps its by-name encoder.
+            // Array-modelled form data and a body encoded by position use them.
             (
                 "formArray",
                 json!({ "multipart/form-data": { "schema": array(), "prefixEncoding": [{}] } }),
+            ),
+            (
+                "positional",
+                json!({ "multipart/mixed": { "schema": array(), "prefixEncoding": [{}] } }),
             ),
             (
                 "formAny",
                 json!({ "multipart/form-data": { "prefixEncoding": [{}] } }),
             ),
             (
-                "positional",
-                json!({ "multipart/mixed": { "schema": array(), "prefixEncoding": [{}] } }),
-            ),
-            // A streamed body and a range that can be form data are neither encoded by position nor reported here.
-            (
                 "streamed",
-                json!({ "multipart/mixed": { "schema": object(), "x-oasts-streaming": true, "prefixEncoding": [{}] } }),
+                json!({ "multipart/mixed": { "schema": array(), "x-oasts-streaming": true, "prefixEncoding": [{}] } }),
             ),
+            // Streaming is reported before the missing schema of form data.
+            (
+                "streamedForm",
+                json!({ "multipart/form-data": { "x-oasts-streaming": true, "itemEncoding": {} } }),
+            ),
+            // A range is reported before streaming and whatever its schema is.
             (
                 "anyMultipart",
-                json!({ "multipart/*": { "schema": object(), "prefixEncoding": [{}] } }),
+                json!({ "multipart/*": { "schema": array(), "x-oasts-streaming": true, "prefixEncoding": [{}] } }),
+            ),
+            // itemSchema is reported before a range.
+            (
+                "anyItemSchema",
+                json!({ "multipart/*": { "schema": array(), "itemSchema": { "type": "string" }, "itemEncoding": {} } }),
             ),
         ]);
         document["paths"] = operations["paths"].clone();
@@ -12439,6 +12458,31 @@ mod tests {
                     Severity::Warning,
                     "/paths/~1itemSchema/post/requestBody/content/multipart~1mixed",
                     "prefixEncoding on request body media 'multipart/mixed' is ignored: itemSchema is not supported on a multipart media type, which is then sent as it would be without one, not encoded by position",
+                ),
+                (
+                    Severity::Warning,
+                    "/paths/~1formAny/post/requestBody/content/multipart~1form-data",
+                    "prefixEncoding on request body media 'multipart/form-data' is ignored: the body has no array schema, so it is encoded by name, not by position",
+                ),
+                (
+                    Severity::Warning,
+                    "/paths/~1streamed/post/requestBody/content/multipart~1mixed",
+                    "prefixEncoding on request body media 'multipart/mixed' is ignored: the body is marked x-oasts-streaming, so it is sent as the caller's byte stream, not encoded by position",
+                ),
+                (
+                    Severity::Warning,
+                    "/paths/~1streamedForm/post/requestBody/content/multipart~1form-data",
+                    "itemEncoding on request body media 'multipart/form-data' is ignored: the body is marked x-oasts-streaming, so it is sent as the caller's byte stream, not encoded by position",
+                ),
+                (
+                    Severity::Warning,
+                    "/paths/~1anyMultipart/post/requestBody/content/multipart~1*",
+                    "prefixEncoding on request body media 'multipart/*' is ignored: the media type is a range, so the body is sent as the caller's raw bytes, not encoded by position",
+                ),
+                (
+                    Severity::Warning,
+                    "/paths/~1anyItemSchema/post/requestBody/content/multipart~1*",
+                    "itemEncoding on request body media 'multipart/*' is ignored: itemSchema is not supported on a multipart media type, which is then sent as it would be without one, not encoded by position",
                 ),
             ]
         );
