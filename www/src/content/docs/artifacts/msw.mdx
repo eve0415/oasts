@@ -55,7 +55,7 @@ A multipart request matches its declared key whatever boundary it carries, so a 
 An OpenAPI 3.2 multipart request body [ordered by position](/artifacts/client#multipart-by-position) arrives as the tuple of its decoded parts, such as `[Metadata, Uint8Array]` for the specification's ordered, unnamed example: an upload as a `Uint8Array`, a nested multipart part as the tuple or object of its own parts, and array-modelled form data as one-member objects such as `[{ meta: Metadata }, { file: Uint8Array }, { note: "first" }]`.
 Part headers are not delivered, and required ones are not checked.
 Fewer parts than the tuple requires, a part past a closed tuple, a part whose Content-Type its slot does not admit, and an array-modelled form-data part with no form-data Content-Disposition, under another name, or with a header other than Content-Disposition and Content-Type are refused with `multipart-decode`.
-A multipart response is bytes the resolver frames itself, and `respond` sends the declared media type as its Content-Type, which carries no boundary; to answer a client that decodes the parts, return your own `HttpResponse` with a Content-Type such as `multipart/mixed; boundary=part`.
+A multipart response is bytes the resolver frames itself, and `respond` sends the declared media type as its Content-Type, which carries no boundary unless the key declares one; to answer a client that decodes the parts, return your own `HttpResponse` with a Content-Type such as `multipart/mixed; boundary=part`.
 
 ## No mock data
 
