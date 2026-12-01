@@ -7,9 +7,9 @@ use crate::client_model::{
     AuthAlternative, AuthKind, AuthSchemeUse, BaseUrlPlan, BodyPlan, ClientModel, DecoderClass,
     FieldSerializationPlan, FormFieldPlan, HelperId, MultipartResponsePayload,
     MultipartResponsePlan, MultipartResponseShape, OperationPlan, ParameterPlan, PartMediaPlan,
-    PartPosition, PayloadDisposition, PayloadKind, PositionalPartPlan, PositionalPartsPlan,
-    QuerystringEncoding, QuerystringPlan, ResponseMatchKind, ResponseMediaPlan, ResponsePlan,
-    StreamItems,
+    PartNaming, PartPosition, PayloadDisposition, PayloadKind, PositionalPartPlan,
+    PositionalPartsPlan, QuerystringEncoding, QuerystringPlan, ResponseMatchKind,
+    ResponseMediaPlan, ResponsePlan, StreamItems,
 };
 use crate::config::{
     AuthEnforcement, CacheMode, CredentialsMode, DocumentationConfig, FetchDefaults, RedirectMode,
@@ -2930,6 +2930,7 @@ fn renders_top_level_intersection(rendered: &str) -> bool {
 }
 
 /// One element of a body encoded by position: the part's value, or a `{ body }` wrapper that adds the selected `contentType` where the caller chooses the media and `headers` where the part declares headers.
+/// A part of array-modelled form data is a one-member object instead, `{ name: value }` or `{ [name: string]: value }` for a caller-named part, whose value renders as a form field's does (OAS 3.2 §4.14.5.3); its member is required, because a part needs a value.
 fn render_positional_part_input(
     renderer: &TypesEmitter<'_, '_>,
     part: &PositionalPartPlan,
@@ -2937,6 +2938,17 @@ fn render_positional_part_input(
     axis: TypeAxis,
 ) -> String {
     let field = &part.value;
+    let key = match &part.naming {
+        PartNaming::Unnamed => None,
+        PartNaming::Named(name) => Some(render_property_key(name)),
+        PartNaming::Caller => Some("[name: string]".to_owned()),
+    };
+    if let Some(key) = key {
+        return format!(
+            "{{ {key}: {} }}",
+            render_form_field_input(renderer, field, indent, axis)
+        );
+    }
     let field_axis = if axis == TypeAxis::Wire && !form_field_transforms(renderer.model, field) {
         TypeAxis::Application
     } else {
@@ -4236,7 +4248,17 @@ fn write_multipart_field(
 
 /// One part descriptor of a body encoded by position, on one line.
 fn write_positional_part(output: &mut String, part: &PositionalPartPlan) {
-    output.push_str("{ naming: { kind: \"unnamed\" }, payload: ");
+    output.push_str("{ naming: ");
+    match &part.naming {
+        PartNaming::Unnamed => output.push_str("{ kind: \"unnamed\" }"),
+        PartNaming::Named(name) => {
+            output.push_str("{ kind: \"named\", name: ");
+            output.push_str(&render_ts_string(name));
+            output.push_str(" }");
+        }
+        PartNaming::Caller => output.push_str("{ kind: \"caller\" }"),
+    }
+    output.push_str(", payload: ");
     output.push_str(&render_ts_string(field_payload(&part.value)));
     write_part_content_type(output, &part.value);
     output.push_str(", wrapper: ");
@@ -4263,6 +4285,9 @@ fn write_positional_part(output: &mut String, part: &PositionalPartPlan) {
                 .join(", "),
         );
         output.push(']');
+    }
+    if part.value.wrapper.filename {
+        output.push_str(", filename: true");
     }
     output.push_str(" }");
 }
@@ -11435,6 +11460,83 @@ mod tests {
         );
         assert!(
             content.contains("import { execute, executeOrThrow, positionalMultipartBody, type CallOptions, type OperationDescriptor, type Transport } from \"../../runtime/transport.js\";"),
+            "{content}"
+        );
+    }
+
+    #[test]
+    fn array_modelled_form_data_takes_a_tuple_of_one_member_objects() {
+        // `submitForm`: a metadata component, an image that `{}` with a byte-only contentType makes an upload, then any number of notes.
+        let document = positional_document(
+            json!({ "multipart/form-data": {
+                "schema": {
+                    "type": "array",
+                    "prefixItems": [
+                        { "type": "object", "properties": { "meta": { "$ref": "#/components/schemas/Meta" } } },
+                        { "type": "object", "properties": { "file": {} } }
+                    ],
+                    "items": { "type": "object", "properties": { "note": { "type": "string" } } }
+                },
+                "prefixEncoding": [{}, { "contentType": "image/png" }]
+            } }),
+            json!({ "schemas": { "Meta": { "type": "object", "properties": { "title": { "type": "string" } } } } }),
+        );
+        let content = emit_validated_operation(document, "upload", true, false);
+        assert!(
+            content.contains(
+                "  body: [{ meta: Meta }, { file: Blob | File }, ...{ note: string }[]];\n"
+            ),
+            "{content}"
+        );
+        assert!(
+            content.contains(
+                r#"  body: positionalMultipartBody({
+    prefix: [
+      { naming: { kind: "named", name: "meta" }, payload: "json", contentType: { kind: "fixed", value: "application/json" }, wrapper: false },
+      { naming: { kind: "named", name: "file" }, payload: "binary", contentType: { kind: "fixed", value: "image/png" }, wrapper: false, filename: true },
+    ],
+    rest: { naming: { kind: "named", name: "note" }, payload: "text", contentType: { kind: "fixed", value: "text/plain" }, wrapper: false },
+    required: 2,
+  }, "multipart/form-data"),"#
+            ),
+            "{content}"
+        );
+        assert!(
+            content.contains("import type { Meta } from \"../../types/components/meta.js\";"),
+            "{content}"
+        );
+    }
+
+    #[test]
+    fn array_modelled_form_data_lets_the_caller_name_its_rest_parts() {
+        // A rest of `{}` names no part, so the caller names each one; its value is an upload by the default table. The first slot's property needs quoting, and the second slot's upload takes the media the caller chooses and an optional filename.
+        let document = positional_document(
+            json!({ "multipart/form-data": {
+                "schema": {
+                    "type": "array",
+                    "prefixItems": [
+                        { "type": "object", "properties": { "x-meta": { "type": "string" } } },
+                        { "type": "object", "properties": { "photo": { "type": "string", "format": "binary" } } }
+                    ],
+                    "items": {}
+                },
+                "prefixEncoding": [{}, { "contentType": "image/png, image/jpeg" }]
+            } }),
+            json!({}),
+        );
+        let content = emit_validated_operation(document, "upload", true, false);
+        assert!(
+            content.contains(
+                "  body: [{ \"x-meta\": string }, { photo: { body: Blob | File; contentType: \"image/png\" | \"image/jpeg\"; filename?: string } }, ...{ [name: string]: Blob | File }[]];\n"
+            ),
+            "{content}"
+        );
+        assert!(
+            content.contains(
+                r#"      { naming: { kind: "named", name: "photo" }, payload: "binary", contentType: { kind: "selected", admitted: ["image/png", "image/jpeg"] }, payloads: ["binary", "binary"], wrapper: true, filename: true },
+    ],
+    rest: { naming: { kind: "caller" }, payload: "binary", contentType: { kind: "fixed", value: "application/octet-stream" }, wrapper: false, filename: true },"#
+            ),
             "{content}"
         );
     }

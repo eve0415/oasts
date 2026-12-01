@@ -448,3 +448,172 @@ describe("positional multipart request body", () => {
     );
   });
 });
+
+// Array-modelled `multipart/form-data` (OAS 3.2 §4.14.5.3): a JSON metadata part, an image upload, then parts the caller names.
+const formByPosition: PositionalMultipartPlan = {
+  prefix: [
+    {
+      naming: { kind: "named", name: "meta" },
+      payload: "json",
+      contentType: { kind: "fixed", value: "application/json" },
+      wrapper: false,
+    },
+    {
+      naming: { kind: "named", name: "file" },
+      payload: "binary",
+      contentType: { kind: "fixed", value: "image/png" },
+      wrapper: false,
+      filename: true,
+    },
+  ],
+  rest: { ...text, naming: { kind: "caller" } },
+  required: 2,
+};
+
+describe("array-modelled multipart/form-data request body", () => {
+  test("names each part after its item's one member, escaping a caller's quote and backslash", async () => {
+    const request = await sent(positionalMultipartBody(formByPosition, "multipart/form-data"), [
+      { meta: { title: "T" } },
+      { file: new File([Uint8Array.of(0x89, 0x50)], "a.png", { type: "image/png" }) },
+      { 'say "hi"\\': "x" },
+    ]);
+
+    assert.equal(request.contentType, "multipart/form-data; boundary=oxb-9f1972bae71346f41f5dbb7f");
+    assert.deepEqual(
+      request.bytes,
+      Uint8Array.from([
+        ...new TextEncoder().encode(
+          '--oxb-9f1972bae71346f41f5dbb7f\r\nContent-Disposition: form-data; name="meta"\r\nContent-Type: application/json\r\n\r\n{"title":"T"}\r\n' +
+            '--oxb-9f1972bae71346f41f5dbb7f\r\nContent-Disposition: form-data; name="file"; filename="a.png"\r\nContent-Type: image/png\r\n\r\n',
+        ),
+        0x89,
+        0x50,
+        ...new TextEncoder().encode(
+          '\r\n--oxb-9f1972bae71346f41f5dbb7f\r\nContent-Disposition: form-data; name="say \\"hi\\"\\\\"\r\nContent-Type: text/plain\r\n\r\nx\r\n' +
+            "--oxb-9f1972bae71346f41f5dbb7f--",
+        ),
+      ]),
+    );
+  });
+
+  test("takes a caller's part name from an own data member, __proto__ included", async () => {
+    const callerOnly: PositionalMultipartPlan = {
+      prefix: [],
+      rest: formByPosition.rest,
+      required: 0,
+    };
+    const request = await sent(
+      positionalMultipartBody(callerOnly, "multipart/form-data"),
+      JSON.parse('[{"__proto__":"v"}]'),
+    );
+
+    assert.equal(
+      request.text,
+      '--oxb-748cddcf29a285378d5ed89a\r\nContent-Disposition: form-data; name="__proto__"\r\nContent-Type: text/plain\r\n\r\nv\r\n--oxb-748cddcf29a285378d5ed89a--',
+    );
+  });
+
+  test("sends a wrapper's filename and selected media, and no filename for bytes that carry none", async () => {
+    const wrapped: PositionalMultipartPlan = {
+      prefix: [
+        {
+          naming: { kind: "named", name: "photo" },
+          payload: "binary",
+          payloads: ["binary", "binary"],
+          contentType: { kind: "selected", admitted: ["image/png", "image/jpeg"] },
+          wrapper: true,
+          filename: true,
+        },
+      ],
+      rest: { ...text, naming: { kind: "named", name: "note" } },
+      required: 1,
+    };
+    const body = positionalMultipartBody(wrapped, "multipart/form-data");
+
+    const named = await sent(body, [
+      { photo: { body: Uint8Array.of(1, 2), contentType: "image/jpeg", filename: "p.jpg" } },
+      { note: "n" },
+    ]);
+    assert.equal(
+      named.text,
+      '--oxb-e419b368f161c3e0637337d9\r\nContent-Disposition: form-data; name="photo"; filename="p.jpg"\r\nContent-Type: image/jpeg\r\n\r\n\u0001\u0002\r\n' +
+        '--oxb-e419b368f161c3e0637337d9\r\nContent-Disposition: form-data; name="note"\r\nContent-Type: text/plain\r\n\r\nn\r\n--oxb-e419b368f161c3e0637337d9--',
+    );
+    const unnamed = await sent(body, [
+      { photo: { body: Uint8Array.of(1, 2), contentType: "image/jpeg" } },
+      { note: "n" },
+    ]);
+    assert.equal(
+      unnamed.text,
+      '--oxb-e419b368f161c3e0637337d9\r\nContent-Disposition: form-data; name="photo"\r\nContent-Type: image/jpeg\r\n\r\n\u0001\u0002\r\n' +
+        '--oxb-e419b368f161c3e0637337d9\r\nContent-Disposition: form-data; name="note"\r\nContent-Type: text/plain\r\n\r\nn\r\n--oxb-e419b368f161c3e0637337d9--',
+    );
+    assert.equal(
+      await encodeFailure(body, [
+        { photo: { body: Uint8Array.of(1), contentType: "image/png", filename: 7 } },
+      ]),
+      "positional multipart part 0 filename must be a string",
+    );
+  });
+
+  test("refuses an item that is not an object with exactly one own enumerable member of the declared name", async () => {
+    const body = positionalMultipartBody(formByPosition, "multipart/form-data");
+    const file = { file: Uint8Array.of(1) };
+    const hidden = Object.defineProperty({ other: 1 }, "meta", { value: 1, enumerable: false });
+
+    assert.equal(
+      await encodeFailure(body, ["meta", file]),
+      "positional multipart part 0 must be an object with one member, which names the part",
+    );
+    assert.equal(
+      await encodeFailure(body, [[{ title: "T" }], file]),
+      "positional multipart part 0 must be an object with one member, which names the part",
+    );
+    assert.equal(
+      await encodeFailure(body, [{}, file]),
+      "positional multipart part 0 must have exactly one member, which names the part; it has 0",
+    );
+    // An inherited member is not the item's own.
+    assert.equal(
+      await encodeFailure(body, [Object.create({ meta: 1 }), file]),
+      "positional multipart part 0 must have exactly one member, which names the part; it has 0",
+    );
+    assert.equal(
+      await encodeFailure(body, [{ meta: 1, other: 2 }, file]),
+      "positional multipart part 0 must have exactly one member, which names the part; it has 2",
+    );
+    // A non-enumerable member is not counted, so the one enumerable member must be the declared one.
+    assert.equal(
+      await encodeFailure(body, [hidden, file]),
+      'positional multipart part 0 must be named "meta", not "other"',
+    );
+    assert.equal(
+      await encodeFailure(body, [{ [Symbol("meta")]: 1 }, file]),
+      "positional multipart part 0 is keyed by a symbol, which cannot name a part",
+    );
+    assert.equal(
+      await encodeFailure(body, [{ meta: {} }, { file: undefined }]),
+      "positional multipart part 1 has no body",
+    );
+  });
+
+  test("refuses a caller's part name holding any control character, C1 controls included", async () => {
+    const body = positionalMultipartBody(formByPosition, "multipart/form-data");
+    for (const name of [
+      "a\r\nb",
+      "a\nb",
+      "a\rb",
+      "\u0000",
+      "\u0008",
+      "\u001f",
+      "\u007f",
+      "\u0085",
+      "\u009f",
+    ]) {
+      assert.equal(
+        await encodeFailure(body, [{ meta: {} }, { file: Uint8Array.of(1) }, { [name]: "x" }]),
+        `positional multipart part 2 name ${JSON.stringify(name)} contains a control character`,
+      );
+    }
+  });
+});

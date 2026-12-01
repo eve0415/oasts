@@ -38,7 +38,7 @@ use crate::client_model::{
     BodyPlan, FieldSerializationPlan, FormFieldPlan, FormPropertiesError, HelperId, ParameterPlan,
     PartMediaPlan, PartPosition, PayloadKind, PrimitiveDomainProjector, QuerystringMediaClass,
     body_plan_for_media, build_body_plan, classify_querystring_media, collect_form_properties,
-    form_fields, parameter_plan, reachable_api_key_names,
+    encodes_by_position, form_fields, parameter_plan, reachable_api_key_names,
 };
 use crate::composition::{finite_values, json_equal};
 use crate::diag::Diagnostic;
@@ -938,10 +938,12 @@ fn plan_projected_body(
     };
     let mut diagnostics = Vec::new();
     for media in &body.media_types {
+        // Array-modelled form data names its parts by position, not by properties.
         if matches!(
             media.essence.as_str(),
             "application/x-www-form-urlencoded" | "multipart/form-data"
-        ) && let Err(error) = collect_form_properties(&media.schema, projector)
+        ) && !encodes_by_position(media, projector)
+            && let Err(error) = collect_form_properties(&media.schema, projector)
         {
             let reason = match error {
                 // Valid OpenAPI that simply declares nothing, so the handler is still emitted —
@@ -4039,6 +4041,31 @@ paths:
             );
             assert!(handler.contains(&descriptor), "{descriptor}\n{handler}");
         }
+    }
+
+    #[test]
+    fn an_array_modelled_form_data_request_projects_like_a_body_encoded_by_position() {
+        // Array-modelled form data names its parts by position, so no by-name property correlation refuses it; until handlers decode parts by position, it arrives as bytes, as every body encoded by position does.
+        let document = r#"
+openapi: 3.2.0
+info: { title: Form by position, version: 1.0.0 }
+paths:
+  /form:
+    post:
+      operationId: submitForm
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: array
+              items: { type: object, properties: { note: { type: string } } }
+      responses: { "204": { description: ok } }
+"#;
+        let files = generate(document, MSW_CONFIG);
+        let form = generated(&files, "msw/handlers/submitform.ts");
+        assert!(form.contains("body: Uint8Array;"), "{form}");
+        assert!(form.contains("kind: \"binary\""), "{form}");
     }
 
     #[test]

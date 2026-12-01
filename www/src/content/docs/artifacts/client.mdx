@@ -172,6 +172,7 @@ OpenAPI 3.2 also reads Encoding Objects on responses, and there an unconstrained
 When a request body offers several media types and you select its `multipart/form-data` one, the Content-Type sent is your selected type plus the boundary the encoder used for the bytes.
 A `boundary` parameter on the selected type is dropped, so only one is ever sent, and a `multipart/form-data` key that declares one gets an `OASTS5117` warning.
 In OpenAPI 3.2, a multipart key other than `multipart/form-data` whose schema is an array schema is framed the same way: it takes an array, one part per item in order, and a key declaring a `boundary` gets the same warning.
+A 3.2 `multipart/form-data` key whose schema is an array schema is array-modelled: it takes an array of one-member objects such as `[{ meta: Meta }, { file: Blob | File }]`, and each part is named after its item's member, so an item schema needs exactly one property, while a `{}` rest, or an object with an `additionalProperties` schema and `maxProperties: 1`, lets you choose each name.
 Any other multipart key, such as a `multipart/mixed` key with no schema or a `multipart/*` range, takes bytes you have already framed, so the type you select, boundary included, is sent unchanged.
 
 ## One module per operation, or one object

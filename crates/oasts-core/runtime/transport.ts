@@ -183,8 +183,11 @@ export type MultipartFieldPlan = {
   readonly filename: boolean;
 };
 
-// How a part of an OpenAPI 3.2 multipart body encoded by position gets its Content-Disposition name: a part of any multipart media type other than `multipart/form-data` is unnamed and gets none.
-export type PositionalPartNaming = { readonly kind: 'unnamed' };
+// How a part of an OpenAPI 3.2 multipart body encoded by position gets its Content-Disposition name: a part of any multipart media type other than `multipart/form-data` is unnamed and gets none, and a part of array-modelled `multipart/form-data` is the caller's one-member object, whose member is the declared name or, for a caller-named part, any name the caller chooses.
+export type PositionalPartNaming =
+  | { readonly kind: 'unnamed' }
+  | { readonly kind: 'named'; readonly name: string }
+  | { readonly kind: 'caller' };
 
 export type PositionalPartPlan = {
   readonly naming: PositionalPartNaming;
@@ -196,6 +199,8 @@ export type PositionalPartPlan = {
   readonly wrapper: boolean;
   // The part headers the caller supplies in the wrapper's `headers`, written in this order.
   readonly headers?: readonly { readonly name: string; readonly required: boolean }[];
+  // Whether a named or caller-named binary part sends a filename, as a multipart field does.
+  readonly filename?: boolean;
 };
 
 // One part per item of the caller's array, in order: `prefix[i]` for the leading items, then `rest` for every later one, or no later item when it is null.
@@ -1613,25 +1618,83 @@ async function positionalPart(
   if (element === null) {
     throw new TypeError(`positional multipart part ${index} cannot be null`);
   }
+  const { name, value } = positionalPartName(plan.naming, element, index);
   let wrapper: Readonly<Record<string, unknown>> | undefined;
   if (plan.wrapper) {
-    if (!isRecord(element)) {
+    if (!isRecord(value)) {
       throw new TypeError(`positional multipart part ${index} wrapper must be an object`);
     }
-    wrapper = element;
+    wrapper = value;
   }
-  const body = wrapper === undefined ? element : wrapper.body;
+  const body = wrapper === undefined ? value : wrapper.body;
   if (body === null || body === undefined) {
     throw new TypeError(`positional multipart part ${index} has no body`);
+  }
+  const rawFilename = wrapper?.filename;
+  if (rawFilename !== undefined && typeof rawFilename !== 'string') {
+    throw new TypeError(`positional multipart part ${index} filename must be a string`);
   }
   const media = positionalMedia(plan, wrapper?.contentType, index);
   const payload = await multipartPayload(media.payload, body);
   const headers = positionalHeaders(plan, wrapper?.headers, index);
+  const filename =
+    plan.filename === true
+      ? typeof rawFilename === 'string'
+        ? rawFilename
+        : blobFilename(body)
+      : undefined;
   return {
+    ...(name === undefined ? {} : { name }),
     payload,
     ...(media.contentType === undefined ? {} : { contentType: media.contentType }),
+    ...(filename === undefined ? {} : { filename }),
     ...(headers.length === 0 ? {} : { headers }),
   };
+}
+
+// The C0 controls, DEL and the C1 controls (U+0080 to U+009F).
+function containsControlCharacter(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// A part of array-modelled form data is an object with exactly one own enumerable member: its key is the part name, which a named part declares, and its value is what the part carries.
+function positionalPartName(
+  naming: PositionalPartNaming,
+  element: unknown,
+  index: number,
+): { readonly name: string | undefined; readonly value: unknown } {
+  if (naming.kind === 'unnamed') {
+    return { name: undefined, value: element };
+  }
+  if (!isRecord(element)) {
+    throw new TypeError(`positional multipart part ${index} must be an object with one member, which names the part`);
+  }
+  const keys = Reflect.ownKeys(element).filter((key) => Object.prototype.propertyIsEnumerable.call(element, key));
+  const [key] = keys;
+  if (keys.length !== 1) {
+    throw new TypeError(
+      `positional multipart part ${index} must have exactly one member, which names the part; it has ${keys.length}`,
+    );
+  }
+  if (typeof key !== 'string') {
+    throw new TypeError(`positional multipart part ${index} is keyed by a symbol, which cannot name a part`);
+  }
+  if (naming.kind === 'named' && key !== naming.name) {
+    throw new TypeError(
+      `positional multipart part ${index} must be named ${JSON.stringify(naming.name)}, not ${JSON.stringify(key)}`,
+    );
+  }
+  // A caller's part name is written into Content-Disposition, so it may hold no control character at all, C1 controls included, which the field-name escaping would write as UTF-8.
+  if (naming.kind === 'caller' && containsControlCharacter(key)) {
+    throw new TypeError(`positional multipart part ${index} name ${JSON.stringify(key)} contains a control character`);
+  }
+  return { name: key, value: element[key] };
 }
 
 function positionalMedia(
