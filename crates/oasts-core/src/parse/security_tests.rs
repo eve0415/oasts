@@ -1372,3 +1372,36 @@ fn an_example_named_after_a_method_reads_no_uri_keys() {
     assert!(sink.as_slice().is_empty(), "{:?}", sink.as_slice());
     assert_eq!(scheme_names(&ir), Vec::<&str>::new());
 }
+
+#[test]
+fn an_https_key_naming_a_self_read_later_is_retrieved() {
+    let mut entry = document("3.2.0", json!({}), operations(&[("plain", json!([]))]));
+    entry["security"] =
+        json!([{ "https://schemes.example.test/shared#/components/securitySchemes/partner": [] }]);
+    entry["components"]["schemas"] =
+        json!({ "Animal": { "$ref": "./shared.json#/components/schemas/Pet" } });
+    let shared = json!({
+        "openapi": "3.2.0",
+        "$self": "https://schemes.example.test/shared",
+        "info": { "title": "shared", "version": "1" },
+        "components": {
+            "schemas": { "Pet": { "type": "string" } },
+            "securitySchemes": { "partner": header_key("X-Partner") }
+        }
+    });
+    let temp = workspace(&[("openapi.json", entry), ("shared.json", shared)]);
+    let (graph, sink) = graph(&temp);
+    assert!(graph.is_none());
+    assert_eq!(
+        sink.as_slice()
+            .iter()
+            .map(|diagnostic| (diagnostic.code, diagnostic.json_pointer.as_deref()))
+            .collect::<Vec<_>>(),
+        [(
+            "OASTS2021",
+            Some(
+                "/security/0/https:~1~1schemes.example.test~1shared#~1components~1securitySchemes~1partner"
+            )
+        )]
+    );
+}
