@@ -1,0 +1,680 @@
+import assert from "node:assert/strict";
+import { describe, test } from "node:test";
+
+import {
+  projectRequestBody,
+  type MultipartFieldDescriptor,
+  type PositionalPartDescriptor,
+  type PositionalPartsDescriptor,
+  type RequestBodyDescriptor,
+  type RequestBodyMediaDescriptor,
+} from "../msw-project.ts";
+import { OastsHandlerError } from "../msw-runtime.ts";
+import {
+  multipartBody,
+  positionalMultipartBody,
+  type BodyEncoder,
+  type PositionalMultipartPlan,
+} from "../transport.ts";
+
+const SOURCE = {
+  logicalSourceId: "$single",
+  jsonPointer: "/paths/~1bundle/post/requestBody",
+} as const;
+const PNG = [0x89, 0x50, 0x4e, 0x47];
+const ENCODER = new TextEncoder();
+
+function bytes(...chunks: readonly (string | readonly number[])[]): Uint8Array<ArrayBuffer> {
+  const pieces = chunks.map((chunk) =>
+    typeof chunk === "string" ? ENCODER.encode(chunk) : Uint8Array.from(chunk),
+  );
+  const joined = new Uint8Array(pieces.reduce((total, chunk) => total + chunk.length, 0));
+  let offset = 0;
+  for (const chunk of pieces) {
+    joined.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return joined;
+}
+
+function descriptor(
+  parts: PositionalPartsDescriptor,
+  media = "multipart/mixed",
+): RequestBodyDescriptor & { readonly required: true } {
+  return {
+    required: true,
+    discriminated: false,
+    sourcePointer: SOURCE,
+    media: [{ media, kind: "multipart-positional", sourcePointer: SOURCE, parts }],
+  };
+}
+
+async function encoded(encode: BodyEncoder, input: unknown): Promise<Request> {
+  const body = await encode(input);
+  assert.ok(body.body !== null && body.contentType !== null);
+  return new Request("https://api.test/bundle", {
+    method: "POST",
+    headers: { "Content-Type": body.contentType },
+    body: body.body,
+  });
+}
+
+function handBuilt(contentType: string, body: Uint8Array<ArrayBuffer>): Request {
+  return new Request("https://api.test/bundle", {
+    method: "POST",
+    headers: { "Content-Type": contentType },
+    body,
+  });
+}
+
+type Encapsulation = readonly (string | readonly number[])[];
+
+// A positional body framed at boundary `b`, one encapsulation (headers, blank line, body) per part.
+function framed(...encapsulations: readonly Encapsulation[]): Request {
+  return framedAs("multipart/mixed", ...encapsulations);
+}
+
+function framedAs(media: string, ...encapsulations: readonly Encapsulation[]): Request {
+  const chunks: (string | readonly number[])[] = [];
+  for (const encapsulation of encapsulations) {
+    chunks.push("--b\r\n", ...encapsulation, "\r\n");
+  }
+  chunks.push("--b--");
+  return handBuilt(`${media}; boundary=b`, bytes(...chunks));
+}
+
+// The handler error a refused body raises, its code `multipart-decode`, and the reason its cause gives.
+async function refused(
+  request: Request,
+  body: RequestBodyDescriptor & { readonly required: true },
+  reason: RegExp,
+): Promise<void> {
+  await assert.rejects(
+    () => projectRequestBody(request, body),
+    (error: unknown) => {
+      assert.ok(error instanceof OastsHandlerError);
+      assert.equal(error.code, "multipart-decode");
+      assert.deepEqual(error.applicationPath, ["body"]);
+      assert.ok(error.cause instanceof TypeError);
+      assert.match(error.cause.message, reason);
+      return true;
+    },
+  );
+}
+
+// §4.15.4.6: a JSON metadata part, then an image whose media the caller picks.
+const DOCUMENT_PLAN = {
+  prefix: [
+    {
+      naming: { kind: "unnamed" },
+      payload: "json",
+      contentType: { kind: "fixed", value: "application/json" },
+      wrapper: false,
+    },
+    {
+      naming: { kind: "unnamed" },
+      payload: "binary",
+      contentType: { kind: "selected", admitted: ["image/png", "image/jpeg"] },
+      payloads: ["binary", "binary"],
+      wrapper: true,
+    },
+  ],
+  rest: null,
+  required: 2,
+} as const satisfies PositionalMultipartPlan;
+
+const DOCUMENT_PARTS = {
+  prefix: [
+    {
+      naming: { kind: "unnamed" },
+      payload: "json",
+      contentType: { kind: "fixed", value: "application/json" },
+    },
+    {
+      naming: { kind: "unnamed" },
+      payload: "binary",
+      contentType: { kind: "selected", admitted: ["image/png", "image/jpeg"] },
+      payloads: ["binary", "binary"],
+    },
+  ],
+  rest: null,
+  closed: true,
+  required: 2,
+} as const satisfies PositionalPartsDescriptor;
+
+const TEXT_SLOT = {
+  naming: { kind: "unnamed" },
+  payload: "text",
+  contentType: { kind: "fixed", value: "text/plain" },
+} as const satisfies PositionalPartDescriptor;
+
+describe("MSW request bodies ordered by position", () => {
+  test("decodes the parts the client encoder sends into the array they were encoded from", async () => {
+    const request = await encoded(positionalMultipartBody(DOCUMENT_PLAN, "multipart/mixed"), [
+      { id: 7, title: "cover" },
+      { body: new Blob([Uint8Array.from(PNG)]), contentType: "image/jpeg" },
+    ]);
+    assert.deepEqual(await projectRequestBody(request, descriptor(DOCUMENT_PARTS)), [
+      { id: 7, title: "cover" },
+      Uint8Array.from(PNG),
+    ]);
+  });
+
+  test("matches a declared boundary key whatever boundary the client encoder sends", async () => {
+    const declared = "multipart/mixed; boundary=xyz";
+    const request = await encoded(positionalMultipartBody(DOCUMENT_PLAN, declared), [
+      { id: 1 },
+      { body: new Blob([Uint8Array.of(1, 2)]), contentType: "image/png" },
+    ]);
+    assert.match(request.headers.get("content-type") ?? "", /^multipart\/mixed; boundary=oxb-/u);
+    assert.deepEqual(await projectRequestBody(request, descriptor(DOCUMENT_PARTS, declared)), [
+      { id: 1 },
+      Uint8Array.of(1, 2),
+    ]);
+  });
+
+  test("delivers a part's value without the headers the sender adds, whichever they are", async () => {
+    // §4.15.4.7: every part carries a Content-Location the client sends from its wrapper.
+    const plan = {
+      prefix: [
+        {
+          naming: { kind: "unnamed" },
+          payload: "text",
+          contentType: { kind: "fixed", value: "text/html" },
+          wrapper: true,
+          headers: [{ name: "Content-Location", required: true }],
+        },
+      ],
+      rest: {
+        naming: { kind: "unnamed" },
+        payload: "text",
+        contentType: { kind: "fixed", value: "text/css" },
+        wrapper: true,
+        headers: [{ name: "Content-Location", required: true }],
+      },
+      required: 1,
+    } as const satisfies PositionalMultipartPlan;
+    const parts = {
+      prefix: [
+        {
+          naming: { kind: "unnamed" },
+          payload: "text",
+          contentType: { kind: "fixed", value: "text/html" },
+        },
+      ],
+      rest: {
+        naming: { kind: "unnamed" },
+        payload: "text",
+        contentType: { kind: "fixed", value: "text/css" },
+      },
+      closed: false,
+      required: 1,
+    } as const satisfies PositionalPartsDescriptor;
+    const request = await encoded(positionalMultipartBody(plan, "multipart/related"), [
+      { body: "<p>hi</p>", headers: { "Content-Location": "/index.html" } },
+      { body: "p {}", headers: { "Content-Location": "/a.css" } },
+      { body: "a {}", headers: { "Content-Location": "/b.css" } },
+    ]);
+    assert.deepEqual(await projectRequestBody(request, descriptor(parts, "multipart/related")), [
+      "<p>hi</p>",
+      "p {}",
+      "a {}",
+    ]);
+
+    const extra = framed(
+      [
+        "Content-Disposition: attachment; filename=page.html\r\nX-Anything: 1\r\nContent-Type: text/html\r\n\r\n",
+        "<b/>",
+      ],
+      ["\r\n", "plain"],
+    );
+    const untyped = {
+      prefix: [TEXT_SLOT],
+      rest: { naming: { kind: "unnamed" }, payload: "text", contentType: { kind: "none" } },
+      closed: false,
+      required: 0,
+    } as const satisfies PositionalPartsDescriptor;
+    assert.deepEqual(
+      await projectRequestBody(
+        extra,
+        descriptor({
+          ...untyped,
+          prefix: [{ ...TEXT_SLOT, contentType: { kind: "fixed", value: "text/html" } }],
+        }),
+      ),
+      ["<b/>", "plain"],
+    );
+  });
+
+  test("decodes array-modelled form data into one-member objects named by their parts", async () => {
+    const plan = {
+      prefix: [
+        {
+          naming: { kind: "named", name: "meta" },
+          payload: "json",
+          contentType: { kind: "fixed", value: "application/json" },
+          wrapper: false,
+        },
+        {
+          naming: { kind: "named", name: "file" },
+          payload: "binary",
+          contentType: { kind: "fixed", value: "image/png" },
+          wrapper: false,
+          filename: true,
+        },
+      ],
+      rest: {
+        naming: { kind: "caller" },
+        payload: "text",
+        contentType: { kind: "none" },
+        wrapper: false,
+      },
+      required: 2,
+    } as const satisfies PositionalMultipartPlan;
+    const parts = {
+      prefix: [
+        {
+          naming: { kind: "named", name: "meta" },
+          payload: "json",
+          contentType: { kind: "fixed", value: "application/json" },
+        },
+        {
+          naming: { kind: "named", name: "file" },
+          payload: "binary",
+          contentType: { kind: "fixed", value: "image/png" },
+          filename: true,
+        },
+      ],
+      rest: { naming: { kind: "caller" }, payload: "text", contentType: { kind: "none" } },
+      closed: false,
+      required: 2,
+    } as const satisfies PositionalPartsDescriptor;
+    const proto: Record<string, unknown> = {};
+    Object.defineProperty(proto, "__proto__", { value: "polluted", enumerable: true });
+    const request = await encoded(positionalMultipartBody(plan, "multipart/form-data"), [
+      { meta: { id: 3 } },
+      { file: new File([Uint8Array.from(PNG)], "a.png") },
+      { note: "first" },
+      proto,
+    ]);
+    const decoded = await projectRequestBody<readonly unknown[]>(
+      request,
+      descriptor(parts, "multipart/form-data"),
+    );
+    const expected: Record<string, unknown> = {};
+    Object.defineProperty(expected, "__proto__", {
+      value: "polluted",
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+    assert.deepEqual(decoded, [
+      { meta: { id: 3 } },
+      { file: Uint8Array.from(PNG) },
+      { note: "first" },
+      expected,
+    ]);
+    const last = decoded[3];
+    assert.ok(typeof last === "object" && last !== null);
+    assert.equal(Object.getPrototypeOf(last), Object.prototype);
+    assert.deepEqual(Object.getOwnPropertyNames(last), ["__proto__"]);
+  });
+
+  test("decodes a nested part by its nested parts at the boundary its own Content-Type carries", async () => {
+    // §4.15.4.10: a JSON part, then a nested multipart/mixed body of two text parts and an image.
+    const plan = {
+      prefix: [
+        {
+          naming: { kind: "unnamed" },
+          payload: "json",
+          contentType: { kind: "fixed", value: "application/json" },
+          wrapper: false,
+        },
+        {
+          naming: { kind: "unnamed" },
+          payload: "multipart",
+          contentType: { kind: "fixed", value: "multipart/mixed; boundary=xyz" },
+          wrapper: false,
+          nested: {
+            prefix: [
+              {
+                naming: { kind: "unnamed" },
+                payload: "text",
+                contentType: { kind: "fixed", value: "text/plain" },
+                wrapper: false,
+              },
+              {
+                naming: { kind: "unnamed" },
+                payload: "binary",
+                contentType: { kind: "fixed", value: "image/png" },
+                wrapper: false,
+              },
+            ],
+            rest: null,
+            required: 2,
+          },
+        },
+      ],
+      rest: null,
+      required: 2,
+    } as const satisfies PositionalMultipartPlan;
+    const parts = {
+      prefix: [
+        {
+          naming: { kind: "unnamed" },
+          payload: "json",
+          contentType: { kind: "fixed", value: "application/json" },
+        },
+        {
+          naming: { kind: "unnamed" },
+          payload: "multipart",
+          contentType: { kind: "fixed", value: "multipart/mixed; boundary=xyz" },
+          nested: {
+            prefix: [
+              TEXT_SLOT,
+              {
+                naming: { kind: "unnamed" },
+                payload: "binary",
+                contentType: { kind: "fixed", value: "image/png" },
+              },
+            ],
+            rest: null,
+            closed: true,
+            required: 2,
+          },
+        },
+      ],
+      rest: null,
+      closed: true,
+      required: 2,
+    } as const satisfies PositionalPartsDescriptor;
+    const request = await encoded(positionalMultipartBody(plan, "multipart/mixed"), [
+      [1, 2],
+      ["leaf", new Blob([Uint8Array.from(PNG)])],
+    ]);
+    assert.deepEqual(await projectRequestBody(request, descriptor(parts)), [
+      [1, 2],
+      ["leaf", Uint8Array.from(PNG)],
+    ]);
+  });
+
+  test("decodes a nested part of a body decoded by name into the object its nested fields make up", async () => {
+    const nested = [
+      {
+        name: "a",
+        required: true,
+        repeated: false,
+        wrapper: false,
+        payload: "text",
+        contentType: { kind: "none" },
+        filename: false,
+      },
+    ] as const;
+    const encode = multipartBody([
+      {
+        name: "bundle",
+        required: true,
+        repeated: false,
+        wrapper: false,
+        payload: "multipart",
+        contentType: { kind: "fixed", value: "multipart/form-data" },
+        filename: false,
+        nested: {
+          prefix: [
+            {
+              naming: { kind: "unnamed" },
+              payload: "text",
+              contentType: { kind: "fixed", value: "text/plain" },
+              wrapper: false,
+            },
+          ],
+          rest: null,
+          required: 1,
+        },
+      },
+      {
+        name: "form",
+        required: true,
+        repeated: false,
+        wrapper: false,
+        payload: "multipart",
+        contentType: { kind: "fixed", value: "multipart/form-data" },
+        filename: false,
+        nested,
+      },
+    ]);
+    const fields = [
+      {
+        name: "bundle",
+        required: true,
+        sourcePointer: SOURCE,
+        repeated: false,
+        payload: "multipart",
+        contentType: { kind: "fixed", value: "multipart/form-data" },
+        filename: false,
+        nested: { prefix: [TEXT_SLOT], rest: null, closed: true, required: 1 },
+      },
+      {
+        name: "form",
+        required: true,
+        sourcePointer: SOURCE,
+        repeated: false,
+        payload: "multipart",
+        contentType: { kind: "fixed", value: "multipart/form-data" },
+        filename: false,
+        nested: [
+          {
+            name: "a",
+            required: true,
+            sourcePointer: SOURCE,
+            repeated: false,
+            payload: "text",
+            contentType: { kind: "none" },
+            filename: false,
+          },
+        ],
+      },
+    ] as const satisfies readonly MultipartFieldDescriptor[];
+    const media = {
+      media: "multipart/form-data",
+      kind: "multipart",
+      sourcePointer: SOURCE,
+      fields,
+    } as const satisfies RequestBodyMediaDescriptor;
+    const request = await encoded(encode, { bundle: ["x"], form: { a: "y" } });
+    assert.deepEqual(
+      await projectRequestBody(request, {
+        required: true,
+        discriminated: false,
+        sourcePointer: SOURCE,
+        media: [media],
+      }),
+      { bundle: ["x"], form: { a: "y" } },
+    );
+  });
+
+  test("keeps a part declared under a multipart media type but not nested as its bytes", async () => {
+    const parts = {
+      prefix: [
+        {
+          naming: { kind: "unnamed" },
+          payload: "binary",
+          contentType: { kind: "fixed", value: "multipart/mixed" },
+        },
+      ],
+      rest: null,
+      closed: true,
+      required: 1,
+    } as const satisfies PositionalPartsDescriptor;
+    const request = framed(["Content-Type: multipart/mixed; boundary=in\r\n\r\n", "--in--"]);
+    assert.deepEqual(await projectRequestBody(request, descriptor(parts)), [bytes("--in--")]);
+  });
+
+  test("an empty body is absent, since a multipart body has no closing delimiter to parse", async () => {
+    await assert.rejects(
+      () =>
+        projectRequestBody(
+          handBuilt("multipart/mixed; boundary=b", bytes()),
+          descriptor(DOCUMENT_PARTS),
+        ),
+      (error: unknown) => error instanceof OastsHandlerError && error.code === "body-missing",
+    );
+  });
+});
+
+describe("MSW request bodies ordered by position refuse", () => {
+  const json = ["Content-Type: application/json\r\n\r\n", "{}"] as const;
+  const png = ["Content-Type: image/png\r\n\r\n", PNG] as const;
+
+  test("fewer parts than the body requires", async () => {
+    await refused(
+      framed(json),
+      descriptor(DOCUMENT_PARTS),
+      /^positional multipart body has 1 parts, fewer than the 2 it requires$/u,
+    );
+  });
+
+  test("a part past a closed tuple", async () => {
+    await refused(
+      framed(json, png, png),
+      descriptor(DOCUMENT_PARTS),
+      /^positional multipart body takes at most 2 parts, got 3$/u,
+    );
+  });
+
+  test("a part whose Content-Type its slot does not admit", async () => {
+    await refused(
+      framed(json, ["Content-Type: image/gif\r\n\r\n", PNG]),
+      descriptor(DOCUMENT_PARTS),
+      /^multipart part Content-Type matches no declared media type$/u,
+    );
+    await refused(
+      framed(["Content-Type: text/plain\r\n\r\n", "{}"], png),
+      descriptor(DOCUMENT_PARTS),
+      /^multipart part 0 has the wrong Content-Type$/u,
+    );
+  });
+
+  const form = (
+    slot: PositionalPartDescriptor,
+  ): RequestBodyDescriptor & { readonly required: true } =>
+    descriptor({ prefix: [slot], rest: null, closed: true, required: 1 }, "multipart/form-data");
+  const named = {
+    naming: { kind: "named", name: "meta" },
+    payload: "text",
+    contentType: { kind: "none" },
+  } as const satisfies PositionalPartDescriptor;
+
+  test("a named part of array-modelled form data under another name", async () => {
+    await refused(
+      framedAs("multipart/form-data", ['Content-Disposition: form-data; name="note"\r\n\r\n', "x"]),
+      form(named),
+      /^multipart part 0 is not named "meta"$/u,
+    );
+  });
+
+  test("a part of array-modelled form data without a form-data disposition", async () => {
+    await refused(
+      framedAs("multipart/form-data", ["\r\n", "x"]),
+      form(named),
+      /^multipart part has no Content-Disposition header$/u,
+    );
+    await refused(
+      framedAs("multipart/form-data", [
+        'Content-Disposition: attachment; name="meta"\r\n\r\n',
+        "x",
+      ]),
+      form({ ...named, naming: { kind: "caller" } }),
+      /^multipart part is not form-data$/u,
+    );
+  });
+
+  test("a part of array-modelled form data carrying a header other than Content-Disposition and Content-Type", async () => {
+    await refused(
+      framedAs("multipart/form-data", [
+        'Content-Disposition: form-data; name="meta"\r\nContent-Location: /x\r\n\r\n',
+        "x",
+      ]),
+      form(named),
+      /^multipart part carries unsupported header content-location$/u,
+    );
+  });
+
+  test("a filename on a part of array-modelled form data that takes none", async () => {
+    await refused(
+      framedAs("multipart/form-data", [
+        'Content-Disposition: form-data; name="meta"; filename="a.txt"\r\n\r\n',
+        "x",
+      ]),
+      form(named),
+      /^multipart part 0 carries an unexpected filename$/u,
+    );
+  });
+
+  const nestedSlot = {
+    naming: { kind: "unnamed" },
+    payload: "multipart",
+    contentType: { kind: "fixed", value: "multipart/mixed" },
+    nested: { prefix: [TEXT_SLOT], rest: null, closed: true, required: 1 },
+  } as const satisfies PositionalPartDescriptor;
+  const nestedBody = descriptor({ prefix: [nestedSlot], rest: null, closed: true, required: 1 });
+
+  test("a nested part without the Content-Type its Encoding Object declares", async () => {
+    await refused(
+      framed(["\r\n", "--in--"]),
+      nestedBody,
+      /^multipart part 0 has no Content-Type$/u,
+    );
+    await refused(
+      framed(["Content-Type: multipart/related; boundary=in\r\n\r\n", "--in--"]),
+      nestedBody,
+      /^multipart part 0 has the wrong Content-Type$/u,
+    );
+    await refused(
+      framed(["Content-Type: multipart/mixed\r\n\r\n", "--in--"]),
+      nestedBody,
+      /^multipart part 0 is not the nested multipart body its Encoding Object declares$/u,
+    );
+  });
+
+  test("a nested body that its nested parts do not describe, with the inner reason as its cause", async () => {
+    await assert.rejects(
+      () =>
+        projectRequestBody(
+          framed([
+            "Content-Type: multipart/mixed; boundary=in\r\n\r\n",
+            "--in\r\nContent-Type: text/plain\r\n\r\na\r\n--in\r\nContent-Type: text/plain\r\n\r\nb\r\n--in--",
+          ]),
+          nestedBody,
+        ),
+      (error: unknown) => {
+        assert.ok(error instanceof OastsHandlerError);
+        assert.equal(error.code, "multipart-decode");
+        assert.ok(error.cause instanceof TypeError);
+        assert.equal(
+          error.cause.message,
+          "multipart part 0 is not the nested multipart body its Encoding Object declares",
+        );
+        assert.ok(error.cause.cause instanceof TypeError);
+        assert.equal(
+          error.cause.cause.message,
+          "positional multipart body takes at most 1 parts, got 2",
+        );
+        return true;
+      },
+    );
+  });
+
+  test("a descriptor that carries no parts", async () => {
+    const media = {
+      media: "multipart/mixed",
+      kind: "multipart-positional",
+      sourcePointer: SOURCE,
+    } as const;
+    await refused(
+      framed(json),
+      { required: true, discriminated: false, sourcePointer: SOURCE, media: [media] },
+      /^positional multipart descriptor has no parts$/u,
+    );
+  });
+});

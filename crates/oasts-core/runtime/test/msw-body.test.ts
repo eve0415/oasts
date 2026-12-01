@@ -208,9 +208,10 @@ function urlencodedDescriptor(
   };
 }
 
-function multipartField(
-  overrides: Partial<MultipartFieldDescriptor> = {},
-): MultipartFieldDescriptor {
+// A field whose part carries a single value; a nested part is built in full where a test needs one.
+type MultipartValueField = Exclude<MultipartFieldDescriptor, { readonly payload: "multipart" }>;
+
+function multipartField(overrides: Partial<MultipartValueField> = {}): MultipartValueField {
   return {
     name: "value",
     required: true,

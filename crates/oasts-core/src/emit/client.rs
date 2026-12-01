@@ -2949,7 +2949,7 @@ fn render_positional_input(
 }
 
 /// A tuple slot type ready for a `?` or `[]` suffix, which binds tighter than `|` and `&`: a slot rendering a top-level union or intersection (a nullable or composed schema included) is parenthesized.
-fn parenthesize_slot(rendered: String) -> String {
+pub(super) fn parenthesize_slot(rendered: String) -> String {
     if renders_top_level_union(&rendered) || renders_top_level_intersection(&rendered) {
         format!("({rendered})")
     } else {

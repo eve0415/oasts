@@ -177,6 +177,7 @@ export type RequestBodyMediaKind =
   | "binary"
   | "urlencoded"
   | "multipart"
+  | "multipart-positional"
   | "json-lines"
   | "json-seq";
 
@@ -202,19 +203,52 @@ export type MultipartContentTypeDescriptor =
   | { readonly kind: "fixed"; readonly value: string }
   | { readonly kind: "selected"; readonly admitted: readonly string[] };
 
-export type MultipartFieldDescriptor = BodyFieldDescriptor & {
-  readonly repeated: boolean;
+// A part whose body is a single value, decoded by its payload kind.
+export type MultipartValueDescriptor = {
   readonly payload: "json" | "text" | "binary";
   readonly payloads?: readonly ("json" | "text" | "binary")[];
   readonly contentType: MultipartContentTypeDescriptor;
-  readonly filename: boolean;
 };
+
+// An OpenAPI 3.2 part whose body is a multipart body of its own (§4.15.2), decoded by its nested parts at the boundary its own Content-Type carries.
+export type MultipartNestedDescriptor = {
+  readonly payload: "multipart";
+  readonly contentType: { readonly kind: "fixed"; readonly value: string };
+  readonly nested: PositionalPartsDescriptor | readonly MultipartFieldDescriptor[];
+};
+
+export type MultipartFieldDescriptor = BodyFieldDescriptor & {
+  readonly repeated: boolean;
+  readonly filename: boolean;
+} & (MultipartValueDescriptor | MultipartNestedDescriptor);
+
+// How an OpenAPI 3.2 part of a body ordered by position is named: not at all outside `multipart/form-data`, and by its one-member object's key in array-modelled form data (§4.14.5.3), a key the slot fixes or one the sender chooses.
+export type PositionalPartNaming =
+  | { readonly kind: "unnamed" }
+  | { readonly kind: "named"; readonly name: string }
+  | { readonly kind: "caller" };
+
+export type PositionalPartDescriptor = {
+  readonly naming: PositionalPartNaming;
+  // Whether a named or caller-named part may carry a filename, as a binary multipart field may.
+  readonly filename?: boolean;
+} & (MultipartValueDescriptor | MultipartNestedDescriptor);
+
+// Part `i` decodes under `prefix[i]` and every later part under `rest`, unless the tuple is closed, when a part past the prefix is refused, as are fewer than `required` parts.
+export type PositionalPartsDescriptor = {
+  readonly prefix: readonly PositionalPartDescriptor[];
+  readonly required: number;
+} & (
+  | { readonly rest: PositionalPartDescriptor; readonly closed: false }
+  | { readonly rest: null; readonly closed: true }
+);
 
 export type RequestBodyMediaDescriptor = {
   readonly media: string;
   readonly kind: RequestBodyMediaKind;
   readonly sourcePointer: SourcePointer;
   readonly fields?: readonly (UrlencodedFieldDescriptor | MultipartFieldDescriptor)[];
+  readonly parts?: PositionalPartsDescriptor;
 };
 
 export type RequestBodyDescriptor = {
@@ -294,7 +328,7 @@ export async function projectRequestBody(
       : body;
   } catch (cause) {
     throw bodyError(
-      selected.descriptor.kind === "multipart" ? "multipart-decode" : "body-decode",
+      isMultipartKind(selected.descriptor.kind) ? "multipart-decode" : "body-decode",
       selected.descriptor.sourcePointer,
       ["body"],
       cause,
@@ -311,9 +345,14 @@ const EMPTY_BODY_REPRESENTABLE = {
   binary: true,
   urlencoded: true,
   multipart: false,
+  "multipart-positional": false,
   "json-lines": true,
   "json-seq": true,
 } as const satisfies Record<RequestBodyMediaKind, boolean>;
+
+function isMultipartKind(kind: RequestBodyMediaKind): boolean {
+  return kind === "multipart" || kind === "multipart-positional";
+}
 
 function absentRequestBody(descriptor: RequestBodyDescriptor): undefined {
   if (!descriptor.required) {
@@ -393,7 +432,7 @@ function selectRequestBodyMedia(
     if (declared === null) {
       continue;
     }
-    const score = requestMediaScore(declared, actual, candidate.kind === "multipart");
+    const score = requestMediaScore(declared, actual, isMultipartKind(candidate.kind));
     if (score > selectedScore) {
       selected = candidate;
       selectedScore = score;
@@ -472,6 +511,9 @@ async function decodeRequestBody(
   const bytes = new Uint8Array(await request.arrayBuffer());
   if (selected.descriptor.kind === "multipart") {
     return decodeMultipartBody(bytes, selected.actual, multipartFields(selected.descriptor));
+  }
+  if (selected.descriptor.kind === "multipart-positional") {
+    return decodePositionalBody(bytes, selected.actual, positionalParts(selected.descriptor));
   }
   const text = BODY_UTF8_DECODER.decode(bytes);
   if (selected.descriptor.kind === "json") {
@@ -846,11 +888,7 @@ function decodeMultipartBody(
   contentType: ParsedBodyMediaType,
   fields: readonly MultipartFieldDescriptor[],
 ): Readonly<Record<string, unknown>> {
-  const boundary = contentType.parameters.find(([name]) => name === "boundary")?.[1];
-  if (boundary === undefined || !validMultipartBoundary(boundary)) {
-    throw new TypeError("multipart Content-Type has no valid boundary");
-  }
-  const parts = parseMultipartParts(bytes, boundary);
+  const parts = splitMultipartBody(bytes, multipartBoundary(contentType)).map(parseMultipartPart);
   const buckets = new Map<string, unknown[]>();
   for (const part of parts) {
     const field = fields.find((candidate) => candidate.name === part.name);
@@ -879,6 +917,78 @@ function decodeMultipartBody(
   return decoded;
 }
 
+function positionalParts(descriptor: RequestBodyMediaDescriptor): PositionalPartsDescriptor {
+  if (descriptor.parts === undefined) {
+    throw new TypeError("positional multipart descriptor has no parts");
+  }
+  return descriptor.parts;
+}
+
+// An OpenAPI 3.2 multipart body ordered by position (§4.14.5.2): part `i` is item `i` of the decoded array.
+function decodePositionalBody(
+  bytes: Uint8Array,
+  contentType: ParsedBodyMediaType,
+  parts: PositionalPartsDescriptor,
+): readonly unknown[] {
+  const encapsulations = splitMultipartBody(bytes, multipartBoundary(contentType));
+  if (encapsulations.length < parts.required) {
+    throw new TypeError(
+      `positional multipart body has ${encapsulations.length} parts, fewer than the ${parts.required} it requires`,
+    );
+  }
+  return encapsulations.map((encapsulation, index) =>
+    decodePositionalPart(encapsulation, positionalSlot(parts, index, encapsulations.length), index),
+  );
+}
+
+function positionalSlot(
+  parts: PositionalPartsDescriptor,
+  index: number,
+  count: number,
+): PositionalPartDescriptor {
+  const slot = parts.prefix[index];
+  if (slot !== undefined) {
+    return slot;
+  }
+  if (parts.closed) {
+    throw new TypeError(
+      `positional multipart body takes at most ${parts.prefix.length} parts, got ${count}`,
+    );
+  }
+  return parts.rest;
+}
+
+// A part outside `multipart/form-data` carries whatever headers its sender adds, so only its Content-Type is read. A part of array-modelled form data follows the form-data rules a part decoded by name does, and decodes to the one-member object its name keys.
+function decodePositionalPart(
+  encapsulation: Uint8Array,
+  slot: PositionalPartDescriptor,
+  index: number,
+): unknown {
+  const label = String(index);
+  if (slot.naming.kind === "unnamed") {
+    const { headers, body } = multipartPartHeaders(encapsulation);
+    return decodePartContent(slot, label, headers.get("content-type"), body);
+  }
+  const part = parseMultipartPart(encapsulation);
+  if (slot.naming.kind === "named" && part.name !== slot.naming.name) {
+    throw new TypeError(`multipart part ${index} is not named ${JSON.stringify(slot.naming.name)}`);
+  }
+  if (slot.filename !== true && part.filename !== undefined) {
+    throw new TypeError(`multipart part ${index} carries an unexpected filename`);
+  }
+  const member: Record<string, unknown> = {};
+  define(member, part.name, decodePartContent(slot, label, part.contentType, part.body));
+  return member;
+}
+
+function multipartBoundary(contentType: ParsedBodyMediaType): string {
+  const boundary = contentType.parameters.find(([name]) => name === "boundary")?.[1];
+  if (boundary === undefined || !validMultipartBoundary(boundary)) {
+    throw new TypeError("multipart Content-Type has no valid boundary");
+  }
+  return boundary;
+}
+
 function validMultipartBoundary(boundary: string): boolean {
   return (
     boundary.length > 0 &&
@@ -888,7 +998,8 @@ function validMultipartBoundary(boundary: string): boolean {
   );
 }
 
-function parseMultipartParts(bytes: Uint8Array, boundary: string): readonly MultipartPart[] {
+// The bytes of every part between the opening and the closing delimiter, headers included.
+function splitMultipartBody(bytes: Uint8Array, boundary: string): readonly Uint8Array[] {
   const opening = new TextEncoder().encode(`--${boundary}`);
   if (!bodyBytesMatchAt(bytes, opening, 0)) {
     throw new TypeError("multipart body does not start with its boundary");
@@ -902,19 +1013,19 @@ function parseMultipartParts(bytes: Uint8Array, boundary: string): readonly Mult
   }
   cursor = consumeMultipartCrlf(bytes, cursor);
   const delimiter = new TextEncoder().encode(`\r\n--${boundary}`);
-  const parts: MultipartPart[] = [];
+  const encapsulations: Uint8Array[] = [];
   for (;;) {
     const next = findBodyBytes(bytes, delimiter, cursor);
     if (next < 0) {
       throw new TypeError("multipart body has no closing boundary");
     }
-    parts.push(parseMultipartPart(bytes.subarray(cursor, next)));
+    encapsulations.push(bytes.subarray(cursor, next));
     cursor = next + delimiter.length;
     if (bodyBytesMatchAt(bytes, Uint8Array.of(45, 45), cursor)) {
       if (cursor + 2 !== bytes.length) {
         throw new TypeError("multipart closing boundary has trailing bytes");
       }
-      return parts;
+      return encapsulations;
     }
     cursor = consumeMultipartCrlf(bytes, cursor);
   }
@@ -948,7 +1059,15 @@ function bodyBytesMatchAt(haystack: Uint8Array, needle: Uint8Array, start: numbe
   return true;
 }
 
-function parseMultipartPart(encapsulation: Uint8Array): MultipartPart {
+// A part's header fields, by lowercased name, and its body. A part with no header fields at all starts with the blank line that ends them.
+function multipartPartHeaders(encapsulation: Uint8Array): {
+  readonly headers: ReadonlyMap<string, string>;
+  readonly body: Uint8Array;
+} {
+  const crlf = Uint8Array.of(13, 10);
+  if (bodyBytesMatchAt(encapsulation, crlf, 0)) {
+    return { headers: new Map(), body: Uint8Array.from(encapsulation.subarray(2)) };
+  }
   const separator = findBodyBytes(encapsulation, Uint8Array.of(13, 10, 13, 10), 0);
   if (separator < 0) {
     throw new TypeError("multipart part has no header terminator");
@@ -964,17 +1083,24 @@ function parseMultipartPart(encapsulation: Uint8Array): MultipartPart {
     if (headers.has(name)) {
       throw new TypeError(`multipart part repeats header ${name}`);
     }
+    headers.set(name, line.slice(colon + 1).trim());
+  }
+  return { headers, body: Uint8Array.from(encapsulation.subarray(separator + 4)) };
+}
+
+function parseMultipartPart(encapsulation: Uint8Array): MultipartPart {
+  const { headers, body } = multipartPartHeaders(encapsulation);
+  for (const name of headers.keys()) {
     if (name !== "content-disposition" && name !== "content-type") {
       throw new TypeError(`multipart part carries unsupported header ${name}`);
     }
-    headers.set(name, line.slice(colon + 1).trim());
   }
   const disposition = parseMultipartDisposition(headers.get("content-disposition"));
   return {
     name: disposition.name,
     filename: disposition.filename,
     contentType: headers.get("content-type"),
-    body: Uint8Array.from(encapsulation.subarray(separator + 4)),
+    body,
   };
 }
 
@@ -1061,44 +1187,85 @@ function decodeMultipartPart(part: MultipartPart, field: MultipartFieldDescripto
   if (!field.filename && part.filename !== undefined) {
     throw new TypeError(`multipart part ${field.name} carries an unexpected filename`);
   }
-  const payload = multipartPayload(field, part.contentType);
-  if (payload === "binary") {
-    return part.body;
+  return decodePartContent(field, field.name, part.contentType, part.body);
+}
+
+// `label` names the part in an error: its field name, or its index for a part decoded by position.
+function decodePartContent(
+  content: MultipartValueDescriptor | MultipartNestedDescriptor,
+  label: string,
+  contentType: string | undefined,
+  body: Uint8Array,
+): unknown {
+  if (content.payload === "multipart") {
+    return decodeNestedPart(content, label, contentType, body);
   }
-  const text = BODY_UTF8_DECODER.decode(part.body);
+  const payload = multipartPayload(content, label, contentType);
+  if (payload === "binary") {
+    return body;
+  }
+  const text = BODY_UTF8_DECODER.decode(body);
   return payload === "json" ? JSON.parse(text) : text;
 }
 
+// A nested part is split only where its descriptor declares nesting, at the boundary of its own Content-Type (RFC 2046 §5.1.1), which its sender chooses.
+function decodeNestedPart(
+  content: MultipartNestedDescriptor,
+  label: string,
+  contentType: string | undefined,
+  body: Uint8Array,
+): unknown {
+  if (contentType === undefined) {
+    throw new TypeError(`multipart part ${label} has no Content-Type`);
+  }
+  const actual = parseBodyMediaType(contentType);
+  const declared = parseBodyMediaType(content.contentType.value);
+  if (actual === null || declared === null || requestMediaScore(declared, actual, true) !== 2) {
+    throw new TypeError(`multipart part ${label} has the wrong Content-Type`);
+  }
+  try {
+    return "prefix" in content.nested
+      ? decodePositionalBody(body, actual, content.nested)
+      : decodeMultipartBody(body, actual, content.nested);
+  } catch (cause) {
+    throw new TypeError(
+      `multipart part ${label} is not the nested multipart body its Encoding Object declares`,
+      { cause },
+    );
+  }
+}
+
 function multipartPayload(
-  field: MultipartFieldDescriptor,
+  content: MultipartValueDescriptor,
+  label: string,
   contentType: string | undefined,
 ): "json" | "text" | "binary" {
-  if (field.contentType.kind === "none") {
+  if (content.contentType.kind === "none") {
     if (contentType !== undefined) {
-      throw new TypeError(`multipart part ${field.name} carries an unexpected Content-Type`);
+      throw new TypeError(`multipart part ${label} carries an unexpected Content-Type`);
     }
-    return field.payload;
+    return content.payload;
   }
   if (contentType === undefined) {
-    throw new TypeError(`multipart part ${field.name} has no Content-Type`);
+    throw new TypeError(`multipart part ${label} has no Content-Type`);
   }
-  if (field.contentType.kind === "fixed") {
+  if (content.contentType.kind === "fixed") {
     const actual = parseBodyMediaType(contentType);
-    const declared = parseBodyMediaType(field.contentType.value);
+    const declared = parseBodyMediaType(content.contentType.value);
     // A part declared as a multipart media type is a nested multipart body, whose sender chooses its boundary.
     if (
       actual === null ||
       declared === null ||
       requestMediaScore(declared, actual, declared.type === "multipart") !== 2
     ) {
-      throw new TypeError(`multipart part ${field.name} has the wrong Content-Type`);
+      throw new TypeError(`multipart part ${label} has the wrong Content-Type`);
     }
-    return field.payload;
+    return content.payload;
   }
-  const selected = selectPartMedia(contentType, field.contentType.admitted);
-  const payload = field.payloads?.[selected];
+  const selected = selectPartMedia(contentType, content.contentType.admitted);
+  const payload = content.payloads?.[selected];
   if (payload === undefined) {
-    throw new TypeError(`multipart part ${field.name} has no payload decoder`);
+    throw new TypeError(`multipart part ${label} has no payload decoder`);
   }
   return payload;
 }
