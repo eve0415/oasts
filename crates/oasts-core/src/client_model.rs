@@ -46,6 +46,8 @@ const CODE_MULTIPART_STYLE_UNDEFINED: &str = "OASTS5112";
 const CODE_FORM_SCHEMA_UNCONSTRAINED: &str = "OASTS5113";
 /// A multipart response part whose Encoding Object declares a `text/*` contentType although its schema admits no string, so the part keeps the decoding its schema implies.
 const CODE_RESPONSE_PART_CONTENT_TYPE_IGNORED: &str = "OASTS5114";
+/// A `multipart/form-data` request body key that declares a `boundary` parameter. The multipart encoder chooses the boundary its bytes use, so the declared one is never sent.
+const CODE_MULTIPART_BOUNDARY_IGNORED: &str = "OASTS5117";
 const CODE_OAUTH2_EMPTY_FLOWS: &str = "OASTS5403";
 const CODE_OAUTH2_FLOW_REQUIRED_URL: &str = "OASTS5404";
 const CODE_OAUTH2_FLOW_URL: &str = "OASTS5405";
@@ -3083,6 +3085,18 @@ fn diagnose_request_media(
             // rule below is about converting a typed value to text, and a stream has no value to
             // convert. Reaching that rule would refuse a perfectly sendable byte stream over the
             // shape of a schema nothing ever reads.
+        } else if media.essence == "multipart/form-data"
+            && crate::media::declares_parameter(&media.full, "boundary")
+        {
+            sink.push(source_diagnostic(
+                CODE_MULTIPART_BOUNDARY_IGNORED,
+                format!(
+                    "request body media '{}' declares a boundary parameter, which is ignored: the multipart encoder sends the boundary its own bytes use",
+                    media.full
+                ),
+                &media.source,
+                Severity::Warning,
+            ));
         } else if media.essence.starts_with("text/")
             && !is_json(&media.essence)
             && media.schema_present
@@ -3722,6 +3736,62 @@ mod tests {
             })
             .collect();
         (payloads, warnings)
+    }
+
+    #[test]
+    fn a_declared_form_data_boundary_parameter_is_reported_as_ignored() {
+        // Only the form-data key is framed by the multipart encoder; a `multipart/mixed` key is sent as the caller's own bytes, whose boundary the declared parameter describes.
+        let document = json!({
+            "openapi": "3.1.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": {
+                "/upload": { "post": {
+                    "operationId": "upload",
+                    "requestBody": { "content": {
+                        "multipart/form-data; Boundary=abc": { "schema": { "type": "object", "properties": { "note": { "type": "string" } } } },
+                        "multipart/mixed; boundary=xyz": {}
+                    } },
+                    "responses": { "204": { "description": "ok" } }
+                } },
+                "/plain": { "post": {
+                    "operationId": "plain",
+                    "requestBody": { "content": {
+                        "multipart/form-data; charset=utf-8": { "schema": { "type": "object", "properties": { "note": { "type": "string" } } } }
+                    } },
+                    "responses": { "204": { "description": "ok" } }
+                } }
+            }
+        });
+        let (_temp, analyzed, config) = analyzed(
+            &document,
+            json!({ "authEnforcement": "types", "baseUrl": { "source": "runtime" } }),
+        );
+        let mut sink = DiagnosticSink::new();
+        let _ = build_client_model(&analyzed, &config, &mut sink);
+        let reported = sink
+            .as_slice()
+            .iter()
+            .filter(|diagnostic| diagnostic.code == CODE_MULTIPART_BOUNDARY_IGNORED)
+            .map(|diagnostic| {
+                (
+                    diagnostic.severity,
+                    diagnostic
+                        .json_pointer
+                        .as_deref()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    diagnostic.message.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            reported,
+            vec![(
+                Severity::Warning,
+                "/paths/~1upload/post/requestBody/content/multipart~1form-data; Boundary=abc".to_owned(),
+                "request body media 'multipart/form-data;boundary=abc' declares a boundary parameter, which is ignored: the multipart encoder sends the boundary its own bytes use".to_owned(),
+            )]
+        );
     }
 
     #[test]
