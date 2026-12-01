@@ -26,8 +26,9 @@ use foldhash::{HashMap, HashSet, HashSetExt};
 use serde_json::Value;
 
 use crate::client_model::{
-    BodyPlan, ClientModel, FormFieldPlan, MultipartResponsePayload, OperationPlan,
-    PayloadDisposition, PayloadKind, QuerystringEncoding, QuerystringPlan, ResponseMediaPlan,
+    BodyPlan, ClientModel, FormFieldPlan, MultipartResponsePayload, MultipartResponsePlan,
+    OperationPlan, PayloadDisposition, PayloadKind, QuerystringEncoding, QuerystringPlan,
+    ResponseMediaPlan,
 };
 use crate::diag::Diagnostic;
 use crate::ir::{
@@ -697,10 +698,14 @@ fn unconvertible_transform_diagnostics(
                 ));
             }
             if let Some((transforms, advice)) = multipart_response_transform_terms(model, entry) {
+                let decoded = match entry.multipart {
+                    Some(MultipartResponsePlan::Positional(_)) => "array",
+                    _ => "object",
+                };
                 diagnostics.push(source_diagnostic(
                     CODE_UNCONVERTIBLE_TRANSFORM,
                     format!(
-                        "response '{}' entry '{}' applies {transforms}, but its payload is the object its parts decode to rather than the shape its schema renders, and no emitted codec converts that object; {advice}",
+                        "response '{}' entry '{}' applies {transforms}, but its payload is the {decoded} its parts decode to rather than the shape its schema renders, and no emitted codec converts that {decoded}; {advice}",
                         response.match_key, entry.media
                     ),
                     &entry.source,
@@ -721,14 +726,22 @@ fn multipart_response_transform_terms(
     model: &EmissionModel<'_>,
     entry: &ResponseMediaPlan,
 ) -> Option<(String, String)> {
-    let Some(multipart) = &entry.multipart else {
-        return None;
+    let shapes = match entry.multipart.as_ref()? {
+        MultipartResponsePlan::Named(multipart) => multipart
+            .parts
+            .iter()
+            .map(|part| &part.shape)
+            .chain(multipart.open.then_some(&multipart.additional))
+            .collect::<Vec<_>>(),
+        MultipartResponsePlan::Positional(plan) => plan
+            .prefix
+            .iter()
+            .chain(&plan.rest)
+            .map(|part| &part.shape)
+            .collect(),
     };
-    let shapes = multipart
-        .parts
-        .iter()
-        .map(|part| &part.shape)
-        .chain(multipart.open.then_some(&multipart.additional))
+    let shapes = shapes
+        .into_iter()
         .filter(|shape| shape.payload != MultipartResponsePayload::Binary)
         .collect::<Vec<_>>();
     let date_time = shapes
@@ -7249,6 +7262,61 @@ mod operation_pair_tests {
             [
                 "response '200' entry 'multipart/form-data' applies a date/time transform, but its payload is the object its parts decode to rather than the shape its schema renders, and no emitted codec converts that object; set the representation back to string"
             ],
+            "{diagnostics:#?}"
+        );
+    }
+
+    #[test]
+    fn a_converting_part_of_a_response_decoded_by_position_is_refused() {
+        let response = |items: Value| {
+            json!({
+                "openapi": "3.2.0",
+                "info": { "title": "t", "version": "1" },
+                "paths": { "/parts": { "get": {
+                    "operationId": "readParts",
+                    "responses": { "200": { "description": "ok", "content": { "multipart/mixed": {
+                        "schema": { "type": "array", "prefixItems": [{ "type": "string" }], "items": items },
+                        "itemEncoding": { "contentType": "application/json" }
+                    } } } }
+                } } }
+            })
+        };
+        let (_files, diagnostics, has_errors) = compile_document(
+            response(json!({ "type": "object", "properties": {
+                "at": { "type": "string", "format": "date-time" },
+                "count": { "type": "integer", "format": "int64" }
+            } })),
+            |config| {
+                config.types.date_time = DateTimeRepresentation::Date;
+                config.types.integer = IntegerRepresentation::Bigint;
+            },
+        );
+        assert!(has_errors, "{diagnostics:#?}");
+        assert_eq!(
+            refused(&diagnostics),
+            [
+                "response '200' entry 'multipart/mixed' applies a date/time transform and an int64 transform, but its payload is the array its parts decode to rather than the shape its schema renders, and no emitted codec converts that array; set the representation back to string and set the integer representation back to number"
+            ],
+            "{diagnostics:#?}"
+        );
+        // A part decoded to bytes never reaches its schema, so it converts nothing.
+        let (_files, diagnostics, _) = compile_document(
+            json!({
+                "openapi": "3.2.0",
+                "info": { "title": "t", "version": "1" },
+                "paths": { "/parts": { "get": {
+                    "operationId": "readParts",
+                    "responses": { "200": { "description": "ok", "content": { "multipart/mixed": {
+                        "schema": { "type": "array", "prefixItems": [{ "anyOf": [{ "type": "string", "format": "date-time" }, {}] }] },
+                        "prefixEncoding": [{ "contentType": "image/png" }]
+                    } } } }
+                } } }
+            }),
+            date_mode,
+        );
+        assert_eq!(
+            refused(&diagnostics),
+            Vec::<String>::new(),
             "{diagnostics:#?}"
         );
     }

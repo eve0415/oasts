@@ -6,9 +6,10 @@ use std::sync::OnceLock;
 use crate::client_model::{
     AuthAlternative, AuthKind, AuthSchemeUse, BaseUrlPlan, BodyPlan, ClientModel, DecoderClass,
     FieldSerializationPlan, FormFieldPlan, HelperId, MultipartResponsePayload,
-    MultipartResponsePlan, MultipartResponseShape, OperationPlan, ParameterPlan, PartMediaPlan,
-    PartNaming, PartPosition, PayloadDisposition, PayloadKind, PositionalPartPlan,
-    PositionalPartsPlan, QuerystringEncoding, QuerystringPlan, ResponseMatchKind,
+    MultipartResponsePlan, MultipartResponseShape, NamedMultipartResponsePlan, OperationPlan,
+    ParameterPlan, PartHeaderPlan, PartMediaPlan, PartNaming, PartPosition, PayloadDisposition,
+    PayloadKind, PositionalPartPlan, PositionalPartsPlan, PositionalResponsePart,
+    PositionalResponsePlan, QuerystringEncoding, QuerystringPlan, ResponseMatchKind,
     ResponseMediaPlan, ResponsePlan, StreamItems,
 };
 use crate::config::{
@@ -708,8 +709,22 @@ fn emit_operation(
         .iter()
         .map(|parameter| helper_export_name(parameter.resolved.helper))
         .collect::<BTreeSet<_>>();
-    if plan.response_table.iter().any(response_decodes_multipart) {
-        helper_names.insert(MULTIPART_RESPONSE_DECODER);
+    for response in plan
+        .response_table
+        .iter()
+        .filter(|response| response_decodes_multipart(response))
+    {
+        for media in &response.media {
+            match &media.multipart {
+                Some(MultipartResponsePlan::Named(_)) => {
+                    helper_names.insert(MULTIPART_RESPONSE_DECODER);
+                }
+                Some(MultipartResponsePlan::Positional(_)) => {
+                    helper_names.insert(POSITIONAL_RESPONSE_DECODER);
+                }
+                None => {}
+            }
+        }
     }
     if plan_decodes_sse(plan) {
         helper_names.insert(SSE_DECODER);
@@ -2207,6 +2222,7 @@ const CLIENT_MODULE_BINDINGS: &[&str] = &[
     // runtime/serialize
     "decodeJsonSequence",
     "decodeMultipartResponse",
+    "decodePositionalMultipartResponse",
     "encodeJsonLines",
     "encodeJsonSeq",
     "encodeSseEvents",
@@ -2881,14 +2897,6 @@ fn render_positional_input(
     indent: usize,
     axis: TypeAxis,
 ) -> String {
-    // `?` and `[]` bind tighter than `|` and `&`, so a slot rendering a top-level union or intersection (a nullable or composed schema included) is parenthesized there.
-    let parenthesized = |rendered: String| {
-        if renders_top_level_union(&rendered) || renders_top_level_intersection(&rendered) {
-            format!("({rendered})")
-        } else {
-            rendered
-        }
-    };
     let mut slots = parts
         .prefix
         .iter()
@@ -2897,15 +2905,24 @@ fn render_positional_input(
             if part.value.required {
                 rendered
             } else {
-                format!("{}?", parenthesized(rendered))
+                format!("{}?", parenthesize_slot(rendered))
             }
         })
         .collect::<Vec<_>>();
     if let Some(rest) = &parts.rest {
         let rendered = render_positional_part_input(renderer, rest, indent, axis);
-        slots.push(format!("...{}[]", parenthesized(rendered)));
+        slots.push(format!("...{}[]", parenthesize_slot(rendered)));
     }
     format!("[{}]", slots.join(", "))
+}
+
+/// A tuple slot type ready for a `?` or `[]` suffix, which binds tighter than `|` and `&`: a slot rendering a top-level union or intersection (a nullable or composed schema included) is parenthesized.
+fn parenthesize_slot(rendered: String) -> String {
+    if renders_top_level_union(&rendered) || renders_top_level_intersection(&rendered) {
+        format!("({rendered})")
+    } else {
+        rendered
+    }
 }
 
 /// Whether `rendered` is an intersection at bracket depth zero, an ` & ` outside every `()`/`[]`/`{}` pair.
@@ -3171,8 +3188,13 @@ fn multipart_decoding_notes(plan: &OperationPlan) -> Vec<String> {
             continue;
         }
         for entry in &response.media {
-            let Some(multipart) = &entry.multipart else {
-                continue;
+            let multipart = match &entry.multipart {
+                None => continue,
+                Some(MultipartResponsePlan::Positional(plan)) => {
+                    notes.push(positional_decoding_note(response, entry, plan));
+                    continue;
+                }
+                Some(MultipartResponsePlan::Named(plan)) => plan,
             };
             notes.push(format!(
                 "- response {} {}: each part maps to the property named by its Content-Disposition name. A part naming no declared property is kept{}; a declared property with no part is absent; a repeated name is collected into an array property and rejected for any other property; a binary part decodes to Uint8Array. Part filenames and per-part headers are not surfaced.",
@@ -3187,6 +3209,51 @@ fn multipart_decoding_notes(plan: &OperationPlan) -> Vec<String> {
         }
     }
     notes
+}
+
+/// The TSDoc note of a multipart response branch decoded by position: the order rule, what fails the decode, and what an unknown part and a part's headers decode to.
+fn positional_decoding_note(
+    response: &ResponsePlan,
+    entry: &ResponseMediaPlan,
+    plan: &PositionalResponsePlan,
+) -> String {
+    let parts = plan.prefix.iter().chain(&plan.rest).collect::<Vec<_>>();
+    let mut note = format!(
+        "- response {} {}: the parts decode in order into the array, part i as item i",
+        response.match_key, entry.media
+    );
+    if parts.iter().any(|part| part.naming != PartNaming::Unnamed) {
+        note.push_str(", each to a one-member object keyed by its Content-Disposition name, which must be the property name wherever its item schema declares one");
+    } else {
+        note.push_str(", with no Content-Disposition read");
+    }
+    note.push('.');
+    match (plan.required, plan.closed) {
+        (0, false) => {}
+        (required, false) => note.push_str(&format!(
+            " A response with fewer parts than the {required} its schema requires fails to decode."
+        )),
+        (required, true) => note.push_str(&format!(
+            " A response with fewer parts than the {required} its schema requires, or more than the {} it admits, fails to decode.",
+            plan.prefix.len()
+        )),
+    }
+    if parts
+        .iter()
+        .any(|part| part.shape.payload == MultipartResponsePayload::Wire)
+    {
+        note.push_str(" A part typed unknown decodes by its own Content-Type and is never split further, so a nested multipart part decodes to its raw bytes.");
+    }
+    if parts
+        .iter()
+        .any(|part| part.shape.payload == MultipartResponsePayload::Binary)
+    {
+        note.push_str(" A binary part decodes to Uint8Array.");
+    }
+    if parts.iter().any(|part| !part.headers.is_empty()) {
+        note.push_str(" A part whose Encoding Object declares headers decodes to an object of its body and those headers, as the raw strings received; a missing required header fails the decode.");
+    }
+    note
 }
 
 /// The payload type one declared media entry renders to. A multipart entry is the decoded object;
@@ -3205,7 +3272,12 @@ fn response_entry_payload_type(
     indent: usize,
 ) -> String {
     match &entry.multipart {
-        Some(multipart) => render_multipart_response_type(renderer, multipart, axis, indent),
+        Some(MultipartResponsePlan::Named(multipart)) => {
+            render_multipart_response_type(renderer, multipart, axis, indent)
+        }
+        Some(MultipartResponsePlan::Positional(plan)) => {
+            render_positional_response_type(renderer, plan, axis, indent)
+        }
         None => renderer.media_payload_type(
             media_essence(&entry.media),
             &entry.schema,
@@ -3226,15 +3298,30 @@ fn collect_response_entry_imports(
     axis: TypeAxis,
     imports: &mut BTreeMap<String, BTreeSet<String>>,
 ) {
-    let Some(multipart) = &entry.multipart else {
-        renderer.collect_operation_imports(&entry.schema, TypePosition::Response, axis, imports);
-        return;
+    let shapes = match &entry.multipart {
+        None => {
+            renderer.collect_operation_imports(
+                &entry.schema,
+                TypePosition::Response,
+                axis,
+                imports,
+            );
+            return;
+        }
+        Some(MultipartResponsePlan::Named(multipart)) => multipart
+            .parts
+            .iter()
+            .map(|part| &part.shape)
+            .chain(multipart.open.then_some(&multipart.additional))
+            .collect::<Vec<_>>(),
+        // A part header renders `string` whatever its schema, so only the part bodies name components.
+        Some(MultipartResponsePlan::Positional(plan)) => plan
+            .prefix
+            .iter()
+            .chain(&plan.rest)
+            .map(|part| &part.shape)
+            .collect(),
     };
-    let shapes = multipart
-        .parts
-        .iter()
-        .map(|part| &part.shape)
-        .chain(multipart.open.then_some(&multipart.additional));
     for shape in shapes {
         if shape.payload != MultipartResponsePayload::Binary {
             renderer.collect_operation_imports(
@@ -3255,7 +3342,7 @@ fn collect_response_entry_imports(
 /// produces a mix (`Uint8Array` next to `string`) that no single member covers.
 fn render_multipart_response_type(
     renderer: &TypesEmitter<'_, '_>,
-    plan: &MultipartResponsePlan,
+    plan: &NamedMultipartResponsePlan,
     axis: TypeAxis,
     indent: usize,
 ) -> String {
@@ -3303,6 +3390,60 @@ fn render_multipart_response_type(
     push_indent(&mut output, indent);
     output.push('}');
     output
+}
+
+/// The array a multipart response decoded by position inhabits: a tuple of its prefix slots, the ones past the required count optional, then the rest slot repeated; a response with no prefix is just the rest's array.
+/// A slot is its part's value, a one-member object for array-modelled `multipart/form-data`, or `{ body; headers }` where the part surfaces declared headers, each a raw `string`.
+fn render_positional_response_type(
+    renderer: &TypesEmitter<'_, '_>,
+    plan: &PositionalResponsePlan,
+    axis: TypeAxis,
+    indent: usize,
+) -> String {
+    let part_type = |part: &PositionalResponsePart| {
+        let value = render_multipart_part_type(renderer, &part.shape, axis, indent);
+        match &part.naming {
+            PartNaming::Named(name) => format!("{{ {}: {value} }}", render_property_key(name)),
+            PartNaming::Caller => format!("{{ [name: string]: {value} }}"),
+            PartNaming::Unnamed if part.headers.is_empty() => value,
+            PartNaming::Unnamed => {
+                let headers = part
+                    .headers
+                    .iter()
+                    .map(|header| {
+                        format!(
+                            "{}{}: string",
+                            render_property_key(&header.name),
+                            if header.required { "" } else { "?" }
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                format!("{{ body: {value}; headers: {{ {headers} }} }}")
+            }
+        }
+    };
+    let mut slots = plan
+        .prefix
+        .iter()
+        .enumerate()
+        .map(|(index, part)| {
+            let rendered = part_type(part);
+            if index < plan.required {
+                rendered
+            } else {
+                format!("{}?", parenthesize_slot(rendered))
+            }
+        })
+        .collect::<Vec<_>>();
+    if let Some(rest) = &plan.rest {
+        let rendered = parenthesize_slot(part_type(rest));
+        if slots.is_empty() {
+            return format!("{rendered}[]");
+        }
+        slots.push(format!("...{rendered}[]"));
+    }
+    format!("[{}]", slots.join(", "))
 }
 
 /// One decoded part's type. Binary is the only kind whose runtime value leaves the JSON data model,
@@ -4248,16 +4389,7 @@ fn write_multipart_field(
 
 /// One part descriptor of a body encoded by position, on one line.
 fn write_positional_part(output: &mut String, part: &PositionalPartPlan) {
-    output.push_str("{ naming: ");
-    match &part.naming {
-        PartNaming::Unnamed => output.push_str("{ kind: \"unnamed\" }"),
-        PartNaming::Named(name) => {
-            output.push_str("{ kind: \"named\", name: ");
-            output.push_str(&render_ts_string(name));
-            output.push_str(" }");
-        }
-        PartNaming::Caller => output.push_str("{ kind: \"caller\" }"),
-    }
+    write_part_naming(output, &part.naming);
     output.push_str(", payload: ");
     output.push_str(&render_ts_string(field_payload(&part.value)));
     write_part_content_type(output, &part.value);
@@ -4268,28 +4400,47 @@ fn write_positional_part(output: &mut String, part: &PositionalPartPlan) {
     } else {
         "false"
     });
-    if !part.headers.is_empty() {
-        output.push_str(", headers: [");
-        output.push_str(
-            &part
-                .headers
-                .iter()
-                .map(|header| {
-                    format!(
-                        "{{ name: {}, required: {} }}",
-                        render_ts_string(&header.name),
-                        header.required
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(", "),
-        );
-        output.push(']');
-    }
+    write_part_headers(output, &part.headers);
     if part.value.wrapper.filename {
         output.push_str(", filename: true");
     }
     output.push_str(" }");
+}
+
+/// The opening of a positional part descriptor, through its `naming`, the same in both directions.
+fn write_part_naming(output: &mut String, naming: &PartNaming) {
+    output.push_str("{ naming: ");
+    match naming {
+        PartNaming::Unnamed => output.push_str("{ kind: \"unnamed\" }"),
+        PartNaming::Named(name) => {
+            output.push_str("{ kind: \"named\", name: ");
+            output.push_str(&render_ts_string(name));
+            output.push_str(" }");
+        }
+        PartNaming::Caller => output.push_str("{ kind: \"caller\" }"),
+    }
+}
+
+/// A positional part descriptor's `headers` member, written only when the part declares any.
+fn write_part_headers(output: &mut String, headers: &[PartHeaderPlan]) {
+    if headers.is_empty() {
+        return;
+    }
+    output.push_str(", headers: [");
+    output.push_str(
+        &headers
+            .iter()
+            .map(|header| {
+                format!(
+                    "{{ name: {}, required: {} }}",
+                    render_ts_string(&header.name),
+                    header.required
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+    );
+    output.push(']');
 }
 
 /// The `contentType` member of a multipart part descriptor, followed by `payloads` where the caller selects the media.
@@ -4549,8 +4700,12 @@ fn render_response_decoder(
     if let Some(reviver) = int64_reviver {
         return format!("{{ json: \"int64\", revive: {reviver} }}");
     }
-    let Some(plan) = &media.multipart else {
-        return render_ts_string(decoder_name(media.decoder));
+    let plan = match &media.multipart {
+        None => return render_ts_string(decoder_name(media.decoder)),
+        Some(MultipartResponsePlan::Positional(plan)) => {
+            return render_positional_response_decoder(plan);
+        }
+        Some(MultipartResponsePlan::Named(plan)) => plan,
     };
     let parts = plan
         .parts
@@ -4570,6 +4725,25 @@ fn render_response_decoder(
     )
 }
 
+/// The descriptor of a multipart response decoded by position: the decoder function and its slots.
+fn render_positional_response_decoder(plan: &PositionalResponsePlan) -> String {
+    let slot = |part: &PositionalResponsePart| {
+        let mut output = String::new();
+        write_part_naming(&mut output, &part.naming);
+        output.push_str(", payload: ");
+        output.push_str(&render_ts_string(part.shape.payload.as_str()));
+        write_part_headers(&mut output, &part.headers);
+        output.push_str(" }");
+        output
+    };
+    format!(
+        "{{ decodeParts: {POSITIONAL_RESPONSE_DECODER}, plan: {{ prefix: [{}], rest: {}, required: {} }} }}",
+        plan.prefix.iter().map(slot).collect::<Vec<_>>().join(", "),
+        plan.rest.as_ref().map_or_else(|| "null".to_owned(), slot),
+        plan.required
+    )
+}
+
 fn render_multipart_shape(shape: &MultipartResponseShape) -> String {
     format!(
         "payload: {}, repeated: {}",
@@ -4586,6 +4760,7 @@ fn decoder_name(decoder: DecoderClass) -> &'static str {
         DecoderClass::Streaming(_)
         | DecoderClass::Xml
         | DecoderClass::Multipart
+        | DecoderClass::MultipartPositional
         | DecoderClass::MultipartUnnamed => {
             unreachable!(
                 "multipart entries carry a plan, and undecodable media are diagnosed before emission"
@@ -4597,6 +4772,7 @@ fn decoder_name(decoder: DecoderClass) -> &'static str {
 /// The `serialize.ts` region holding the multipart response decoder, and the name it exports.
 const MULTIPART_RESPONSE_REGION: &str = "multipart-response";
 const MULTIPART_RESPONSE_DECODER: &str = "decodeMultipartResponse";
+const POSITIONAL_RESPONSE_DECODER: &str = "decodePositionalMultipartResponse";
 
 /// The two streaming regions and their exports. `sse-decode` builds on `stream-raw`'s saturating
 /// progress counter, so selecting the first always selects the second; a raw-only client selects
@@ -11722,6 +11898,243 @@ mod tests {
         assert!(
             content.contains("{ contentType: \"multipart/mixed\"; body: [...string[]] }"),
             "{content}"
+        );
+    }
+
+    /// One GET operation, `read`, answering 200 with the given content.
+    fn positional_response_document(content: Value, components: Value) -> Value {
+        json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "components": components,
+            "paths": { "/read": { "get": {
+                "operationId": "read",
+                "responses": { "200": { "description": "ok", "content": content } }
+            } } }
+        })
+    }
+
+    /// The `data` type of the 200 arm of `read`'s result.
+    fn read_data_type(content: &str) -> &str {
+        let start = content
+            .find("| { outcome: 200; ok: true; status: 200; data: ")
+            .expect("the 200 arm")
+            + "| { outcome: 200; ok: true; status: 200; data: ".len();
+        let end = content[start..]
+            .find("; meta: ResponseMeta }")
+            .expect("the arm's meta")
+            + start;
+        &content[start..end]
+    }
+
+    #[test]
+    fn an_ordered_unnamed_multipart_response_decodes_to_a_tuple_by_position() {
+        // OAS 3.2 §4.15.4.6 as a response: the metadata object, the image `{}` with `image/*` makes bytes, then any parts at all.
+        let document = positional_response_document(
+            json!({ "multipart/mixed": {
+                "schema": {
+                    "type": "array",
+                    "prefixItems": [
+                        { "type": "object", "properties": {
+                            "author": { "type": "string" },
+                            "created": { "type": "string", "format": "datetime" },
+                            "copyright": { "type": "string" },
+                            "license": { "type": "string" }
+                        } },
+                        {}
+                    ]
+                },
+                "prefixEncoding": [{}, { "contentType": "image/*" }]
+            } }),
+            json!({}),
+        );
+        let content = emit_validated_operation(document, "read", true, false);
+        assert_eq!(
+            read_data_type(&content),
+            "[{\n    author?: string;\n    /**\n     * @remarks\n     * Constraints\n     * \n     * - format: datetime\n     */\n    created?: string;\n    copyright?: string;\n    license?: string;\n  }, Uint8Array, ...unknown[]]"
+        );
+        assert!(
+            content.contains(
+                r#"media: [["multipart/mixed", { decodeParts: decodePositionalMultipartResponse, plan: { prefix: [{ naming: { kind: "unnamed" }, payload: "json" }, { naming: { kind: "unnamed" }, payload: "binary" }], rest: { naming: { kind: "unnamed" }, payload: "wire" }, required: 2 } }]]"#
+            ),
+            "{content}"
+        );
+        assert!(
+            content.contains(
+                "import { decodePositionalMultipartResponse } from \"../../runtime/serialize.js\";"
+            ),
+            "{content}"
+        );
+        assert!(
+            content.contains(" * - response 200 multipart/mixed: the parts decode in order into the array, part i as item i, with no Content-Disposition read. A response with fewer parts than the 2 its schema requires fails to decode. A part typed unknown decodes by its own Content-Type and is never split further, so a nested multipart part decodes to its raw bytes. A binary part decodes to Uint8Array.\n"),
+            "{content}"
+        );
+    }
+
+    #[test]
+    fn a_schemaless_multipart_response_decodes_to_an_array_of_unknown_parts() {
+        let bare = emit_validated_operation(
+            positional_response_document(json!({ "multipart/mixed": {} }), json!({})),
+            "read",
+            true,
+            false,
+        );
+        assert_eq!(read_data_type(&bare), "unknown[]");
+        assert!(
+            bare.contains(r#"{ decodeParts: decodePositionalMultipartResponse, plan: { prefix: [], rest: { naming: { kind: "unnamed" }, payload: "wire" }, required: 0 } }"#),
+            "{bare}"
+        );
+        assert!(
+            bare.contains(" * - response 200 multipart/mixed: the parts decode in order into the array, part i as item i, with no Content-Disposition read. A part typed unknown decodes by its own Content-Type and is never split further, so a nested multipart part decodes to its raw bytes.\n"),
+            "{bare}"
+        );
+        let described = emit_validated_operation(
+            positional_response_document(
+                json!({ "multipart/mixed": { "schema": {}, "prefixEncoding": [{}, {}] } }),
+                json!({}),
+            ),
+            "read",
+            true,
+            false,
+        );
+        assert_eq!(
+            read_data_type(&described),
+            "[unknown?, unknown?, ...unknown[]]"
+        );
+    }
+
+    #[test]
+    fn a_positional_response_part_with_declared_headers_decodes_to_a_body_and_its_headers() {
+        // `readTail`: an HTML page with a required Content-Location and an optional revision, then any number of `Meta` parts; the header schemas render nothing, since a header arrives as a string.
+        let document = positional_response_document(
+            json!({ "multipart/related": {
+                "schema": {
+                    "type": "array",
+                    "prefixItems": [{ "type": "string" }],
+                    "items": { "$ref": "#/components/schemas/Meta" }
+                },
+                "prefixEncoding": [{
+                    "contentType": "text/html",
+                    "headers": {
+                        "Content-Location": { "required": true, "schema": { "$ref": "#/components/schemas/Location" } },
+                        "X-Revision": { "schema": { "type": "integer" } }
+                    }
+                }]
+            } }),
+            json!({ "schemas": {
+                "Meta": { "type": "object", "properties": { "title": { "type": "string" } } },
+                "Location": { "type": "string", "format": "uri" }
+            } }),
+        );
+        let content = emit_validated_operation(document, "read", true, false);
+        assert_eq!(
+            read_data_type(&content),
+            r#"[{ body: string; headers: { "Content-Location": string; "X-Revision"?: string } }, ...Meta[]]"#
+        );
+        assert!(
+            content.contains(r#"plan: { prefix: [{ naming: { kind: "unnamed" }, payload: "text", headers: [{ name: "Content-Location", required: true }, { name: "X-Revision", required: false }] }], rest: { naming: { kind: "unnamed" }, payload: "json" }, required: 1 }"#),
+            "{content}"
+        );
+        assert!(
+            content.contains("import type { Meta } from \"../../types/components/meta.js\";"),
+            "{content}"
+        );
+        assert!(!content.contains("components/location.js"), "{content}");
+        assert!(
+            content.contains(" * - response 200 multipart/related: the parts decode in order into the array, part i as item i, with no Content-Disposition read. A response with fewer parts than the 1 its schema requires fails to decode. A part whose Encoding Object declares headers decodes to an object of its body and those headers, as the raw strings received; a missing required header fails the decode.\n"),
+            "{content}"
+        );
+    }
+
+    #[test]
+    fn a_closed_positional_response_has_no_rest_and_parenthesizes_optional_unions() {
+        let document = positional_response_document(
+            json!({ "multipart/mixed": {
+                "schema": {
+                    "type": "array",
+                    "prefixItems": [{ "type": "string" }],
+                    "items": false
+                },
+                "prefixEncoding": [{}, {}]
+            } }),
+            json!({}),
+        );
+        let closed = emit_validated_operation(document, "read", true, false);
+        assert_eq!(read_data_type(&closed), "[string]");
+        assert!(
+            closed.contains(r#"plan: { prefix: [{ naming: { kind: "unnamed" }, payload: "text" }], rest: null, required: 1 }"#),
+            "{closed}"
+        );
+        assert!(
+            closed.contains(" * - response 200 multipart/mixed: the parts decode in order into the array, part i as item i, with no Content-Disposition read. A response with fewer parts than the 1 its schema requires, or more than the 1 it admits, fails to decode.\n"),
+            "{closed}"
+        );
+        let unions = emit_validated_operation(
+            positional_response_document(
+                json!({ "multipart/mixed": {
+                    "schema": {
+                        "type": "array",
+                        "prefixItems": [{ "type": "string" }],
+                        "items": { "type": ["string", "null"] }
+                    },
+                    "prefixEncoding": [{}, {}]
+                } }),
+                json!({}),
+            ),
+            "read",
+            true,
+            false,
+        );
+        assert_eq!(
+            read_data_type(&unions),
+            "[string, (string | null)?, ...(string | null)[]]"
+        );
+    }
+
+    #[test]
+    fn a_component_named_like_the_positional_response_decoder_is_imported_under_an_alias() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let document = positional_response_document(
+            json!({ "multipart/mixed": { "schema": { "type": "array", "items": { "$ref": "#/components/schemas/Thing" } } } }),
+            json!({ "schemas": { "Thing": { "type": "object", "properties": { "a": { "type": "string" } } } } }),
+        );
+        fs::write(
+            temp.path().join("openapi.json"),
+            serde_json::to_vec_pretty(&document).expect("document JSON"),
+        )
+        .expect("document");
+        let config = json!({
+            "schemaVersion": 1,
+            "input": { "path": "openapi.json" },
+            "output": "generated",
+            "artifacts": { "types": true, "client": true },
+            "client": { "authEnforcement": "types", "baseUrl": { "source": "runtime" } },
+            "naming": { "overrides": { "schemas": { "Thing": "decodePositionalMultipartResponse" } } },
+            "validation": { "engine": "off", "unchecked": "allow" }
+        });
+        let config = load_single_from_json(
+            &temp.path().join("oasts.json"),
+            &serde_json::to_vec(&config).expect("config JSON"),
+        )
+        .expect("resolved config");
+        let mut sink = DiagnosticSink::new();
+        let graph = load_graph(&config, &mut InputRecorder::off(), &mut sink).expect("graph");
+        let ir = parse(&graph, &mut sink).expect("IR");
+        let analyzed = analyze(ir, &config, &mut sink);
+        let client = build_client_model(&analyzed, &config, &mut sink);
+        let mut registrar = Registrar::new(&mut sink);
+        let model = EmissionModel::new(&analyzed, &config, "digest".to_owned(), &mut registrar);
+        let files = emit_client_from_model(&model, &mut registrar, &client);
+        drop(model);
+        assert_eq!(sink.into_sorted_vec(), Vec::<Diagnostic>::new());
+        let content = operation_file(&files, "read");
+        assert!(
+            content.contains("import type { decodePositionalMultipartResponse as decodePositionalMultipartResponseBody } from \"../../types/components/decodepositionalmultipartresponse.js\";"),
+            "{content}"
+        );
+        assert_eq!(
+            read_data_type(&content),
+            "decodePositionalMultipartResponseBody[]"
         );
     }
 }

@@ -11,6 +11,8 @@ pub enum ResponseMediaKind {
     Json,
     Xml,
     Multipart,
+    /// An OpenAPI 3.2 multipart media type other than `multipart/form-data` decoded by position (§4.14.5.2): its array schema, or the lack of one, orders the parts.
+    MultipartPositional,
     MultipartUnnamed,
     Text,
     Binary,
@@ -28,6 +30,7 @@ impl ResponseMediaKind {
             Self::Json
             | Self::Xml
             | Self::Multipart
+            | Self::MultipartPositional
             | Self::MultipartUnnamed
             | Self::Text
             | Self::Binary => None,
@@ -181,8 +184,21 @@ pub(crate) enum ResponseSchemaProjection {
     Unsupported,
 }
 
+/// How an OpenAPI 3.2 multipart response's schema lays its parts out, as decoding by position reads it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum MultipartLayout {
+    /// Decoding by position does not apply: an earlier OpenAPI version, a media type range, or an ignored `itemSchema`.
+    NotPositional,
+    /// The parts are decoded by position.
+    Positional,
+    /// An OpenAPI 3.2 multipart media type other than `multipart/form-data` whose schema is neither an array schema nor unconstrained.
+    NotArray,
+}
+
 pub(crate) trait ResponseMediaProjector {
     fn response_schema_projection(&self, schema: &SchemaNode) -> ResponseSchemaProjection;
+    /// The layout of a multipart response media type, decided by the same slot rules a request body encoded by position takes.
+    fn multipart_layout(&self, media: &MediaType) -> MultipartLayout;
 }
 
 /// `text/event-stream` is a streaming branch whether or not it carries the mark, and its schema
@@ -223,10 +239,14 @@ fn classify_buffered_media(
         ResponseMediaKind::Xml
     } else if is_xml(&media.essence) {
         ResponseMediaKind::Binary
-    } else if media.essence == "multipart/form-data" {
-        ResponseMediaKind::Multipart
     } else if media.essence.starts_with("multipart/") {
-        ResponseMediaKind::MultipartUnnamed
+        if projector.multipart_layout(media) == MultipartLayout::Positional {
+            ResponseMediaKind::MultipartPositional
+        } else if media.essence == "multipart/form-data" {
+            ResponseMediaKind::Multipart
+        } else {
+            ResponseMediaKind::MultipartUnnamed
+        }
     } else if media.essence == "application/x-www-form-urlencoded"
         || media.essence.starts_with("text/")
     {
@@ -288,6 +308,17 @@ fn response_media_diagnostic(
                 media.essence
             ),
         ),
+        ResponseMediaKind::MultipartUnnamed
+            if projector.multipart_layout(media) == MultipartLayout::NotArray =>
+        {
+            (
+                "OASTS5202",
+                format!(
+                    "in OpenAPI 3.2 a multipart response other than multipart/form-data is decoded by position when its schema is an array schema or unconstrained; response media '{}' declares a schema that is neither",
+                    media.essence
+                ),
+            )
+        }
         ResponseMediaKind::MultipartUnnamed => (
             "OASTS5202",
             format!(
@@ -312,6 +343,7 @@ fn response_media_diagnostic(
         ResponseMediaKind::Streaming(_)
         | ResponseMediaKind::Json
         | ResponseMediaKind::Multipart
+        | ResponseMediaKind::MultipartPositional
         | ResponseMediaKind::Text
         | ResponseMediaKind::Binary => return None,
     };

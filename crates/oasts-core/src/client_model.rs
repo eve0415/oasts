@@ -25,7 +25,7 @@ pub use crate::response_media::ResponseMediaKind as DecoderClass;
 #[cfg(test)]
 use crate::response_media::response_status_name;
 use crate::response_media::{
-    ResponseMediaProjector, ResponseSchemaProjection, classify_response_media,
+    MultipartLayout, ResponseMediaProjector, ResponseSchemaProjection, classify_response_media,
     diagnose_operation_response_media, diagnose_unchecked_raw_streams, media_stream_kind,
     xml_requires_structural_mapping,
 };
@@ -481,7 +481,7 @@ pub struct ResponseMediaPlan {
     /// unconstrained default here rather than erasing it, so the client renders the same payload
     /// type the types artifact does for that entry.
     pub schema: SchemaNode,
-    /// Per-part decoding plan, present exactly when `decoder` is `Multipart`. Both the emitted
+    /// Per-part decoding plan, present exactly when `decoder` is `Multipart` (decoded by name) or `MultipartPositional` (decoded by position). Both the emitted
     /// descriptor and the emitted payload type read it, so the bytes the runtime produces and the
     /// type the caller sees are derived from one classification.
     pub multipart: Option<MultipartResponsePlan>,
@@ -537,8 +537,41 @@ pub struct MultipartResponsePartPlan {
     pub shape: MultipartResponseShape,
 }
 
+/// How the parts of a multipart response decode, by the classification its media type took.
+/// Both plans are boxed, because either is much larger than the rest of a media plan, which every other media type carries too.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct MultipartResponsePlan {
+pub enum MultipartResponsePlan {
+    /// `multipart/form-data` decoded into an object, each part under the property its Content-Disposition name selects.
+    Named(Box<NamedMultipartResponsePlan>),
+    /// An OpenAPI 3.2 multipart response decoded by position into an array (§4.14.5.2), array-modelled `multipart/form-data` included (§4.14.5.3).
+    Positional(Box<PositionalResponsePlan>),
+}
+
+/// The slots of an OpenAPI 3.2 multipart response decoded by position: part `i` decodes under `prefix[i]` and every later part under `rest`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PositionalResponsePlan {
+    /// One slot per leading part: the `prefixItems` entries, extended by `prefixEncoding` entries past them when later parts are admitted.
+    pub prefix: Vec<PositionalResponsePart>,
+    /// The slot of every part after the prefix, `None` exactly when `closed`.
+    pub rest: Option<PositionalResponsePart>,
+    /// How many leading parts a response must carry: the `prefixItems` count. Fewer is a decode failure.
+    pub required: usize,
+    /// Whether no part may follow the prefix (`items: false`), so one that does is a decode failure.
+    pub closed: bool,
+}
+
+/// One slot of a multipart response decoded by position.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PositionalResponsePart {
+    pub naming: PartNaming,
+    /// How the part's body decodes, under `PartPosition::ByPosition`, so an array value is one part. For a part of array-modelled `multipart/form-data` the shape is that of its item's single property.
+    pub shape: MultipartResponseShape,
+    /// The part headers the decoded value surfaces, as raw strings in a `{ body, headers }` wrapper, when its Encoding Object declares any it can carry. A part of array-modelled `multipart/form-data` has none.
+    pub headers: Vec<PartHeaderPlan>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NamedMultipartResponsePlan {
     /// Declared properties in schema order; a part's `Content-Disposition` name selects one.
     pub parts: Vec<MultipartResponsePartPlan>,
     /// The shape a part naming no declared property decodes under. Present whatever the schema says
@@ -680,6 +713,11 @@ pub fn build_client_model(
                 .request_body
                 .as_ref()
                 .and_then(|body| build_body_plan(&body.media_types, &projector));
+            for response in &operation.responses {
+                for media in &response.media_types {
+                    diagnose_positional_response_media(media, &projector, sink);
+                }
+            }
             let response_table = response_table(operation, oas_version, &projector, sink);
             let accept = build_accept(operation.responses.iter().flat_map(|response| {
                 response
@@ -1236,54 +1274,118 @@ impl<'a> PositionalSlots<'a> {
     }
 }
 
-/// The slots of a request body encoded by position, or why the body is not encoded by position: the one decision the body plan, its diagnostics and the boundary warning all take.
-/// Only an OpenAPI 3.2 multipart media type that is one concrete media type, sent buffered, with no `itemSchema` (which keeps it as it is without one) and an array schema, is encoded by position; `multipart/form-data` then is array-modelled (§4.14.5.3).
-/// Slot `i` takes `prefixItems[i]`, or past them the rest schema, and `prefixEncoding[i]`, or past it `itemEncoding` (§4.14.5.2); `prefixEncoding` entries past `prefixItems` add optional slots when later items are admitted, and an unconstrained rest (`items` absent or `true`) is a slot only when `itemEncoding` describes it.
-/// The reasons are tried in order, so the first that applies is the one reported.
+/// Which side of an exchange a multipart media type ordered by position is on: a request body the client encodes, or a response it decodes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PositionalDirection {
+    Request,
+    Response,
+}
+
+/// Why a multipart media type is not ordered by position.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NotPositional {
+    ItemSchema,
+    Range,
+    Streamed,
+    FormDataUnconstrained,
+    Unconstrained,
+    NotArray,
+    Composed,
+}
+
+impl NotPositional {
+    fn reason(self, direction: PositionalDirection) -> &'static str {
+        match direction {
+            PositionalDirection::Request => match self {
+                Self::ItemSchema => {
+                    "itemSchema is not supported on a multipart media type, which is then sent as it would be without one, not encoded by position"
+                }
+                Self::Range => {
+                    "the media type is a range, so the body is sent as the caller's raw bytes, not encoded by position"
+                }
+                Self::Streamed => {
+                    "the body is marked x-oasts-streaming, so it is sent as the caller's byte stream, not encoded by position"
+                }
+                Self::FormDataUnconstrained => {
+                    "the body has no array schema, so it is encoded by name, not by position"
+                }
+                Self::Unconstrained => {
+                    "the body has no array schema, so it is sent as the caller's raw bytes"
+                }
+                Self::NotArray => {
+                    "the body schema is not an array schema, so the body is not encoded by position"
+                }
+                Self::Composed => {
+                    "the body schema is an array only through allOf, oneOf or anyOf, which encoding by position does not resolve"
+                }
+            },
+            PositionalDirection::Response => match self {
+                Self::ItemSchema => {
+                    "itemSchema is not supported on a multipart media type, so the response is not decoded by position"
+                }
+                Self::Range => {
+                    "the media type is a range, so the response is not decoded by position"
+                }
+                Self::Streamed => {
+                    "the response is marked x-oasts-streaming, so it is read as a byte stream, not decoded by position"
+                }
+                Self::FormDataUnconstrained | Self::Unconstrained => {
+                    "the response has no array schema, so it is decoded by name, not by position"
+                }
+                Self::NotArray => {
+                    "the response schema is not an array schema, so the response is not decoded by position"
+                }
+                Self::Composed => {
+                    "the response schema is an array only through allOf, oneOf or anyOf, which decoding by position does not resolve"
+                }
+            },
+        }
+    }
+}
+
+/// The slots of a multipart media type ordered by position, or why it is not: the one decision the body plan, the response plan, their diagnostics and the boundary warning all take.
+/// Only an OpenAPI 3.2 multipart media type that is one concrete media type with no `itemSchema` (which keeps it as it is without one) and an array schema is ordered by position; `multipart/form-data` then is array-modelled (§4.14.5.3).
+/// A request body must also be sent buffered; a response marked `x-oasts-streaming` is classified first and then read as a byte stream, so the mark is not decided here.
+/// A response other than `multipart/form-data` with no schema, or an unconstrained one, is ordered by position too, as items constrained by nothing (§4.14.5.2).
+/// Slot `i` takes `prefixItems[i]`, or past them the rest schema, and `prefixEncoding[i]`, or past it `itemEncoding` (§4.14.5.2); `prefixEncoding` entries past `prefixItems` add optional slots when later items are admitted.
+/// An unconstrained rest (`items` absent or `true`) is a slot of a request body only when `itemEncoding` describes it, and always a slot of a response, whose later parts are decoded by their own Content-Type.
+/// The reasons are tried in order, so the first that applies is the one reported; `None` is a media type that is not an OpenAPI 3.2 multipart media type at all, which never carries positional Encoding Objects either.
 fn positional_decision<'a>(
     media: &'a MediaType,
     projector: &'a PrimitiveDomainProjector<'_>,
-) -> Result<PositionalSlots<'a>, &'static str> {
-    if media.oas_version < OasVersion::V3_2
-        || !media.essence.starts_with("multipart/")
-        || media.sequence.is_some()
-    {
-        return Err("only an OpenAPI 3.2 multipart media type is encoded by position");
-    }
+    direction: PositionalDirection,
+) -> Option<Result<PositionalSlots<'a>, NotPositional>> {
+    (media.oas_version >= OasVersion::V3_2
+        && media.essence.starts_with("multipart/")
+        && media.sequence.is_none())
+    .then(|| positional_slots_of(media, projector, direction))
+}
+
+fn positional_slots_of<'a>(
+    media: &'a MediaType,
+    projector: &'a PrimitiveDomainProjector<'_>,
+    direction: PositionalDirection,
+) -> Result<PositionalSlots<'a>, NotPositional> {
     if media.item_schema_ignored {
-        return Err(
-            "itemSchema is not supported on a multipart media type, which is then sent as it would be without one, not encoded by position",
-        );
+        return Err(NotPositional::ItemSchema);
     }
     if media.range_kind != MediaRangeKind::Concrete {
-        return Err(
-            "the media type is a range, so the body is sent as the caller's raw bytes, not encoded by position",
-        );
+        return Err(NotPositional::Range);
     }
-    if media_stream_kind(media).is_some() {
-        return Err(
-            "the body is marked x-oasts-streaming, so it is sent as the caller's byte stream, not encoded by position",
-        );
+    let request = direction == PositionalDirection::Request;
+    if request && media_stream_kind(media).is_some() {
+        return Err(NotPositional::Streamed);
     }
     let form_data = media.essence == "multipart/form-data";
     let (prefix, rest) = match positional_shape(&media.schema, projector) {
         PositionalShape::Slots { prefix, rest } => (prefix, rest),
         PositionalShape::Unconstrained if form_data => {
-            return Err("the body has no array schema, so it is encoded by name, not by position");
+            return Err(NotPositional::FormDataUnconstrained);
         }
-        PositionalShape::Unconstrained => {
-            return Err("the body has no array schema, so it is sent as the caller's raw bytes");
-        }
-        PositionalShape::NotArray => {
-            return Err(
-                "the body schema is not an array schema, so the body is not encoded by position",
-            );
-        }
-        PositionalShape::Composed => {
-            return Err(
-                "the body schema is an array only through allOf, oneOf or anyOf, which encoding by position does not resolve",
-            );
-        }
+        PositionalShape::Unconstrained if request => return Err(NotPositional::Unconstrained),
+        PositionalShape::Unconstrained => (&[][..], PositionalRest::Allowed),
+        PositionalShape::NotArray => return Err(NotPositional::NotArray),
+        PositionalShape::Composed => return Err(NotPositional::Composed),
     };
     let item_encoding = media.item_encoding.as_deref();
     let (rest_schema, opens_rest) = match rest {
@@ -1295,7 +1397,7 @@ fn positional_decision<'a>(
                     ..SchemaMeta::default()
                 },
             })),
-            item_encoding.is_some(),
+            !request || item_encoding.is_some(),
         ),
         PositionalRest::Forbidden => (None, false),
     };
@@ -1334,7 +1436,7 @@ fn positional_slots<'a>(
     media: &'a MediaType,
     projector: &'a PrimitiveDomainProjector<'_>,
 ) -> Option<PositionalSlots<'a>> {
-    positional_decision(media, projector).ok()
+    positional_decision(media, projector, PositionalDirection::Request)?.ok()
 }
 
 /// Whether a request body media type is planned as a body encoded by position, array-modelled `multipart/form-data` included, so no by-name property correlation applies to it.
@@ -2291,7 +2393,7 @@ fn multipart_response_plan(
     version: OasVersion,
     projector: &PrimitiveDomainProjector<'_>,
     sink: &mut DiagnosticSink,
-) -> MultipartResponsePlan {
+) -> NamedMultipartResponsePlan {
     // Nothing constrains the part, so the property renders as `unknown` and the wire classifies it.
     // The node is synthesized rather than borrowed from the object: the object's own schema would
     // render as the whole decoded type, which is not what an undeclared part carries.
@@ -2308,7 +2410,7 @@ fn multipart_response_plan(
         ..
     }) = projector.resolve_schema(schema)
     else {
-        return MultipartResponsePlan {
+        return NamedMultipartResponsePlan {
             parts: Vec::new(),
             additional: open_fallback(schema),
             open: true,
@@ -2364,11 +2466,75 @@ fn multipart_response_plan(
         // emitted index signature goes away.
         AdditionalProperties::Forbidden => (open_fallback(schema), false),
     };
-    MultipartResponsePlan {
+    NamedMultipartResponsePlan {
         parts,
         additional,
         open,
     }
+}
+
+/// Plans the slots of an OpenAPI 3.2 multipart response decoded by position, or `None` when it is not.
+///
+/// A slot's declared `contentType` comes from its Encoding Object, `prefixEncoding[i]` or `itemEncoding`, and replaces the schema-derived decoding where `declared_response_payload` lets it, with OASTS5114 for a refused `text/*` value, reported once per Encoding Object.
+/// A slot surfaces the part headers its Encoding Object declares and a request part could send (`part_headers`).
+fn positional_response_plan(
+    media: &MediaType,
+    projector: &PrimitiveDomainProjector<'_>,
+    sink: &mut DiagnosticSink,
+) -> Option<PositionalResponsePlan> {
+    let slots = positional_decision(media, projector, PositionalDirection::Response)?.ok()?;
+    let mut reported: Vec<SourceRef> = Vec::new();
+    let mut part = |index: usize, slot: &PositionalSlot<'_>| -> Option<PositionalResponsePart> {
+        let (naming, value, encoding, headers) = (
+            PartNaming::Unnamed,
+            slot.schema.clone(),
+            slot.encoding,
+            part_headers(slot.encoding, projector).sent,
+        );
+        let declared = encoding.and_then(|encoding| encoding.content_type.as_deref());
+        let (shape, refused) = multipart_response_shape(
+            &value,
+            declared,
+            media.oas_version,
+            PartPosition::ByPosition,
+            projector,
+        );
+        if let (Some(encoding), Some(refused)) = (encoding, refused)
+            && !reported.contains(&encoding.source)
+        {
+            reported.push(encoding.source.clone());
+            sink.push(source_diagnostic(
+                CODE_RESPONSE_PART_CONTENT_TYPE_IGNORED,
+                format!(
+                    "multipart response part {index} declares contentType {refused:?}, but its schema admits no string, so the part decodes as {} instead",
+                    shape.payload.as_str()
+                ),
+                &encoding.source,
+                Severity::Warning,
+            ));
+        }
+        Some(PositionalResponsePart {
+            naming,
+            shape,
+            headers,
+        })
+    };
+    let prefix = slots
+        .prefix
+        .iter()
+        .enumerate()
+        .map(|(index, slot)| part(index, slot))
+        .collect::<Option<Vec<_>>>()?;
+    let rest = match &slots.rest {
+        Some(slot) => Some(part(prefix.len(), slot)?),
+        None => None,
+    };
+    Some(PositionalResponsePlan {
+        required: slots.prefix.iter().filter(|slot| slot.required).count(),
+        closed: rest.is_none(),
+        prefix,
+        rest,
+    })
 }
 
 fn multipart_response_shape(
@@ -2529,18 +2695,31 @@ fn response_table(
                     // distinct arm. Decoding uses the essence plus the schema projection for the
                     // XML-family opaque-vs-structural distinction.
                     let decoder = classify_response_media(media, projector);
-                    ResponseMediaPlan {
-                        media: media.full.clone(),
-                        decoder,
-                        multipart: (decoder == DecoderClass::Multipart).then(|| {
+                    let multipart = match decoder {
+                        DecoderClass::Multipart => Some(MultipartResponsePlan::Named(Box::new(
                             multipart_response_plan(
                                 &media.schema,
                                 &media.encodings,
                                 oas_version,
                                 projector,
                                 sink,
-                            )
-                        }),
+                            ),
+                        ))),
+                        DecoderClass::MultipartPositional => {
+                            positional_response_plan(media, projector, sink)
+                                .map(|plan| MultipartResponsePlan::Positional(Box::new(plan)))
+                        }
+                        DecoderClass::Streaming(_)
+                        | DecoderClass::Json
+                        | DecoderClass::Xml
+                        | DecoderClass::MultipartUnnamed
+                        | DecoderClass::Text
+                        | DecoderClass::Binary => None,
+                    };
+                    ResponseMediaPlan {
+                        media: media.full.clone(),
+                        decoder,
+                        multipart,
                         schema: media.schema.clone(),
                         streaming_marked: media.streaming_marked,
                         source: media.source.clone(),
@@ -3666,30 +3845,21 @@ fn diagnose_positional_media(
     projector: &PrimitiveDomainProjector<'_>,
     sink: &mut DiagnosticSink,
 ) {
-    if media.prefix_encodings.is_empty() && media.item_encoding.is_none() {
+    let (Some((fields, verb)), Some(decision)) = (
+        positional_fields(media),
+        positional_decision(media, projector, PositionalDirection::Request),
+    ) else {
         return;
-    }
-    let slots = match positional_decision(media, projector) {
+    };
+    let slots = match decision {
         Ok(slots) => slots,
         Err(reason) => {
-            let fields = match (
-                media.prefix_encodings.is_empty(),
-                media.item_encoding.is_none(),
-            ) {
-                (false, false) => "prefixEncoding and itemEncoding",
-                (false, true) => "prefixEncoding",
-                (true, _) => "itemEncoding",
-            };
+            let reason = reason.reason(PositionalDirection::Request);
             sink.push(source_diagnostic(
                 CODE_POSITIONAL_ENCODING_IGNORED,
                 format!(
-                    "{fields} on request body media '{}' {} ignored: {reason}",
-                    media.full,
-                    if fields.contains(" and ") {
-                        "are"
-                    } else {
-                        "is"
-                    }
+                    "{fields} on request body media '{}' {verb} ignored: {reason}",
+                    media.full
                 ),
                 &media.source,
                 Severity::Warning,
@@ -3723,6 +3893,48 @@ fn diagnose_positional_media(
             ));
         }
     }
+}
+
+/// The positional Encoding Object fields a media type declares, as a diagnostic names them, and the verb that agrees with them, or `None` when it declares none.
+fn positional_fields(media: &MediaType) -> Option<(&'static str, &'static str)> {
+    match (
+        media.prefix_encodings.is_empty(),
+        media.item_encoding.is_none(),
+    ) {
+        (false, false) => Some(("prefixEncoding and itemEncoding", "are")),
+        (false, true) => Some(("prefixEncoding", "is")),
+        (true, false) => Some(("itemEncoding", "is")),
+        (true, true) => None,
+    }
+}
+
+/// Reports `prefixEncoding` and `itemEncoding` on an OpenAPI 3.2 multipart response that is not decoded by position (OASTS5116), with the first reason that applies: the reasons a request body shares, or the `x-oasts-streaming` mark, which makes a response a byte stream after it is classified.
+fn diagnose_positional_response_media(
+    media: &MediaType,
+    projector: &PrimitiveDomainProjector<'_>,
+    sink: &mut DiagnosticSink,
+) {
+    let (Some((fields, verb)), Some(decision)) = (
+        positional_fields(media),
+        positional_decision(media, projector, PositionalDirection::Response),
+    ) else {
+        return;
+    };
+    let reason = match decision {
+        Err(reason) => reason,
+        Ok(_) if media_stream_kind(media).is_some() => NotPositional::Streamed,
+        Ok(_) => return,
+    };
+    sink.push(source_diagnostic(
+        CODE_POSITIONAL_ENCODING_IGNORED,
+        format!(
+            "{fields} on response media '{}' {verb} ignored: {}",
+            media.full,
+            reason.reason(PositionalDirection::Response)
+        ),
+        &media.source,
+        Severity::Warning,
+    ));
 }
 
 fn form_properties_diagnostic(media: &MediaType, error: FormPropertiesError) -> Diagnostic {
@@ -4115,6 +4327,26 @@ pub(crate) struct PrimitiveDomainProjector<'ir> {
 }
 
 impl ResponseMediaProjector for PrimitiveDomainProjector<'_> {
+    fn multipart_layout(&self, media: &MediaType) -> MultipartLayout {
+        let Some(decision) = positional_decision(media, self, PositionalDirection::Response) else {
+            return MultipartLayout::NotPositional;
+        };
+        match decision {
+            // Array-modelled `multipart/form-data` responses are not decoded by position yet.
+            Ok(_) if media.essence == "multipart/form-data" => MultipartLayout::NotPositional,
+            Ok(_) => MultipartLayout::Positional,
+            Err(
+                NotPositional::FormDataUnconstrained
+                | NotPositional::Unconstrained
+                | NotPositional::NotArray
+                | NotPositional::Composed,
+            ) => MultipartLayout::NotArray,
+            Err(NotPositional::ItemSchema | NotPositional::Range | NotPositional::Streamed) => {
+                MultipartLayout::NotPositional
+            }
+        }
+    }
+
     fn response_schema_projection(&self, schema: &SchemaNode) -> ResponseSchemaProjection {
         match self.project(schema) {
             Projection::Known(domain)
@@ -4432,6 +4664,32 @@ mod tests {
     use crate::parse::parse;
     use crate::semantic::{Analyzed, analyze};
 
+    impl MultipartResponsePlan {
+        fn into_named(self) -> Option<NamedMultipartResponsePlan> {
+            if let Self::Named(plan) = self {
+                Some(*plan)
+            } else {
+                None
+            }
+        }
+
+        fn as_named(&self) -> Option<&NamedMultipartResponsePlan> {
+            if let Self::Named(plan) = self {
+                Some(plan)
+            } else {
+                None
+            }
+        }
+
+        fn as_positional(&self) -> Option<&PositionalResponsePlan> {
+            if let Self::Positional(plan) = self {
+                Some(plan)
+            } else {
+                None
+            }
+        }
+    }
+
     fn analyzed(document: &Value, client: Value) -> (TempDir, Analyzed, ResolvedConfig) {
         let (temp, analyzed, config, sink) = analyzed_with_diagnostics(document, client);
         assert!(!sink.has_errors(), "{:#?}", sink.as_slice());
@@ -4526,6 +4784,7 @@ mod tests {
             json!({ "type": "object", "properties": { "field": property } }),
         ))
         .multipart
+        .and_then(MultipartResponsePlan::into_named)
         .expect("multipart plan");
         plan.parts[0].shape.payload
     }
@@ -4580,6 +4839,7 @@ mod tests {
         let plan = model.operations[0].response_table[0].media[0]
             .multipart
             .clone()
+            .and_then(MultipartResponsePlan::into_named)
             .expect("multipart plan");
         let payloads = plan
             .parts
@@ -4754,6 +5014,7 @@ mod tests {
         let response = operation.response_table[0].media[0]
             .multipart
             .as_ref()
+            .and_then(MultipartResponsePlan::as_named)
             .expect("multipart response plan")
             .parts
             .iter()
@@ -4881,6 +5142,7 @@ mod tests {
             }),
         ))
         .multipart
+        .and_then(MultipartResponsePlan::into_named)
         .expect("multipart plan");
         assert_eq!(
             arrays.parts[0].shape.payload,
@@ -4916,6 +5178,7 @@ mod tests {
         });
         let plan = response_media_plan(&document)
             .multipart
+            .and_then(MultipartResponsePlan::into_named)
             .expect("multipart plan");
 
         assert_eq!(
@@ -4939,6 +5202,7 @@ mod tests {
             }),
         ))
         .multipart
+        .and_then(MultipartResponsePlan::into_named)
         .expect("multipart plan");
         assert!(cloudflare.parts.is_empty());
         assert!(cloudflare.open);
@@ -4954,6 +5218,7 @@ mod tests {
             json!({ "type": "object", "additionalProperties": false }),
         ))
         .multipart
+        .and_then(MultipartResponsePlan::into_named)
         .expect("multipart plan");
         assert!(!closed.open);
         assert_eq!(closed.additional.payload, MultipartResponsePayload::Wire);
@@ -4966,6 +5231,7 @@ mod tests {
             }
             let plan = response_media_plan(&multipart_document("3.0.3", schema))
                 .multipart
+                .and_then(MultipartResponsePlan::into_named)
                 .expect("multipart plan");
             assert!(plan.open);
             assert_eq!(plan.additional.payload, MultipartResponsePayload::Wire);
@@ -4974,6 +5240,7 @@ mod tests {
         // A response schema that is not object-shaped declares no property to map onto.
         let opaque = response_media_plan(&multipart_document("3.0.3", json!({ "type": "string" })))
             .multipart
+            .and_then(MultipartResponsePlan::into_named)
             .expect("multipart plan");
         assert!(opaque.parts.is_empty());
         assert!(opaque.open);
@@ -13286,6 +13553,578 @@ mod tests {
                 .map(|(code, _, _, message)| (code.as_str(), message.as_str()))
                 .collect::<Vec<_>>(),
             vec![(CODE_FORM_SCHEMA_PROPERTIES, generic)]
+        );
+    }
+
+    /// A GET operation per entry, each answering 200 with the given content, in the given OpenAPI version.
+    fn response_document(version: &str, operations: &[(&str, Value)]) -> Value {
+        let paths = operations
+            .iter()
+            .map(|(id, content)| {
+                (
+                    format!("/{id}"),
+                    json!({ "get": {
+                        "operationId": id,
+                        "responses": { "200": { "description": "ok", "content": content } }
+                    } }),
+                )
+            })
+            .collect::<serde_json::Map<_, _>>();
+        json!({
+            "openapi": version,
+            "info": { "title": "t", "version": "1" },
+            "components": { "schemas": {
+                "List": { "type": "array", "items": { "type": "string" } },
+                "Meta": { "type": "object", "properties": { "title": { "type": "string" } } }
+            } },
+            "paths": paths
+        })
+    }
+
+    /// The first response media plan of every operation, by operation id, and every diagnostic the client model reported.
+    fn response_plans(
+        document: &Value,
+    ) -> (
+        std::collections::BTreeMap<String, ResponseMediaPlan>,
+        Vec<ReportedDiagnostic>,
+    ) {
+        let (_temp, analyzed, config, parse) = analyzed_with_diagnostics(
+            document,
+            json!({ "authEnforcement": "types", "baseUrl": { "source": "runtime" } }),
+        );
+        assert!(!parse.has_errors(), "{:#?}", parse.as_slice());
+        let mut sink = DiagnosticSink::new();
+        let model = build_client_model(&analyzed, &config, &mut sink);
+        let plans = model
+            .operations
+            .iter()
+            .map(|plan| {
+                (
+                    analyzed.ir.operations[plan.operation_index]
+                        .operation_id
+                        .clone()
+                        .unwrap_or_default(),
+                    plan.response_table[0].media[0].clone(),
+                )
+            })
+            .collect();
+        let diagnostics = sink
+            .as_slice()
+            .iter()
+            .map(|diagnostic| {
+                (
+                    diagnostic.code.to_owned(),
+                    diagnostic.severity,
+                    diagnostic
+                        .json_pointer
+                        .as_deref()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    diagnostic.message.clone(),
+                )
+            })
+            .collect();
+        (plans, diagnostics)
+    }
+
+    /// What one slot of a response decoded by position decodes: its naming, its payload kind, and the headers it surfaces with whether each is required.
+    type ResponseSlotSummary = (PartNaming, MultipartResponsePayload, Vec<(String, bool)>);
+
+    fn response_slot_summary(part: &PositionalResponsePart) -> ResponseSlotSummary {
+        (
+            part.naming.clone(),
+            part.shape.payload,
+            part.headers
+                .iter()
+                .map(|header| (header.name.clone(), header.required))
+                .collect(),
+        )
+    }
+
+    /// A positional response plan as its prefix slots, its rest slot, the required count and whether it is closed.
+    fn positional_response_summary(
+        plan: &ResponseMediaPlan,
+    ) -> (
+        Vec<ResponseSlotSummary>,
+        Option<ResponseSlotSummary>,
+        usize,
+        bool,
+    ) {
+        let positional = plan
+            .multipart
+            .as_ref()
+            .and_then(MultipartResponsePlan::as_positional)
+            .expect("a response decoded by position");
+        (
+            positional
+                .prefix
+                .iter()
+                .map(response_slot_summary)
+                .collect(),
+            positional.rest.as_ref().map(response_slot_summary),
+            positional.required,
+            positional.closed,
+        )
+    }
+
+    #[test]
+    fn a_multipart_response_is_decoded_by_position_where_its_schema_orders_the_parts() {
+        let array = || json!({ "type": "array", "items": { "type": "string" } });
+        let object = || json!({ "type": "object", "properties": { "note": { "type": "string" } } });
+        let document = response_document(
+            "3.2.0",
+            &[
+                ("array", json!({ "multipart/mixed": { "schema": array() } })),
+                ("absent", json!({ "multipart/mixed": {} })),
+                ("empty", json!({ "multipart/mixed": { "schema": {} } })),
+                (
+                    "annotated",
+                    json!({ "multipart/mixed": { "schema": { "description": "any parts" } } }),
+                ),
+                (
+                    "object",
+                    json!({ "multipart/mixed": { "schema": object() } }),
+                ),
+                (
+                    "composed",
+                    json!({ "multipart/mixed": { "schema": { "$ref": "#/components/schemas/List", "prefixItems": [{ "type": "string" }] } } }),
+                ),
+                (
+                    "itemSchema",
+                    json!({ "multipart/mixed": { "schema": array(), "itemSchema": { "type": "string" } } }),
+                ),
+                ("range", json!({ "multipart/*": { "schema": array() } })),
+                (
+                    "formArray",
+                    json!({ "multipart/form-data": { "schema": { "type": "array", "items": object() } } }),
+                ),
+                (
+                    "formObject",
+                    json!({ "multipart/form-data": { "schema": object() } }),
+                ),
+                ("formAbsent", json!({ "multipart/form-data": {} })),
+                (
+                    "streamed",
+                    json!({ "multipart/mixed": { "schema": array(), "x-oasts-streaming": true } }),
+                ),
+            ],
+        );
+        let (plans, diagnostics) = response_plans(&document);
+        let decoders = plans
+            .iter()
+            .map(|(id, plan)| (id.as_str(), plan.decoder))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            decoders,
+            vec![
+                ("absent", DecoderClass::MultipartPositional),
+                ("annotated", DecoderClass::MultipartPositional),
+                ("array", DecoderClass::MultipartPositional),
+                ("composed", DecoderClass::MultipartUnnamed),
+                ("empty", DecoderClass::MultipartPositional),
+                ("formAbsent", DecoderClass::Multipart),
+                ("formArray", DecoderClass::Multipart),
+                ("formObject", DecoderClass::Multipart),
+                ("itemSchema", DecoderClass::MultipartUnnamed),
+                ("object", DecoderClass::MultipartUnnamed),
+                ("range", DecoderClass::MultipartUnnamed),
+                ("streamed", DecoderClass::Streaming(StreamKind::Raw)),
+            ]
+        );
+        // A plan is built exactly for the media decoded by position or by name.
+        let planned = plans
+            .iter()
+            .filter(|(_, plan)| plan.multipart.is_some())
+            .map(|(id, _)| id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            planned,
+            [
+                "absent",
+                "annotated",
+                "array",
+                "empty",
+                "formAbsent",
+                "formArray",
+                "formObject"
+            ]
+        );
+        let refused = diagnostics
+            .iter()
+            .filter(|(code, ..)| code == "OASTS5202")
+            .map(|(_, severity, pointer, message)| (*severity, pointer.as_str(), message.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            refused,
+            vec![
+                (
+                    Severity::Error,
+                    "/paths/~1object/get/responses/200/content/multipart~1mixed",
+                    "in OpenAPI 3.2 a multipart response other than multipart/form-data is decoded by position when its schema is an array schema or unconstrained; response media 'multipart/mixed' declares a schema that is neither",
+                ),
+                (
+                    Severity::Error,
+                    "/paths/~1composed/get/responses/200/content/multipart~1mixed",
+                    "in OpenAPI 3.2 a multipart response other than multipart/form-data is decoded by position when its schema is an array schema or unconstrained; response media 'multipart/mixed' declares a schema that is neither",
+                ),
+                (
+                    Severity::Error,
+                    "/paths/~1itemSchema/get/responses/200/content/multipart~1mixed",
+                    "multipart response media 'multipart/mixed' has no part-to-property mapping; only multipart/form-data names its parts (RFC 7578 section 4.2 Content-Disposition), so nothing decides which declared property a part belongs to",
+                ),
+                (
+                    Severity::Error,
+                    "/paths/~1range/get/responses/200/content/multipart~1*",
+                    "multipart response media 'multipart/*' has no part-to-property mapping; only multipart/form-data names its parts (RFC 7578 section 4.2 Content-Disposition), so nothing decides which declared property a part belongs to",
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_multipart_response_before_3_2_is_not_decoded_by_position() {
+        let document = response_document(
+            "3.1.1",
+            &[
+                (
+                    "array",
+                    json!({ "multipart/mixed": { "schema": { "type": "array", "items": { "type": "string" } } } }),
+                ),
+                ("absent", json!({ "multipart/mixed": {} })),
+            ],
+        );
+        let (plans, diagnostics) = response_plans(&document);
+        assert_eq!(plans["array"].decoder, DecoderClass::MultipartUnnamed);
+        assert_eq!(plans["absent"].decoder, DecoderClass::MultipartUnnamed);
+        let messages = diagnostics
+            .iter()
+            .filter(|(code, ..)| code == "OASTS5202")
+            .map(|(.., message)| message.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            messages,
+            ["multipart response media 'multipart/mixed' has no part-to-property mapping; only multipart/form-data names its parts (RFC 7578 section 4.2 Content-Disposition), so nothing decides which declared property a part belongs to";
+                2]
+        );
+    }
+
+    #[test]
+    fn an_ordered_unnamed_multipart_response_decodes_each_part_by_its_slot() {
+        let document = response_document(
+            "3.2.0",
+            &[
+                // OAS 3.2 §4.15.4.6: a JSON metadata part, then an image part whose empty schema `image/*` makes bytes, then any parts at all.
+                (
+                    "readDocument",
+                    json!({ "multipart/mixed": {
+                        "schema": {
+                            "type": "array",
+                            "prefixItems": [
+                                { "type": "object", "properties": { "author": { "type": "string" } } },
+                                {}
+                            ]
+                        },
+                        "prefixEncoding": [{}, { "contentType": "image/*" }]
+                    } }),
+                ),
+                // No schema: any parts, the first two described by position.
+                (
+                    "readPair",
+                    json!({ "multipart/mixed": {
+                        "prefixEncoding": [{}, { "contentType": "text/plain" }]
+                    } }),
+                ),
+                // `items: false` closes the tuple; an array value is one JSON part.
+                (
+                    "closedParts",
+                    json!({ "multipart/mixed": { "schema": {
+                        "type": "array",
+                        "prefixItems": [{ "type": "array", "items": { "type": "string" } }, { "type": "string" }],
+                        "items": false
+                    } } }),
+                ),
+                // An item schema past the prefix decodes every later part.
+                (
+                    "readTail",
+                    json!({ "multipart/mixed": {
+                        "schema": { "type": "array", "prefixItems": [{ "type": "string" }], "items": { "$ref": "#/components/schemas/Meta" } },
+                        "itemEncoding": { "contentType": "application/json" }
+                    } }),
+                ),
+            ],
+        );
+        let (plans, diagnostics) = response_plans(&document);
+        assert_eq!(diagnostics, Vec::<ReportedDiagnostic>::new());
+        let unnamed = |payload| (PartNaming::Unnamed, payload, Vec::new());
+        assert_eq!(
+            positional_response_summary(&plans["readDocument"]),
+            (
+                vec![
+                    unnamed(MultipartResponsePayload::Json),
+                    unnamed(MultipartResponsePayload::Binary)
+                ],
+                Some(unnamed(MultipartResponsePayload::Wire)),
+                2,
+                false
+            )
+        );
+        assert_eq!(
+            positional_response_summary(&plans["readPair"]),
+            (
+                vec![
+                    unnamed(MultipartResponsePayload::Wire),
+                    unnamed(MultipartResponsePayload::Wire)
+                ],
+                Some(unnamed(MultipartResponsePayload::Wire)),
+                0,
+                false
+            )
+        );
+        assert_eq!(
+            positional_response_summary(&plans["closedParts"]),
+            (
+                vec![
+                    unnamed(MultipartResponsePayload::Json),
+                    unnamed(MultipartResponsePayload::Text)
+                ],
+                None,
+                2,
+                true
+            )
+        );
+        // `itemEncoding` describes the prefix slot too, as no `prefixEncoding` entry does (§4.14.5.2).
+        assert_eq!(
+            positional_response_summary(&plans["readTail"]),
+            (
+                vec![unnamed(MultipartResponsePayload::Json)],
+                Some(unnamed(MultipartResponsePayload::Json)),
+                1,
+                false
+            )
+        );
+    }
+
+    #[test]
+    fn a_multipart_response_part_surfaces_the_headers_its_encoding_declares() {
+        // OAS 3.2 §4.15.4.7, as a response: Content-ID is `schema: false` and never present, Content-Location is required.
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "components": { "headers": {
+                "NoContentId": { "schema": false },
+                "ContentLocation": { "required": true, "schema": { "type": "string", "format": "uri" } }
+            } },
+            "paths": { "/page": { "get": {
+                "operationId": "readPage",
+                "responses": { "200": { "description": "ok", "content": {
+                    "multipart/related; type=\"text/html\"": {
+                        "schema": {
+                            "prefixItems": [{ "type": "string" }],
+                            "items": { "anyOf": [{ "type": "string" }, { "$comment": "binary" }] }
+                        },
+                        "prefixEncoding": [{
+                            "contentType": "text/html",
+                            "headers": {
+                                "Content-ID": { "$ref": "#/components/headers/NoContentId" },
+                                "Content-Location": { "$ref": "#/components/headers/ContentLocation" },
+                                "Content-Type": { "schema": { "type": "string" } },
+                                "X-Revision": { "schema": { "type": "integer" } },
+                                "X-Tags": { "schema": { "type": "array", "items": { "type": "string" } } }
+                            }
+                        }],
+                        "itemEncoding": {
+                            "contentType": "text/css,text/javascript,image/*",
+                            "headers": {
+                                "Content-Location": { "$ref": "#/components/headers/ContentLocation" }
+                            }
+                        }
+                    }
+                } } }
+            } } }
+        });
+        let (plans, diagnostics) = response_plans(&document);
+        assert_eq!(diagnostics, Vec::<ReportedDiagnostic>::new());
+        let location = ("Content-Location".to_owned(), true);
+        assert_eq!(
+            positional_response_summary(&plans["readPage"]),
+            (
+                vec![(
+                    PartNaming::Unnamed,
+                    MultipartResponsePayload::Text,
+                    vec![location.clone(), ("X-Revision".to_owned(), false)]
+                )],
+                // The rest admits a string and every listed media type decodes it as text (`image/*` keeps the schema-derived text), so it decodes as text, as a by-name part with that list does.
+                Some((
+                    PartNaming::Unnamed,
+                    MultipartResponsePayload::Text,
+                    vec![location]
+                )),
+                1,
+                false
+            )
+        );
+    }
+
+    #[test]
+    fn a_refused_text_content_type_on_a_positional_response_part_is_reported_once() {
+        let document = response_document(
+            "3.2.0",
+            &[
+                (
+                    "readObjects",
+                    json!({ "multipart/mixed": {
+                        "schema": { "type": "array", "items": { "type": "object" } },
+                        "prefixEncoding": [{ "contentType": "text/plain" }],
+                        "itemEncoding": { "contentType": "text/plain" }
+                    } }),
+                ),
+                // One `itemEncoding` describes both prefix slots and the rest, and is reported once.
+                (
+                    "readShared",
+                    json!({ "multipart/mixed": {
+                        "schema": { "type": "array", "prefixItems": [{ "type": "object" }, { "type": "object" }], "items": { "type": "object" } },
+                        "itemEncoding": { "contentType": "text/plain" }
+                    } }),
+                ),
+            ],
+        );
+        let (plans, diagnostics) = response_plans(&document);
+        assert_eq!(
+            diagnostics,
+            vec![
+                (
+                    CODE_RESPONSE_PART_CONTENT_TYPE_IGNORED.to_owned(),
+                    Severity::Warning,
+                    "/paths/~1readObjects/get/responses/200/content/multipart~1mixed/prefixEncoding/0".to_owned(),
+                    "multipart response part 0 declares contentType \"text/plain\", but its schema admits no string, so the part decodes as json instead".to_owned(),
+                ),
+                (
+                    CODE_RESPONSE_PART_CONTENT_TYPE_IGNORED.to_owned(),
+                    Severity::Warning,
+                    "/paths/~1readObjects/get/responses/200/content/multipart~1mixed/itemEncoding".to_owned(),
+                    "multipart response part 1 declares contentType \"text/plain\", but its schema admits no string, so the part decodes as json instead".to_owned(),
+                ),
+                (
+                    CODE_RESPONSE_PART_CONTENT_TYPE_IGNORED.to_owned(),
+                    Severity::Warning,
+                    "/paths/~1readShared/get/responses/200/content/multipart~1mixed/itemEncoding".to_owned(),
+                    "multipart response part 0 declares contentType \"text/plain\", but its schema admits no string, so the part decodes as json instead".to_owned(),
+                ),
+            ]
+        );
+        assert_eq!(
+            positional_response_summary(&plans["readObjects"]),
+            (
+                vec![(
+                    PartNaming::Unnamed,
+                    MultipartResponsePayload::Json,
+                    Vec::new()
+                )],
+                Some((
+                    PartNaming::Unnamed,
+                    MultipartResponsePayload::Json,
+                    Vec::new()
+                )),
+                0,
+                false
+            )
+        );
+    }
+
+    #[test]
+    fn positional_encodings_on_a_response_not_decoded_by_position_are_reported_as_ignored() {
+        let array = || json!({ "type": "array", "items": { "type": "string" } });
+        let object = || json!({ "type": "object", "properties": { "note": { "type": "string" } } });
+        let document = response_document(
+            "3.2.0",
+            &[
+                (
+                    "object",
+                    json!({ "multipart/mixed": { "schema": object(), "itemEncoding": {} } }),
+                ),
+                (
+                    "composed",
+                    json!({ "multipart/mixed": {
+                        "schema": { "$ref": "#/components/schemas/List", "prefixItems": [{ "type": "string" }] },
+                        "prefixEncoding": [{}]
+                    } }),
+                ),
+                (
+                    "formObject",
+                    json!({ "multipart/form-data": { "schema": object(), "prefixEncoding": [{}], "itemEncoding": {} } }),
+                ),
+                (
+                    "formAbsent",
+                    json!({ "multipart/form-data": { "prefixEncoding": [{}] } }),
+                ),
+                (
+                    "itemSchema",
+                    json!({ "multipart/mixed": { "schema": array(), "itemSchema": { "type": "string" }, "prefixEncoding": [{}] } }),
+                ),
+                (
+                    "range",
+                    json!({ "multipart/*": { "schema": array(), "x-oasts-streaming": true, "prefixEncoding": [{}] } }),
+                ),
+                (
+                    "streamed",
+                    json!({ "multipart/mixed": { "x-oasts-streaming": true, "itemEncoding": {} } }),
+                ),
+                // Decoded by position, so they describe its parts.
+                (
+                    "positional",
+                    json!({ "multipart/mixed": { "schema": array(), "prefixEncoding": [{}], "itemEncoding": {} } }),
+                ),
+                (
+                    "schemaless",
+                    json!({ "multipart/mixed": { "prefixEncoding": [{}] } }),
+                ),
+            ],
+        );
+        let (_, diagnostics) = response_plans(&document);
+        let ignored = diagnostics
+            .iter()
+            .filter(|(code, ..)| code == CODE_POSITIONAL_ENCODING_IGNORED)
+            .map(|(_, severity, pointer, message)| (*severity, pointer.as_str(), message.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ignored,
+            vec![
+                (
+                    Severity::Warning,
+                    "/paths/~1object/get/responses/200/content/multipart~1mixed",
+                    "itemEncoding on response media 'multipart/mixed' is ignored: the response schema is not an array schema, so the response is not decoded by position",
+                ),
+                (
+                    Severity::Warning,
+                    "/paths/~1composed/get/responses/200/content/multipart~1mixed",
+                    "prefixEncoding on response media 'multipart/mixed' is ignored: the response schema is an array only through allOf, oneOf or anyOf, which decoding by position does not resolve",
+                ),
+                (
+                    Severity::Warning,
+                    "/paths/~1formObject/get/responses/200/content/multipart~1form-data",
+                    "prefixEncoding and itemEncoding on response media 'multipart/form-data' are ignored: the response schema is not an array schema, so the response is not decoded by position",
+                ),
+                (
+                    Severity::Warning,
+                    "/paths/~1formAbsent/get/responses/200/content/multipart~1form-data",
+                    "prefixEncoding on response media 'multipart/form-data' is ignored: the response has no array schema, so it is decoded by name, not by position",
+                ),
+                (
+                    Severity::Warning,
+                    "/paths/~1itemSchema/get/responses/200/content/multipart~1mixed",
+                    "prefixEncoding on response media 'multipart/mixed' is ignored: itemSchema is not supported on a multipart media type, so the response is not decoded by position",
+                ),
+                (
+                    Severity::Warning,
+                    "/paths/~1range/get/responses/200/content/multipart~1*",
+                    "prefixEncoding on response media 'multipart/*' is ignored: the media type is a range, so the response is not decoded by position",
+                ),
+                (
+                    Severity::Warning,
+                    "/paths/~1streamed/get/responses/200/content/multipart~1mixed",
+                    "itemEncoding on response media 'multipart/mixed' is ignored: the response is marked x-oasts-streaming, so it is read as a byte stream, not decoded by position",
+                ),
+            ]
         );
     }
 }

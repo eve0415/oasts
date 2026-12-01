@@ -2611,6 +2611,7 @@ fn response_body_axis(
         | ResponseMediaKind::Json
         | ResponseMediaKind::Xml
         | ResponseMediaKind::Multipart
+        | ResponseMediaKind::MultipartPositional
         | ResponseMediaKind::MultipartUnnamed
         | ResponseMediaKind::Text
         | ResponseMediaKind::Binary => TypeAxis::Application,
@@ -2641,6 +2642,7 @@ fn responses_name_sse_event(
                 | ResponseMediaKind::Json
                 | ResponseMediaKind::Xml
                 | ResponseMediaKind::Multipart
+                | ResponseMediaKind::MultipartPositional
                 | ResponseMediaKind::MultipartUnnamed
                 | ResponseMediaKind::Text
                 | ResponseMediaKind::Binary => false,
@@ -2674,6 +2676,7 @@ fn response_payload_kind(
         },
         ResponseMediaKind::Xml
         | ResponseMediaKind::Multipart
+        | ResponseMediaKind::MultipartPositional
         | ResponseMediaKind::MultipartUnnamed
         | ResponseMediaKind::Binary => "binary",
     }
@@ -4066,6 +4069,40 @@ paths:
         let form = generated(&files, "msw/handlers/submitform.ts");
         assert!(form.contains("body: Uint8Array;"), "{form}");
         assert!(form.contains("kind: \"binary\""), "{form}");
+    }
+
+    #[test]
+    fn a_multipart_response_decoded_by_position_is_answered_with_bytes() {
+        // The client decodes it by position; a handler still answers any multipart response with the bytes it frames itself.
+        let document = r#"
+openapi: 3.2.0
+info: { title: Parts by position, version: 1.0.0 }
+paths:
+  /document:
+    get:
+      operationId: readDocument
+      responses:
+        "200":
+          description: ok
+          content:
+            multipart/mixed:
+              schema: { type: array, prefixItems: [{ type: object }, {}] }
+              prefixEncoding: [{}, { contentType: image/png }]
+"#;
+        let files = generate(document, MSW_CONFIG);
+        let handler = generated(&files, "msw/handlers/readdocument.ts");
+        assert!(
+            handler.contains(
+                "| { match: 200; status: 200; contentType: \"multipart/mixed\"; body: Uint8Array };"
+            ),
+            "{handler}"
+        );
+        assert!(
+            handler.contains(
+                "const responsePayloads = { [\"multipart/mixed\"]: \"binary\" } as const;"
+            ),
+            "{handler}"
+        );
     }
 
     #[test]

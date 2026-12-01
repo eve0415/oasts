@@ -169,6 +169,11 @@ A `multipart/form-data` key with parameters, such as `multipart/form-data; chars
 
 OpenAPI 3.2 also reads Encoding Objects on responses, and there an unconstrained part whose `contentType` carries only bytes decodes to a `Uint8Array`, or an array of them for an array property.
 
+In OpenAPI 3.2, a multipart response other than `multipart/form-data` whose schema is an array schema, or that has no schema or one that constrains nothing, is decoded by position into an array, part `i` as item `i`, as typed by its `prefixItems`, `items`, `prefixEncoding` and `itemEncoding`: the specification's ordered, unnamed example, a metadata object and then an `image/*` part, decodes to `[{ author?: string; … }, Uint8Array, ...unknown[]]`, and a response with no schema to `unknown[]`.
+A part whose type is `unknown` decodes by its own Content-Type, JSON, text or bytes, and a nested multipart part among them is its raw bytes.
+A part whose Encoding Object declares headers decodes to `{ body, headers }`, with those headers as the strings received.
+A response with fewer parts than its `prefixItems`, a part past an `items: false` tuple, or a part missing a required header fails with `outcome: "response-decode"`.
+
 When a request body offers several media types and you select its `multipart/form-data` one, the Content-Type sent is your selected type plus the boundary the encoder used for the bytes.
 A `boundary` parameter on the selected type is dropped, so only one is ever sent, and a `multipart/form-data` key that declares one gets an `OASTS5117` warning.
 In OpenAPI 3.2, a multipart key other than `multipart/form-data` whose schema is an array schema is framed the same way: it takes an array, one part per item in order, and a key declaring a `boundary` gets the same warning.
