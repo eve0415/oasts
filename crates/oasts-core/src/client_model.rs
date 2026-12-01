@@ -2534,22 +2534,22 @@ fn positional_response_plan(
             headers,
         })
     };
-    let prefix = slots
-        .prefix
-        .iter()
-        .enumerate()
+    let required = slots.prefix.iter().filter(|slot| slot.required).count();
+    let opens_rest = slots.rest.is_some();
+    // The rest slot comes last, at the first position past the prefix.
+    slots
+        .indexed()
         .map(|(index, slot)| part(index, slot))
-        .collect::<Option<Vec<_>>>()?;
-    let rest = match &slots.rest {
-        Some(slot) => Some(part(prefix.len(), slot)?),
-        None => None,
-    };
-    Some(PositionalResponsePlan {
-        required: slots.prefix.iter().filter(|slot| slot.required).count(),
-        closed: rest.is_none(),
-        prefix,
-        rest,
-    })
+        .collect::<Option<Vec<_>>>()
+        .map(|mut prefix| {
+            let rest = if opens_rest { prefix.pop() } else { None };
+            PositionalResponsePlan {
+                prefix,
+                closed: rest.is_none(),
+                rest,
+                required,
+            }
+        })
 }
 
 fn multipart_response_shape(
