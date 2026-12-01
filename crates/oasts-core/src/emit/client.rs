@@ -9055,6 +9055,35 @@ mod tests {
     }
 
     #[test]
+    fn a_media_range_is_byte_media_only_when_it_cannot_match_text() {
+        let document = declared_part_upload_document(
+            "3.1.0",
+            &[
+                ("anything", json!({}), "*/*"),
+                ("anyText", json!({}), "text/*"),
+                ("anyMultipart", json!({}), "multipart/*"),
+                ("anyApplication", json!({}), "application/*"),
+                ("anyImage", json!({}), "image/*"),
+            ],
+        );
+        let content = emit_validated_operation(document, "upload", true, false);
+        let range = |name: &str, media: &str, payload: &str, filename: bool| {
+            format!(
+                "    {{ name: \"{name}\", required: false, repeated: false, wrapper: true, payload: \"{payload}\", contentType: {{ kind: \"selected\", admitted: [\"{media}\"] }}, payloads: [\"{payload}\"], filename: {filename} }},\n"
+            )
+        };
+        let expected = [
+            range("anything", "*/*", "text", false),
+            range("anyText", "text/*", "text", false),
+            range("anyMultipart", "multipart/*", "text", false),
+            range("anyApplication", "application/*", "text", false),
+            range("anyImage", "image/*", "binary", true),
+        ]
+        .concat();
+        assert!(content.contains(&expected), "{expected}\n{content}");
+    }
+
+    #[test]
     fn a_byte_media_part_is_a_binary_upload_in_every_version() {
         for version in ["3.0.3", "3.1.0", "3.2.0"] {
             let document =
