@@ -6,11 +6,11 @@ use std::sync::OnceLock;
 use crate::client_model::{
     AuthAlternative, AuthKind, AuthSchemeUse, BaseUrlPlan, BodyPlan, ClientModel, DecoderClass,
     FieldSerializationPlan, FormFieldPlan, HelperId, MultipartResponsePayload,
-    MultipartResponsePlan, MultipartResponseShape, NamedMultipartResponsePlan, OperationPlan,
-    ParameterPlan, PartHeaderPlan, PartMediaPlan, PartNaming, PartPosition, PayloadDisposition,
-    PayloadKind, PositionalPartPlan, PositionalPartsPlan, PositionalResponsePart,
-    PositionalResponsePlan, QuerystringEncoding, QuerystringPlan, ResponseMatchKind,
-    ResponseMediaPlan, ResponsePlan, StreamItems,
+    MultipartResponsePlan, MultipartResponseShape, NamedMultipartResponsePlan, NestedPartsPlan,
+    OperationPlan, ParameterPlan, PartHeaderPlan, PartMediaPlan, PartNaming, PartPosition,
+    PayloadDisposition, PayloadKind, PositionalPartPlan, PositionalPartsPlan,
+    PositionalResponsePart, PositionalResponsePlan, QuerystringEncoding, QuerystringPlan,
+    ResponseMatchKind, ResponseMediaPlan, ResponsePlan, StreamItems,
 };
 use crate::config::{
     AuthEnforcement, CacheMode, CredentialsMode, DocumentationConfig, FetchDefaults, RedirectMode,
@@ -2392,6 +2392,35 @@ fn collect_form_field_imports(
         if let Some(schema) = form_field_render_schema(renderer.model, field).schema {
             renderer.collect_operation_imports(schema, TypePosition::Request, axis, imports);
         }
+        // A nested part renders its own parts, so only their values name components.
+        match field.nested.as_ref() {
+            Some(NestedPartsPlan::Named(fields)) => {
+                collect_form_field_imports(renderer, fields, axis, imports);
+            }
+            Some(NestedPartsPlan::Positional(parts)) => {
+                collect_positional_part_imports(renderer, parts, axis, imports);
+            }
+            None => {}
+        }
+    }
+}
+
+fn collect_positional_part_imports(
+    renderer: &TypesEmitter<'_, '_>,
+    parts: &PositionalPartsPlan,
+    axis: TypeAxis,
+    imports: &mut BTreeMap<String, BTreeSet<String>>,
+) {
+    for part in parts.prefix.iter().chain(&parts.rest) {
+        collect_form_field_imports(renderer, std::slice::from_ref(&part.value), axis, imports);
+        for header in &part.headers {
+            renderer.collect_operation_imports(
+                &header.schema,
+                TypePosition::Request,
+                TypeAxis::Wire,
+                imports,
+            );
+        }
     }
 }
 
@@ -2424,22 +2453,7 @@ fn collect_body_imports(
             );
         }
         BodyPlan::PositionalMultipart { parts, .. } => {
-            for part in parts.prefix.iter().chain(&parts.rest) {
-                collect_form_field_imports(
-                    renderer,
-                    std::slice::from_ref(&part.value),
-                    axis,
-                    imports,
-                );
-                for header in &part.headers {
-                    renderer.collect_operation_imports(
-                        &header.schema,
-                        TypePosition::Request,
-                        TypeAxis::Wire,
-                        imports,
-                    );
-                }
-            }
+            collect_positional_part_imports(renderer, parts, axis, imports);
         }
         BodyPlan::Json { .. }
         | BodyPlan::TopLevelText { .. }
@@ -2812,6 +2826,7 @@ pub(super) struct FormFieldRenderSchema<'a> {
 /// A wrapper belongs to each repeated item, so its `body` renders from the array item rather than
 /// the array itself. Binary uploads render an opaque handle and therefore select no schema.
 /// A positional part is never repeated: it renders its own schema, an array included.
+/// A nested multipart part renders its nested parts instead (`render_nested_input`), so it selects no schema either.
 pub(super) fn form_field_render_schema<'a>(
     model: &'a EmissionModel<'_>,
     field: &'a FormFieldPlan,
@@ -2820,7 +2835,7 @@ pub(super) fn form_field_render_schema<'a>(
         PartPosition::ByName => schema_array_items(model, &field.schema, &mut HashSet::new()),
         PartPosition::ByPosition => None,
     };
-    let schema = if field.is_binary_upload() {
+    let schema = if field.is_binary_upload() || field.nested.is_some() {
         None
     } else if field.wrapper.wrapped {
         Some(array_items.unwrap_or(&field.schema))
@@ -2848,10 +2863,7 @@ fn render_form_field_input(
     // The runtime iterates a repeated field before it applies the wrapper, so a wrapped field's
     // body is one array element. An unwrapped non-binary field still renders its array schema
     // directly because its serializer receives each element after the runtime performs the split.
-    let body = match rendered.schema {
-        Some(schema) => renderer.render_type(schema, TypePosition::Request, field_axis, indent),
-        None => "Blob | File".to_owned(),
-    };
+    let body = field_value_input(renderer, field, rendered.schema, field_axis, indent);
     let repeat = |body: String| {
         if rendered.repeated && (rendered.schema.is_none() || field.wrapper.wrapped) {
             format!("({body})[]")
@@ -2869,6 +2881,26 @@ fn render_form_field_input(
     }
     output.push_str(" }");
     repeat(output)
+}
+
+/// The value one part of a form field or a positional slot takes: its schema's type, `Blob | File` for an upload, or, for a nested multipart part, the tuple or object its own parts make up.
+fn field_value_input(
+    renderer: &TypesEmitter<'_, '_>,
+    field: &FormFieldPlan,
+    schema: Option<&SchemaNode>,
+    axis: TypeAxis,
+    indent: usize,
+) -> String {
+    match (field.nested.as_ref(), schema) {
+        (Some(NestedPartsPlan::Positional(parts)), _) => {
+            render_positional_input(renderer, parts, indent, axis)
+        }
+        (Some(NestedPartsPlan::Named(fields)), _) => {
+            render_form_input(renderer, fields, indent, axis)
+        }
+        (None, Some(schema)) => renderer.render_type(schema, TypePosition::Request, axis, indent),
+        (None, None) => "Blob | File".to_owned(),
+    }
 }
 
 /// The `contentType` a wrapped field's caller selects: the admitted media as literals when every one is concrete, otherwise any string.
@@ -2971,10 +3003,13 @@ fn render_positional_part_input(
     } else {
         axis
     };
-    let body = match form_field_render_schema(renderer.model, field).schema {
-        Some(schema) => renderer.render_type(schema, TypePosition::Request, field_axis, indent),
-        None => "Blob | File".to_owned(),
-    };
+    let body = field_value_input(
+        renderer,
+        field,
+        form_field_render_schema(renderer.model, field).schema,
+        field_axis,
+        indent,
+    );
     if !field.wrapper.wrapped && part.headers.is_empty() {
         return body;
     }
@@ -3298,6 +3333,7 @@ fn collect_response_entry_imports(
     axis: TypeAxis,
     imports: &mut BTreeMap<String, BTreeSet<String>>,
 ) {
+    // A part header renders `string` whatever its schema, so only the part bodies name components.
     let shapes = match &entry.multipart {
         None => {
             renderer.collect_operation_imports(
@@ -3308,29 +3344,50 @@ fn collect_response_entry_imports(
             );
             return;
         }
-        Some(MultipartResponsePlan::Named(multipart)) => multipart
+        Some(plan) => response_plan_shapes(plan),
+    };
+    collect_response_shape_imports(renderer, shapes, imports);
+}
+
+/// The components the decoded parts' types name: a nested part's own parts rather than its schema, since it renders them.
+fn collect_response_shape_imports<'a>(
+    renderer: &TypesEmitter<'_, '_>,
+    shapes: impl IntoIterator<Item = &'a MultipartResponseShape>,
+    imports: &mut BTreeMap<String, BTreeSet<String>>,
+) {
+    for shape in shapes {
+        match &shape.nested {
+            Some(plan) => {
+                collect_response_shape_imports(renderer, response_plan_shapes(plan), imports)
+            }
+            None if shape.payload != MultipartResponsePayload::Binary => {
+                renderer.collect_operation_imports(
+                    &shape.schema,
+                    TypePosition::Response,
+                    TypeAxis::Application,
+                    imports,
+                );
+            }
+            None => {}
+        }
+    }
+}
+
+/// Every part shape a multipart response plan renders: the declared parts and, where the type is open, the fallback; or every slot.
+fn response_plan_shapes(plan: &MultipartResponsePlan) -> Vec<&MultipartResponseShape> {
+    match plan {
+        MultipartResponsePlan::Named(multipart) => multipart
             .parts
             .iter()
             .map(|part| &part.shape)
             .chain(multipart.open.then_some(&multipart.additional))
-            .collect::<Vec<_>>(),
-        // A part header renders `string` whatever its schema, so only the part bodies name components.
-        Some(MultipartResponsePlan::Positional(plan)) => plan
+            .collect(),
+        MultipartResponsePlan::Positional(plan) => plan
             .prefix
             .iter()
             .chain(&plan.rest)
             .map(|part| &part.shape)
             .collect(),
-    };
-    for shape in shapes {
-        if shape.payload != MultipartResponsePayload::Binary {
-            renderer.collect_operation_imports(
-                &shape.schema,
-                TypePosition::Response,
-                TypeAxis::Application,
-                imports,
-            );
-        }
     }
 }
 
@@ -3455,6 +3512,21 @@ fn render_multipart_part_type(
     axis: TypeAxis,
     indent: usize,
 ) -> String {
+    if let Some(plan) = &shape.nested {
+        let nested = match plan {
+            MultipartResponsePlan::Named(plan) => {
+                render_multipart_response_type(renderer, plan, axis, indent)
+            }
+            MultipartResponsePlan::Positional(plan) => {
+                render_positional_response_type(renderer, plan, axis, indent)
+            }
+        };
+        return if shape.repeated {
+            format!("({nested})[]")
+        } else {
+            nested
+        };
+    }
     if shape.payload == MultipartResponsePayload::Binary {
         return if shape.repeated {
             "Uint8Array[]".to_owned()
@@ -4220,7 +4292,9 @@ fn write_body_descriptor(
         BodyPlan::Multipart { media, fields, .. } => {
             output.push_str("multipartBody([\n");
             for field in fields {
-                write_multipart_field(output, model, field, indent + 2);
+                push_indent(output, indent + 2);
+                write_multipart_field(output, model, field);
+                output.push_str(",\n");
             }
             push_indent(output, indent);
             output.push(']');
@@ -4237,7 +4311,7 @@ fn write_body_descriptor(
             output.push_str("prefix: [\n");
             for part in &parts.prefix {
                 push_indent(output, indent + 4);
-                write_positional_part(output, part);
+                write_positional_part(output, model, part);
                 output.push_str(",\n");
             }
             push_indent(output, indent + 2);
@@ -4245,7 +4319,7 @@ fn write_body_descriptor(
             push_indent(output, indent + 2);
             output.push_str("rest: ");
             match &parts.rest {
-                Some(rest) => write_positional_part(output, rest),
+                Some(rest) => write_positional_part(output, model, rest),
                 None => output.push_str("null"),
             }
             output.push_str(",\n");
@@ -4352,13 +4426,8 @@ fn write_simple_body(output: &mut String, encoder: &str, media: &str) {
     output.push(')');
 }
 
-fn write_multipart_field(
-    output: &mut String,
-    model: &EmissionModel<'_>,
-    field: &FormFieldPlan,
-    indent: usize,
-) {
-    push_indent(output, indent);
+/// One multipart field descriptor, on one line.
+fn write_multipart_field(output: &mut String, model: &EmissionModel<'_>, field: &FormFieldPlan) {
     output.push_str("{ name: ");
     output.push_str(&render_ts_string(&field.name));
     output.push_str(", required: ");
@@ -4384,11 +4453,50 @@ fn write_multipart_field(
     } else {
         "false"
     });
-    output.push_str(" },\n");
+    write_nested_parts(output, model, field);
+    output.push_str(" }");
+}
+
+/// A nested multipart part's `nested` member: the positional plan or the field list its own body is framed from, on one line.
+fn write_nested_parts(output: &mut String, model: &EmissionModel<'_>, field: &FormFieldPlan) {
+    match field.nested.as_ref() {
+        None => {}
+        Some(NestedPartsPlan::Positional(parts)) => {
+            output.push_str(", nested: { prefix: [");
+            for (index, part) in parts.prefix.iter().enumerate() {
+                if index > 0 {
+                    output.push_str(", ");
+                }
+                write_positional_part(output, model, part);
+            }
+            output.push_str("], rest: ");
+            match &parts.rest {
+                Some(rest) => write_positional_part(output, model, rest),
+                None => output.push_str("null"),
+            }
+            output.push_str(", required: ");
+            output.push_str(&parts.required.to_string());
+            output.push_str(" }");
+        }
+        Some(NestedPartsPlan::Named(fields)) => {
+            output.push_str(", nested: [");
+            for (index, nested) in fields.iter().enumerate() {
+                if index > 0 {
+                    output.push_str(", ");
+                }
+                write_multipart_field(output, model, nested);
+            }
+            output.push(']');
+        }
+    }
 }
 
 /// One part descriptor of a body encoded by position, on one line.
-fn write_positional_part(output: &mut String, part: &PositionalPartPlan) {
+fn write_positional_part(
+    output: &mut String,
+    model: &EmissionModel<'_>,
+    part: &PositionalPartPlan,
+) {
     write_part_naming(output, &part.naming);
     output.push_str(", payload: ");
     output.push_str(&render_ts_string(field_payload(&part.value)));
@@ -4404,6 +4512,7 @@ fn write_positional_part(output: &mut String, part: &PositionalPartPlan) {
     if part.value.wrapper.filename {
         output.push_str(", filename: true");
     }
+    write_nested_parts(output, model, &part.value);
     output.push_str(" }");
 }
 
@@ -4502,6 +4611,9 @@ fn schema_array_items<'a>(
 }
 
 fn field_payload(field: &FormFieldPlan) -> &'static str {
+    if field.nested.is_some() {
+        return "multipart";
+    }
     match &field.serialization {
         FieldSerializationPlan::Content { media, .. } => media_payload(media),
         FieldSerializationPlan::Style { .. } => match &field.schema {
@@ -4700,56 +4812,74 @@ fn render_response_decoder(
     if let Some(reviver) = int64_reviver {
         return format!("{{ json: \"int64\", revive: {reviver} }}");
     }
-    let plan = match &media.multipart {
-        None => return render_ts_string(decoder_name(media.decoder)),
-        Some(MultipartResponsePlan::Positional(plan)) => {
-            return render_positional_response_decoder(plan);
-        }
-        Some(MultipartResponsePlan::Named(plan)) => plan,
-    };
-    let parts = plan
-        .parts
-        .iter()
-        .map(|part| {
-            format!(
-                "{{ name: {}, {} }}",
-                render_ts_string(&part.name),
-                render_multipart_shape(&part.shape)
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!(
-        "{{ decode: {MULTIPART_RESPONSE_DECODER}, plan: {{ parts: [{parts}], additional: {{ {} }} }} }}",
-        render_multipart_shape(&plan.additional)
-    )
+    match &media.multipart {
+        None => render_ts_string(decoder_name(media.decoder)),
+        Some(plan @ MultipartResponsePlan::Positional(_)) => format!(
+            "{{ decodeParts: {POSITIONAL_RESPONSE_DECODER}, plan: {} }}",
+            render_response_plan(plan)
+        ),
+        Some(plan @ MultipartResponsePlan::Named(_)) => format!(
+            "{{ decode: {MULTIPART_RESPONSE_DECODER}, plan: {} }}",
+            render_response_plan(plan)
+        ),
+    }
 }
 
-/// The descriptor of a multipart response decoded by position: the decoder function and its slots.
-fn render_positional_response_decoder(plan: &PositionalResponsePlan) -> String {
-    let slot = |part: &PositionalResponsePart| {
-        let mut output = String::new();
-        write_part_naming(&mut output, &part.naming);
-        output.push_str(", payload: ");
-        output.push_str(&render_ts_string(part.shape.payload.as_str()));
-        write_part_headers(&mut output, &part.headers);
-        output.push_str(" }");
-        output
-    };
-    format!(
-        "{{ decodeParts: {POSITIONAL_RESPONSE_DECODER}, plan: {{ prefix: [{}], rest: {}, required: {} }} }}",
-        plan.prefix.iter().map(slot).collect::<Vec<_>>().join(", "),
-        plan.rest.as_ref().map_or_else(|| "null".to_owned(), slot),
-        plan.required
-    )
+/// The plan literal a multipart response decoder takes, the one a nested part's `nested` member carries too.
+fn render_response_plan(plan: &MultipartResponsePlan) -> String {
+    match plan {
+        MultipartResponsePlan::Named(plan) => {
+            let parts = plan
+                .parts
+                .iter()
+                .map(|part| {
+                    format!(
+                        "{{ name: {}, {} }}",
+                        render_ts_string(&part.name),
+                        render_multipart_shape(&part.shape)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "{{ parts: [{parts}], additional: {{ {} }} }}",
+                render_multipart_shape(&plan.additional)
+            )
+        }
+        MultipartResponsePlan::Positional(plan) => {
+            let slot = |part: &PositionalResponsePart| {
+                let mut output = String::new();
+                write_part_naming(&mut output, &part.naming);
+                output.push_str(", payload: ");
+                output.push_str(&render_response_content(&part.shape));
+                write_part_headers(&mut output, &part.headers);
+                output.push_str(" }");
+                output
+            };
+            format!(
+                "{{ prefix: [{}], rest: {}, required: {} }}",
+                plan.prefix.iter().map(slot).collect::<Vec<_>>().join(", "),
+                plan.rest.as_ref().map_or_else(|| "null".to_owned(), slot),
+                plan.required
+            )
+        }
+    }
 }
 
 fn render_multipart_shape(shape: &MultipartResponseShape) -> String {
     format!(
         "payload: {}, repeated: {}",
-        render_ts_string(shape.payload.as_str()),
+        render_response_content(shape),
         if shape.repeated { "true" } else { "false" }
     )
+}
+
+/// A part's `payload` value, followed by its `nested` plan for a nested multipart part.
+fn render_response_content(shape: &MultipartResponseShape) -> String {
+    match &shape.nested {
+        None => render_ts_string(shape.payload.as_str()),
+        Some(plan) => format!("\"multipart\", nested: {}", render_response_plan(plan)),
+    }
 }
 
 fn decoder_name(decoder: DecoderClass) -> &'static str {
@@ -6796,6 +6926,7 @@ mod tests {
             },
             wrapper,
             position: PartPosition::ByName,
+            nested: None,
             source: SourceRef::default(),
         }
     }
@@ -6817,6 +6948,7 @@ mod tests {
                 filename: false,
             },
             position: PartPosition::ByName,
+            nested: None,
             source: SourceRef::default(),
         }
     }
@@ -12235,6 +12367,235 @@ mod tests {
         );
         assert!(
             content.contains(" * - response 200 multipart/form-data: each part maps to the property named by its Content-Disposition name. A part naming no declared property is kept; a declared property with no part is absent; a repeated name is collected into an array property and rejected for any other property; a binary part decodes to Uint8Array. Part filenames and per-part headers are not surfaced.\n"),
+            "{content}"
+        );
+    }
+
+    /// OAS 3.2 §4.15.4.10, with its XML part's schema a string: a JSON array, then a nested multipart/mixed of XML, plain text and a PNG image.
+    fn bundle_media() -> Value {
+        json!({ "multipart/mixed": {
+            "schema": {
+                "type": "array",
+                "prefixItems": [
+                    { "type": "array" },
+                    { "type": "array", "prefixItems": [{ "type": "string" }, { "type": "string" }, {}] }
+                ]
+            },
+            "prefixEncoding": [
+                {},
+                { "contentType": "multipart/mixed", "prefixEncoding": [
+                    { "contentType": "application/xml" }, {}, { "contentType": "image/png" }
+                ] }
+            ]
+        } })
+    }
+
+    #[test]
+    fn a_nested_multipart_request_part_takes_and_sends_its_own_parts() {
+        let content = emit_validated_operation(
+            positional_document(bundle_media(), json!({})),
+            "upload",
+            true,
+            false,
+        );
+        assert!(
+            content.contains("  body: [unknown[], [string, string, Blob | File]];\n"),
+            "{content}"
+        );
+        assert!(
+            content.contains(
+                r#"  body: positionalMultipartBody({
+    prefix: [
+      { naming: { kind: "unnamed" }, payload: "json", contentType: { kind: "fixed", value: "application/json" }, wrapper: false },
+      { naming: { kind: "unnamed" }, payload: "multipart", contentType: { kind: "fixed", value: "multipart/mixed" }, wrapper: false, nested: { prefix: [{ naming: { kind: "unnamed" }, payload: "text", contentType: { kind: "fixed", value: "application/xml" }, wrapper: false }, { naming: { kind: "unnamed" }, payload: "text", contentType: { kind: "fixed", value: "text/plain" }, wrapper: false }, { naming: { kind: "unnamed" }, payload: "binary", contentType: { kind: "fixed", value: "image/png" }, wrapper: false }], rest: null, required: 3 } },
+    ],
+    rest: null,
+    required: 2,
+  }, "multipart/mixed"),"#
+            ),
+            "{content}"
+        );
+    }
+
+    #[test]
+    fn a_nested_multipart_response_part_decodes_to_its_own_parts() {
+        let content = emit_validated_operation(
+            positional_response_document(bundle_media(), json!({})),
+            "read",
+            true,
+            false,
+        );
+        // `prefixItems` alone leaves later parts open on a response, at both levels, and the image is bytes.
+        assert_eq!(
+            read_data_type(&content),
+            "[unknown[], [string, string, Uint8Array, ...unknown[]], ...unknown[]]"
+        );
+        assert!(
+            content.contains(
+                r#"media: [["multipart/mixed", { decodeParts: decodePositionalMultipartResponse, plan: { prefix: [{ naming: { kind: "unnamed" }, payload: "json" }, { naming: { kind: "unnamed" }, payload: "multipart", nested: { prefix: [{ naming: { kind: "unnamed" }, payload: "text" }, { naming: { kind: "unnamed" }, payload: "text" }, { naming: { kind: "unnamed" }, payload: "binary" }], rest: { naming: { kind: "unnamed" }, payload: "wire" }, required: 3 } }], rest: { naming: { kind: "unnamed" }, payload: "wire" }, required: 2 } }]]"#
+            ),
+            "{content}"
+        );
+    }
+
+    #[test]
+    fn a_nested_part_of_form_data_or_by_name_takes_its_own_parts() {
+        let meta = json!({ "schemas": { "Meta": { "type": "object", "properties": { "id": { "type": "integer" } } } } });
+        let bundles = json!({ "multipart/form-data": {
+            "schema": { "type": "object", "properties": {
+                "bundles": { "type": "array", "items": { "type": "array", "prefixItems": [
+                    { "$ref": "#/components/schemas/Meta" }, { "type": "string" }
+                ] } }
+            } },
+            "encoding": { "bundles": { "contentType": "multipart/mixed", "prefixEncoding": [{}, { "contentType": "text/plain" }] } }
+        } });
+        let request = emit_validated_operation(
+            positional_document(bundles.clone(), meta.clone()),
+            "upload",
+            true,
+            false,
+        );
+        // Each item of the repeated property is one nested part, and the nested part's component is imported for its slot.
+        assert!(
+            request.contains("  body: {\n    bundles?: ([Meta, string])[];\n  };\n"),
+            "{request}"
+        );
+        assert!(
+            request.contains(
+                r#"    { name: "bundles", required: false, repeated: true, wrapper: false, payload: "multipart", contentType: { kind: "fixed", value: "multipart/mixed" }, filename: false, nested: { prefix: [{ naming: { kind: "unnamed" }, payload: "json", contentType: { kind: "fixed", value: "application/json" }, wrapper: false }, { naming: { kind: "unnamed" }, payload: "text", contentType: { kind: "fixed", value: "text/plain" }, wrapper: false }], rest: null, required: 2 } },
+"#
+            ),
+            "{request}"
+        );
+        assert!(
+            request.contains("import type { Meta } from \"../../types/components/meta.js\";"),
+            "{request}"
+        );
+        // Its value carries its own parts' uploads and wrappers, so it is not checked against its schema yet.
+        assert!(
+            !request.contains("validateUploadRequestBodyBundles"),
+            "{request}"
+        );
+        let response = emit_validated_operation(
+            positional_response_document(bundles, meta),
+            "read",
+            true,
+            false,
+        );
+        assert_eq!(
+            read_data_type(&response),
+            "{\n    bundles?: ([Meta, string, ...unknown[]])[];\n    [key: string]: unknown;\n  }"
+        );
+        assert!(
+            response.contains(
+                r#"plan: { parts: [{ name: "bundles", payload: "multipart", nested: { prefix: [{ naming: { kind: "unnamed" }, payload: "json" }, { naming: { kind: "unnamed" }, payload: "text" }], rest: { naming: { kind: "unnamed" }, payload: "wire" }, required: 2 }, repeated: true }], additional: { payload: "wire", repeated: false } }"#
+            ),
+            "{response}"
+        );
+        assert!(
+            response.contains("import type { Meta } from \"../../types/components/meta.js\";"),
+            "{response}"
+        );
+        // An object value nested under multipart/form-data is a part per property.
+        let form = json!({ "multipart/mixed": {
+            "schema": { "type": "array", "prefixItems": [
+                { "type": "object", "required": ["a"], "properties": { "a": { "type": "string" }, "b": { "type": "string" } } }
+            ], "items": false },
+            "prefixEncoding": [{ "contentType": "multipart/form-data", "encoding": { "b": { "contentType": "text/csv" } } }]
+        } });
+        let request = emit_validated_operation(
+            positional_document(form.clone(), json!({})),
+            "upload",
+            true,
+            false,
+        );
+        assert!(
+            request.contains("  body: [{\n    a: string;\n    b?: string;\n  }];\n"),
+            "{request}"
+        );
+        assert!(
+            request.contains(
+                r#"      { naming: { kind: "unnamed" }, payload: "multipart", contentType: { kind: "fixed", value: "multipart/form-data" }, wrapper: false, nested: [{ name: "a", required: true, repeated: false, wrapper: false, payload: "text", contentType: { kind: "fixed", value: "text/plain" }, filename: false }, { name: "b", required: false, repeated: false, wrapper: false, payload: "text", contentType: { kind: "fixed", value: "text/csv" }, filename: false }] },
+"#
+            ),
+            "{request}"
+        );
+        let response = emit_validated_operation(
+            positional_response_document(form, json!({})),
+            "read",
+            true,
+            false,
+        );
+        assert_eq!(
+            read_data_type(&response),
+            "[{\n    a: string;\n    b?: string;\n    [key: string]: unknown;\n  }]"
+        );
+        assert!(
+            response.contains(
+                r#"plan: { prefix: [{ naming: { kind: "unnamed" }, payload: "multipart", nested: { parts: [{ name: "a", payload: "text", repeated: false }, { name: "b", payload: "text", repeated: false }], additional: { payload: "wire", repeated: false } } }], rest: null, required: 1 }"#
+            ),
+            "{response}"
+        );
+    }
+
+    #[test]
+    fn a_binary_upload_under_a_multipart_content_type_stays_the_callers_bytes() {
+        let document = positional_document(
+            json!({ "multipart/form-data": {
+                "schema": { "type": "object", "properties": { "upload": { "type": "string", "format": "binary" } } },
+                "encoding": { "upload": { "contentType": "multipart/mixed", "prefixEncoding": [{}] } }
+            } }),
+            json!({}),
+        );
+        let (files, diagnostics) = emit_validated_files(&document, true, false);
+        let content = operation_file(&files, "upload");
+        assert!(content.contains("    upload?: Blob | File;\n"), "{content}");
+        assert!(
+            content.contains(
+                r#"    { name: "upload", required: false, repeated: false, wrapper: false, payload: "binary", contentType: { kind: "fixed", value: "multipart/mixed" }, filename: true },
+"#
+            ),
+            "{content}"
+        );
+        assert_eq!(
+            diagnostics
+                .iter()
+                .map(|diagnostic| (diagnostic.code, diagnostic.message.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(
+                "OASTS5116",
+                "prefixEncoding on multipart part 'upload' is ignored: the part is a binary upload, so it is sent as the caller's bytes, not nested"
+            )]
+        );
+    }
+
+    #[test]
+    fn a_form_data_field_declaring_multipart_mixed_before_3_2_is_planned_as_before() {
+        // Recorded from the compiler before nested multipart existed.
+        let document = json!({
+            "openapi": "3.1.1",
+            "info": { "title": "t", "version": "1" },
+            "paths": { "/upload": { "post": {
+                "operationId": "upload",
+                "requestBody": { "required": true, "content": { "multipart/form-data": {
+                    "schema": { "type": "object", "properties": {
+                        "tuple": { "type": "array", "prefixItems": [{ "type": "string" }] }
+                    } },
+                    "encoding": { "tuple": { "contentType": "multipart/mixed" } }
+                } } },
+                "responses": { "204": { "description": "ok" } }
+            } } }
+        });
+        let content = emit_validated_operation(document, "upload", true, false);
+        assert!(
+            content.contains("    tuple?: [string, ...unknown[]];\n"),
+            "{content}"
+        );
+        assert!(
+            content.contains(
+                r#"    { name: "tuple", required: false, repeated: false, wrapper: false, payload: "json", contentType: { kind: "fixed", value: "multipart/mixed" }, filename: false },
+"#
+            ),
             "{content}"
         );
     }

@@ -773,6 +773,17 @@ fn body_transform_refusals(
     match plan {
         Some(BodyPlan::FormUrlencoded { fields, .. } | BodyPlan::Multipart { fields, .. }) => {
             for field in fields {
+                // A nested multipart part is framed from the caller's value as it is, so a date/time or bigint value it carries reaches its encoder unconverted.
+                if field.nested.is_some() && super::client::form_field_transforms(model, field) {
+                    diagnostics.push(source_diagnostic(
+                        CODE_UNCONVERTIBLE_TRANSFORM,
+                        format!(
+                            "multipart field '{}' is a nested multipart part that applies a date/time or bigint conversion its encoder does not carry through; set the representation back to string, or the integer representation back to number",
+                            field.name,
+                        ),
+                        &field.source,
+                    ));
+                }
                 let mixes_json_and_non_json =
                     field.serialization.content_media().is_some_and(|media| {
                         media.payloads.contains(&PayloadKind::Json)
@@ -3397,6 +3408,7 @@ mod tests {
                     filename: true,
                 },
                 position: crate::client_model::PartPosition::ByName,
+                nested: None,
                 source: source.clone(),
             },
             FormFieldRenderSchema {
@@ -8412,6 +8424,53 @@ mod sequence_tests {
                     format!("request body 'multipart/mixed' is encoded by position, and part 0 {reason}"),
                 ),
             ]
+        );
+    }
+
+    #[test]
+    fn a_converting_nested_part_of_a_body_encoded_by_name_is_refused() {
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": { "/upload": { "post": {
+                "operationId": "upload",
+                "requestBody": { "required": true, "content": { "multipart/form-data": {
+                    "schema": { "type": "object", "properties": {
+                        "stamps": { "type": "array", "prefixItems": [{ "type": "string", "format": "date-time" }] },
+                        "notes": { "type": "array", "prefixItems": [{ "type": "string" }] }
+                    } },
+                    "encoding": {
+                        "stamps": { "contentType": "multipart/mixed", "prefixEncoding": [{}] },
+                        "notes": { "contentType": "multipart/mixed", "prefixEncoding": [{}] }
+                    }
+                } } },
+                "responses": { "204": { "description": "accepted" } }
+            } } }
+        });
+        let (_files, diagnostics, has_errors) = compile_document(document, |config| {
+            config.types.date_time = DateTimeRepresentation::Date;
+        });
+        assert!(has_errors);
+        let refused = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == "OASTS4302")
+            .map(|diagnostic| {
+                (
+                    diagnostic
+                        .json_pointer
+                        .as_deref()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    diagnostic.message.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            refused,
+            vec![(
+                "/paths/~1upload/post/requestBody/content/multipart~1form-data/schema/properties/stamps".to_owned(),
+                "multipart field 'stamps' is a nested multipart part that applies a date/time or bigint conversion its encoder does not carry through; set the representation back to string, or the integer representation back to number".to_owned(),
+            )]
         );
     }
 

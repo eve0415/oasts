@@ -315,7 +315,18 @@ pub struct FormFieldPlan {
     pub wrapper: FieldWrapperPlan,
     /// Whether an array value is repeated as one part per item (`ByName`) or sent as one part (`ByPosition`).
     pub position: PartPosition,
+    /// The parts of an OpenAPI 3.2 nested multipart part (§4.15.2), whose body is a multipart body of its own framed under the one `multipart/*` media type its Encoding Object declares; each part of a repeated field nests one item.
+    pub nested: Option<NestedPartsPlan>,
     pub source: SourceRef,
+}
+
+/// How a nested multipart part's value is split into the parts of its own body.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum NestedPartsPlan {
+    /// An array value, one part per item, in order (§4.14.5.2), array-modelled `multipart/form-data` included.
+    Positional(Box<PositionalPartsPlan>),
+    /// An object value under `multipart/form-data`, one part per property its schema declares, named after it (§4.14.5.1).
+    Named(Vec<FormFieldPlan>),
 }
 
 impl FormFieldPlan {
@@ -528,6 +539,8 @@ pub struct MultipartResponseShape {
     /// The schema the property's TypeScript type renders from — the array itself when `repeated`,
     /// since the array type is already what the caller receives.
     pub schema: SchemaNode,
+    /// How an OpenAPI 3.2 nested multipart part (§4.15.2) splits into the parts of its own body, where its Encoding Object declares nesting; `payload` is then not read. A repeated property nests each part.
+    pub nested: Option<MultipartResponsePlan>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1359,13 +1372,15 @@ fn positional_decision<'a>(
     (media.oas_version >= OasVersion::V3_2
         && media.essence.starts_with("multipart/")
         && media.sequence.is_none())
-    .then(|| positional_slots_of(media, projector, direction))
+    .then(|| positional_slots_of(media, projector, direction, false))
 }
 
+/// `nested` says the media type is that of a nested multipart part (§4.15.2), whose parts are ordered by position even with no array schema, constrained by nothing, as a response's are: it has no raw bytes of its own to send instead.
 fn positional_slots_of<'a>(
     media: &'a MediaType,
     projector: &'a PrimitiveDomainProjector<'_>,
     direction: PositionalDirection,
+    nested: bool,
 ) -> Result<PositionalSlots<'a>, NotPositional> {
     if media.item_schema_ignored {
         return Err(NotPositional::ItemSchema);
@@ -1383,7 +1398,9 @@ fn positional_slots_of<'a>(
         PositionalShape::Unconstrained if form_data => {
             return Err(NotPositional::FormDataUnconstrained);
         }
-        PositionalShape::Unconstrained if request => return Err(NotPositional::Unconstrained),
+        PositionalShape::Unconstrained if request && !nested => {
+            return Err(NotPositional::Unconstrained);
+        }
         PositionalShape::Unconstrained => (&[][..], PositionalRest::Allowed),
         PositionalShape::NotArray => return Err(NotPositional::NotArray),
         PositionalShape::Composed => return Err(NotPositional::Composed),
@@ -1540,7 +1557,14 @@ fn positional_parts_plan(
     media: &MediaType,
     projector: &PrimitiveDomainProjector<'_>,
 ) -> Option<PositionalPartsPlan> {
-    let slots = positional_slots(media, projector)?;
+    positional_parts_from(media, &positional_slots(media, projector)?, projector)
+}
+
+fn positional_parts_from(
+    media: &MediaType,
+    slots: &PositionalSlots<'_>,
+    projector: &PrimitiveDomainProjector<'_>,
+) -> Option<PositionalPartsPlan> {
     let form_data = media.essence == "multipart/form-data";
     let part = |slot: &PositionalSlot<'_>| -> Option<PositionalPartPlan> {
         if !form_data {
@@ -2083,6 +2107,16 @@ fn field_plan(
             },
         )
     };
+    // A binary upload stays the caller's bytes under a multipart media type: its schema is a string, which never nests.
+    let nested = match &serialization {
+        FieldSerializationPlan::Content { .. } if multipart => nested_request_parts(
+            part_schema(schema, position, projector),
+            encoding,
+            media.oas_version,
+            projector,
+        ),
+        FieldSerializationPlan::Content { .. } | FieldSerializationPlan::Style { .. } => None,
+    };
     FormFieldPlan {
         name: property.name.to_owned(),
         required: property.required,
@@ -2090,8 +2124,133 @@ fn field_plan(
         serialization,
         wrapper,
         position,
+        nested,
         source: meta_source(schema).clone(),
     }
+}
+
+/// The media type an OpenAPI 3.2 nested multipart part (§4.15.2) is framed under, as a media type of its own carrying the part's schema and its Encoding Object's nested fields, or why the part does not nest.
+/// A part nests when its Encoding Object declares nested `encoding`, `prefixEncoding` or `itemEncoding` and its `contentType` is one concrete `multipart/*` media type; a list or a range leaves the nested media to the caller's choice at call time, which no one nested plan fits.
+/// The nested media type is planned exactly as a request body or response media type would be, so its parts take every rule the outer ones do.
+fn nested_media<'a>(
+    schema: &SchemaNode,
+    encoding: Option<&'a EncodingObject>,
+    version: OasVersion,
+) -> NestedMedia<'a> {
+    let Some(encoding) = encoding.filter(|encoding| {
+        version >= OasVersion::V3_2
+            && (!encoding.encodings.is_empty()
+                || !encoding.prefix_encodings.is_empty()
+                || encoding.item_encoding.is_some())
+    }) else {
+        return NestedMedia::Plain;
+    };
+    let single = match encoding.content_type.as_deref() {
+        Some([value]) => crate::media::canonical_encoding_content_type(value).ok(),
+        _ => None,
+    };
+    let Some(parsed) = single.filter(|parsed| {
+        parsed.range_kind == MediaRangeKind::Concrete
+            && media_essence(&parsed.full).starts_with("multipart/")
+    }) else {
+        return NestedMedia::Ignored(encoding, NotNested::MediaChoice);
+    };
+    NestedMedia::Nests(
+        encoding,
+        Box::new(MediaType {
+            essence: media_essence(&parsed.full).to_owned(),
+            raw_name: parsed.full.clone(),
+            full: parsed.full,
+            range_kind: MediaRangeKind::Concrete,
+            schema: schema.clone(),
+            schema_present: true,
+            examples: Vec::new(),
+            encodings: encoding.encodings.clone(),
+            prefix_encodings: encoding.prefix_encodings.clone(),
+            item_encoding: encoding.item_encoding.clone(),
+            item_schema_ignored: false,
+            streaming_marked: false,
+            sequence: None,
+            oas_version: version,
+            source: encoding.source.clone(),
+        }),
+    )
+}
+
+enum NestedMedia<'a> {
+    /// The part declares no nesting, so it keeps its value's payload.
+    Plain,
+    /// The part declares nesting that cannot apply, for the reason given.
+    Ignored(&'a EncodingObject, NotNested),
+    /// The part nests through this Encoding Object, framed under this media type.
+    Nests(&'a EncodingObject, Box<MediaType>),
+}
+
+/// Why a part whose Encoding Object declares nesting is not nested.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NotNested {
+    MediaChoice,
+    BinaryUpload,
+    Shape(NotPositional),
+}
+
+impl NotNested {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::MediaChoice => {
+                "its contentType is not one concrete multipart media type, so the part is not nested"
+            }
+            Self::BinaryUpload => {
+                "the part is a binary upload, so it is sent as the caller's bytes, not nested"
+            }
+            Self::Shape(NotPositional::Composed) => {
+                "its schema is an array only through allOf, oneOf or anyOf, which nesting by position does not resolve"
+            }
+            Self::Shape(_) => {
+                "its schema is not an array schema, so its nested parts are not ordered by position"
+            }
+        }
+    }
+}
+
+/// How a request part whose Encoding Object declares nesting is split, or why it is not: by position for an array value (§4.14.5.2), and by name for an object value under `multipart/form-data` (§4.14.5.1).
+/// Unlike a request body, a nested part with no array schema nests too, its parts constrained by nothing, because it has no raw bytes of its own to fall back to.
+/// A nested `multipart/form-data` value whose item names no part is not nested.
+fn nested_request_decision<'a>(
+    schema: &SchemaNode,
+    encoding: Option<&'a EncodingObject>,
+    version: OasVersion,
+    projector: &PrimitiveDomainProjector<'_>,
+) -> Result<Option<NestedPartsPlan>, (&'a EncodingObject, NotNested)> {
+    let (source, nested) = match nested_media(schema, encoding, version) {
+        NestedMedia::Plain => return Ok(None),
+        NestedMedia::Ignored(encoding, reason) => return Err((encoding, reason)),
+        NestedMedia::Nests(encoding, nested) => (encoding, nested),
+    };
+    match positional_slots_of(&nested, projector, PositionalDirection::Request, true) {
+        Ok(slots) => Ok(positional_parts_from(&nested, &slots, projector)
+            .map(|parts| NestedPartsPlan::Positional(Box::new(parts)))),
+        Err(_)
+            if nested.essence == "multipart/form-data"
+                && collect_form_properties(&nested.schema, projector).is_ok() =>
+        {
+            Ok(Some(NestedPartsPlan::Named(form_fields(
+                &nested, true, projector,
+            ))))
+        }
+        Err(reason) => Err((source, NotNested::Shape(reason))),
+    }
+}
+
+fn nested_request_parts(
+    schema: &SchemaNode,
+    encoding: Option<&EncodingObject>,
+    version: OasVersion,
+    projector: &PrimitiveDomainProjector<'_>,
+) -> Option<NestedPartsPlan> {
+    nested_request_decision(schema, encoding, version, projector)
+        .ok()
+        .flatten()
 }
 
 /// Plans a content-serialized form field's admitted media and payload kinds.
@@ -2404,6 +2563,7 @@ fn multipart_response_plan(
         schema: SchemaNode::Any {
             meta: SchemaNode::meta(schema).clone(),
         },
+        nested: None,
     };
     let Some(SchemaNode::Object {
         properties,
@@ -2429,13 +2589,14 @@ fn multipart_response_plan(
                 .get(name.as_str())
                 .copied()
                 .filter(|encoding| !encoding.has_rfc6570_fields());
-            let declared = encoding.and_then(|encoding| encoding.content_type.as_deref());
             let (shape, refused) = multipart_response_shape(
                 property,
-                declared,
+                encoding,
                 version,
                 PartPosition::ByName,
                 projector,
+                &format!("'{name}'"),
+                sink,
             );
             if let (Some(encoding), Some(refused)) = (encoding, refused) {
                 sink.push(source_diagnostic(
@@ -2458,7 +2619,16 @@ fn multipart_response_plan(
     let (additional, open) = match additional_properties {
         AdditionalProperties::Schema(additional)
         | AdditionalProperties::Allowed(Some(additional)) => (
-            multipart_response_shape(additional, None, version, PartPosition::ByName, projector).0,
+            multipart_response_shape(
+                additional,
+                None,
+                version,
+                PartPosition::ByName,
+                projector,
+                "",
+                sink,
+            )
+            .0,
             true,
         ),
         AdditionalProperties::Allowed(None) => (open_fallback(schema), true),
@@ -2485,6 +2655,15 @@ fn positional_response_plan(
     sink: &mut DiagnosticSink,
 ) -> Option<PositionalResponsePlan> {
     let slots = positional_decision(media, projector, PositionalDirection::Response)?.ok()?;
+    positional_response_from(media, &slots, projector, sink)
+}
+
+fn positional_response_from(
+    media: &MediaType,
+    slots: &PositionalSlots<'_>,
+    projector: &PrimitiveDomainProjector<'_>,
+    sink: &mut DiagnosticSink,
+) -> Option<PositionalResponsePlan> {
     let form_data = media.essence == "multipart/form-data";
     let mut reported: Vec<SourceRef> = Vec::new();
     let mut part = |index: usize, slot: &PositionalSlot<'_>| -> Option<PositionalResponsePart> {
@@ -2507,13 +2686,14 @@ fn positional_response_plan(
                 headers,
             )
         };
-        let declared = encoding.and_then(|encoding| encoding.content_type.as_deref());
         let (shape, refused) = multipart_response_shape(
             &value,
-            declared,
+            encoding,
             media.oas_version,
             PartPosition::ByPosition,
             projector,
+            &index.to_string(),
+            sink,
         );
         if let (Some(encoding), Some(refused)) = (encoding, refused)
             && !reported.contains(&encoding.source)
@@ -2553,13 +2733,17 @@ fn positional_response_plan(
         })
 }
 
+/// `label` names the part in a diagnostic about its nesting: its quoted name, or its index for a part decoded by position.
 fn multipart_response_shape(
     schema: &SchemaNode,
-    declared: Option<&[String]>,
+    encoding: Option<&EncodingObject>,
     version: OasVersion,
     position: PartPosition,
     projector: &PrimitiveDomainProjector<'_>,
+    label: &str,
+    sink: &mut DiagnosticSink,
 ) -> (MultipartResponseShape, Option<String>) {
+    let declared = encoding.and_then(|encoding| encoding.content_type.as_deref());
     let mut visited = HashSet::new();
     let resolved = projector.resolve_schema(schema).unwrap_or(schema);
     let by_name = position == PartPosition::ByName;
@@ -2568,12 +2752,95 @@ fn multipart_response_shape(
     let (payload, refused) = declared.map_or((derived, None), |declared| {
         declared_response_payload(resolved, declared, derived, position, projector)
     });
+    let nested = nested_response_parts(
+        part_schema(schema, position, projector),
+        encoding,
+        version,
+        projector,
+        label,
+        sink,
+    );
     let shape = MultipartResponseShape {
         payload,
         repeated,
         schema: schema.clone(),
+        nested,
     };
     (shape, refused)
+}
+
+/// How a response part whose Encoding Object declares nesting decodes its own body (§4.15.2), as the request side splits it, or `None` when the part does not nest; nesting that cannot apply is reported (OASTS5116) where it declares `prefixEncoding` or `itemEncoding`.
+/// A nested part's value with no array schema nests, its parts decoded by their own Content-Type, as an unconstrained response's are.
+fn nested_response_parts(
+    schema: &SchemaNode,
+    encoding: Option<&EncodingObject>,
+    version: OasVersion,
+    projector: &PrimitiveDomainProjector<'_>,
+    label: &str,
+    sink: &mut DiagnosticSink,
+) -> Option<MultipartResponsePlan> {
+    let (source, nested) = match nested_media(schema, encoding, version) {
+        NestedMedia::Plain => return None,
+        NestedMedia::Ignored(encoding, reason) => {
+            report_ignored_nesting(encoding, reason, label, sink);
+            return None;
+        }
+        NestedMedia::Nests(encoding, nested) => (encoding, nested),
+    };
+    match positional_slots_of(&nested, projector, PositionalDirection::Response, true) {
+        Ok(slots) => positional_response_from(&nested, &slots, projector, sink)
+            .map(|plan| MultipartResponsePlan::Positional(Box::new(plan))),
+        Err(_)
+            if nested.essence == "multipart/form-data"
+                && collect_form_properties(&nested.schema, projector).is_ok() =>
+        {
+            Some(MultipartResponsePlan::Named(Box::new(
+                multipart_response_plan(
+                    &nested.schema,
+                    &nested.encodings,
+                    version,
+                    projector,
+                    sink,
+                ),
+            )))
+        }
+        Err(reason) => {
+            report_ignored_nesting(source, NotNested::Shape(reason), label, sink);
+            None
+        }
+    }
+}
+
+/// Reports a part's `prefixEncoding` and `itemEncoding` that describe no part, because the part does not nest (OASTS5116), once however many slots share the Encoding Object.
+fn report_ignored_nesting(
+    encoding: &EncodingObject,
+    reason: NotNested,
+    label: &str,
+    sink: &mut DiagnosticSink,
+) {
+    let fields = match (
+        encoding.prefix_encodings.is_empty(),
+        encoding.item_encoding.is_none(),
+    ) {
+        (false, false) => ("prefixEncoding and itemEncoding", "are"),
+        (false, true) => ("prefixEncoding", "is"),
+        (true, false) => ("itemEncoding", "is"),
+        (true, true) => return,
+    };
+    push_once(
+        sink,
+        source_diagnostic(
+            CODE_POSITIONAL_ENCODING_IGNORED,
+            format!(
+                "{} on multipart part {label} {} ignored: {}",
+                fields.0,
+                fields.1,
+                reason.reason()
+            ),
+            &encoding.source,
+            Severity::Warning,
+        ),
+    );
 }
 
 /// The payload a part decodes to under its declared `contentType`, and the first declared value that had to be refused.
@@ -3573,6 +3840,7 @@ fn diagnose_form_media(
                 schema: property.schema.as_ref(),
                 encoding,
                 named: true,
+                position: PartPosition::ByName,
             },
             media,
             multipart,
@@ -3589,6 +3857,8 @@ struct FormFieldDiagnosis<'a> {
     schema: &'a SchemaNode,
     encoding: Option<&'a EncodingObject>,
     named: bool,
+    /// How the field's value maps onto parts, which decides the value a nested part carries.
+    position: PartPosition,
 }
 
 fn diagnose_form_field(
@@ -3767,6 +4037,137 @@ fn diagnose_form_field(
     }
     if multipart {
         diagnose_multipart_headers(name, field.named.then_some(name), encoding, projector, sink);
+        diagnose_nested_part(
+            part_schema(schema, field.position, projector),
+            encoding,
+            media.oas_version,
+            &format!("'{name}'"),
+            projector,
+            sink,
+        );
+    }
+}
+
+/// Diagnoses the nesting a request part's Encoding Object declares (§4.15.2): `prefixEncoding` and `itemEncoding` that describe no part because the part does not nest (OASTS5116), a declared `boundary` on the nested media type, which the encoder replaces with its own (OASTS5117), and, at every nested level, the part headers a nested part never sends (OASTS5115) and the nesting of its own parts.
+/// It follows the decisions `field_plan` takes for the part, so a part is diagnosed exactly as it is planned.
+fn diagnose_nested_part(
+    schema: &SchemaNode,
+    encoding: Option<&EncodingObject>,
+    version: OasVersion,
+    label: &str,
+    projector: &PrimitiveDomainProjector<'_>,
+    sink: &mut DiagnosticSink,
+) {
+    let (source, nested) = match nested_media(schema, encoding, version) {
+        NestedMedia::Plain => return,
+        NestedMedia::Ignored(encoding, reason) => (encoding, Err(reason)),
+        NestedMedia::Nests(encoding, nested) => (encoding, Ok(nested)),
+    };
+    if explicit_binary_upload(
+        schema,
+        PartPosition::ByPosition,
+        projector,
+        &mut HashSet::new(),
+    ) {
+        report_ignored_nesting(source, NotNested::BinaryUpload, label, sink);
+        return;
+    }
+    let nested = match nested {
+        Ok(nested) => nested,
+        Err(reason) => {
+            report_ignored_nesting(source, reason, label, sink);
+            return;
+        }
+    };
+    if crate::media::declares_parameter(&nested.full, "boundary") {
+        push_once(
+            sink,
+            source_diagnostic(
+                CODE_MULTIPART_BOUNDARY_IGNORED,
+                format!(
+                    "multipart part {label} declares a boundary parameter on its nested media type '{}', which is ignored: the multipart encoder sends the boundary its own bytes use",
+                    nested.full
+                ),
+                &source.source,
+                Severity::Warning,
+            ),
+        );
+    }
+    let form_data = nested.essence == "multipart/form-data";
+    match positional_slots_of(&nested, projector, PositionalDirection::Request, true) {
+        Ok(slots) => {
+            for (index, slot) in slots.indexed() {
+                if !form_data {
+                    for skipped in part_headers(slot.encoding, projector).skipped {
+                        push_once(
+                            sink,
+                            source_diagnostic(
+                                CODE_PART_HEADER_NEVER_EMITTED,
+                                format!(
+                                    "multipart part header '{}' is never emitted: {}",
+                                    skipped.name,
+                                    skipped.skip.reason()
+                                ),
+                                &skipped.header.source,
+                                Severity::Warning,
+                            ),
+                        );
+                    }
+                    diagnose_nested_part(
+                        &slot.schema,
+                        slot.encoding,
+                        version,
+                        &index.to_string(),
+                        projector,
+                        sink,
+                    );
+                } else if let Some(named) = form_data_slot(slot, projector) {
+                    let (encoding, _) =
+                        form_data_slot_encoding(slot.encoding, &named.value, version, projector);
+                    let label = match named.naming {
+                        FormDataSlotNaming::Named(name) => format!("'{name}'"),
+                        FormDataSlotNaming::Caller => index.to_string(),
+                    };
+                    diagnose_nested_part(
+                        &named.value,
+                        encoding.as_deref(),
+                        version,
+                        &label,
+                        projector,
+                        sink,
+                    );
+                }
+            }
+        }
+        Err(reason) => match collect_form_properties(&nested.schema, projector) {
+            Ok(properties) if form_data => {
+                for property in properties {
+                    let encoding = nested
+                        .encodings
+                        .iter()
+                        .find(|(field, _)| field == property.name)
+                        .map(|(_, encoding)| encoding);
+                    diagnose_nested_part(
+                        part_schema(&property.schema, PartPosition::ByName, projector),
+                        encoding,
+                        version,
+                        &format!("'{}'", property.name),
+                        projector,
+                        sink,
+                    );
+                }
+            }
+            Ok(_) | Err(_) => {
+                report_ignored_nesting(source, NotNested::Shape(reason), label, sink);
+            }
+        },
+    }
+}
+
+/// Pushes a diagnostic unless the sink already holds it: a nested Encoding Object can describe several slots, and the rest schema several positions.
+fn push_once(sink: &mut DiagnosticSink, diagnostic: Diagnostic) {
+    if !sink.as_slice().contains(&diagnostic) {
+        sink.push(diagnostic);
     }
 }
 
@@ -3837,6 +4238,7 @@ fn diagnose_array_form_data(
                 schema: &named.value,
                 encoding: encoding.as_deref(),
                 named: matches!(named.naming, FormDataSlotNaming::Named(_)),
+                position: PartPosition::ByPosition,
             },
             media,
             true,
@@ -3908,6 +4310,16 @@ fn diagnose_positional_media(
                 Severity::Warning,
             ));
         }
+    }
+    for (index, slot) in slots.indexed() {
+        diagnose_nested_part(
+            &slot.schema,
+            slot.encoding,
+            media.oas_version,
+            &index.to_string(),
+            projector,
+            sink,
+        );
     }
 }
 
@@ -7455,8 +7867,27 @@ mod tests {
             )
         );
         let shape = |schema: &SchemaNode, declared: Option<&[String]>, position| {
-            let (shape, refused) =
-                multipart_response_shape(schema, declared, OasVersion::V3_2, position, &projector);
+            let encoding = declared.map(|declared| EncodingObject {
+                content_type: Some(declared.to_vec()),
+                headers: Vec::new(),
+                style: None,
+                explode: None,
+                allow_reserved: false,
+                allow_reserved_explicit: false,
+                encodings: Vec::new(),
+                prefix_encodings: Vec::new(),
+                item_encoding: None,
+                source: SourceRef::default(),
+            });
+            let (shape, refused) = multipart_response_shape(
+                schema,
+                encoding.as_ref(),
+                OasVersion::V3_2,
+                position,
+                &projector,
+                "",
+                &mut DiagnosticSink::new(),
+            );
             format!(
                 "{:?} repeated={} refused={refused:?}",
                 shape.payload, shape.repeated
@@ -14434,6 +14865,680 @@ mod tests {
                     Severity::Warning,
                     pointer("pairOfTwo"),
                     message(0)
+                ),
+            ]
+        );
+    }
+
+    /// A request part as its payload kinds, or, for a nested part, its media type and an outline of its own parts.
+    fn field_outline(field: &FormFieldPlan) -> String {
+        let media = field.serialization.content_media();
+        match &field.nested {
+            Some(NestedPartsPlan::Positional(parts)) => format!(
+                "{}{}",
+                media.map_or("", |media| media.values[0].as_str()),
+                parts_outline(parts)
+            ),
+            Some(NestedPartsPlan::Named(fields)) => format!(
+                "{}{{{}}}",
+                media.map_or("", |media| media.values[0].as_str()),
+                fields
+                    .iter()
+                    .map(|field| format!(
+                        "{}{}: {}",
+                        field.name,
+                        if field.required { "" } else { "?" },
+                        field_outline(field)
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            None => media.map_or_else(
+                || "style".to_owned(),
+                |media| {
+                    media
+                        .payloads
+                        .iter()
+                        .map(|payload| payload.as_str())
+                        .collect::<Vec<_>>()
+                        .join("|")
+                },
+            ),
+        }
+    }
+
+    /// The slots of a body or nested part encoded by position: `name=` for a named slot, `?` past the required count, `...` for the rest.
+    fn parts_outline(parts: &PositionalPartsPlan) -> String {
+        let part = |part: &PositionalPartPlan| {
+            let naming = match &part.naming {
+                PartNaming::Unnamed => String::new(),
+                PartNaming::Named(name) => format!("{name}="),
+                PartNaming::Caller => "*=".to_owned(),
+            };
+            format!("{naming}{}", field_outline(&part.value))
+        };
+        let mut slots = parts
+            .prefix
+            .iter()
+            .map(|slot| {
+                if slot.value.required {
+                    part(slot)
+                } else {
+                    format!("{}?", part(slot))
+                }
+            })
+            .collect::<Vec<_>>();
+        slots.extend(parts.rest.iter().map(|rest| format!("...{}", part(rest))));
+        format!("[{}]", slots.join(", "))
+    }
+
+    fn body_outline(plan: Option<&BodyPlan>) -> String {
+        match plan {
+            Some(BodyPlan::PositionalMultipart { parts, .. }) => parts_outline(parts),
+            Some(BodyPlan::Multipart { fields, .. }) => format!(
+                "{{{}}}",
+                fields
+                    .iter()
+                    .map(|field| format!("{}: {}", field.name, field_outline(field)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            other => panic!("not a multipart body: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_nested_multipart_request_part_is_encoded_by_its_own_parts() {
+        let nested = |schema: Value, encoding: Value| {
+            json!({ "multipart/mixed": {
+                "schema": { "type": "array", "prefixItems": [schema] },
+                "prefixEncoding": [encoding]
+            } })
+        };
+        let document = operation_document(&[
+            // OAS 3.2 §4.15.4.10, with its XML part's schema a string.
+            (
+                "sendBundle",
+                json!({ "multipart/mixed": {
+                    "schema": {
+                        "type": "array",
+                        "prefixItems": [
+                            { "type": "array" },
+                            { "type": "array", "prefixItems": [{ "type": "string" }, { "type": "string" }, {}] }
+                        ]
+                    },
+                    "prefixEncoding": [
+                        {},
+                        { "contentType": "multipart/mixed", "prefixEncoding": [
+                            { "contentType": "application/xml" }, {}, { "contentType": "image/png" }
+                        ] }
+                    ]
+                } }),
+            ),
+            // Two nested levels.
+            (
+                "twoLevels",
+                nested(
+                    json!({ "type": "array", "prefixItems": [
+                        { "type": "object" },
+                        { "type": "array", "prefixItems": [{ "type": "string" }, {}] }
+                    ] }),
+                    json!({ "contentType": "multipart/mixed", "prefixEncoding": [
+                        {},
+                        { "contentType": "multipart/mixed", "prefixEncoding": [{}, { "contentType": "image/png" }] }
+                    ] }),
+                ),
+            ),
+            // An object value under a nested multipart/form-data is encoded by name, an array value by position.
+            (
+                "nestedForm",
+                nested(
+                    json!({ "type": "object", "required": ["a"], "properties": { "a": { "type": "string" }, "b": { "type": "object" } } }),
+                    json!({ "contentType": "multipart/form-data", "encoding": { "a": { "contentType": "text/plain" } } }),
+                ),
+            ),
+            (
+                "nestedArrayForm",
+                nested(
+                    json!({ "type": "array", "prefixItems": [{ "type": "object", "properties": { "a": { "type": "string" } } }] }),
+                    json!({ "contentType": "multipart/form-data", "prefixEncoding": [{}] }),
+                ),
+            ),
+            // An unconstrained value nests: `prefixEncoding` adds optional slots, and the rest stays closed without `itemEncoding`.
+            (
+                "unconstrained",
+                nested(
+                    json!({}),
+                    json!({ "contentType": "multipart/mixed", "prefixEncoding": [{}, { "contentType": "text/plain" }] }),
+                ),
+            ),
+            // Without nested fields a multipart contentType keeps the value's own payload, and so does a list.
+            (
+                "notNested",
+                nested(
+                    json!({ "type": "array" }),
+                    json!({ "contentType": "multipart/mixed" }),
+                ),
+            ),
+            (
+                "list",
+                nested(
+                    json!({ "type": "array" }),
+                    json!({ "contentType": "multipart/mixed, application/json", "prefixEncoding": [{}] }),
+                ),
+            ),
+            // Under a by-name outer: an array property nests each item, a tuple is one nested part, and a binary upload stays the caller's bytes, `allOf` with an object included.
+            (
+                "sendForm",
+                json!({ "multipart/form-data": {
+                    "schema": { "type": "object", "properties": {
+                        "bundles": { "type": "array", "items": { "type": "array", "prefixItems": [{ "type": "object" }, { "type": "string" }] } },
+                        "tuple": { "type": "array", "prefixItems": [{ "type": "string" }] },
+                        "upload": { "type": "string", "format": "binary" },
+                        "both": { "allOf": [
+                            { "type": "string", "format": "binary" },
+                            { "type": "object", "properties": { "a": { "type": "string" } } }
+                        ] }
+                    } },
+                    "encoding": {
+                        "bundles": { "contentType": "multipart/mixed", "prefixEncoding": [{}, { "contentType": "text/plain" }] },
+                        "tuple": { "contentType": "multipart/mixed", "prefixEncoding": [{}] },
+                        "upload": { "contentType": "multipart/mixed", "prefixEncoding": [{}] },
+                        "both": { "contentType": "multipart/form-data", "encoding": { "a": {} } }
+                    }
+                } }),
+            ),
+        ]);
+        let (bodies, _) = positional_bodies(&document);
+        let outline = |id: &str| body_outline(bodies[id].as_ref());
+        assert_eq!(
+            outline("sendBundle"),
+            "[json, multipart/mixed[text, text, binary]]"
+        );
+        assert_eq!(
+            outline("twoLevels"),
+            "[multipart/mixed[json, multipart/mixed[text, binary]]]"
+        );
+        assert_eq!(
+            outline("nestedForm"),
+            "[multipart/form-data{a: text, b?: json}]"
+        );
+        assert_eq!(outline("nestedArrayForm"), "[multipart/form-data[a=text]]");
+        assert_eq!(
+            outline("unconstrained"),
+            "[multipart/mixed[binary?, text?]]"
+        );
+        assert_eq!(outline("notNested"), "[json]");
+        assert_eq!(outline("list"), "[json|json]");
+        assert_eq!(
+            outline("sendForm"),
+            "{bundles: multipart/mixed[json, text], tuple: multipart/mixed[text], upload: binary, both: binary}"
+        );
+        // A part nested by name or by position is one part per item of a repeated property.
+        let Some(BodyPlan::Multipart { fields, .. }) = bodies["sendForm"].as_ref() else {
+            panic!("a body encoded by name");
+        };
+        assert_eq!(
+            fields
+                .iter()
+                .map(|field| (
+                    field.name.as_str(),
+                    field.position,
+                    field.is_binary_upload()
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                ("bundles", PartPosition::ByName, false),
+                ("tuple", PartPosition::ByName, false),
+                ("upload", PartPosition::ByName, true),
+                ("both", PartPosition::ByName, true)
+            ]
+        );
+    }
+
+    #[test]
+    fn nesting_a_request_part_cannot_take_is_reported() {
+        let slot = |schema: Value, encoding: Value| {
+            json!({ "multipart/mixed": {
+                "schema": { "type": "array", "prefixItems": [schema] },
+                "prefixEncoding": [encoding]
+            } })
+        };
+        let document = operation_document(&[
+            (
+                "notArray",
+                slot(
+                    json!({ "type": "string" }),
+                    json!({ "contentType": "multipart/mixed", "itemEncoding": {} }),
+                ),
+            ),
+            (
+                "composed",
+                slot(
+                    json!({ "oneOf": [{ "type": "array" }, { "type": "string" }] }),
+                    json!({ "contentType": "multipart/mixed", "prefixEncoding": [{}] }),
+                ),
+            ),
+            (
+                "binary",
+                slot(
+                    json!({ "type": "string", "format": "binary" }),
+                    json!({ "contentType": "multipart/mixed", "prefixEncoding": [{}], "itemEncoding": {} }),
+                ),
+            ),
+            (
+                "list",
+                slot(
+                    json!({ "type": "array" }),
+                    json!({ "contentType": "multipart/mixed, application/json", "prefixEncoding": [{}] }),
+                ),
+            ),
+            (
+                "range",
+                slot(
+                    json!({ "type": "array" }),
+                    json!({ "contentType": "multipart/*", "prefixEncoding": [{}] }),
+                ),
+            ),
+            (
+                "boundary",
+                slot(
+                    json!({ "type": "array", "prefixItems": [{ "type": "string" }] }),
+                    json!({ "contentType": "multipart/mixed; boundary=abc", "prefixEncoding": [{}] }),
+                ),
+            ),
+            // A nested part's header is checked as an outer part's is, and its own nesting is reported at its level.
+            (
+                "deep",
+                slot(
+                    json!({ "type": "array", "prefixItems": [{ "type": "string" }, { "type": "string" }] }),
+                    json!({ "contentType": "multipart/mixed", "prefixEncoding": [
+                        { "headers": { "X-Data": { "schema": { "type": "object" } } } },
+                        { "contentType": "multipart/mixed", "prefixEncoding": [{}] }
+                    ] }),
+                ),
+            ),
+            // A by-name field of form data, a nested form-data property, and an array-modelled slot are diagnosed alike.
+            (
+                "form",
+                json!({ "multipart/form-data": {
+                    "schema": { "type": "object", "properties": {
+                        "nested": { "type": "object", "properties": { "inner": { "type": "string" } } }
+                    } },
+                    "encoding": { "nested": {
+                        "contentType": "multipart/form-data",
+                        "encoding": { "inner": { "contentType": "multipart/mixed", "prefixEncoding": [{}] } }
+                    } }
+                } }),
+            ),
+            (
+                "arrayForm",
+                json!({ "multipart/form-data": {
+                    "schema": { "type": "array", "prefixItems": [
+                        { "type": "object", "properties": { "file": { "type": "string" } } }
+                    ] },
+                    "prefixEncoding": [{ "contentType": "multipart/mixed", "prefixEncoding": [{}] }]
+                } }),
+            ),
+            // One nested Encoding Object serves both slots, and its header is reported once.
+            (
+                "shared",
+                json!({ "multipart/mixed": {
+                    "schema": { "type": "array", "prefixItems": [
+                        { "type": "array", "prefixItems": [{ "type": "string" }] },
+                        { "type": "array", "prefixItems": [{ "type": "string" }] }
+                    ] },
+                    "itemEncoding": { "contentType": "multipart/mixed", "prefixEncoding": [
+                        { "headers": { "X-Shared": { "schema": { "type": "array" } } } }
+                    ] }
+                } }),
+            ),
+            // No nested fields, nothing to report.
+            (
+                "plain",
+                slot(
+                    json!({ "type": "string" }),
+                    json!({ "contentType": "multipart/mixed" }),
+                ),
+            ),
+        ]);
+        let (_, diagnostics) = positional_bodies(&document);
+        let nesting = diagnostics
+            .iter()
+            .filter(|(code, ..)| {
+                [
+                    CODE_POSITIONAL_ENCODING_IGNORED,
+                    CODE_MULTIPART_BOUNDARY_IGNORED,
+                    CODE_PART_HEADER_NEVER_EMITTED,
+                ]
+                .contains(&code.as_str())
+            })
+            .map(|(code, severity, pointer, message)| {
+                (code.as_str(), *severity, pointer.as_str(), message.as_str())
+            })
+            .collect::<Vec<_>>();
+        let pointer = |id: &str, rest: &str| {
+            format!("/paths/~1{id}/post/requestBody/content/multipart~1{rest}")
+        };
+        let not_array =
+            "its schema is not an array schema, so its nested parts are not ordered by position";
+        let media_choice =
+            "its contentType is not one concrete multipart media type, so the part is not nested";
+        let (p_not_array, p_composed, p_binary, p_list, p_range, p_boundary) = (
+            pointer("notArray", "mixed/prefixEncoding/0"),
+            pointer("composed", "mixed/prefixEncoding/0"),
+            pointer("binary", "mixed/prefixEncoding/0"),
+            pointer("list", "mixed/prefixEncoding/0"),
+            pointer("range", "mixed/prefixEncoding/0"),
+            pointer("boundary", "mixed/prefixEncoding/0"),
+        );
+        let (p_header, p_deep, p_form, p_array_form) = (
+            pointer(
+                "deep",
+                "mixed/prefixEncoding/0/prefixEncoding/0/headers/X-Data",
+            ),
+            pointer("deep", "mixed/prefixEncoding/0/prefixEncoding/1"),
+            pointer("form", "form-data/encoding/nested/encoding/inner"),
+            pointer("arrayForm", "form-data/prefixEncoding/0"),
+        );
+        let p_shared = pointer(
+            "shared",
+            "mixed/itemEncoding/prefixEncoding/0/headers/X-Shared",
+        );
+        let ignored = |fields: &str, verb: &str, label: &str, reason: &str| {
+            format!("{fields} on multipart part {label} {verb} ignored: {reason}")
+        };
+        let expected = vec![
+            (
+                CODE_POSITIONAL_ENCODING_IGNORED,
+                ignored("itemEncoding", "is", "0", not_array),
+                p_not_array.as_str(),
+            ),
+            (
+                CODE_POSITIONAL_ENCODING_IGNORED,
+                ignored(
+                    "prefixEncoding",
+                    "is",
+                    "0",
+                    "its schema is an array only through allOf, oneOf or anyOf, which nesting by position does not resolve",
+                ),
+                p_composed.as_str(),
+            ),
+            (
+                CODE_POSITIONAL_ENCODING_IGNORED,
+                ignored(
+                    "prefixEncoding and itemEncoding",
+                    "are",
+                    "0",
+                    "the part is a binary upload, so it is sent as the caller's bytes, not nested",
+                ),
+                p_binary.as_str(),
+            ),
+            (
+                CODE_POSITIONAL_ENCODING_IGNORED,
+                ignored("prefixEncoding", "is", "0", media_choice),
+                p_list.as_str(),
+            ),
+            (
+                CODE_POSITIONAL_ENCODING_IGNORED,
+                ignored("prefixEncoding", "is", "0", media_choice),
+                p_range.as_str(),
+            ),
+            (
+                CODE_MULTIPART_BOUNDARY_IGNORED,
+                "multipart part 0 declares a boundary parameter on its nested media type 'multipart/mixed; boundary=abc', which is ignored: the multipart encoder sends the boundary its own bytes use".to_owned(),
+                p_boundary.as_str(),
+            ),
+            (
+                CODE_PART_HEADER_NEVER_EMITTED,
+                "multipart part header 'X-Data' is never emitted: its schema admits an object or an array, which a header value cannot carry".to_owned(),
+                p_header.as_str(),
+            ),
+            (
+                CODE_POSITIONAL_ENCODING_IGNORED,
+                ignored("prefixEncoding", "is", "1", not_array),
+                p_deep.as_str(),
+            ),
+            (
+                CODE_POSITIONAL_ENCODING_IGNORED,
+                ignored("prefixEncoding", "is", "'inner'", not_array),
+                p_form.as_str(),
+            ),
+            (
+                CODE_POSITIONAL_ENCODING_IGNORED,
+                ignored("prefixEncoding", "is", "'file'", not_array),
+                p_array_form.as_str(),
+            ),
+            (
+                CODE_PART_HEADER_NEVER_EMITTED,
+                "multipart part header 'X-Shared' is never emitted: its schema admits an object or an array, which a header value cannot carry".to_owned(),
+                p_shared.as_str(),
+            ),
+        ];
+        assert_eq!(
+            nesting,
+            expected
+                .iter()
+                .map(|(code, message, pointer)| (
+                    *code,
+                    Severity::Warning,
+                    *pointer,
+                    message.as_str()
+                ))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn a_part_before_3_2_never_nests() {
+        // Parsing already drops nested fields before OpenAPI 3.2 (OASTS2201), so the gate is checked on an Encoding Object that carries them anyway.
+        let part = EncodingObject {
+            content_type: Some(vec!["multipart/mixed".to_owned()]),
+            headers: Vec::new(),
+            style: None,
+            explode: None,
+            allow_reserved: false,
+            allow_reserved_explicit: false,
+            encodings: Vec::new(),
+            prefix_encodings: vec![EncodingObject {
+                content_type: None,
+                headers: Vec::new(),
+                style: None,
+                explode: None,
+                allow_reserved: false,
+                allow_reserved_explicit: false,
+                encodings: Vec::new(),
+                prefix_encodings: Vec::new(),
+                item_encoding: None,
+                source: SourceRef::default(),
+            }],
+            item_encoding: None,
+            source: SourceRef::default(),
+        };
+        let schema = SchemaNode::Any {
+            meta: SchemaMeta::default(),
+        };
+        assert!(matches!(
+            nested_media(&schema, Some(&part), OasVersion::V3_1),
+            NestedMedia::Plain
+        ));
+        assert!(matches!(
+            nested_media(&schema, Some(&part), OasVersion::V3_2),
+            NestedMedia::Nests(..)
+        ));
+    }
+
+    #[test]
+    fn a_form_data_field_declaring_a_multipart_content_type_before_3_2_keeps_its_plan() {
+        let document = json!({
+            "openapi": "3.1.1",
+            "info": { "title": "t", "version": "1" },
+            "paths": { "/form": { "post": {
+                "operationId": "sendForm",
+                "requestBody": { "content": { "multipart/form-data": {
+                    "schema": { "type": "object", "properties": {
+                        "tuple": { "type": "array", "prefixItems": [{ "type": "string" }] }
+                    } },
+                    "encoding": { "tuple": { "contentType": "multipart/mixed" } }
+                } } },
+                "responses": { "204": { "description": "ok" } }
+            } } }
+        });
+        let (bodies, _) = positional_bodies(&document);
+        assert_eq!(body_outline(bodies["sendForm"].as_ref()), "{tuple: json}");
+    }
+
+    /// A response part as its payload kind, or, for a nested part, an outline of its own parts; `[]` marks a part repeated by name.
+    fn shape_outline(shape: &MultipartResponseShape) -> String {
+        let value = match &shape.nested {
+            Some(plan) => response_plan_outline(plan),
+            None => shape.payload.as_str().to_owned(),
+        };
+        if shape.repeated {
+            format!("{value}[]")
+        } else {
+            value
+        }
+    }
+
+    fn response_plan_outline(plan: &MultipartResponsePlan) -> String {
+        match plan {
+            MultipartResponsePlan::Named(plan) => format!(
+                "{{{}}}",
+                plan.parts
+                    .iter()
+                    .map(|part| format!("{}: {}", part.name, shape_outline(&part.shape)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            MultipartResponsePlan::Positional(plan) => {
+                let part = |part: &PositionalResponsePart| {
+                    let naming = match &part.naming {
+                        PartNaming::Unnamed => String::new(),
+                        PartNaming::Named(name) => format!("{name}="),
+                        PartNaming::Caller => "*=".to_owned(),
+                    };
+                    format!("{naming}{}", shape_outline(&part.shape))
+                };
+                let mut slots = plan
+                    .prefix
+                    .iter()
+                    .enumerate()
+                    .map(|(index, slot)| {
+                        if index < plan.required {
+                            part(slot)
+                        } else {
+                            format!("{}?", part(slot))
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                slots.extend(plan.rest.iter().map(|rest| format!("...{}", part(rest))));
+                format!("[{}]", slots.join(", "))
+            }
+        }
+    }
+
+    #[test]
+    fn a_nested_multipart_response_part_decodes_by_its_own_parts() {
+        let slot = |schema: Value, encoding: Value| {
+            json!({ "multipart/mixed": {
+                "schema": { "type": "array", "prefixItems": [schema], "items": false },
+                "prefixEncoding": [encoding]
+            } })
+        };
+        let document = response_document(
+            "3.2.0",
+            &[
+                // OAS 3.2 §4.15.4.10, with its XML part's schema a string: both tuples leave later parts open, and those decode by their own Content-Type.
+                (
+                    "readBundle",
+                    json!({ "multipart/mixed": {
+                        "schema": {
+                            "type": "array",
+                            "prefixItems": [
+                                { "type": "array" },
+                                { "type": "array", "prefixItems": [{ "type": "string" }, { "type": "string" }, {}] }
+                            ]
+                        },
+                        "prefixEncoding": [
+                            {},
+                            { "contentType": "multipart/mixed", "prefixEncoding": [
+                                { "contentType": "application/xml" }, {}, { "contentType": "image/png" }
+                            ] }
+                        ]
+                    } }),
+                ),
+                (
+                    "readForm",
+                    json!({ "multipart/form-data": {
+                        "schema": { "type": "object", "properties": {
+                            "bundles": { "type": "array", "items": { "type": "array", "prefixItems": [{ "type": "object" }, { "type": "string" }] } }
+                        } },
+                        "encoding": { "bundles": { "contentType": "multipart/mixed", "prefixEncoding": [{}, { "contentType": "text/plain" }] } }
+                    } }),
+                ),
+                (
+                    "readNestedForm",
+                    slot(
+                        json!({ "type": "object", "properties": { "a": { "type": "string" } } }),
+                        json!({ "contentType": "multipart/form-data", "encoding": { "a": { "contentType": "text/plain" } } }),
+                    ),
+                ),
+                // An unconstrained value nests, its parts decoded by their own Content-Type past `prefixEncoding`.
+                (
+                    "readUnconstrained",
+                    slot(
+                        json!({}),
+                        json!({ "contentType": "multipart/mixed", "prefixEncoding": [{}, { "contentType": "image/png" }] }),
+                    ),
+                ),
+                // `format: binary` is a string on a response, which does not nest.
+                (
+                    "readBinary",
+                    slot(
+                        json!({ "type": "string", "format": "binary" }),
+                        json!({ "contentType": "multipart/mixed", "prefixEncoding": [{}] }),
+                    ),
+                ),
+                (
+                    "readList",
+                    slot(
+                        json!({ "type": "array" }),
+                        json!({ "contentType": "multipart/mixed, application/json", "itemEncoding": {} }),
+                    ),
+                ),
+            ],
+        );
+        let (plans, diagnostics) = response_plans(&document);
+        let outline = |id: &str| {
+            response_plan_outline(plans[id].multipart.as_ref().expect("a multipart response"))
+        };
+        assert_eq!(
+            outline("readBundle"),
+            "[json, [text, text, binary, ...wire], ...wire]"
+        );
+        assert_eq!(outline("readForm"), "{bundles: [json, text, ...wire][]}");
+        assert_eq!(outline("readNestedForm"), "[{a: text}]");
+        assert_eq!(outline("readUnconstrained"), "[[wire?, binary?, ...wire]]");
+        assert_eq!(outline("readBinary"), "[text]");
+        assert_eq!(outline("readList"), "[json]");
+        let pointer = |id: &str| {
+            format!("/paths/~1{id}/get/responses/200/content/multipart~1mixed/prefixEncoding/0")
+        };
+        assert_eq!(
+            diagnostics,
+            vec![
+                (
+                    CODE_POSITIONAL_ENCODING_IGNORED.to_owned(),
+                    Severity::Warning,
+                    pointer("readBinary"),
+                    "prefixEncoding on multipart part 0 is ignored: its schema is not an array schema, so its nested parts are not ordered by position".to_owned()
+                ),
+                (
+                    CODE_POSITIONAL_ENCODING_IGNORED.to_owned(),
+                    Severity::Warning,
+                    pointer("readList"),
+                    "itemEncoding on multipart part 0 is ignored: its contentType is not one concrete multipart media type, so the part is not nested".to_owned()
                 ),
             ]
         );

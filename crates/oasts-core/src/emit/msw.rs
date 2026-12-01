@@ -1647,6 +1647,10 @@ fn write_source_pointer_literal(output: &mut String, source: &SourceRef) {
 }
 
 fn multipart_field_payload(field: &FormFieldPlan) -> PayloadKind {
+    // A nested multipart part reaches a handler as the bytes of its own multipart body.
+    if field.nested.is_some() {
+        return PayloadKind::Binary;
+    }
     match &field.serialization {
         FieldSerializationPlan::Content { media, .. } => media
             .payloads
@@ -4072,6 +4076,33 @@ paths:
     }
 
     #[test]
+    fn a_nested_multipart_field_arrives_as_the_bytes_of_its_own_body() {
+        // Until handlers decode nested parts, a nested part reaches a handler as the bytes of its own multipart body, one per item of a repeated property.
+        let document = r#"
+openapi: 3.2.0
+info: { title: Nested, version: 1.0.0 }
+paths:
+  /form:
+    post:
+      operationId: submitForm
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                bundles: { type: array, items: { type: array, prefixItems: [{ type: string }] } }
+            encoding:
+              bundles: { contentType: multipart/mixed, prefixEncoding: [{}] }
+      responses: { "204": { description: ok } }
+"#;
+        let files = generate(document, MSW_CONFIG);
+        let form = generated(&files, "msw/handlers/submitform.ts");
+        assert!(form.contains("bundles?: Uint8Array[];"), "{form}");
+    }
+
+    #[test]
     fn a_multipart_response_decoded_by_position_is_answered_with_bytes() {
         // The client decodes it by position; a handler still answers any multipart response with the bytes it frames itself.
         let document = r#"
@@ -4672,6 +4703,7 @@ paths:
             },
             wrapper,
             position: PartPosition::ByName,
+            nested: None,
             source: source.clone(),
         };
         let binary_field = FormFieldPlan {
@@ -4690,6 +4722,7 @@ paths:
             },
             wrapper,
             position: PartPosition::ByName,
+            nested: None,
             source: source.clone(),
         };
         let empty_field = FormFieldPlan {
@@ -4708,6 +4741,7 @@ paths:
             },
             wrapper,
             position: PartPosition::ByName,
+            nested: None,
             source: source.clone(),
         };
 
@@ -4794,6 +4828,7 @@ paths:
                 filename: false,
             },
             position: PartPosition::ByName,
+            nested: None,
             source: SourceRef::default(),
         };
         let positional = FormFieldPlan {

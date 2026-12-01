@@ -6042,7 +6042,8 @@ pub(super) fn form_field_positions<'a>(
     used.insert(base.to_owned());
     let mut positions = Vec::new();
     for (index, field) in fields.iter().enumerate() {
-        if field.is_binary_upload() {
+        // A nested multipart part's value carries its own parts' uploads and wrappers, which its schema does not describe, so it is not checked yet.
+        if field.is_binary_upload() || field.nested.is_some() {
             continue;
         }
         let fragment = normalize_identifier(&field.name, TargetCase::Pascal)

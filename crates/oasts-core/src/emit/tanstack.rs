@@ -22,9 +22,7 @@ use super::{
     parameter_group_name, render_literal_key, render_property_key, render_ts_string,
     source_diagnostic, uppercase_first, warning_diagnostic, write_source_metadata,
 };
-use crate::client_model::{
-    BodyPlan, ClientModel, FormFieldPlan, OperationPlan, PayloadDisposition,
-};
+use crate::client_model::{BodyPlan, ClientModel, OperationPlan, PayloadDisposition};
 use crate::ir::{
     MethodKind, Operation, ParamLocation, QUERY_METHOD, Segment, SegmentPart, SourceRef,
 };
@@ -1051,9 +1049,10 @@ fn body_is_keyable(plan: &BodyPlan) -> bool {
         BodyPlan::Json { .. } | BodyPlan::TopLevelText { .. } | BodyPlan::TopLevelBinary { .. } => {
             true
         }
-        BodyPlan::FormUrlencoded { fields, .. } | BodyPlan::Multipart { fields, .. } => {
-            !fields.iter().any(FormFieldPlan::is_binary_upload)
-        }
+        // Until nested parts are hashed part by part, a body with one is not keyed.
+        BodyPlan::FormUrlencoded { fields, .. } | BodyPlan::Multipart { fields, .. } => !fields
+            .iter()
+            .any(|field| field.is_binary_upload() || field.nested.is_some()),
         // Until positional parts are hashed part by part, a body encoded by position is not keyed.
         BodyPlan::TopLevelStream { .. }
         | BodyPlan::Sequence { .. }
@@ -4308,5 +4307,25 @@ paths:
             .map(|file| file.relative_path.as_str())
             .collect::<Vec<_>>();
         assert_eq!(descriptors, ["tanstack/operations/searchbynote.ts"]);
+    }
+
+    #[test]
+    fn a_query_with_a_nested_multipart_part_emits_no_query_descriptor() {
+        // A nested part carries its own parts, uploads included, which the query key does not hash part by part yet.
+        let document = "openapi: 3.2.0\ninfo:\n  title: t\n  version: '1'\npaths:\n  /search:\n    query:\n      operationId: searchBundles\n      requestBody:\n        required: true\n        content:\n          multipart/form-data:\n            schema:\n              type: object\n              properties:\n                bundle:\n                  type: array\n                  prefixItems:\n                    - type: string\n            encoding:\n              bundle:\n                contentType: multipart/mixed\n                prefixEncoding:\n                  - {}\n      responses:\n        '200':\n          description: ok\n          content:\n            application/json:\n              schema:\n                type: string\n";
+        let (files, diagnostics) = emit(document, TANSTACK_CONFIG);
+        assert_eq!(
+            diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.code == CODE_INELIGIBLE_QUERY)
+                .count(),
+            1,
+            "{diagnostics:#?}"
+        );
+        assert!(
+            !files
+                .iter()
+                .any(|file| file.relative_path.starts_with("tanstack/operations/")),
+        );
     }
 }

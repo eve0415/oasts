@@ -181,6 +181,11 @@ In OpenAPI 3.2, a multipart key other than `multipart/form-data` whose schema is
 A 3.2 `multipart/form-data` key whose schema is an array schema is array-modelled: it takes an array of one-member objects such as `[{ meta: Meta }, { file: Blob | File }]`, and each part is named after its item's member, so an item schema needs exactly one property, while a `{}` rest, or an object with an `additionalProperties` schema and `maxProperties: 1`, lets you choose each name.
 Any other multipart key, such as a `multipart/mixed` key with no schema or a `multipart/*` range, takes bytes you have already framed, so the type you select, boundary included, is sent unchanged.
 
+In OpenAPI 3.2, a part whose Encoding Object declares one `multipart/*` `contentType` and nested `encoding`, `prefixEncoding` or `itemEncoding` is a nested multipart body of its own, in both directions: an array value is framed by position and an object value under `multipart/form-data` by name, each nested part as the outer ones are, so the specification's nested `multipart/mixed` example takes and decodes `[unknown[], [string, string, Blob | File]]`, with `Uint8Array` for the image in the response.
+The nested part's Content-Type is its declared media type with a boundary of its own, which replaces a declared `boundary` (`OASTS5117`), and a received nested part whose Content-Type has no boundary fails with `outcome: "response-decode"`.
+Under a part encoded by name, an array property is one nested part per item, and a tuple (`prefixItems`) is one nested part.
+A binary upload such as `format: binary` stays the bytes you pass, a part with no array or object value to nest gets `OASTS5116`, and only declared nesting is split: a part decoded by its own Content-Type stays bytes whatever that Content-Type says.
+
 ## One module per operation, or one object
 
 Each operation is its own module, so a bundler drops the ones you never import.
