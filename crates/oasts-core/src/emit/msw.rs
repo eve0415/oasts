@@ -36,7 +36,7 @@ use super::{
 };
 use crate::client_model::{
     BodyPlan, FieldSerializationPlan, FormFieldPlan, FormPropertiesError, HelperId, ParameterPlan,
-    PartMediaPlan, PayloadKind, PrimitiveDomainProjector, QuerystringMediaClass,
+    PartMediaPlan, PartPosition, PayloadKind, PrimitiveDomainProjector, QuerystringMediaClass,
     body_plan_for_media, build_body_plan, classify_querystring_media, collect_form_properties,
     form_fields, parameter_plan, reachable_api_key_names,
 };
@@ -1574,13 +1574,11 @@ fn write_multipart_field_descriptor(
     output.push_str(", sourcePointer: ");
     write_source_pointer_literal(output, &field.source);
     output.push_str(", repeated: ");
-    output.push_str(
-        if schema_is_array(model, &field.schema, &mut BTreeSet::new()) {
-            "true"
-        } else {
-            "false"
-        },
-    );
+    output.push_str(if field_repeats(model, field) {
+        "true"
+    } else {
+        "false"
+    });
     output.push_str(", payload: ");
     output.push_str(&render_ts_string(multipart_field_payload(field).as_str()));
     output.push_str(", contentType: ");
@@ -1668,6 +1666,12 @@ fn multipart_field_payload(field: &FormFieldPlan) -> PayloadKind {
             | SchemaNode::Unknown { .. } => PayloadKind::Text,
         },
     }
+}
+
+/// Whether a multipart field is sent as one part per array element: by name an array value repeats (OAS 3.2 §4.14.5.1), while a positional part carries its whole value.
+fn field_repeats(model: &EmissionModel<'_>, field: &FormFieldPlan) -> bool {
+    field.position == PartPosition::ByName
+        && schema_is_array(model, &field.schema, &mut BTreeSet::new())
 }
 
 fn schema_is_array(
@@ -1769,7 +1773,7 @@ fn render_projected_form_type(
         output.push_str(": ");
         if multipart && multipart_field_payload(field) == PayloadKind::Binary {
             output.push_str("Uint8Array");
-            if schema_is_array(model, &field.schema, &mut BTreeSet::new()) {
+            if field_repeats(model, field) {
                 output.push_str("[]");
             }
         } else {
@@ -4596,6 +4600,7 @@ paths:
                 encoding_source: source.clone(),
             },
             wrapper,
+            position: PartPosition::ByName,
             source: source.clone(),
         };
         let binary_field = FormFieldPlan {
@@ -4613,6 +4618,7 @@ paths:
                 encoding_source: None,
             },
             wrapper,
+            position: PartPosition::ByName,
             source: source.clone(),
         };
         let empty_field = FormFieldPlan {
@@ -4630,6 +4636,7 @@ paths:
                 encoding_source: None,
             },
             wrapper,
+            position: PartPosition::ByName,
             source: source.clone(),
         };
 
@@ -4673,6 +4680,64 @@ paths:
         };
         let mut visited = BTreeSet::from([("cycle".to_owned(), "/Cycle".to_owned())]);
         assert!(!schema_is_array(&model, &cycle_ref, &mut visited));
+    }
+
+    /// The handler descriptor and body type repeat an array field by name, one part per element, and never a positional part, which carries the whole array.
+    #[test]
+    fn only_a_by_name_array_field_repeats() {
+        let temp = TempDir::new().expect("temp dir");
+        fs::write(temp.path().join("openapi.yaml"), MINIMAL).expect("write document");
+        fs::write(temp.path().join("oasts.yaml"), MSW_CONFIG).expect("write config");
+        let mut sink = DiagnosticSink::new();
+        let resolved = load_single(None, temp.path()).expect("config loads");
+        let graph =
+            load_graph(&resolved, &mut InputRecorder::off(), &mut sink).expect("graph loads");
+        let ir = parse(&graph, &mut sink).expect("document parses");
+        drop(graph);
+        let analyzed = analyze(ir, &resolved, &mut sink);
+        let mut registrar = Registrar::new(&mut sink);
+        let model = EmissionModel::new(&analyzed, &resolved, "digest".to_owned(), &mut registrar);
+        let tags = FormFieldPlan {
+            name: "tags".to_owned(),
+            required: true,
+            schema: SchemaNode::Array {
+                items: Box::new(SchemaNode::Primitive {
+                    ty: PrimitiveType::String,
+                    format: None,
+                    enum_values: None,
+                    const_value: None,
+                    meta: SchemaMeta::default(),
+                }),
+                finite: None,
+                meta: SchemaMeta::default(),
+            },
+            serialization: FieldSerializationPlan::Style {
+                style: ParamStyle::Form,
+                explode: true,
+                allow_reserved: false,
+                encoding_source: SourceRef::default(),
+            },
+            wrapper: crate::client_model::FieldWrapperPlan {
+                wrapped: false,
+                content_type_literal: true,
+                filename: false,
+            },
+            position: PartPosition::ByName,
+            source: SourceRef::default(),
+        };
+        let positional = FormFieldPlan {
+            position: PartPosition::ByPosition,
+            ..tags.clone()
+        };
+        let not_array = FormFieldPlan {
+            schema: SchemaNode::Any {
+                meta: SchemaMeta::default(),
+            },
+            ..tags.clone()
+        };
+        assert!(field_repeats(&model, &tags));
+        assert!(!field_repeats(&model, &positional));
+        assert!(!field_repeats(&model, &not_array));
     }
 
     #[test]

@@ -7,8 +7,8 @@ use crate::client_model::{
     AuthAlternative, AuthKind, AuthSchemeUse, BaseUrlPlan, BodyPlan, ClientModel, DecoderClass,
     FieldSerializationPlan, FormFieldPlan, HelperId, MultipartResponsePayload,
     MultipartResponsePlan, MultipartResponseShape, OperationPlan, ParameterPlan, PartMediaPlan,
-    PayloadDisposition, PayloadKind, QuerystringEncoding, QuerystringPlan, ResponseMatchKind,
-    ResponseMediaPlan, ResponsePlan, StreamItems,
+    PartPosition, PayloadDisposition, PayloadKind, QuerystringEncoding, QuerystringPlan,
+    ResponseMatchKind, ResponseMediaPlan, ResponsePlan, StreamItems,
 };
 use crate::config::{
     AuthEnforcement, CacheMode, CredentialsMode, DocumentationConfig, FetchDefaults, RedirectMode,
@@ -2769,11 +2769,15 @@ pub(super) struct FormFieldRenderSchema<'a> {
 ///
 /// A wrapper belongs to each repeated item, so its `body` renders from the array item rather than
 /// the array itself. Binary uploads render an opaque handle and therefore select no schema.
+/// A positional part is never repeated: it renders its own schema, an array included.
 pub(super) fn form_field_render_schema<'a>(
     model: &'a EmissionModel<'_>,
     field: &'a FormFieldPlan,
 ) -> FormFieldRenderSchema<'a> {
-    let array_items = schema_array_items(model, &field.schema, &mut HashSet::new());
+    let array_items = match field.position {
+        PartPosition::ByName => schema_array_items(model, &field.schema, &mut HashSet::new()),
+        PartPosition::ByPosition => None,
+    };
     let schema = if field.is_binary_upload() {
         None
     } else if field.wrapper.wrapped {
@@ -6385,6 +6389,7 @@ mod tests {
                 encoding_source: None,
             },
             wrapper,
+            position: PartPosition::ByName,
             source: SourceRef::default(),
         }
     }
@@ -6405,6 +6410,7 @@ mod tests {
                 content_type_literal: true,
                 filename: false,
             },
+            position: PartPosition::ByName,
             source: SourceRef::default(),
         }
     }
@@ -7215,6 +7221,52 @@ mod tests {
         for name in ["execute", "executeOrThrow"] {
             assert_eq!(TRANSPORT_VALUE_IMPORTS[transport_import_index(name)], name);
         }
+    }
+
+    /// By name an array field is one wrapped part per element, so its wrapper body renders the element; a positional part carries the whole array once.
+    #[test]
+    fn a_positional_form_field_renders_its_whole_array_once() {
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "test", "version": "1" },
+            "paths": {}
+        });
+        let (_temp, analyzed, config, _source_tuples) = analyzed(&document);
+        let mut sink = DiagnosticSink::new();
+        let mut registrar = Registrar::new(&mut sink);
+        let model = EmissionModel::new(&analyzed, &config, "digest".to_owned(), &mut registrar);
+        let tags = SchemaNode::Array {
+            items: Box::new(string_schema(None)),
+            finite: None,
+            meta: SchemaMeta::default(),
+        };
+        let field = |position| FormFieldPlan {
+            position,
+            ..content_field(
+                "tags",
+                tags.clone(),
+                PartMediaPlan {
+                    values: vec!["application/json".to_owned(), "text/csv".to_owned()],
+                    payloads: vec![PayloadKind::Json, PayloadKind::Text],
+                    all_concrete: true,
+                    binary_upload: false,
+                    declared: true,
+                },
+                FieldWrapperPlan {
+                    wrapped: true,
+                    content_type_literal: true,
+                    filename: false,
+                },
+            )
+        };
+        let by_name = field(PartPosition::ByName);
+        let by_position = field(PartPosition::ByPosition);
+        let rendered = |field| {
+            let rendered = form_field_render_schema(&model, field);
+            (rendered.schema.cloned(), rendered.repeated)
+        };
+        assert_eq!(rendered(&by_name), (Some(string_schema(None)), true));
+        assert_eq!(rendered(&by_position), (Some(tags.clone()), false));
     }
 
     #[test]

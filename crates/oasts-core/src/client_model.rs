@@ -241,6 +241,15 @@ pub struct StreamItems {
     pub schema: SchemaNode,
 }
 
+/// How a multipart part relates to the value it carries (OAS 3.2 §4.14.5).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PartPosition {
+    /// Encoding by name (§4.14.5.1): an array-valued property is sent as one part per item, so a part carries one item of it.
+    ByName,
+    /// Encoding by position (§4.14.5.2): a part carries one whole item of the body array, an array value included, so nothing repeats.
+    ByPosition,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FormFieldPlan {
     pub name: String,
@@ -248,6 +257,8 @@ pub struct FormFieldPlan {
     pub schema: SchemaNode,
     pub serialization: FieldSerializationPlan,
     pub wrapper: FieldWrapperPlan,
+    /// Whether an array value is repeated as one part per item (`ByName`) or sent as one part (`ByPosition`).
+    pub position: PartPosition,
     pub source: SourceRef,
 }
 
@@ -347,9 +358,11 @@ fn enter_array_items(items: &SchemaNode, visited: &mut HashSet<(String, String)>
 /// concrete or wildcard media falls back to the schema shape (object/tuple → JSON, arrays by their
 /// ref-resolved items — mirroring `default_part_media` — else text). The caller seeds `visited`; a
 /// ref-cyclic array bottoms out at the text fallback.
+/// A positional part (`PartPosition::ByPosition`) carries a whole array, so an array is JSON there rather than classified by its items.
 fn content_payload_kind(
     resolved: &SchemaNode,
     media_value: &str,
+    position: PartPosition,
     projector: &PrimitiveDomainProjector<'_>,
     visited: &mut HashSet<(String, String)>,
 ) -> PayloadKind {
@@ -362,9 +375,11 @@ fn content_payload_kind(
     }
     match resolved {
         SchemaNode::Object { .. } | SchemaNode::Tuple { .. } => PayloadKind::Json,
+        // A positional part carries the whole array, which the default table sends as JSON.
+        SchemaNode::Array { .. } if position == PartPosition::ByPosition => PayloadKind::Json,
         SchemaNode::Array { items, .. } if enter_array_items(items, visited) => {
             let items = projector.resolve_schema(items).unwrap_or(items);
-            content_payload_kind(items, media_value, projector, visited)
+            content_payload_kind(items, media_value, position, projector, visited)
         }
         _ => PayloadKind::Text,
     }
@@ -1052,12 +1067,11 @@ pub(crate) fn form_fields(
                 .find(|(field, _)| field == property.name)
                 .map(|(_, encoding)| encoding);
             field_plan(
-                property.name,
-                property.schema.as_ref(),
-                property.required,
+                &property,
                 encoding,
                 media,
                 multipart,
+                PartPosition::ByName,
                 projector,
             )
         })
@@ -1393,14 +1407,14 @@ fn clear_schema_provenance(schema: &mut SchemaNode) {
 }
 
 fn field_plan(
-    name: &str,
-    schema: &SchemaNode,
-    required: bool,
+    property: &FormProperty<'_>,
     encoding: Option<&EncodingObject>,
     media: &MediaType,
     multipart: bool,
+    position: PartPosition,
     projector: &PrimitiveDomainProjector<'_>,
 ) -> FormFieldPlan {
+    let schema = property.schema.as_ref();
     let style_applicable = encoding.is_some_and(|encoding| {
         (!multipart || media.oas_version >= OasVersion::V3_1) && encoding.has_rfc6570_fields()
     });
@@ -1422,8 +1436,14 @@ fn field_plan(
             },
         )
     } else {
-        let (part_media, encoding_source) =
-            content_field_parts(schema, encoding, media.oas_version, multipart, projector);
+        let (part_media, encoding_source) = content_field_parts(
+            schema,
+            encoding,
+            media.oas_version,
+            multipart,
+            position,
+            projector,
+        );
         let wrapped = part_media.values.len() > 1 || !part_media.all_concrete;
         let filename = part_media.binary_upload;
         let all_concrete = part_media.all_concrete;
@@ -1440,11 +1460,12 @@ fn field_plan(
         )
     };
     FormFieldPlan {
-        name: name.to_owned(),
-        required,
+        name: property.name.to_owned(),
+        required: property.required,
         schema: schema.clone(),
         serialization,
         wrapper,
+        position,
         source: meta_source(schema).clone(),
     }
 }
@@ -1458,6 +1479,7 @@ fn content_field_parts(
     encoding: Option<&EncodingObject>,
     version: OasVersion,
     multipart: bool,
+    position: PartPosition,
     projector: &PrimitiveDomainProjector<'_>,
 ) -> (PartMediaPlan, Option<SourceRef>) {
     let resolved = projector.resolve_schema(schema).unwrap_or(schema);
@@ -1468,7 +1490,7 @@ fn content_field_parts(
         match encoding.and_then(|encoding| encoding.content_type.as_ref()) {
             None => {
                 let (media, binary) =
-                    default_part_media(schema, version, projector, &mut HashSet::new());
+                    default_part_media(schema, version, position, projector, &mut HashSet::new());
                 (vec![media.to_owned()], true, binary, false)
             }
             Some(values) => {
@@ -1486,9 +1508,14 @@ fn content_field_parts(
                         }
                     }
                 }
-                let binary_upload = explicit_binary_upload(schema, projector, &mut HashSet::new())
-                    || (multipart
-                        && binary_only_part(part_schema(schema, projector), values, projector));
+                let binary_upload =
+                    explicit_binary_upload(schema, position, projector, &mut HashSet::new())
+                        || (multipart
+                            && binary_only_part(
+                                part_schema(schema, position, projector),
+                                values,
+                                projector,
+                            ));
                 (canonicals, all_concrete, binary_upload, true)
             }
         };
@@ -1500,7 +1527,9 @@ fn content_field_parts(
     } else {
         values
             .iter()
-            .map(|value| content_payload_kind(resolved, value, projector, &mut HashSet::new()))
+            .map(|value| {
+                content_payload_kind(resolved, value, position, projector, &mut HashSet::new())
+            })
             .collect()
     };
     (
@@ -1517,6 +1546,7 @@ fn content_field_parts(
 
 fn explicit_binary_upload(
     schema: &SchemaNode,
+    position: PartPosition,
     projector: &PrimitiveDomainProjector<'_>,
     visited: &mut HashSet<(String, String)>,
 ) -> bool {
@@ -1527,12 +1557,15 @@ fn explicit_binary_upload(
             format: Some(format),
             ..
         } => format == "binary",
-        SchemaNode::Array { items, .. } if enter_array_items(items, visited) => {
-            explicit_binary_upload(items, projector, visited)
+        // By name an array of uploads is one upload per part; by position the array is one part's whole value.
+        SchemaNode::Array { items, .. }
+            if position == PartPosition::ByName && enter_array_items(items, visited) =>
+        {
+            explicit_binary_upload(items, position, projector, visited)
         }
         SchemaNode::AllOf { branches, .. } => branches
             .iter()
-            .any(|branch| explicit_binary_upload(branch, projector, visited)),
+            .any(|branch| explicit_binary_upload(branch, position, projector, visited)),
         SchemaNode::Ref { .. }
         | SchemaNode::Primitive { .. }
         | SchemaNode::Finite { .. }
@@ -1547,13 +1580,14 @@ fn explicit_binary_upload(
     }
 }
 
-/// The schema one part of a by-name multipart field carries: an array property is sent as one part per item (OAS 3.2 §4.14.5.1), so its `items`, one level deep, and otherwise the schema itself.
+/// The schema one part of a multipart field carries: by name an array property is sent as one part per item (OAS 3.2 §4.14.5.1), so its `items`, one level deep, and otherwise, and always by position, the schema itself.
 fn part_schema<'a>(
     schema: &'a SchemaNode,
+    position: PartPosition,
     projector: &'a PrimitiveDomainProjector<'_>,
 ) -> &'a SchemaNode {
     match projector.resolve_schema(schema).unwrap_or(schema) {
-        SchemaNode::Array { items, .. } => items,
+        SchemaNode::Array { items, .. } if position == PartPosition::ByName => items,
         _ => schema,
     }
 }
@@ -1643,11 +1677,14 @@ fn resolved_content_encoding<'a>(
 fn default_part_media(
     schema: &SchemaNode,
     version: OasVersion,
+    position: PartPosition,
     projector: &PrimitiveDomainProjector<'_>,
     visited: &mut HashSet<(String, String)>,
 ) -> (&'static str, bool) {
     let encoding = resolved_content_encoding(schema, projector);
-    default_part_media_impl(schema, version, encoding, false, projector, visited)
+    // A positional part's value is already one item of the body array, as an item of a by-name array property is.
+    let nested = position == PartPosition::ByPosition;
+    default_part_media_impl(schema, version, encoding, nested, projector, visited)
 }
 
 // `encoding` is the part's effective `contentEncoding`, resolved once through `$ref`/conjunction branches so it reaches the shape branch even when `split_for_conjunction` moved it to a sibling.
@@ -1769,7 +1806,13 @@ fn multipart_response_plan(
                 .copied()
                 .filter(|encoding| !encoding.has_rfc6570_fields());
             let declared = encoding.and_then(|encoding| encoding.content_type.as_deref());
-            let (shape, refused) = multipart_response_shape(property, declared, version, projector);
+            let (shape, refused) = multipart_response_shape(
+                property,
+                declared,
+                version,
+                PartPosition::ByName,
+                projector,
+            );
             if let (Some(encoding), Some(refused)) = (encoding, refused) {
                 sink.push(source_diagnostic(
                     CODE_RESPONSE_PART_CONTENT_TYPE_IGNORED,
@@ -1791,7 +1834,7 @@ fn multipart_response_plan(
     let (additional, open) = match additional_properties {
         AdditionalProperties::Schema(additional)
         | AdditionalProperties::Allowed(Some(additional)) => (
-            multipart_response_shape(additional, None, version, projector).0,
+            multipart_response_shape(additional, None, version, PartPosition::ByName, projector).0,
             true,
         ),
         AdditionalProperties::Allowed(None) => (open_fallback(schema), true),
@@ -1811,14 +1854,16 @@ fn multipart_response_shape(
     schema: &SchemaNode,
     declared: Option<&[String]>,
     version: OasVersion,
+    position: PartPosition,
     projector: &PrimitiveDomainProjector<'_>,
 ) -> (MultipartResponseShape, Option<String>) {
     let mut visited = HashSet::new();
     let resolved = projector.resolve_schema(schema).unwrap_or(schema);
-    let repeated = matches!(resolved, SchemaNode::Array { .. });
-    let derived = multipart_response_payload(schema, version, false, projector, &mut visited);
+    let by_name = position == PartPosition::ByName;
+    let repeated = by_name && matches!(resolved, SchemaNode::Array { .. });
+    let derived = multipart_response_payload(schema, version, !by_name, projector, &mut visited);
     let (payload, refused) = declared.map_or((derived, None), |declared| {
-        declared_response_payload(resolved, declared, derived, projector)
+        declared_response_payload(resolved, declared, derived, position, projector)
     });
     let shape = MultipartResponseShape {
         payload,
@@ -1843,11 +1888,12 @@ fn declared_response_payload(
     resolved: &SchemaNode,
     declared: &[String],
     derived: MultipartResponsePayload,
+    position: PartPosition,
     projector: &PrimitiveDomainProjector<'_>,
 ) -> (MultipartResponsePayload, Option<String>) {
-    // A part carries one element of a repeated property, so the element is what has to admit the text.
+    // A by-name part carries one element of a repeated property, so the element is what has to admit the text; a positional part carries the whole value.
     let item = match resolved {
-        SchemaNode::Array { items, .. } => items.as_ref(),
+        SchemaNode::Array { items, .. } if position == PartPosition::ByName => items.as_ref(),
         _ => resolved,
     };
     // The request rule, mirrored: an unconstrained part declared with byte media only is bytes.
@@ -1925,8 +1971,9 @@ fn multipart_response_payload(
             MultipartResponsePayload::Binary
         }
         _ => {
-            let (media, _) = default_part_media(resolved, version, projector, visited);
-            match content_payload_kind(resolved, media, projector, visited) {
+            let (media, _) =
+                default_part_media(resolved, version, PartPosition::ByName, projector, visited);
+            match content_payload_kind(resolved, media, PartPosition::ByName, projector, visited) {
                 PayloadKind::Json => MultipartResponsePayload::Json,
                 PayloadKind::Text | PayloadKind::Binary => MultipartResponsePayload::Text,
             }
@@ -2737,7 +2784,14 @@ fn multipart_style_admission_rejected(
             array_item_media(schema, version, projector) == Some(JSON_PART_MEDIA);
         items_are_object || style != ParamStyle::Form || !explode
     } else {
-        default_part_media(schema, version, projector, &mut HashSet::new()).0 == JSON_PART_MEDIA
+        default_part_media(
+            schema,
+            version,
+            PartPosition::ByName,
+            projector,
+            &mut HashSet::new(),
+        )
+        .0 == JSON_PART_MEDIA
     }
 }
 
@@ -2899,7 +2953,14 @@ fn diagnose_form_media(
             // `encoding.contentType` overrides the *declared* media but cannot make a binary schema
             // representable in a text format, so the shape check runs on both content paths.
             if !multipart
-                && default_part_media(schema, media.oas_version, projector, &mut HashSet::new()).1
+                && default_part_media(
+                    schema,
+                    media.oas_version,
+                    PartPosition::ByName,
+                    projector,
+                    &mut HashSet::new(),
+                )
+                .1
             {
                 sink.push(source_diagnostic(
                     "OASTS5107",
@@ -2921,8 +2982,14 @@ fn diagnose_form_media(
             // re-parsing the value or re-walking the schema. Scope: urlencoded only — the multipart
             // analog is pre-existing.
             if !multipart
-                && default_part_media(schema, media.oas_version, projector, &mut HashSet::new()).0
-                    == "application/json"
+                && default_part_media(
+                    schema,
+                    media.oas_version,
+                    PartPosition::ByName,
+                    projector,
+                    &mut HashSet::new(),
+                )
+                .0 == "application/json"
                 && let Some(values) = encoding.and_then(|encoding| encoding.content_type.as_ref())
             {
                 let declares_text = values.iter().any(|value| {
@@ -6276,6 +6343,106 @@ mod tests {
         assert!(!sink.has_errors(), "{:#?}", sink.as_slice());
     }
 
+    /// A positional part carries one whole item of the body array (OAS 3.2 §4.14.5.2), so an array value is one part, where by name it is one part per element (§4.14.5.1).
+    #[test]
+    fn a_positional_part_carries_a_whole_array_value() {
+        let ir = Ir::default();
+        let projector = PrimitiveDomainProjector::new(&ir);
+        let array = |items: SchemaNode| SchemaNode::Array {
+            items: Box::new(items),
+            finite: None,
+            meta: test_meta("/array"),
+        };
+        let strings = array(test_primitive(PrimitiveType::String, "/array/items"));
+        let uploads = array(SchemaNode::Primitive {
+            ty: PrimitiveType::String,
+            format: Some("binary".to_owned()),
+            enum_values: None,
+            const_value: None,
+            meta: test_meta("/array/items"),
+        });
+        let anys = array(SchemaNode::Any {
+            meta: test_meta("/array/items"),
+        });
+        let by_both = |classify: &dyn Fn(PartPosition) -> String| {
+            (
+                classify(PartPosition::ByName),
+                classify(PartPosition::ByPosition),
+            )
+        };
+
+        assert_eq!(
+            by_both(&|position| format!(
+                "{:?}",
+                content_payload_kind(
+                    &strings,
+                    "application/octet-stream",
+                    position,
+                    &projector,
+                    &mut HashSet::new()
+                )
+            )),
+            ("Text".to_owned(), "Json".to_owned())
+        );
+        assert_eq!(
+            by_both(&|position| explicit_binary_upload(
+                &uploads,
+                position,
+                &projector,
+                &mut HashSet::new()
+            )
+            .to_string()),
+            ("true".to_owned(), "false".to_owned())
+        );
+        assert_eq!(
+            by_both(
+                &|position| meta_source(part_schema(&anys, position, &projector))
+                    .json_pointer
+                    .clone()
+            ),
+            ("/array/items".to_owned(), "/array".to_owned())
+        );
+        assert_eq!(
+            by_both(&|position| format!(
+                "{:?}",
+                default_part_media(
+                    &strings,
+                    OasVersion::V3_2,
+                    position,
+                    &projector,
+                    &mut HashSet::new()
+                )
+            )),
+            (
+                "(\"text/plain\", false)".to_owned(),
+                "(\"application/json\", false)".to_owned()
+            )
+        );
+        let shape = |schema: &SchemaNode, declared: Option<&[String]>, position| {
+            let (shape, refused) =
+                multipart_response_shape(schema, declared, OasVersion::V3_2, position, &projector);
+            format!(
+                "{:?} repeated={} refused={refused:?}",
+                shape.payload, shape.repeated
+            )
+        };
+        assert_eq!(
+            by_both(&|position| shape(&strings, None, position)),
+            (
+                "Text repeated=true refused=None".to_owned(),
+                "Json repeated=false refused=None".to_owned()
+            )
+        );
+        let png = ["image/png".to_owned()];
+        assert_eq!(
+            by_both(&|position| shape(&anys, Some(&png), position)),
+            (
+                "Binary repeated=true refused=None".to_owned(),
+                "Json repeated=false refused=None".to_owned()
+            )
+        );
+    }
+
     #[test]
     fn client_model_helper_edges_are_total() {
         let empty_ir = Ir::default();
@@ -6331,6 +6498,7 @@ mod tests {
             default_part_media(
                 &unresolved,
                 OasVersion::V3_1,
+                PartPosition::ByName,
                 &projector,
                 &mut HashSet::new()
             ),
@@ -6356,6 +6524,7 @@ mod tests {
             default_part_media(
                 &object_composition,
                 OasVersion::V3_1,
+                PartPosition::ByName,
                 &projector,
                 &mut HashSet::new()
             ),

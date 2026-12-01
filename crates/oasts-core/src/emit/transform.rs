@@ -3362,6 +3362,7 @@ mod tests {
                     content_type_literal: true,
                     filename: true,
                 },
+                position: crate::client_model::PartPosition::ByName,
                 source: source.clone(),
             },
             FormFieldRenderSchema {
