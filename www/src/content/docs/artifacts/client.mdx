@@ -91,6 +91,7 @@ In an OpenAPI 3.2 document a scheme's `oauth2MetadataUrl` appears in that provid
 In an OpenAPI 3.2 document a security requirement may name its scheme by URI reference instead of by component name, as in `'#/components/securitySchemes/partner'` or `'./schemes.yaml#/components/securitySchemes/partner'`.
 A key equal to a component name of the entry document is always that component.
 Any other key that reads as a URI reference — one containing `:` or `/`, or starting with `#` or `.` — is resolved against the document it is written in, and a document it names is loaded exactly as a `$ref` to it would be, under the same `remote` rules.
+In a document declaring `$self`, the key is resolved against that `$self`, and a key may name another document by its `$self` whether that document is reached before the key or after it.
 A bare name is never resolved as a relative reference, so a misspelled scheme name is not fetched as a document beside yours; write `./name` to reference a document of that name.
 A key that points at a component of the entry document, as `'#/components/securitySchemes/partner'` does, takes that component's name, and so does a key reaching the same Security Scheme Object as a component.
 Any other key's scheme is named after what the key points at: the component name when the key points directly under `components/securitySchemes`, otherwise the last token of its JSON pointer, or the file stem when the key names a whole document, and `securityScheme` when that name is empty.
