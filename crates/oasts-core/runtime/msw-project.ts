@@ -1085,7 +1085,12 @@ function multipartPayload(
   if (field.contentType.kind === "fixed") {
     const actual = parseBodyMediaType(contentType);
     const declared = parseBodyMediaType(field.contentType.value);
-    if (actual === null || declared === null || requestMediaScore(declared, actual, false) !== 2) {
+    // A part declared as a multipart media type is a nested multipart body, whose sender chooses its boundary.
+    if (
+      actual === null ||
+      declared === null ||
+      requestMediaScore(declared, actual, declared.type === "multipart") !== 2
+    ) {
       throw new TypeError(`multipart part ${field.name} has the wrong Content-Type`);
     }
     return field.payload;
