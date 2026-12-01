@@ -7334,6 +7334,62 @@ mod operation_pair_tests {
     }
 
     #[test]
+    fn a_converting_slot_of_an_array_modelled_form_data_or_nested_response_is_refused() {
+        let response = |media: &str, schema: Value, encoding: Value| {
+            json!({
+                "openapi": "3.2.0",
+                "info": { "title": "t", "version": "1" },
+                "paths": { "/parts": { "get": {
+                    "operationId": "readParts",
+                    "responses": { "200": { "description": "ok", "content": { media: {
+                        "schema": schema,
+                        "prefixEncoding": encoding
+                    } } } }
+                } } }
+            })
+        };
+        let stamp = json!({ "type": "string", "format": "date-time" });
+        // Array-modelled form data decodes each part to a one-member object of the array, which no codec converts.
+        let (_files, diagnostics, has_errors) = compile_document(
+            response(
+                "multipart/form-data",
+                json!({ "type": "array", "prefixItems": [
+                    { "type": "object", "properties": { "at": stamp } }
+                ] }),
+                json!([{ "contentType": "text/plain" }]),
+            ),
+            date_mode,
+        );
+        assert!(has_errors, "{diagnostics:#?}");
+        assert_eq!(
+            refused(&diagnostics),
+            [
+                "response '200' entry 'multipart/form-data' applies a date/time transform, but its payload is the array its parts decode to rather than the shape its schema renders, and no emitted codec converts that array; set the representation back to string"
+            ],
+            "{diagnostics:#?}"
+        );
+        // A nested multipart part decodes to the tuple of its own parts, so a converting nested part is refused through its outer slot.
+        let (_files, diagnostics, has_errors) = compile_document(
+            response(
+                "multipart/mixed",
+                json!({ "type": "array", "prefixItems": [
+                    { "type": "array", "prefixItems": [stamp] }
+                ], "items": false }),
+                json!([{ "contentType": "multipart/mixed", "prefixEncoding": [{ "contentType": "text/plain" }] }]),
+            ),
+            date_mode,
+        );
+        assert!(has_errors, "{diagnostics:#?}");
+        assert_eq!(
+            refused(&diagnostics),
+            [
+                "response '200' entry 'multipart/mixed' applies a date/time transform, but its payload is the array its parts decode to rather than the shape its schema renders, and no emitted codec converts that array; set the representation back to string"
+            ],
+            "{diagnostics:#?}"
+        );
+    }
+
+    #[test]
     fn a_bigint_multipart_response_refusal_gives_integer_advice() {
         let (_files, diagnostics, has_errors) = compile_document(
             operation_document(
