@@ -1802,36 +1802,11 @@ impl<'a> GraphBuilder<'a> {
         let Ok(target_url) = base.join(key) else {
             return Ok(());
         };
-        // A schema resource or anchor is never a Security Scheme Object, and is already in the graph.
-        if registered_resource(&self.identifiers, &target_url).is_some()
-            || !matches!(
-                registered_anchor_location(&target_url, &self.identifiers.anchors, None, None),
-                Ok(None)
-            )
-        {
-            return Ok(());
-        }
-        let origin = self.documents[doc_id.0].location.origin();
-        let Ok(retrieval) = retrieval_from_url(&target_url, origin, None, None) else {
+        let Some(target_id) =
+            self.read_security_requirement_target(doc_id, key_pointer, &target_url)?
+        else {
             return Ok(());
         };
-        let loaded = match retrieval {
-            Retrieval::File(path) => {
-                if self.source.canonicalize(&path).is_err() {
-                    // The document named here does not exist yet, and its appearance is what would make the key resolve.
-                    self.inputs.record(&path);
-                    return Ok(());
-                }
-                self.load_document(&path)
-            }
-            Retrieval::Remote(url) => self.load_remote_document(&url),
-        };
-        let target_id = loaded.map_err(|failure| match failure {
-            LoadFailure::Retrieval(diagnostic) => diagnostic
-                .with_source(self.documents[doc_id.0].source_id.as_str())
-                .with_json_pointer(key_pointer),
-            LoadFailure::Content(diagnostic) => diagnostic,
-        })?;
         let Ok(json_pointer) = pointer_from_url(&target_url, None, None) else {
             return Ok(());
         };
@@ -1869,6 +1844,55 @@ impl<'a> GraphBuilder<'a> {
             next_depth,
             state,
         )
+    }
+
+    /// The document a URI-shaped security requirement key names, read the way a `$ref` to it would be, or `None` when it names nothing that can hold a Security Scheme Object.
+    fn read_security_requirement_target(
+        &mut self,
+        doc_id: DocId,
+        key_pointer: &str,
+        target_url: &Url,
+    ) -> Result<Option<DocId>, Diagnostic> {
+        match registered_resource(&self.identifiers, target_url) {
+            // A document already read can be named by its `$self`, and the scheme the key reaches in it still has to be walked.
+            Some(resource)
+                if resource.json_pointer.is_empty()
+                    && self.documents[resource.doc_id.0].self_uri.is_some() =>
+            {
+                return Ok(Some(resource.doc_id));
+            }
+            // A schema resource is never a Security Scheme Object, and is already in the graph.
+            Some(_) => return Ok(None),
+            None => {}
+        }
+        // A schema anchor is never one either.
+        if !matches!(
+            registered_anchor_location(target_url, &self.identifiers.anchors, None, None),
+            Ok(None)
+        ) {
+            return Ok(None);
+        }
+        let origin = self.documents[doc_id.0].location.origin();
+        let Ok(retrieval) = retrieval_from_url(target_url, origin, None, None) else {
+            return Ok(None);
+        };
+        let loaded = match retrieval {
+            Retrieval::File(path) => {
+                if self.source.canonicalize(&path).is_err() {
+                    // The document named here does not exist yet, and its appearance is what would make the key resolve.
+                    self.inputs.record(&path);
+                    return Ok(None);
+                }
+                self.load_document(&path)
+            }
+            Retrieval::Remote(url) => self.load_remote_document(&url),
+        };
+        loaded.map(Some).map_err(|failure| match failure {
+            LoadFailure::Retrieval(diagnostic) => diagnostic
+                .with_source(self.documents[doc_id.0].source_id.as_str())
+                .with_json_pointer(key_pointer),
+            LoadFailure::Content(diagnostic) => diagnostic,
+        })
     }
 
     fn base_at_target(
