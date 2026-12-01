@@ -3463,7 +3463,8 @@ fn child_context(
                 WalkContext::SchemaMap
             } else if matches!(name, "example" | "value") {
                 WalkContext::Skip
-            } else if pointer.rsplit('/').next() == Some("examples") {
+            } else if pointer.rsplit('/').next() == Some("examples") && !names_a_component(pointer)
+            {
                 WalkContext::Example
             } else {
                 WalkContext::NonSchema
@@ -3502,6 +3503,15 @@ fn child_context(
             }
         }
     }
+}
+
+/// Whether `pointer` names one component under `components`, other than an Example Object component, so a component named `examples` holds no Example Objects by its name alone.
+fn names_a_component(pointer: &str) -> bool {
+    let mut tokens = pointer.split('/');
+    matches!(
+        (tokens.next(), tokens.next(), tokens.next(), tokens.next(), tokens.next()),
+        (Some(""), Some("components"), Some(kind), Some(_), None) if kind != "examples"
+    )
 }
 
 fn input_error(
@@ -6139,6 +6149,26 @@ mod tests {
             ("", "example", WalkContext::Skip),
             ("", "value", WalkContext::Skip),
             ("/components/examples", "Named", WalkContext::Example),
+            (
+                "/components/examples/examples",
+                "dataValue",
+                WalkContext::Example,
+            ),
+            (
+                "/components/mediaTypes/examples",
+                "examples",
+                WalkContext::NonSchema,
+            ),
+            (
+                "/components/headers/examples",
+                "examples",
+                WalkContext::NonSchema,
+            ),
+            (
+                "/components/mediaTypes/examples/examples",
+                "dataValue",
+                WalkContext::Example,
+            ),
             ("", "other", WalkContext::NonSchema),
         ] {
             assert_eq!(

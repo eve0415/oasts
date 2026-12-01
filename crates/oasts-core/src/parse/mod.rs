@@ -15300,4 +15300,43 @@ mod tests {
             [("value", &ExampleValue::Data(json!({ "local": true })))]
         );
     }
+
+    #[test]
+    fn a_media_type_component_named_examples_keeps_an_example_named_data_value() {
+        let named = |component: &str| {
+            json!({
+                "openapi": "3.2.0",
+                "info": { "title": "t", "version": "1" },
+                "paths": { "/r": { "get": { "responses": { "200": {
+                    "description": "ok",
+                    "content": { "application/json": {
+                        "$ref": format!("#/components/mediaTypes/{component}")
+                    } }
+                } } } } },
+                "components": { "mediaTypes": { component: {
+                    "schema": { "type": "string" },
+                    "examples": {
+                        "dataValue": { "$ref": "examples.json#/components/examples/Named" },
+                        "other": { "dataValue": "o" }
+                    }
+                } } }
+            })
+        };
+        let shared = json!({ "components": { "examples": { "Named": { "dataValue": "n" } } } });
+        for component in ["examples", "plain"] {
+            let (_temp, ir, sink) = parse_documents(&[
+                ("openapi.json", named(component)),
+                ("examples.json", shared.clone()),
+            ]);
+            assert!(sink.as_slice().is_empty(), "{:?}", sink.as_slice());
+            assert_eq!(
+                media_examples(&ir),
+                [
+                    ("dataValue", &ExampleValue::Data(json!("n"))),
+                    ("other", &ExampleValue::Data(json!("o"))),
+                ],
+                "{component}"
+            );
+        }
+    }
 }
