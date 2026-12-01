@@ -15254,9 +15254,9 @@ mod tests {
         );
     }
 
-    /// An example named like a data keyword is passed over by the loader, so its `$ref` may name a document never read; it then shows nothing and the compile goes on, while one naming a reachable target is shown.
+    /// An example named like a data keyword is still an Example Object, so the loader reads the document its `$ref` names.
     #[test]
-    fn an_example_the_loader_never_walked_shows_nothing() {
+    fn an_example_named_example_or_value_is_shown() {
         let temp = TempDir::new().expect("temp directory");
         std::fs::write(
             temp.path().join("oasts.json"),
@@ -15290,14 +15290,17 @@ mod tests {
             load_single(Some(Path::new("oasts.json")), temp.path()).expect("resolved config");
         let mut sink = DiagnosticSink::new();
         let graph = load_graph(&config, &mut InputRecorder::off(), &mut sink).expect("graph");
-        assert_eq!(graph.documents().len(), 1);
+        assert_eq!(graph.documents().len(), 2);
 
         let ir = parse(&graph, &mut sink).expect("supported version");
 
         assert_eq!(diagnostic_sites(&sink), []);
         assert_eq!(
             media_examples(&ir),
-            [("value", &ExampleValue::Data(json!({ "local": true })))]
+            [
+                ("example", &ExampleValue::Data(json!({ "external": true }))),
+                ("value", &ExampleValue::Data(json!({ "local": true }))),
+            ]
         );
     }
 
@@ -15336,6 +15339,122 @@ mod tests {
                     ("other", &ExampleValue::Data(json!("o"))),
                 ],
                 "{component}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_encoding_named_examples_follows_a_header_named_data_value() {
+        for version in ["3.1.0", "3.2.0"] {
+            let entry = json!({
+                "openapi": version,
+                "info": { "title": "t", "version": "1" },
+                "paths": { "/r": { "post": {
+                    "requestBody": { "content": { "multipart/form-data": {
+                        "schema": { "type": "object" },
+                        "encoding": { "examples": { "headers": {
+                            "dataValue": { "$ref": "headers.json#/H" }
+                        } } }
+                    } } },
+                    "responses": { "204": { "description": "ok" } }
+                } } }
+            });
+            let headers = json!({ "H": { "required": true, "schema": { "type": "string" } } });
+            let (_temp, ir, sink) =
+                parse_documents(&[("openapi.json", entry), ("headers.json", headers)]);
+            assert!(
+                sink.as_slice().is_empty(),
+                "{version}: {:?}",
+                sink.as_slice()
+            );
+            let body = ir.operations[0]
+                .request_body
+                .as_ref()
+                .expect("request body");
+            let encodings = &body.media_types[0].encodings;
+            assert_eq!(encodings.len(), 1, "{version}");
+            assert_eq!(encodings[0].0, "examples", "{version}");
+            let headers = &encodings[0].1.headers;
+            assert_eq!(headers.len(), 1, "{version}");
+            assert_eq!(headers[0].0, "dataValue", "{version}");
+            assert!(headers[0].1.required, "{version}");
+            assert_eq!(
+                (
+                    headers[0].1.source.source_id.rsplit('/').next(),
+                    headers[0].1.source.json_pointer.as_str()
+                ),
+                (Some("headers.json"), "/H"),
+                "{version}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_webhook_named_example_or_value_loads_its_referenced_schema() {
+        let operation = |operation_id: &str| {
+            json!({ "post": {
+                "operationId": operation_id,
+                "requestBody": { "content": { "application/json": {
+                    "schema": { "$ref": "schemas.json#/S" }
+                } } },
+                "responses": { "204": { "description": "ok" } }
+            } })
+        };
+        for version in ["3.1.0", "3.2.0"] {
+            let entry = json!({
+                "openapi": version,
+                "info": { "title": "t", "version": "1" },
+                "webhooks": { "example": operation("onExample"), "value": operation("onValue") }
+            });
+            let schemas = json!({ "S": { "type": "string" } });
+            let (_temp, ir, sink) =
+                parse_documents(&[("openapi.json", entry), ("schemas.json", schemas)]);
+            assert!(
+                sink.as_slice().is_empty(),
+                "{version}: {:?}",
+                sink.as_slice()
+            );
+            assert_eq!(
+                ir.webhooks
+                    .iter()
+                    .map(|webhook| (
+                        webhook.name.as_str(),
+                        webhook.operations[0].operation_id.as_deref()
+                    ))
+                    .collect::<Vec<_>>(),
+                [("example", Some("onExample")), ("value", Some("onValue"))],
+                "{version}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_response_header_named_schema_loads_its_referenced_schema() {
+        for version in ["3.0.3", "3.1.0"] {
+            let entry = json!({
+                "openapi": version,
+                "info": { "title": "t", "version": "1" },
+                "paths": { "/r": { "get": { "responses": { "200": {
+                    "description": "ok",
+                    "headers": { "schema": { "schema": { "$ref": "schemas.json#/S" } } }
+                } } } } }
+            });
+            let schemas = json!({ "S": { "type": "string" } });
+            let (_temp, ir, sink) =
+                parse_documents(&[("openapi.json", entry), ("schemas.json", schemas)]);
+            assert!(
+                sink.as_slice().is_empty(),
+                "{version}: {:?}",
+                sink.as_slice()
+            );
+            assert_eq!(
+                ir.operations[0].responses[0]
+                    .headers
+                    .iter()
+                    .map(|(name, _)| name.as_str())
+                    .collect::<Vec<_>>(),
+                ["schema"],
+                "{version}"
             );
         }
     }

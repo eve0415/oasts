@@ -746,6 +746,12 @@ enum WalkContext {
     NonSchema,
     /// An Example Object: walked as any other OpenAPI object, except that its example fields hold data, which may look like a `$ref` without being one.
     Example,
+    /// A map whose keys are names the document chooses (`paths`, `headers`, `content`, a `components` kind, ...), so a member is the object the map holds whatever its name.
+    NonSchemaMap,
+    /// An `examples` map: each member is an Example Object.
+    ExampleMap,
+    /// A `callbacks` map: each member is a Callback Object, itself a map of runtime expressions to Path Item Objects.
+    CallbackMap,
     SchemaMap,
     SchemaArray,
     Skip,
@@ -755,10 +761,20 @@ impl WalkContext {
     const fn position(self) -> PositionKind {
         match self {
             Self::Schema => PositionKind::Schema,
-            Self::NonSchema | Self::Example | Self::SchemaMap | Self::SchemaArray | Self::Skip => {
-                PositionKind::NonSchema
-            }
+            Self::NonSchema
+            | Self::Example
+            | Self::NonSchemaMap
+            | Self::ExampleMap
+            | Self::CallbackMap
+            | Self::SchemaMap
+            | Self::SchemaArray
+            | Self::Skip => PositionKind::NonSchema,
         }
+    }
+
+    /// Whether an object walked in this context may be a Reference Object, so its `$ref` is followed and its `$ref` and `$id` members are not walked as children.
+    const fn reads_references(self) -> bool {
+        !matches!(self, Self::SchemaMap | Self::SchemaArray | Self::Skip)
     }
 }
 
@@ -1502,10 +1518,8 @@ impl<'a> GraphBuilder<'a> {
 
         match container {
             Container::Object(object) => {
-                if matches!(
-                    context,
-                    WalkContext::Schema | WalkContext::NonSchema | WalkContext::Example
-                ) && let Some(reference_value) = object.get("$ref")
+                if context.reads_references()
+                    && let Some(reference_value) = object.get("$ref")
                 {
                     let Some(reference) = reference_value.as_str() else {
                         return Err(input_error(
@@ -1544,11 +1558,7 @@ impl<'a> GraphBuilder<'a> {
                 }
 
                 for (name, child) in object {
-                    if matches!(
-                        context,
-                        WalkContext::Schema | WalkContext::NonSchema | WalkContext::Example
-                    ) && matches!(name.as_str(), "$ref" | "$id")
-                    {
+                    if context.reads_references() && matches!(name.as_str(), "$ref" | "$id") {
                         continue;
                     }
                     let child_context =
@@ -1726,16 +1736,13 @@ impl<'a> GraphBuilder<'a> {
         });
         let target_doc_id = target.doc_id;
         let mut target_pointer = target.json_pointer;
-        let target_context = match context {
-            WalkContext::Schema | WalkContext::Example => context,
-            _ => WalkContext::NonSchema,
-        };
+        // A Reference Object stands where the object it names would, so the target is walked as that object: a referenced Callback Object is still a map.
         let result = self.walk_resolved_node(
             ResolvedWalkNode {
                 document: &target_document,
                 value: target_value,
                 doc_id: target_doc_id,
-                context: target_context,
+                context,
                 base: target_base,
                 ref_depth: next_depth,
             },
@@ -3433,7 +3440,11 @@ pub(crate) fn append_pointer_index(pointer: &str, index: usize) -> String {
 fn array_child_context(context: WalkContext) -> WalkContext {
     match context {
         WalkContext::Schema | WalkContext::SchemaArray => WalkContext::Schema,
-        WalkContext::NonSchema | WalkContext::Example => WalkContext::NonSchema,
+        WalkContext::NonSchema
+        | WalkContext::Example
+        | WalkContext::NonSchemaMap
+        | WalkContext::ExampleMap
+        | WalkContext::CallbackMap => WalkContext::NonSchema,
         WalkContext::SchemaMap | WalkContext::Skip => WalkContext::Skip,
     }
 }
@@ -3454,7 +3465,10 @@ fn child_context(
         WalkContext::SchemaMap => WalkContext::Schema,
         WalkContext::SchemaArray => WalkContext::Schema,
         WalkContext::Skip => WalkContext::Skip,
-        // `serializedValue` is data too, but a string, which the walk never descends into; skipping it as well would only misread a map key of that name below an object named `examples`.
+        WalkContext::NonSchemaMap => WalkContext::NonSchema,
+        WalkContext::ExampleMap => WalkContext::Example,
+        WalkContext::CallbackMap => WalkContext::NonSchemaMap,
+        // `serializedValue` is data too, but a string, which the walk never descends into.
         WalkContext::Example if name == "dataValue" => WalkContext::Skip,
         WalkContext::NonSchema | WalkContext::Example => {
             if name == "schema" || (item_schema && name == "itemSchema") {
@@ -3463,9 +3477,30 @@ fn child_context(
                 WalkContext::SchemaMap
             } else if matches!(name, "example" | "value") {
                 WalkContext::Skip
-            } else if pointer.rsplit('/').next() == Some("examples") && !names_a_component(pointer)
-            {
-                WalkContext::Example
+            } else if !value.is_object() {
+                WalkContext::NonSchema
+            } else if name == "examples" {
+                WalkContext::ExampleMap
+            } else if name == "callbacks" {
+                WalkContext::CallbackMap
+            } else if matches!(
+                name,
+                "paths"
+                    | "webhooks"
+                    | "responses"
+                    | "parameters"
+                    | "requestBodies"
+                    | "headers"
+                    | "securitySchemes"
+                    | "links"
+                    | "pathItems"
+                    | "mediaTypes"
+                    | "content"
+                    | "encoding"
+                    | "additionalOperations"
+                    | "variables"
+            ) {
+                WalkContext::NonSchemaMap
             } else {
                 WalkContext::NonSchema
             }
@@ -3503,15 +3538,6 @@ fn child_context(
             }
         }
     }
-}
-
-/// Whether `pointer` names one component under `components`, other than an Example Object component, so a component named `examples` holds no Example Objects by its name alone.
-fn names_a_component(pointer: &str) -> bool {
-    let mut tokens = pointer.split('/');
-    matches!(
-        (tokens.next(), tokens.next(), tokens.next(), tokens.next(), tokens.next()),
-        (Some(""), Some("components"), Some(kind), Some(_), None) if kind != "examples"
-    )
 }
 
 fn input_error(
@@ -6111,10 +6137,14 @@ mod tests {
         let object = json!({});
         let array = json!([]);
         let boolean = json!(true);
+        let string = json!("s");
         for context in [
             WalkContext::Schema,
             WalkContext::NonSchema,
             WalkContext::Example,
+            WalkContext::NonSchemaMap,
+            WalkContext::ExampleMap,
+            WalkContext::CallbackMap,
             WalkContext::SchemaMap,
             WalkContext::SchemaArray,
             WalkContext::Skip,
@@ -6125,6 +6155,26 @@ mod tests {
                 PositionKind::NonSchema
             };
             assert_eq!(context.position(), expected);
+            assert_eq!(
+                context.reads_references(),
+                !matches!(
+                    context,
+                    WalkContext::SchemaMap | WalkContext::SchemaArray | WalkContext::Skip
+                )
+            );
+        }
+        for (context, expected) in [
+            (WalkContext::Schema, WalkContext::Schema),
+            (WalkContext::SchemaArray, WalkContext::Schema),
+            (WalkContext::NonSchema, WalkContext::NonSchema),
+            (WalkContext::Example, WalkContext::NonSchema),
+            (WalkContext::NonSchemaMap, WalkContext::NonSchema),
+            (WalkContext::ExampleMap, WalkContext::NonSchema),
+            (WalkContext::CallbackMap, WalkContext::NonSchema),
+            (WalkContext::SchemaMap, WalkContext::Skip),
+            (WalkContext::Skip, WalkContext::Skip),
+        ] {
+            assert_eq!(array_child_context(context), expected, "{context:?}");
         }
         assert_eq!(
             child_context(WalkContext::SchemaMap, "", "x", &object, true),
@@ -6138,42 +6188,161 @@ mod tests {
             child_context(WalkContext::Skip, "", "x", &object, true),
             WalkContext::Skip
         );
-        for (pointer, name, expected) in [
-            ("", "schema", WalkContext::Schema),
+        // A map member is the object the map holds, whatever its name.
+        for name in [
+            "schema",
+            "itemSchema",
+            "example",
+            "value",
+            "examples",
+            "dataValue",
+            "headers",
+        ] {
+            for (context, expected) in [
+                (WalkContext::NonSchemaMap, WalkContext::NonSchema),
+                (WalkContext::ExampleMap, WalkContext::Example),
+                (WalkContext::CallbackMap, WalkContext::NonSchemaMap),
+            ] {
+                assert_eq!(
+                    child_context(context, "/components/headers", name, &object, true),
+                    expected,
+                    "{context:?} {name}"
+                );
+            }
+        }
+        for (context, pointer, name, value, expected) in [
             (
-                "/paths/~1events/get/responses/200/content/application~1jsonl",
-                "itemSchema",
+                WalkContext::NonSchema,
+                "",
+                "schema",
+                &object,
                 WalkContext::Schema,
             ),
-            ("/components", "schemas", WalkContext::SchemaMap),
-            ("", "example", WalkContext::Skip),
-            ("", "value", WalkContext::Skip),
-            ("/components/examples", "Named", WalkContext::Example),
             (
-                "/components/examples/examples",
-                "dataValue",
-                WalkContext::Example,
+                WalkContext::NonSchema,
+                "/paths/~1events/get/responses/200/content/application~1jsonl",
+                "itemSchema",
+                &object,
+                WalkContext::Schema,
             ),
             (
-                "/components/mediaTypes/examples",
-                "examples",
+                WalkContext::NonSchema,
+                "/components",
+                "schemas",
+                &object,
+                WalkContext::SchemaMap,
+            ),
+            (
+                WalkContext::NonSchema,
+                "",
+                "schemas",
+                &object,
                 WalkContext::NonSchema,
             ),
             (
-                "/components/headers/examples",
+                WalkContext::NonSchema,
+                "",
+                "example",
+                &object,
+                WalkContext::Skip,
+            ),
+            (
+                WalkContext::NonSchema,
+                "",
+                "value",
+                &object,
+                WalkContext::Skip,
+            ),
+            (
+                WalkContext::NonSchema,
+                "",
                 "examples",
+                &object,
+                WalkContext::ExampleMap,
+            ),
+            (
+                WalkContext::NonSchema,
+                "",
+                "examples",
+                &array,
                 WalkContext::NonSchema,
             ),
             (
-                "/components/mediaTypes/examples/examples",
-                "dataValue",
-                WalkContext::Example,
+                WalkContext::NonSchema,
+                "",
+                "callbacks",
+                &object,
+                WalkContext::CallbackMap,
             ),
-            ("", "other", WalkContext::NonSchema),
+            (
+                WalkContext::NonSchema,
+                "",
+                "headers",
+                &string,
+                WalkContext::NonSchema,
+            ),
+            (
+                WalkContext::NonSchema,
+                "",
+                "dataValue",
+                &object,
+                WalkContext::NonSchema,
+            ),
+            (
+                WalkContext::NonSchema,
+                "",
+                "other",
+                &object,
+                WalkContext::NonSchema,
+            ),
+            (
+                WalkContext::Example,
+                "",
+                "dataValue",
+                &object,
+                WalkContext::Skip,
+            ),
+            (
+                WalkContext::Example,
+                "",
+                "value",
+                &object,
+                WalkContext::Skip,
+            ),
+            (
+                WalkContext::Example,
+                "",
+                "x-extension",
+                &object,
+                WalkContext::NonSchema,
+            ),
         ] {
             assert_eq!(
-                child_context(WalkContext::NonSchema, pointer, name, &object, true),
-                expected
+                child_context(context, pointer, name, value, true),
+                expected,
+                "{context:?} {pointer} {name}"
+            );
+        }
+        for name in [
+            "paths",
+            "webhooks",
+            "responses",
+            "parameters",
+            "requestBodies",
+            "headers",
+            "securitySchemes",
+            "links",
+            "pathItems",
+            "mediaTypes",
+            "content",
+            "encoding",
+            "additionalOperations",
+            "variables",
+        ] {
+            assert_eq!(
+                child_context(WalkContext::NonSchema, "", name, &object, true),
+                WalkContext::NonSchemaMap,
+                "{name}"
             );
         }
         assert_eq!(
