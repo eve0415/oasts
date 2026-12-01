@@ -1359,3 +1359,16 @@ fn a_webhook_named_value_resolves_uri_keys() {
         Some(&[requirement(&[("partner", &[])])][..])
     );
 }
+
+#[test]
+fn an_example_named_after_a_method_reads_no_uri_keys() {
+    let key = "https://schemes.example.test/schemes.json#/components/securitySchemes/partner";
+    let mut entry = document("3.2.0", json!({}), json!({}));
+    entry["components"]["examples"] = json!({ "get": {
+        "dataValue": 1,
+        "security": [{ key: [] }]
+    } });
+    let (_temp, _graph, ir, sink) = parse_documents(&[("openapi.json", entry)]);
+    assert!(sink.as_slice().is_empty(), "{:?}", sink.as_slice());
+    assert_eq!(scheme_names(&ir), Vec::<&str>::new());
+}

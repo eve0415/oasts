@@ -1541,7 +1541,7 @@ impl<'a> GraphBuilder<'a> {
                         state,
                     )?;
                 }
-                if matches!(context, WalkContext::NonSchema | WalkContext::Example)
+                if context == WalkContext::NonSchema
                     && let Some(Value::Array(requirements)) = object.get("security")
                     && self.reads_security_requirement_uris(doc_id, json_pointer)
                 {
