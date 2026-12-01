@@ -347,19 +347,14 @@ describe("positional multipart request body", () => {
   });
 
   test("selects the payload kind of the selected media type", async () => {
-    const plan: PositionalMultipartPlan = {
-      prefix: [
-        {
-          naming: { kind: "unnamed" },
-          payload: "text",
-          payloads: ["text", "json"],
-          contentType: { kind: "selected", admitted: ["text/plain", "application/json"] },
-          wrapper: true,
-        },
-      ],
-      rest: null,
-      required: 1,
+    const part: Exclude<PositionalPartPlan, { readonly payload: "multipart" }> = {
+      naming: { kind: "unnamed" },
+      payload: "text",
+      payloads: ["text", "json"],
+      contentType: { kind: "selected", admitted: ["text/plain", "application/json"] },
+      wrapper: true,
     };
+    const plan: PositionalMultipartPlan = { prefix: [part], rest: null, required: 1 };
     const request = await sent(positionalMultipartBody(plan, "multipart/mixed"), [
       { body: { a: 1 }, contentType: "application/json" },
     ]);
@@ -370,7 +365,7 @@ describe("positional multipart request body", () => {
     // A plan with no per-media payload kinds takes its one payload kind, and one missing the selected index refuses the part.
     const single = await sent(
       positionalMultipartBody(
-        { prefix: [{ ...plan.prefix[0], payloads: undefined }], rest: null, required: 1 },
+        { prefix: [{ ...part, payloads: undefined }], rest: null, required: 1 },
         "multipart/mixed",
       ),
       [{ body: "s", contentType: "application/json" }],
@@ -379,7 +374,7 @@ describe("positional multipart request body", () => {
     assert.equal(
       await encodeFailure(
         positionalMultipartBody(
-          { prefix: [{ ...plan.prefix[0], payloads: ["text"] }], rest: null, required: 1 },
+          { prefix: [{ ...part, payloads: ["text"] }], rest: null, required: 1 },
           "multipart/mixed",
         ),
         [{ body: "s", contentType: "application/json" }],

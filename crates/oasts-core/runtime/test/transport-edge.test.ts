@@ -41,7 +41,9 @@ function operation(overrides: Partial<OperationDescriptor> = {}): OperationDescr
   };
 }
 
-function multipartField(overrides: Partial<MultipartFieldPlan> = {}): MultipartFieldPlan {
+function multipartField(
+  overrides: Partial<Exclude<MultipartFieldPlan, { readonly payload: "multipart" }>> = {},
+): MultipartFieldPlan {
   return {
     name: "value",
     required: true,

@@ -264,8 +264,14 @@ function encodeMultipartFilenameValue(filename: string): string {
 // (RFC 7578 §4.4).
 export type MultipartResponsePayload = "json" | "text" | "binary" | "wire";
 
-export type MultipartResponsePartShape = {
-  readonly payload: MultipartResponsePayload;
+// How one part's body decodes: as a single value by its payload kind, or, for an OpenAPI 3.2 part whose Encoding Object declares nesting (§4.15.2), as a multipart body of its own, split at the boundary its own Content-Type carries and decoded by position or, under `multipart/form-data`, by name.
+export type MultipartResponseContent =
+  | { readonly payload: MultipartResponsePayload }
+  | { readonly payload: "multipart"; readonly nested: NestedMultipartResponsePlan };
+
+export type NestedMultipartResponsePlan = MultipartResponsePlan | PositionalResponsePlan;
+
+export type MultipartResponsePartShape = MultipartResponseContent & {
   // True when the property's schema is an array: every part carrying this name contributes one
   // element, in wire order, and a single occurrence still decodes to a one-element array.
   readonly repeated: boolean;
@@ -289,9 +295,8 @@ export type PositionalPartNaming =
   | { readonly kind: "caller" };
 
 // One slot of an OpenAPI 3.2 multipart response decoded by position. A part with declared `headers` decodes to `{ body, headers }`, whose `headers` carries those names only, as the raw strings received.
-export type PositionalResponsePartPlan = {
+export type PositionalResponsePartPlan = MultipartResponseContent & {
   readonly naming: PositionalPartNaming;
-  readonly payload: MultipartResponsePayload;
   readonly headers?: readonly { readonly name: string; readonly required: boolean }[];
 };
 
@@ -1071,6 +1076,40 @@ function decodePart(
   }
 }
 
+// A nested part is split only where its slot declares nesting, so a part decoded by its own Content-Type never recurses, whatever that Content-Type says.
+function decodePartContent(
+  content: MultipartResponseContent,
+  contentType: string | undefined,
+  body: Uint8Array,
+  label: string,
+): unknown {
+  if (content.payload !== "multipart") {
+    return decodePart(content.payload, contentType, body, label);
+  }
+  const parameters = [["boundary", partBoundary(contentType, label)]] as const;
+  try {
+    return "parts" in content.nested
+      ? decodeMultipartResponse(body, parameters, content.nested)
+      : decodePositionalMultipartResponse(body, parameters, content.nested);
+  } catch (cause) {
+    throw new DecodeError(`multipart part ${label} is not the nested multipart body its Encoding Object declares`, { cause });
+  }
+}
+
+// A nested part's boundary is in its own Content-Type (RFC 2046 §5.1.1), never in the enclosing one, and nothing in an OpenAPI description can declare it.
+function partBoundary(contentType: string | undefined, label: string): string {
+  for (const segment of splitOutsideQuotes(contentType ?? "", ";").slice(1)) {
+    const separator = segment.indexOf("=");
+    if (separator > 0 && segment.slice(0, separator).trim().toLowerCase() === "boundary") {
+      const boundary = unquoteDispositionValue(segment.slice(separator + 1).trim());
+      if (boundary.length > 0) {
+        return boundary;
+      }
+    }
+  }
+  throw new DecodeError(`multipart part ${label} is nested multipart, but its Content-Type has no boundary parameter`);
+}
+
 // RFC 2046 §5.1.1 puts the boundary in the received Content-Type's parameters, and nothing in an OpenAPI description can declare it, so a response that arrives without one is rejected rather than guessed at.
 function responseBoundary(parameters: readonly (readonly [string, string])[]): string {
   const boundary = parameters.find(([name]) => name === "boundary")?.[1];
@@ -1109,7 +1148,7 @@ export function decodeMultipartResponse(
     const { headers, body } = partHeaders(encapsulation);
     const name = dispositionName(headers.get("content-disposition"));
     const shape = plan.parts.find((declared) => declared.name === name) ?? plan.additional;
-    const value = decodePart(shape.payload, headers.get("content-type"), body, `"${name}"`);
+    const value = decodePartContent(shape, headers.get("content-type"), body, `"${name}"`);
     if (!repeated.has(name) && !single.has(name)) {
       order.push(name);
     }
@@ -1189,7 +1228,7 @@ function decodePositionalPart(
       `multipart response part ${index} is named "${String(name)}", but its slot expects "${slot.naming.name}"`,
     );
   }
-  const value = decodePart(slot.payload, headers.get("content-type"), body, String(index));
+  const value = decodePartContent(slot, headers.get("content-type"), body, String(index));
   if (name !== null) {
     const member: Record<string, unknown> = {};
     defineMember(member, name, value);
@@ -1217,7 +1256,7 @@ function decodePositionalPart(
  *
  * A part of a multipart media type other than `multipart/form-data` is read with no Content-Disposition at all. A part of array-modelled `multipart/form-data` (§4.14.5.3) must carry a form-data name, equal to its slot's for a named slot and any name for a caller-named one, and decodes to the one-member object `{ [name]: value }`. A slot whose Encoding Object declares headers decodes to `{ body, headers }`, whose `headers` carries those names only, as the raw strings received.
  *
- * A part decoded by its own Content-Type is never split further, so a nested multipart part in such a slot decodes to its raw bytes.
+ * A part decoded by its own Content-Type is never split further, so a nested multipart part in such a slot decodes to its raw bytes; only a slot whose Encoding Object declares nesting is split, at the boundary of the part's own Content-Type.
  *
  * Throws `DecodeError`, naming the part's index, for too few parts, a part past a closed tuple, a malformed part, a named part with another name, and a missing required header; the transport turns that into a `response-decode` failure.
  */
