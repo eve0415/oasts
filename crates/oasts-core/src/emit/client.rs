@@ -11527,6 +11527,32 @@ mod tests {
     }
 
     #[test]
+    fn a_positional_body_renders_its_application_type_on_the_wire_surface() {
+        // A converting query parameter gives the operation a wire input surface. An int64 text part converts nothing (its value is sent as its string form), so it keeps its application type there.
+        let mut document = positional_document(
+            json!({ "multipart/mixed": {
+                "schema": { "type": "array", "prefixItems": [{ "type": "integer", "format": "int64" }] },
+                "prefixEncoding": [{ "contentType": "text/plain" }]
+            } }),
+            json!({}),
+        );
+        document["paths"]["/upload"]["post"]["parameters"] = json!([
+            { "name": "at", "in": "query", "schema": { "type": "string", "format": "date-time" } }
+        ]);
+        let (files, diagnostics) = emit_files_with_types(
+            document,
+            false,
+            json!({ "dateTime": "date", "integer": "bigint" }),
+        );
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let content = operation_file(&files, "upload");
+        assert!(
+            content.contains("export type UploadInputWire = {\n  query?: {\n    at?: string;\n  };\n  body: [bigint];\n};"),
+            "{content}"
+        );
+    }
+
+    #[test]
     fn a_positional_arm_of_a_content_discriminated_body_names_its_encoder() {
         let document = positional_document(
             json!({
