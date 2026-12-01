@@ -1,0 +1,193 @@
+// Request validation of OpenAPI 3.2 multipart bodies ordered by position (fixtures/encoding-3.2), under both validation engines: a hole, a `null` element or a missing required element is an input the tuple type refuses, and the call still resolves rather than throwing from the check that reads through that element.
+
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { constants } from "node:fs";
+import { access, cp, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { register } from "node:module";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { after, before, beforeEach, test } from "node:test";
+import { pathToFileURL } from "node:url";
+
+import { requiredFunction, requiredRecord, type ExportedFunction } from "./harness.ts";
+
+const repoRoot = path.resolve(import.meta.dirname, "../../../..");
+const binary = path.join(repoRoot, "target/debug/oasts");
+const fixtureSource = path.join(repoRoot, "fixtures/encoding-3.2");
+
+const ZOD_CONFIG = `schemaVersion: 1
+input:
+  path: ./openapi.yaml
+output: ./generated-zod
+artifacts:
+  types: true
+  client: true
+  zod: true
+client:
+  authEnforcement: types
+validation:
+  engine: zod
+  request: true
+  response: true
+  unchecked: allow
+`;
+
+type Engine = "generated" | "zod";
+type Client = {
+  readonly createTransport: ExportedFunction;
+  readonly operations: ReadonlyMap<string, ExportedFunction>;
+};
+
+const OPERATIONS = ["publishPage", "submitForm", "submitAttachments"];
+const meta = { author: "Ada Lovelace" };
+const location = { "Content-Location": "https://encoding.example.test/index.html" };
+const sent: string[] = [];
+const clients = new Map<Engine, Client>();
+let temporaryRoot: string;
+
+async function loadClient(root: string): Promise<Client> {
+  const operations = new Map<string, ExportedFunction>();
+  for (const name of OPERATIONS) {
+    const module: unknown = await import(
+      pathToFileURL(path.join(root, `client/operations/${name.toLowerCase()}.ts`)).href
+    );
+    operations.set(name, requiredFunction(module, name));
+  }
+  const transportModule: unknown = await import(
+    pathToFileURL(path.join(root, "runtime/transport.ts")).href
+  );
+  return { createTransport: requiredFunction(transportModule, "createTransport"), operations };
+}
+
+before(async () => {
+  try {
+    await access(binary, constants.X_OK);
+  } catch {
+    throw new Error(
+      `positional validation E2E requires ${binary}; run \`cargo build -p oasts\` before this suite`,
+    );
+  }
+  temporaryRoot = await mkdtemp(path.join(tmpdir(), "oasts-positional-validation-e2e-"));
+  const fixtureRoot = path.join(temporaryRoot, "encoding-3.2");
+  await cp(fixtureSource, fixtureRoot, { recursive: true });
+  await symlink(
+    path.join(repoRoot, "crates/oasts-core/runtime/node_modules"),
+    path.join(fixtureRoot, "node_modules"),
+  );
+  await writeFile(path.join(fixtureRoot, "oasts-zod.yaml"), ZOD_CONFIG);
+  for (const config of ["oasts.yaml", "oasts-zod.yaml"]) {
+    execFileSync(binary, ["generate", "--config", config], { cwd: fixtureRoot, stdio: "pipe" });
+  }
+  register(new URL("./resolve-generated.mjs", import.meta.url), {
+    data: { generatedRootUrl: pathToFileURL(fixtureRoot).href },
+  });
+  clients.set("generated", await loadClient(path.join(fixtureRoot, "generated")));
+  clients.set("zod", await loadClient(path.join(fixtureRoot, "generated-zod")));
+});
+
+beforeEach(() => {
+  sent.length = 0;
+});
+
+after(async () => {
+  await rm(temporaryRoot, { recursive: true, force: true });
+});
+
+async function call(engine: Engine, name: string, body: unknown): Promise<Record<string, unknown>> {
+  const client = clients.get(engine);
+  assert.ok(client, engine);
+  const operation = client.operations.get(name);
+  assert.ok(operation, name);
+  const transport = client.createTransport({
+    baseUrl: "https://encoding.example.test",
+    fetch: async (request: Request) => {
+      sent.push(request.url);
+      return new Response(null, { status: 204 });
+    },
+  });
+  return { ...requiredRecord(await operation(transport, { body }), `${name} result`) };
+}
+
+function issuePaths(result: Record<string, unknown>): unknown[] {
+  const issues = result["issues"];
+  assert.ok(Array.isArray(issues), JSON.stringify(result));
+  return issues.map((entry: unknown) => requiredRecord(entry, "issue")["path"]);
+}
+
+// An array with a true hole (no own property) at `prefix.length`, followed by `last`.
+function holed(prefix: readonly unknown[], last: unknown): unknown[] {
+  const elements = [...prefix];
+  elements[prefix.length + 1] = last;
+  return elements;
+}
+
+// Each case is an input the tuple type refuses, read through the element by a wrapper's `body` or a named part's key, with the issue the generated engine reports there; the zod engine words its messages itself, so only its paths are compared.
+const REFUSED: readonly {
+  readonly name: string;
+  readonly operation: string;
+  readonly body: unknown;
+  readonly issues: readonly {
+    readonly message: string;
+    readonly path: readonly (string | number)[];
+  }[];
+}[] = [
+  {
+    name: "a missing required named part",
+    operation: "submitAttachments",
+    body: [],
+    issues: [{ message: "expected type object", path: ["body", 0, "meta"] }],
+  },
+  {
+    name: "a null required wrapper",
+    operation: "publishPage",
+    body: [null],
+    issues: [{ message: "expected type string", path: ["body", 0, "body"] }],
+  },
+  {
+    name: "a hole among the named parts past the prefix",
+    operation: "submitForm",
+    body: holed([{ meta }, { file: new Blob(["png"]) }], { note: "kept" }),
+    issues: [{ message: "expected type string", path: ["body", 2, "note"] }],
+  },
+  {
+    name: "a null named part past the prefix",
+    operation: "submitForm",
+    body: [{ meta }, { file: new Blob(["png"]) }, { note: "kept" }, null],
+    issues: [{ message: "expected type string", path: ["body", 3, "note"] }],
+  },
+];
+
+for (const engine of ["generated", "zod"] as const) {
+  for (const refused of REFUSED) {
+    test(`${engine}: ${refused.name} resolves with request-validation at its path`, async () => {
+      const result = await call(engine, refused.operation, refused.body);
+      assert.equal(result["outcome"], "request-validation", JSON.stringify(result));
+      if (engine === "generated") {
+        assert.deepEqual(result["issues"], refused.issues);
+      } else {
+        assert.deepEqual(
+          issuePaths(result),
+          refused.issues.map((entry) => entry.path),
+        );
+      }
+      assert.deepEqual(sent, []);
+    });
+  }
+
+  // The rest slot's schema admits any value (`anyOf` with an always-passing branch), so its check reports nothing and the encoder refuses the hole.
+  test(`${engine}: a hole the rest slot's check admits resolves with request-encode`, async () => {
+    const result = await call(
+      engine,
+      "publishPage",
+      holed([{ body: "<p>hi</p>", headers: location }], {
+        body: "p {}",
+        contentType: "text/css",
+        headers: location,
+      }),
+    );
+    assert.equal(result["outcome"], "request-encode", JSON.stringify(result));
+    assert.equal(result["message"], "positional multipart part 1 is missing but part 2 is present");
+    assert.deepEqual(sent, []);
+  });
+}

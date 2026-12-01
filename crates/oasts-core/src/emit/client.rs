@@ -1447,7 +1447,6 @@ fn request_validation_checks(
                             *required,
                             repeated_wrapper,
                             optional_repeated_wrapper,
-                            position.guarded,
                         ),
                         base_path: body_member_path(&position.access, group, repeated_wrapper),
                         validator: format!("validate{}", position.name),
@@ -1531,7 +1530,6 @@ fn request_validation_checks(
                     body.required,
                     repeated_wrapper,
                     optional_repeated_wrapper,
-                    position.guarded,
                 ),
                 base_path: body_member_path(&access, "body", repeated_wrapper),
                 validator: format!("validate{}", position.name),
@@ -1546,9 +1544,8 @@ fn request_validation_checks(
 
 /// The accessor for one request-body validator position, rooted at the dispatched object.
 ///
-/// Every hop that can be absent is optional-chained: the body itself when it is not required, and a
-/// wrapper object when its field is optional. A guarded check then tests the whole expression, so an
-/// absent hop short-circuits to `undefined` and the call is skipped rather than throwing.
+/// Every hop that can be absent is optional-chained: the body itself when it is not required, a wrapper object when its field is optional, and every member read from an element of a body ordered by position, since a hole or `null` element leaves nothing to read.
+/// A guarded check then tests the whole expression, so an absent hop short-circuits to `undefined` and the call is skipped rather than throwing; an unguarded check hands that `undefined` to the validator, which reports it.
 fn body_member_access(
     access: &RequestBodyAccess,
     member: InputMember<'_>,
@@ -1556,7 +1553,6 @@ fn body_member_access(
     body_required: bool,
     repeated_wrapper: bool,
     optional_repeated_wrapper: bool,
-    guarded: bool,
 ) -> String {
     let base = input_member(member, root);
     let chain = if body_required { "." } else { "?." };
@@ -1595,35 +1591,31 @@ fn body_member_access(
             } else {
                 format!("{base}?.[{index}]")
             };
-            slot_member_access(element, key.as_deref(), *wrapped, guarded)
+            slot_member_access(element, key.as_deref(), *wrapped)
         }
         RequestBodyAccess::Items { wrapped, key, .. } => {
-            slot_member_access("item".to_owned(), key.as_deref(), *wrapped, false)
+            slot_member_access("item".to_owned(), key.as_deref(), *wrapped)
         }
     }
 }
 
-/// The value a slot's schema describes, read from its element: the member a named part of array-modelled form data keys, then the wrapper's `body`, each hop optional-chained when the element may be absent.
-fn slot_member_access(element: String, key: Option<&str>, wrapped: bool, optional: bool) -> String {
-    let hop = if optional { "?." } else { "." };
+/// The value a slot's schema describes, read from its element: the member a named part of array-modelled form data keys, then the wrapper's `body`.
+/// Each hop is optional-chained, because the tuple type does not stop a caller passing a hole, `null` or too few elements, and a read through such an element must yield `undefined` for the validator to report instead of throwing.
+fn slot_member_access(element: String, key: Option<&str>, wrapped: bool) -> String {
     let mut access = element;
     if let Some(key) = key {
         let property = render_property_key(key);
+        access.push_str("?.");
         if property == key {
-            access.push_str(hop);
             access.push_str(key);
         } else {
-            if optional {
-                access.push_str("?.");
-            }
             access.push('[');
             access.push_str(&property);
             access.push(']');
         }
     }
     if wrapped {
-        access.push_str(hop);
-        access.push_str("body");
+        access.push_str("?.body");
     }
     access
 }
@@ -9266,6 +9258,7 @@ mod tests {
     #[test]
     fn a_body_ordered_by_position_is_validated_slot_by_slot() {
         // A binary slot, a nested slot and a caller-named slot carry nothing their schema describes, so they get no check; a wrapper is read through its `body`, a named part through its key, and every element past the prefix with its own index.
+        // Every read through an element is optional-chained, so a hole or `null` element reaches the validator as `undefined` instead of throwing.
         for (engine, directory) in [("generated", "validators"), ("zod", "zod")] {
             let (files, diagnostics) =
                 emit_validation_files(&positional_validation_document(), true, false, engine);
@@ -9284,7 +9277,7 @@ mod tests {
                 checks("uploaddocument").as_deref(),
                 Some(concat!(
                     "  validateUploaddocumentRequestBodyItem0(input.body[0], [\"body\", 0], requestIssues);\n",
-                    "  validateUploaddocumentRequestBodyItem2(input.body[2].body, [\"body\", 2, \"body\"], requestIssues);\n",
+                    "  validateUploaddocumentRequestBodyItem2(input.body[2]?.body, [\"body\", 2, \"body\"], requestIssues);\n",
                 )),
                 "{engine}"
             );
@@ -9299,7 +9292,7 @@ mod tests {
                     "  }\n",
                     "  const [, , ...bodyItems] = (input.body ?? []);\n",
                     "  for (const [index, item] of bodyItems.entries()) {\n",
-                    "    validatePublishpageRequestBodyItems(item.body, [\"body\", 2 + index, \"body\"], requestIssues);\n",
+                    "    validatePublishpageRequestBodyItems(item?.body, [\"body\", 2 + index, \"body\"], requestIssues);\n",
                     "  }\n",
                 )),
                 "{engine}"
@@ -9307,10 +9300,10 @@ mod tests {
             assert_eq!(
                 checks("submitform").as_deref(),
                 Some(concat!(
-                    "  validateSubmitformRequestBodyItem0(input.body[0][\"x-meta\"], [\"body\", 0, \"x-meta\"], requestIssues);\n",
+                    "  validateSubmitformRequestBodyItem0(input.body[0]?.[\"x-meta\"], [\"body\", 0, \"x-meta\"], requestIssues);\n",
                     "  const [, , ...bodyItems] = input.body;\n",
                     "  for (const [index, item] of bodyItems.entries()) {\n",
-                    "    validateSubmitformRequestBodyItems(item.note, [\"body\", 2 + index, \"note\"], requestIssues);\n",
+                    "    validateSubmitformRequestBodyItems(item?.note, [\"body\", 2 + index, \"note\"], requestIssues);\n",
                     "  }\n",
                 )),
                 "{engine}"
