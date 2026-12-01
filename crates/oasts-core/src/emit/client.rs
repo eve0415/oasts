@@ -12566,7 +12566,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![(
                 "OASTS5116",
-                "prefixEncoding on multipart part 'upload' is ignored: the part is a binary upload, so it is sent as the caller's bytes, not nested"
+                "nested prefixEncoding on multipart part 'upload' is ignored: the part is a binary upload, so it is sent as the caller's bytes, not nested"
             )]
         );
     }
