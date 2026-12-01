@@ -169,19 +169,54 @@ A `multipart/form-data` key with parameters, such as `multipart/form-data; chars
 
 OpenAPI 3.2 also reads Encoding Objects on responses, and there an unconstrained part whose `contentType` carries only bytes decodes to a `Uint8Array`, or an array of them for an array property.
 
-In OpenAPI 3.2, a multipart response other than `multipart/form-data` whose schema is an array schema, or that has no schema or one that constrains nothing, is decoded by position into an array, part `i` as item `i`, as typed by its `prefixItems`, `items`, `prefixEncoding` and `itemEncoding`: the specification's ordered, unnamed example, a metadata object and then an `image/*` part, decodes to `[{ author?: string; … }, Uint8Array, ...unknown[]]`, and a response with no schema to `unknown[]`.
-A part whose type is `unknown` decodes by its own Content-Type, JSON, text or bytes, and a nested multipart part among them is its raw bytes.
-A part whose Encoding Object declares headers decodes to `{ body, headers }`, with those headers as the strings received.
-A response with fewer parts than its `prefixItems`, a part past an `items: false` tuple, or a part missing a required header fails with `outcome: "response-decode"`.
-A 3.2 `multipart/form-data` response whose schema is an array schema is array-modelled the same way as a request body: it decodes to one-member objects such as `[{ meta: Meta }, { file: Uint8Array }]`, and a part whose name differs from its item's property fails the decode; when an item schema names no part, the response keeps decoding by part name into an object, with an `OASTS5207` warning.
-
 When a request body offers several media types and you select its `multipart/form-data` one, the Content-Type sent is your selected type plus the boundary the encoder used for the bytes.
 A `boundary` parameter on the selected type is dropped, so only one is ever sent, and a `multipart/form-data` key that declares one gets an `OASTS5117` warning.
-In OpenAPI 3.2, a multipart key other than `multipart/form-data` whose schema is an array schema is framed the same way: it takes an array, one part per item in order, and a key declaring a `boundary` gets the same warning.
-A 3.2 `multipart/form-data` key whose schema is an array schema is array-modelled: it takes an array of one-member objects such as `[{ meta: Meta }, { file: Blob | File }]`, and each part is named after its item's member, so an item schema needs exactly one property, while a `{}` rest, or an object with an `additionalProperties` schema and `maxProperties: 1`, lets you choose each name.
-Any other multipart key, such as a `multipart/mixed` key with no schema or a `multipart/*` range, takes bytes you have already framed, so the type you select, boundary included, is sent unchanged.
+A multipart key the encoder does not frame takes bytes you have already framed, so the type you select, boundary included, is sent unchanged: a `multipart/*` range, and any multipart type other than `multipart/form-data` that is not [ordered by position](#multipart-by-position), such as a `multipart/mixed` key with no schema.
 
-In OpenAPI 3.2, a part whose Encoding Object declares one `multipart/*` `contentType` and nested `encoding`, `prefixEncoding` or `itemEncoding` is a nested multipart body of its own, in both directions: an array value is framed by position and an object value under `multipart/form-data` by name, each nested part as the outer ones are, so the specification's nested `multipart/mixed` example takes and decodes `[unknown[], [string, string, Blob | File]]`, with `Uint8Array` for the image in the response.
+### Multipart by position
+
+OpenAPI 3.2 can describe multipart content whose parts are told apart by their order rather than by a name.
+A concrete multipart media type other than `multipart/form-data` whose schema is an array schema is ordered by position, as a request body and as a response: part `i` is item `i`, typed by `prefixItems[i]`, or past them by `items`, and encoded by `prefixEncoding[i]`, or past it by `itemEncoding`.
+A response of such a type with no schema, or one that constrains nothing, is ordered by position too.
+A media type range, a request body marked `x-oasts-streaming`, a schema that is an array only through `allOf`, `oneOf` or `anyOf`, and a multipart media type with an `itemSchema`, which is not applied (`OASTS2110`), are not; their `prefixEncoding` and `itemEncoding` describe no part and get `OASTS5116`.
+
+The request body is a tuple with one element per part, sent in order with its Content-Type and no Content-Disposition.
+For the specification's ordered, unnamed example, a metadata object followed by an `image/*` part, the call is:
+
+```ts
+await uploadDocument(transport, {
+  body: [
+    { author: "Ada Lovelace", created: "1843-10-01" },
+    { body: new Blob([pngBytes], { type: "image/png" }), contentType: "image/png" },
+  ],
+});
+```
+
+- **Which slots exist.** Every `prefixItems` entry is a required element. A `prefixEncoding` entry past `prefixItems` adds an optional element where later items are admitted. Past them the tuple is open (`...T[]`) when `items` is a schema, and when `items` is absent or `true` only if `itemEncoding` describes the later parts; `items: false` closes it.
+- **Wrappers.** An element whose Encoding Object lists several media types or a range, such as `image/*`, is `{ body, contentType }`, naming the type sent; one whose Encoding Object declares headers is `{ body, headers }`, with every required header required; one with both carries all three members. Otherwise the element is the value itself.
+- **Values.** A part's value follows the rules for [parts by name](#multipart-parts): an unconstrained part whose `contentType` carries only bytes takes a `Blob | File`, a JSON part takes the value it serializes, and a text part takes a string.
+- **Headers.** Declared headers are sent as part header lines after the Content-Type. `Content-Type` itself and a header whose schema is `false` are never sent and are not in the type. A header that cannot be sent is dropped with `OASTS5115`: a name that is not an RFC 9110 token, a header declared with `content`, a repeated name, a schema admitting an object or an array, or a `Content-Transfer-Encoding` other than `7bit`, `8bit` or `binary`. A value containing a control character other than a tab fails the call with `outcome: "request-encode"`.
+- **Holes.** Trailing `undefined` elements are not sent, since a part's position is its only identity. An `undefined` element before a present one, a `null` element, fewer elements than the tuple requires, and more than a closed tuple admits fail the call with `outcome: "request-encode"`.
+- **Boundary.** The Content-Type sent is the declared media type, parameters such as `type="text/html"` included, with the encoder's boundary appended; a declared `boundary` is dropped with `OASTS5117`.
+
+A `multipart/form-data` body whose schema is an array schema is array-modelled: it takes an array of one-member objects, such as `[{ meta: Metadata }, { file: Blob | File }, ...{ note: string }[]]`, sends them in order, and names each part after its item's property.
+Each item schema therefore needs exactly one property, or the body gets `OASTS5106`.
+Past `prefixItems`, a rest that constrains nothing (`items: {}`), or anywhere an object with no `properties`, an `additionalProperties` schema and `maxProperties: 1`, lets you choose each part's name, typed `{ [name: string]: V }`; a name containing a control character fails the call with `outcome: "request-encode"`, and `"` and `\` in a name are escaped.
+A by-name `encoding` map describes no part of such a body and is ignored with `OASTS5118`, as are `style`, `explode` and `allowReserved` on a part whose value is an array or an object, which is sent as JSON.
+
+With request validation on, each element is checked against its slot schema, with issues at paths such as `["body", 0]`, `["body", 1, "body"]` inside a wrapper, or `["body", 3, "note"]` for array-modelled form data; uploads, nested parts and parts whose name you choose are not checked.
+A date/time or `bigint` representation that would convert a part is refused with `OASTS4302`, because the parts are sent as you supply them.
+
+A response ordered by position decodes to the same kind of tuple: the specification's example as a response decodes to `[Metadata, Uint8Array, ...unknown[]]`, and a response with no schema to `unknown[]`.
+
+- **Parts typed `unknown`.** Such a part decodes by its own Content-Type: JSON is parsed, text is a string, and anything else, a nested multipart part included, is its raw bytes.
+- **Header wrappers.** A part whose Encoding Object declares headers decodes to `{ body, headers }`, with those headers as the strings received; an absent optional header is left out.
+- **Counts.** A response with fewer parts than its `prefixItems`, a part past an `items: false` tuple, or a part missing a required header fails with `outcome: "response-decode"`. A delimiter or header line ending in a bare LF is read as if it ended in CRLF.
+- **Form data.** A `multipart/form-data` response whose schema is an array schema is array-modelled as a request body is: it decodes to one-member objects such as `[{ meta: Metadata }, { file: Uint8Array }]`, and a part whose name differs from its item's property fails the decode. When an item schema names no part, the response keeps decoding by part name into an object, with an `OASTS5207` warning.
+- **Streaming.** A response marked `x-oasts-streaming` is read as a raw byte stream instead.
+
+In OpenAPI 3.2, a part whose Encoding Object declares one `multipart/*` `contentType` and nested `encoding`, `prefixEncoding` or `itemEncoding` is a nested multipart body of its own, in both directions: an array value is framed by position and an object value under `multipart/form-data` by name, each nested part as the outer ones are.
+The specification's nested `multipart/mixed` example takes `[unknown[], [{ [key: string]: unknown }, string, Blob | File]]` and decodes to `[unknown[], [{ [key: string]: unknown }, string, Uint8Array, ...unknown[]], ...unknown[]]`.
 The nested part's Content-Type is its declared media type with a boundary of its own, which replaces a declared `boundary` (`OASTS5117`), and a received nested part whose Content-Type has no boundary fails with `outcome: "response-decode"`.
 Under a part encoded by name, an array property is one nested part per item, and a tuple (`prefixItems`) is one nested part.
 A binary upload such as `format: binary` stays the bytes you pass, a part with no array or object value to nest gets `OASTS5116`, and only declared nesting is split: a part decoded by its own Content-Type stays bytes whatever that Content-Type says.

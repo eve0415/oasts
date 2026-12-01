@@ -26,6 +26,9 @@ export interface Pet {
 Supported keywords are the ones TypeScript can represent soundly: primitive and aggregate types, `properties`, `required`, `additionalProperties`, `enum`, `const`, nullable forms, `allOf`, `oneOf`, `anyOf`, tuple and array forms, and references — local, into other local files, or to an `http(s)` URI that [`remote`](/reference/configuration#remote) authorizes and pins.
 Validation-only constraints — numeric ranges, string patterns, length bounds, [string formats](/artifacts/validation#string-formats) — do not change the TypeScript output; they compile into the [Zod and validators artifacts](/artifacts/validation) instead.
 
+A multipart request body or response is typed `unknown` in this artifact, and its remark says so, because its parts are not one value of its schema.
+The [client](/artifacts/client#multipart-parts) types the parts: by name as an object, and in OpenAPI 3.2 [by position](/artifacts/client#multipart-by-position) as a tuple.
+
 A keyword the document's dialect does not define is dropped rather than reinterpreted, and the supported keywords beside it are kept.
 Two of them are read in the scope their neighbours leave: `additionalProperties` applies to the keys `patternProperties` did not match, and `items` to the indices past `prefixItems`.
 Where the dropped keyword was the neighbour, that scope grows, so the surviving keyword widens with it — an index signature or element type of `unknown` — because carrying it across the larger scope would describe a narrower type than the document admits.

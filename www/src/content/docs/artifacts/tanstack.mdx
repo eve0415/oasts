@@ -98,6 +98,7 @@ Five things disqualify an operation, and each emits an `OASTS6301` warning namin
 - **[Streaming](/guides/streaming), in either direction.** A stream is consumable once: a response stream cannot be handed to two cache readers, and a request stream cannot survive a retry.
 - **A method Fetch forbids sending.** `TRACE`, `CONNECT` and `TRACK`, in any capitalization, whether a fixed `trace` field or an `additionalOperations` key: every call returns a `request-encode` failure before a request is made, so a descriptor could only reject.
 - **A `QUERY` body that can carry a multipart upload.** The client takes an upload field as a `Blob` or `File`, and TanStack hashes a key with `JSON.stringify`, which writes either as `{}`, so two bodies differing only in the upload would share one cache entry. A binary body is a `Uint8Array`, which hashes byte by byte, so it is keyed like any other body.
+  The rule looks into every part of an OpenAPI 3.2 multipart body [ordered by position](/artifacts/client#multipart-by-position), array-modelled form data and nested parts included: such a body is keyed by its tuple unless some part takes a `Blob` or `File`.
 
 The first two are read-only concerns — a 204 `DELETE` still gets a mutation descriptor, because mutations may resolve `undefined`.
 So is the `QUERY` body rule: it blocks only the query descriptor, so a `POST` with the same multipart body still gets its mutation descriptor, whose key never holds the body, while the `QUERY` itself gets none, since it is never a mutation.
