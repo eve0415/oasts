@@ -1644,6 +1644,10 @@ async function positionalMultipartParts(
       `positional multipart body has ${length} parts, fewer than the ${plan.required} it requires`,
     );
   }
+  // A multipart body carries one or more body parts (RFC 2046 §5.1.1), so a lone close delimiter is no body at all.
+  if (length === 0) {
+    throw new TypeError("positional multipart body has no parts to send, and a multipart body needs at least one");
+  }
   const parts: MultipartPart[] = [];
   for (const [index, slot] of plan.prefix.slice(0, length).entries()) {
     parts.push(await positionalPart(slot, index, items[index], length - 1));

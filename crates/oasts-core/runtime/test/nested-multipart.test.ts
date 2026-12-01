@@ -244,6 +244,27 @@ describe("nested multipart request part", () => {
       "positional multipart body must be an array",
     );
   });
+
+  test("refuses a nested value with no part to send as request-encode", async () => {
+    const optionalNested: PositionalMultipartPlan = {
+      prefix: [
+        jsonPart,
+        {
+          naming: unnamed,
+          payload: "multipart",
+          contentType: fixed("multipart/mixed"),
+          wrapper: false,
+          nested: { prefix: [jsonPart], rest: null, required: 0 },
+        },
+      ],
+      rest: null,
+      required: 2,
+    };
+    assert.equal(
+      await encodeFailure(positionalMultipartBody(optionalNested, "multipart/mixed"), [[1], []]),
+      "positional multipart body has no parts to send, and a multipart body needs at least one",
+    );
+  });
 });
 
 const unnamedSlot = (payload: "json" | "text" | "binary" | "wire"): PositionalResponsePartPlan => ({

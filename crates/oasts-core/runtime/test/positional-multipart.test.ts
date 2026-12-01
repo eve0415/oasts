@@ -196,6 +196,22 @@ describe("positional multipart request body", () => {
     );
   });
 
+  test("refuses a body with no part to send, which RFC 2046 §5.1.1 does not frame", async () => {
+    const optional = positionalMultipartBody(
+      { prefix: [text], rest: text, required: 0 },
+      "multipart/mixed",
+    );
+    const message =
+      "positional multipart body has no parts to send, and a multipart body needs at least one";
+
+    assert.equal(await encodeFailure(optional, []), message);
+    assert.equal(await encodeFailure(optional, [undefined, undefined]), message);
+    assert.equal(
+      (await sent(optional, ["a"])).text,
+      "--oxb-3b196fd4907bedf51c3090e9\r\nContent-Type: text/plain\r\n\r\na\r\n--oxb-3b196fd4907bedf51c3090e9--",
+    );
+  });
+
   test("refuses a body that is not an array or has too few or too many parts", async () => {
     const closed = positionalMultipartBody(
       { prefix: [text, text], rest: null, required: 1 },
