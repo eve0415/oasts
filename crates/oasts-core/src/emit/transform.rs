@@ -1857,6 +1857,7 @@ fn collect_non_json_body_roots(
         BodyPlan::Json { .. }
         | BodyPlan::TopLevelText { .. }
         | BodyPlan::TopLevelBinary { .. }
+        | BodyPlan::PositionalMultipart { .. }
         | BodyPlan::TopLevelStream { .. }
         | BodyPlan::Sequence { .. } => {}
     }
@@ -1886,6 +1887,7 @@ fn request_body_schema(
         BodyPlan::Json { .. }
         | BodyPlan::TopLevelText { .. }
         | BodyPlan::TopLevelBinary { .. }
+        | BodyPlan::PositionalMultipart { .. }
         | BodyPlan::TopLevelStream { .. }
         | BodyPlan::Sequence { .. } => SchemaNode::Any {
             meta: operation_schema_meta(source),

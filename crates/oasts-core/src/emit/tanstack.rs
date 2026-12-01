@@ -1054,7 +1054,10 @@ fn body_is_keyable(plan: &BodyPlan) -> bool {
         BodyPlan::FormUrlencoded { fields, .. } | BodyPlan::Multipart { fields, .. } => {
             !fields.iter().any(FormFieldPlan::is_binary_upload)
         }
-        BodyPlan::TopLevelStream { .. } | BodyPlan::Sequence { .. } => false,
+        // Until positional parts are hashed part by part, a body encoded by position is not keyed.
+        BodyPlan::TopLevelStream { .. }
+        | BodyPlan::Sequence { .. }
+        | BodyPlan::PositionalMultipart { .. } => false,
     }
 }
 
@@ -1072,7 +1075,8 @@ fn body_can_stream(plan: &BodyPlan) -> bool {
         | BodyPlan::TopLevelText { .. }
         | BodyPlan::TopLevelBinary { .. }
         | BodyPlan::FormUrlencoded { .. }
-        | BodyPlan::Multipart { .. } => false,
+        | BodyPlan::Multipart { .. }
+        | BodyPlan::PositionalMultipart { .. } => false,
     }
 }
 

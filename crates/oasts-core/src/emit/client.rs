@@ -2341,7 +2341,8 @@ fn body_uses_json_alias(plan: &BodyPlan) -> bool {
         | BodyPlan::TopLevelStream { .. }
         | BodyPlan::Sequence { .. }
         | BodyPlan::FormUrlencoded { .. }
-        | BodyPlan::Multipart { .. } => false,
+        | BodyPlan::Multipart { .. }
+        | BodyPlan::PositionalMultipart { .. } => false,
     }
 }
 
@@ -2407,6 +2408,7 @@ fn collect_body_imports(
         BodyPlan::Json { .. }
         | BodyPlan::TopLevelText { .. }
         | BodyPlan::TopLevelBinary { .. }
+        | BodyPlan::PositionalMultipart { .. }
         | BodyPlan::TopLevelStream { items: None, .. } => {}
     }
 }
@@ -2428,7 +2430,8 @@ fn for_each_stream_items<'plan>(plan: &'plan BodyPlan, visit: &mut impl FnMut(&'
         | BodyPlan::TopLevelBinary { .. }
         | BodyPlan::TopLevelStream { items: None, .. }
         | BodyPlan::FormUrlencoded { .. }
-        | BodyPlan::Multipart { .. } => {}
+        | BodyPlan::Multipart { .. }
+        | BodyPlan::PositionalMultipart { .. } => {}
     }
 }
 
@@ -2462,7 +2465,8 @@ fn json_body_count(plan: &BodyPlan) -> usize {
         | BodyPlan::TopLevelStream { .. }
         | BodyPlan::Sequence { .. }
         | BodyPlan::FormUrlencoded { .. }
-        | BodyPlan::Multipart { .. } => 0,
+        | BodyPlan::Multipart { .. }
+        | BodyPlan::PositionalMultipart { .. } => 0,
     }
 }
 
@@ -2672,7 +2676,9 @@ fn render_body_input(
             }
         }
         BodyPlan::TopLevelText { .. } => "string".to_owned(),
-        BodyPlan::TopLevelBinary { .. } => "Uint8Array".to_owned(),
+        BodyPlan::TopLevelBinary { .. } | BodyPlan::PositionalMultipart { .. } => {
+            "Uint8Array".to_owned()
+        }
         BodyPlan::TopLevelStream { items: None, .. } => "ReadableStream<Uint8Array>".to_owned(),
         // The same rule the types artifact renders the body with, so the two cannot disagree.
         BodyPlan::TopLevelStream {
@@ -3858,7 +3864,7 @@ fn body_encoder_name(plan: &BodyPlan) -> &'static str {
     match plan {
         BodyPlan::Json { .. } => "jsonBody",
         BodyPlan::TopLevelText { .. } => "textBody",
-        BodyPlan::TopLevelBinary { .. } => "binaryBody",
+        BodyPlan::TopLevelBinary { .. } | BodyPlan::PositionalMultipart { .. } => "binaryBody",
         BodyPlan::TopLevelStream { items: None, .. } => "streamBody",
         BodyPlan::TopLevelStream { items: Some(_), .. } | BodyPlan::Sequence { .. } => {
             "iterableBody"
@@ -3900,6 +3906,7 @@ fn write_body_descriptor(
         BodyPlan::Json { media, .. }
         | BodyPlan::TopLevelText { media, .. }
         | BodyPlan::TopLevelBinary { media, .. }
+        | BodyPlan::PositionalMultipart { media, .. }
         | BodyPlan::TopLevelStream {
             media, items: None, ..
         } => {
@@ -4437,7 +4444,8 @@ fn body_sends_event_stream(plan: &BodyPlan) -> bool {
         | BodyPlan::TopLevelStream { items: Some(_), .. }
         | BodyPlan::Sequence { .. }
         | BodyPlan::FormUrlencoded { .. }
-        | BodyPlan::Multipart { .. } => false,
+        | BodyPlan::Multipart { .. }
+        | BodyPlan::PositionalMultipart { .. } => false,
     }
 }
 

@@ -74,6 +74,11 @@ pub(crate) fn declares_parameter(media: &str, name: &str) -> bool {
         && parse_media(media).is_ok_and(|parsed| parsed.parameters.contains_key(name))
 }
 
+/// Whether a media type or range can match `multipart/form-data`, whose parts are named and so take `encoding` by name (OAS 3.2 §4.14.5.1).
+pub(crate) fn admits_form_data(essence: &str) -> bool {
+    matches!(essence, "*/*" | "multipart/*" | "multipart/form-data")
+}
+
 pub(crate) fn split_media_type_list(input: &str) -> Result<Vec<&str>, ()> {
     split_quoted(input, ',')
 }

@@ -24,7 +24,7 @@ use crate::loader::{
     DocId, DocumentGraph, DynamicResolution, SECURITY_SCHEME_TYPES, append_pointer,
     append_pointer_index, may_name_security_scheme,
 };
-use crate::media::canonical_content_key;
+use crate::media::{admits_form_data, canonical_content_key};
 use crate::semantic::CODE_ENUM_RULE_14;
 
 const CODE_VERSION: &str = "OASTS2101";
@@ -417,11 +417,6 @@ fn content_type_essences(content_type: Option<&[String]>) -> impl Iterator<Item 
 /// Whether a media type or range can match a multipart media type.
 fn admits_multipart(essence: &str) -> bool {
     essence == "*/*" || essence.starts_with("multipart/")
-}
-
-/// Whether a media type or range can match `multipart/form-data`, whose parts are named and so take `encoding` by name (§4.14.5.1).
-fn admits_form_data(essence: &str) -> bool {
-    matches!(essence, "*/*" | "multipart/*" | "multipart/form-data")
 }
 
 /// The OpenAPI 3.2 sequential media types (§4.14.3.1), by the framing of their items.

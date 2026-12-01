@@ -1211,7 +1211,8 @@ fn inspect_body_projection(
         }
         BodyPlan::Json { schema: None, .. }
         | BodyPlan::TopLevelText { .. }
-        | BodyPlan::TopLevelBinary { .. } => {}
+        | BodyPlan::TopLevelBinary { .. }
+        | BodyPlan::PositionalMultipart { .. } => {}
     }
 }
 
@@ -1399,7 +1400,8 @@ fn render_request_body_descriptor(
         | BodyPlan::TopLevelStream { .. }
         | BodyPlan::Sequence { .. }
         | BodyPlan::FormUrlencoded { .. }
-        | BodyPlan::Multipart { .. } => {
+        | BodyPlan::Multipart { .. }
+        | BodyPlan::PositionalMultipart { .. } => {
             output.push_str("    ");
             write_request_body_media_descriptor(&mut output, model, plan)?;
             output.push_str(",\n");
@@ -1417,7 +1419,9 @@ fn write_request_body_media_descriptor(
     let (media, kind, source) = match plan {
         BodyPlan::Json { media, source, .. } => (media, "json", source),
         BodyPlan::TopLevelText { media, source, .. } => (media, "text", source),
-        BodyPlan::TopLevelBinary { media, source, .. } => (media, "binary", source),
+        // A body encoded by position reaches the handler as its multipart bytes until the kernel decodes its parts.
+        BodyPlan::TopLevelBinary { media, source, .. }
+        | BodyPlan::PositionalMultipart { media, source, .. } => (media, "binary", source),
         BodyPlan::FormUrlencoded { media, source, .. } => (media, "urlencoded", source),
         BodyPlan::Multipart { media, source, .. } => (media, "multipart", source),
         BodyPlan::Sequence {
@@ -1718,7 +1722,9 @@ fn render_request_body_type(
             },
         ),
         BodyPlan::TopLevelText { .. } => "string".to_owned(),
-        BodyPlan::TopLevelBinary { .. } => "Uint8Array".to_owned(),
+        BodyPlan::TopLevelBinary { .. } | BodyPlan::PositionalMultipart { .. } => {
+            "Uint8Array".to_owned()
+        }
         // Unreachable: a streaming operation is refused before any type is rendered for it. The
         // arm exists so adding a body kind is a compile error here rather than a silent `unknown`.
         BodyPlan::TopLevelStream { .. } => "never".to_owned(),
@@ -1842,6 +1848,7 @@ fn collect_request_body_imports(
         BodyPlan::Json { schema: None, .. }
         | BodyPlan::TopLevelText { .. }
         | BodyPlan::TopLevelBinary { .. }
+        | BodyPlan::PositionalMultipart { .. }
         | BodyPlan::TopLevelStream { .. } => {}
     }
 }

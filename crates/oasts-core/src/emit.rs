@@ -6014,10 +6014,12 @@ pub(super) fn request_body_validator_positions<'a>(
         // None of these carries a schema value a validator or a transform could bind to: a text
         // body renders `string` whatever its schema says, binary bodies are opaque bytes, and a
         // streaming or sequential body has no whole value at all.
+        // A body encoded by position is not checked part by part yet, and a check of the whole value would see the caller's part wrappers and files rather than the items its schema describes.
         BodyPlan::TopLevelText { .. }
         | BodyPlan::TopLevelBinary { .. }
         | BodyPlan::TopLevelStream { .. }
-        | BodyPlan::Sequence { .. } => Vec::new(),
+        | BodyPlan::Sequence { .. }
+        | BodyPlan::PositionalMultipart { .. } => Vec::new(),
         BodyPlan::FormUrlencoded { fields, .. } | BodyPlan::Multipart { fields, .. } => {
             form_field_positions(fields, &base, body.required)
         }
