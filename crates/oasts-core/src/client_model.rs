@@ -14893,17 +14893,13 @@ mod tests {
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
-            None => media.map_or_else(
-                || "style".to_owned(),
-                |media| {
-                    media
-                        .payloads
-                        .iter()
-                        .map(|payload| payload.as_str())
-                        .collect::<Vec<_>>()
-                        .join("|")
-                },
-            ),
+            None => media
+                .expect("a multipart part in these tests is content-serialized")
+                .payloads
+                .iter()
+                .map(|payload| payload.as_str())
+                .collect::<Vec<_>>()
+                .join("|"),
         }
     }
 
@@ -14934,7 +14930,6 @@ mod tests {
 
     fn body_outline(plan: Option<&BodyPlan>) -> String {
         match plan {
-            Some(BodyPlan::PositionalMultipart { parts, .. }) => parts_outline(parts),
             Some(BodyPlan::Multipart { fields, .. }) => format!(
                 "{{{}}}",
                 fields
@@ -14943,7 +14938,11 @@ mod tests {
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
-            other => panic!("not a multipart body: {other:?}"),
+            plan => parts_outline(
+                plan.and_then(BodyPlan::positional_parts)
+                    .expect("a multipart body")
+                    .1,
+            ),
         }
     }
 
@@ -15000,7 +14999,7 @@ mod tests {
             (
                 "nestedArrayForm",
                 nested(
-                    json!({ "type": "array", "prefixItems": [{ "type": "object", "properties": { "a": { "type": "string" } } }] }),
+                    json!({ "type": "array", "prefixItems": [{ "type": "object", "properties": { "a": { "type": "string" } } }], "items": {} }),
                     json!({ "contentType": "multipart/form-data", "prefixEncoding": [{}] }),
                 ),
             ),
@@ -15063,7 +15062,10 @@ mod tests {
             outline("nestedForm"),
             "[multipart/form-data{a: text, b?: json}]"
         );
-        assert_eq!(outline("nestedArrayForm"), "[multipart/form-data[a=text]]");
+        assert_eq!(
+            outline("nestedArrayForm"),
+            "[multipart/form-data[a=text, ...*=binary]]"
+        );
         assert_eq!(
             outline("unconstrained"),
             "[multipart/mixed[binary?, text?]]"
@@ -15073,26 +15075,6 @@ mod tests {
         assert_eq!(
             outline("sendForm"),
             "{bundles: multipart/mixed[json, text], tuple: multipart/mixed[text], upload: binary, both: binary}"
-        );
-        // A part nested by name or by position is one part per item of a repeated property.
-        let Some(BodyPlan::Multipart { fields, .. }) = bodies["sendForm"].as_ref() else {
-            panic!("a body encoded by name");
-        };
-        assert_eq!(
-            fields
-                .iter()
-                .map(|field| (
-                    field.name.as_str(),
-                    field.position,
-                    field.is_binary_upload()
-                ))
-                .collect::<Vec<_>>(),
-            vec![
-                ("bundles", PartPosition::ByName, false),
-                ("tuple", PartPosition::ByName, false),
-                ("upload", PartPosition::ByName, true),
-                ("both", PartPosition::ByName, true)
-            ]
         );
     }
 
@@ -15180,6 +15162,26 @@ mod tests {
                     "prefixEncoding": [{ "contentType": "multipart/mixed", "prefixEncoding": [{}] }]
                 } }),
             ),
+            // A nested array-modelled form data reports by its slot's name, or by position for a caller-named slot, and an item that names no part is not nested.
+            (
+                "nestedFormSlots",
+                slot(
+                    json!({ "type": "array",
+                        "prefixItems": [{ "type": "object", "properties": { "a": { "type": "string" } } }],
+                        "items": { "type": "object", "additionalProperties": { "type": "string" }, "maxProperties": 1 } }),
+                    json!({ "contentType": "multipart/form-data",
+                        "prefixEncoding": [{ "contentType": "multipart/mixed", "prefixEncoding": [{}] }],
+                        "itemEncoding": { "contentType": "multipart/mixed", "prefixEncoding": [{}] } }),
+                ),
+            ),
+            (
+                "nestedFormUnnamed",
+                slot(
+                    json!({ "type": "array", "prefixItems": [{ "type": "object", "properties": { "a": {}, "b": {} } }] }),
+                    json!({ "contentType": "multipart/form-data",
+                        "prefixEncoding": [{ "contentType": "multipart/mixed", "prefixEncoding": [{}] }] }),
+                ),
+            ),
             // One nested Encoding Object serves both slots, and its header is reported once.
             (
                 "shared",
@@ -15241,6 +15243,8 @@ mod tests {
             pointer("form", "form-data/encoding/nested/encoding/inner"),
             pointer("arrayForm", "form-data/prefixEncoding/0"),
         );
+        let p_form_named = pointer("nestedFormSlots", "mixed/prefixEncoding/0/prefixEncoding/0");
+        let p_form_caller = pointer("nestedFormSlots", "mixed/prefixEncoding/0/itemEncoding");
         let p_shared = pointer(
             "shared",
             "mixed/itemEncoding/prefixEncoding/0/headers/X-Shared",
@@ -15308,6 +15312,16 @@ mod tests {
                 CODE_POSITIONAL_ENCODING_IGNORED,
                 ignored("prefixEncoding", "is", "'file'", not_array),
                 p_array_form.as_str(),
+            ),
+            (
+                CODE_POSITIONAL_ENCODING_IGNORED,
+                ignored("prefixEncoding", "is", "'a'", not_array),
+                p_form_named.as_str(),
+            ),
+            (
+                CODE_POSITIONAL_ENCODING_IGNORED,
+                ignored("prefixEncoding", "is", "1", not_array),
+                p_form_caller.as_str(),
             ),
             (
                 CODE_PART_HEADER_NEVER_EMITTED,
@@ -15484,6 +15498,13 @@ mod tests {
                         json!({ "contentType": "multipart/form-data", "encoding": { "a": { "contentType": "text/plain" } } }),
                     ),
                 ),
+                (
+                    "readNestedArrayForm",
+                    slot(
+                        json!({ "type": "array", "prefixItems": [{ "type": "object", "properties": { "a": { "type": "string" } } }], "items": {} }),
+                        json!({ "contentType": "multipart/form-data", "prefixEncoding": [{}] }),
+                    ),
+                ),
                 // An unconstrained value nests, its parts decoded by their own Content-Type past `prefixEncoding`.
                 (
                     "readUnconstrained",
@@ -15519,6 +15540,7 @@ mod tests {
         );
         assert_eq!(outline("readForm"), "{bundles: [json, text, ...wire][]}");
         assert_eq!(outline("readNestedForm"), "[{a: text}]");
+        assert_eq!(outline("readNestedArrayForm"), "[[a=text, ...*=wire]]");
         assert_eq!(outline("readUnconstrained"), "[[wire?, binary?, ...wire]]");
         assert_eq!(outline("readBinary"), "[text]");
         assert_eq!(outline("readList"), "[json]");

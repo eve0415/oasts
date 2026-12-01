@@ -12447,7 +12447,7 @@ mod tests {
                     { "$ref": "#/components/schemas/Meta" }, { "type": "string" }
                 ] } }
             } },
-            "encoding": { "bundles": { "contentType": "multipart/mixed", "prefixEncoding": [{}, { "contentType": "text/plain" }] } }
+            "encoding": { "bundles": { "contentType": "multipart/mixed", "prefixEncoding": [{}, { "contentType": "text/plain" }], "itemEncoding": {} } }
         } });
         let request = emit_validated_operation(
             positional_document(bundles.clone(), meta.clone()),
@@ -12455,14 +12455,16 @@ mod tests {
             true,
             false,
         );
-        // Each item of the repeated property is one nested part, and the nested part's component is imported for its slot.
+        // Each item of the repeated property is one nested part, whose `itemEncoding` opens a rest of uploads, and the nested part's component is imported for its slot.
         assert!(
-            request.contains("  body: {\n    bundles?: ([Meta, string])[];\n  };\n"),
+            request.contains(
+                "  body: {\n    bundles?: ([Meta, string, ...(Blob | File)[]])[];\n  };\n"
+            ),
             "{request}"
         );
         assert!(
             request.contains(
-                r#"    { name: "bundles", required: false, repeated: true, wrapper: false, payload: "multipart", contentType: { kind: "fixed", value: "multipart/mixed" }, filename: false, nested: { prefix: [{ naming: { kind: "unnamed" }, payload: "json", contentType: { kind: "fixed", value: "application/json" }, wrapper: false }, { naming: { kind: "unnamed" }, payload: "text", contentType: { kind: "fixed", value: "text/plain" }, wrapper: false }], rest: null, required: 2 } },
+                r#"    { name: "bundles", required: false, repeated: true, wrapper: false, payload: "multipart", contentType: { kind: "fixed", value: "multipart/mixed" }, filename: false, nested: { prefix: [{ naming: { kind: "unnamed" }, payload: "json", contentType: { kind: "fixed", value: "application/json" }, wrapper: false }, { naming: { kind: "unnamed" }, payload: "text", contentType: { kind: "fixed", value: "text/plain" }, wrapper: false }], rest: { naming: { kind: "unnamed" }, payload: "binary", contentType: { kind: "fixed", value: "application/octet-stream" }, wrapper: false }, required: 2 } },
 "#
             ),
             "{request}"
