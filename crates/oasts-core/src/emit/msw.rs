@@ -4438,10 +4438,10 @@ paths:
               type: object
               properties:
                 bundles: { type: array, items: { type: array, prefixItems: [{ $ref: '#/components/schemas/Metadata' }] } }
-                inner: { type: object, properties: { a: { type: string } } }
+                inner: { type: object, properties: { a: { type: string }, b: { type: object } } }
             encoding:
               bundles: { contentType: multipart/mixed, prefixEncoding: [{ contentType: application/json }] }
-              inner: { contentType: multipart/form-data, encoding: { a: { contentType: text/plain } } }
+              inner: { contentType: multipart/form-data, encoding: { a: { contentType: text/plain }, b: { contentType: application/json } } }
       responses: { "204": { description: ok } }
 components:
   schemas:
@@ -4460,7 +4460,7 @@ components:
         let form = generated(&files, "msw/handlers/submitform.ts");
         assert!(
             form.contains(
-                "  body: {\n    bundles?: [Metadata][];\n    inner?: {\n      a?: string;\n    };\n  };\n"
+                "  body: {\n    bundles?: [Metadata][];\n    inner?: {\n      a?: string;\n      b?: { [key: string]: unknown };\n    };\n  };\n"
             ),
             "{form}"
         );
@@ -4479,9 +4479,10 @@ components:
         );
         assert!(form.contains(&bundles), "{bundles}\n{form}");
         let inner = format!(
-            r#"{{ name: "inner", required: false, {}, repeated: false, payload: "multipart", contentType: {{ kind: "fixed", value: "multipart/form-data" }}, filename: false, nested: [{{ name: "a", required: false, {}, repeated: false, payload: "text", contentType: {{ kind: "fixed", value: "text/plain" }}, filename: false }}] }},"#,
+            r#"{{ name: "inner", required: false, {}, repeated: false, payload: "multipart", contentType: {{ kind: "fixed", value: "multipart/form-data" }}, filename: false, nested: [{{ name: "a", required: false, {}, repeated: false, payload: "text", contentType: {{ kind: "fixed", value: "text/plain" }}, filename: false }}, {{ name: "b", required: false, {}, repeated: false, payload: "json", contentType: {{ kind: "fixed", value: "application/json" }}, filename: false }}] }},"#,
             pointer("inner"),
-            pointer("inner/properties/a")
+            pointer("inner/properties/a"),
+            pointer("inner/properties/b")
         );
         assert!(form.contains(&inner), "{inner}\n{form}");
     }
