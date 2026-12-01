@@ -784,6 +784,25 @@ fn body_transform_refusals(
                 }
             }
         }
+        // A part encoded by position is sent as the caller supplies it, so a date/time or bigint value it carries reaches its encoder unconverted.
+        Some(BodyPlan::PositionalMultipart { media, parts, .. }) => {
+            for (index, part) in parts.prefix.iter().chain(&parts.rest).enumerate() {
+                if super::client::form_field_transforms(model, &part.value) {
+                    let slot = if index < parts.prefix.len() {
+                        format!("part {index}")
+                    } else {
+                        "every part past the prefix".to_owned()
+                    };
+                    diagnostics.push(source_diagnostic(
+                        CODE_UNCONVERTIBLE_TRANSFORM,
+                        format!(
+                            "request body '{media}' is encoded by position, and {slot} applies a date/time or bigint conversion its encoder does not carry through; set the representation back to string, or the integer representation back to number"
+                        ),
+                        &part.value.source,
+                    ));
+                }
+            }
+        }
         Some(BodyPlan::ContentTypeDiscriminated { arms, all_concrete }) => {
             if !all_concrete
                 && arms.len() > 1
@@ -8274,6 +8293,58 @@ mod sequence_tests {
             bigint_mode,
         );
         assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    }
+
+    #[test]
+    fn a_converting_part_of_a_body_encoded_by_position_is_refused() {
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": { "/upload": { "post": {
+                "operationId": "upload",
+                "requestBody": { "required": true, "content": { "multipart/mixed": {
+                    "schema": {
+                        "type": "array",
+                        "prefixItems": [{ "type": "string", "format": "date-time" }, { "type": "string" }],
+                        "items": { "type": "string", "format": "date-time" }
+                    }
+                } } },
+                "responses": { "204": { "description": "accepted" } }
+            } } }
+        });
+        let (_files, diagnostics, has_errors) = compile_document(document, |config| {
+            config.types.date_time = DateTimeRepresentation::Date;
+        });
+        assert!(has_errors);
+        let refused = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == "OASTS4302")
+            .map(|diagnostic| {
+                (
+                    diagnostic
+                        .json_pointer
+                        .as_deref()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    diagnostic.message.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        // Diagnostics come sorted by pointer.
+        let reason = "applies a date/time or bigint conversion its encoder does not carry through; set the representation back to string, or the integer representation back to number";
+        assert_eq!(
+            refused,
+            vec![
+                (
+                    "/paths/~1upload/post/requestBody/content/multipart~1mixed/schema/items".to_owned(),
+                    format!("request body 'multipart/mixed' is encoded by position, and every part past the prefix {reason}"),
+                ),
+                (
+                    "/paths/~1upload/post/requestBody/content/multipart~1mixed/schema/prefixItems/0".to_owned(),
+                    format!("request body 'multipart/mixed' is encoded by position, and part 0 {reason}"),
+                ),
+            ]
+        );
     }
 
     #[test]

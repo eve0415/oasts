@@ -4700,7 +4700,7 @@ fn parenthesize_intersection_member(mut rendered: String, branch: &SchemaNode) -
 /// pair. A nested union such as `(string | number)[]` or `{ a: string | number }` binds tighter
 /// than `&` and needs no parentheses; only a top-level ` | ` does. The scan anchors on the leading
 /// space so a bare `|` inside a string literal (an `enum` value) is never mistaken for a union.
-fn renders_top_level_union(rendered: &str) -> bool {
+pub(super) fn renders_top_level_union(rendered: &str) -> bool {
     let bytes = rendered.as_bytes();
     let mut depth = 0usize;
     for (index, &byte) in bytes.iter().enumerate() {

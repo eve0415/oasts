@@ -7,8 +7,9 @@ use crate::client_model::{
     AuthAlternative, AuthKind, AuthSchemeUse, BaseUrlPlan, BodyPlan, ClientModel, DecoderClass,
     FieldSerializationPlan, FormFieldPlan, HelperId, MultipartResponsePayload,
     MultipartResponsePlan, MultipartResponseShape, OperationPlan, ParameterPlan, PartMediaPlan,
-    PartPosition, PayloadDisposition, PayloadKind, QuerystringEncoding, QuerystringPlan,
-    ResponseMatchKind, ResponseMediaPlan, ResponsePlan, StreamItems,
+    PartPosition, PayloadDisposition, PayloadKind, PositionalPartPlan, PositionalPartsPlan,
+    QuerystringEncoding, QuerystringPlan, ResponseMatchKind, ResponseMediaPlan, ResponsePlan,
+    StreamItems,
 };
 use crate::config::{
     AuthEnforcement, CacheMode, CredentialsMode, DocumentationConfig, FetchDefaults, RedirectMode,
@@ -33,8 +34,8 @@ use super::{
     ClientDocKind, Emitter as TypesEmitter, GeneratedFile, ParameterGroup, RequestBodyAccess,
     StreamedUnits, TypeAxis, TypePosition, assign_import_aliases, encode_comment_text,
     import_clause, import_extension, push_indent, render_property_key, render_ts_string,
-    request_body_validator_positions, response_media_names, sse_envelope_name, uppercase_first,
-    write_client_operation_tsdoc, write_source_metadata,
+    renders_top_level_union, request_body_validator_positions, response_media_names,
+    sse_envelope_name, uppercase_first, write_client_operation_tsdoc, write_source_metadata,
 };
 
 pub(crate) fn emit_client_from_model(
@@ -2196,6 +2197,7 @@ const CLIENT_MODULE_BINDINGS: &[&str] = &[
     "jsonQuerystring",
     "multipartBody",
     "mutualTlsCredential",
+    "positionalMultipartBody",
     "queryKeyCredential",
     "serializedQuerystring",
     "textBody",
@@ -2405,10 +2407,27 @@ fn collect_body_imports(
                 imports,
             );
         }
+        BodyPlan::PositionalMultipart { parts, .. } => {
+            for part in parts.prefix.iter().chain(&parts.rest) {
+                collect_form_field_imports(
+                    renderer,
+                    std::slice::from_ref(&part.value),
+                    axis,
+                    imports,
+                );
+                for header in &part.headers {
+                    renderer.collect_operation_imports(
+                        &header.schema,
+                        TypePosition::Request,
+                        TypeAxis::Wire,
+                        imports,
+                    );
+                }
+            }
+        }
         BodyPlan::Json { .. }
         | BodyPlan::TopLevelText { .. }
         | BodyPlan::TopLevelBinary { .. }
-        | BodyPlan::PositionalMultipart { .. }
         | BodyPlan::TopLevelStream { items: None, .. } => {}
     }
 }
@@ -2676,8 +2695,9 @@ fn render_body_input(
             }
         }
         BodyPlan::TopLevelText { .. } => "string".to_owned(),
-        BodyPlan::TopLevelBinary { .. } | BodyPlan::PositionalMultipart { .. } => {
-            "Uint8Array".to_owned()
+        BodyPlan::TopLevelBinary { .. } => "Uint8Array".to_owned(),
+        BodyPlan::PositionalMultipart { parts, .. } => {
+            render_positional_input(renderer, parts, indent, axis)
         }
         BodyPlan::TopLevelStream { items: None, .. } => "ReadableStream<Uint8Array>".to_owned(),
         // The same rule the types artifact renders the body with, so the two cannot disagree.
@@ -2827,28 +2847,117 @@ fn render_form_field_input(
         return repeat(body);
     }
     let mut output = format!("{{ body: {body}; contentType: ");
+    output.push_str(&wrapper_content_type(field));
+    if field.wrapper.filename {
+        output.push_str("; filename?: string");
+    }
+    output.push_str(" }");
+    repeat(output)
+}
+
+/// The `contentType` a wrapped field's caller selects: the admitted media as literals when every one is concrete, otherwise any string.
+fn wrapper_content_type(field: &FormFieldPlan) -> String {
     if field.wrapper.content_type_literal {
         // Planning enables a wrapped literal content type only for content-based serialization.
         let media = field
             .serialization
             .content_media()
             .expect("a wrapped field uses content-based serialization");
-        output.push_str(
-            &media
-                .values
-                .iter()
-                .map(|value| render_ts_string(value))
-                .collect::<Vec<_>>()
-                .join(" | "),
-        );
+        media
+            .values
+            .iter()
+            .map(|value| render_ts_string(value))
+            .collect::<Vec<_>>()
+            .join(" | ")
     } else {
-        output.push_str("string");
+        "string".to_owned()
     }
-    if field.wrapper.filename {
-        output.push_str("; filename?: string");
+}
+
+/// The caller's array for a body encoded by position: a tuple of its prefix slots, the ones past the required count optional, then the rest slot repeated.
+fn render_positional_input(
+    renderer: &TypesEmitter<'_, '_>,
+    parts: &PositionalPartsPlan,
+    indent: usize,
+    axis: TypeAxis,
+) -> String {
+    let parenthesized = |rendered: String| {
+        if renders_top_level_union(&rendered) {
+            format!("({rendered})")
+        } else {
+            rendered
+        }
+    };
+    let mut slots = parts
+        .prefix
+        .iter()
+        .map(|part| {
+            let rendered = render_positional_part_input(renderer, part, indent, axis);
+            if part.value.required {
+                rendered
+            } else {
+                format!("{}?", parenthesized(rendered))
+            }
+        })
+        .collect::<Vec<_>>();
+    if let Some(rest) = &parts.rest {
+        let rendered = render_positional_part_input(renderer, rest, indent, axis);
+        slots.push(format!("...{}[]", parenthesized(rendered)));
+    }
+    format!("[{}]", slots.join(", "))
+}
+
+/// One element of a body encoded by position: the part's value, or a `{ body }` wrapper that adds the selected `contentType` where the caller chooses the media and `headers` where the part declares headers.
+fn render_positional_part_input(
+    renderer: &TypesEmitter<'_, '_>,
+    part: &PositionalPartPlan,
+    indent: usize,
+    axis: TypeAxis,
+) -> String {
+    let field = &part.value;
+    let field_axis = if axis == TypeAxis::Wire && !form_field_transforms(renderer.model, field) {
+        TypeAxis::Application
+    } else {
+        axis
+    };
+    let body = match form_field_render_schema(renderer.model, field).schema {
+        Some(schema) => renderer.render_type(schema, TypePosition::Request, field_axis, indent),
+        None => "Blob | File".to_owned(),
+    };
+    if !field.wrapper.wrapped && part.headers.is_empty() {
+        return body;
+    }
+    let mut output = format!("{{ body: {body}");
+    if field.wrapper.wrapped {
+        output.push_str("; contentType: ");
+        output.push_str(&wrapper_content_type(field));
+    }
+    if !part.headers.is_empty() {
+        // A header value is sent as its string form, so it renders its wire type.
+        let headers = part
+            .headers
+            .iter()
+            .map(|header| {
+                format!(
+                    "{}{}: {}",
+                    render_property_key(&header.name),
+                    if header.required { "" } else { "?" },
+                    renderer.render_type(
+                        &header.schema,
+                        TypePosition::Request,
+                        TypeAxis::Wire,
+                        indent
+                    )
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        output.push_str("; headers: { ");
+        output.push_str(&headers);
+        output.push_str(" }");
     }
     output.push_str(" }");
-    repeat(output)
+    output
 }
 
 /// One emitted HTTP arm of a per-operation result union. The result type, the `orThrow` envelope
@@ -3822,7 +3931,7 @@ fn auth_kind_param(kind: &AuthKind) -> Option<&str> {
 /// clause; keeping it a fixed sorted table rather than a collected set is what makes the clause
 /// byte-stable across runs without allocating a set per module. `transport_value_imports_are_sorted`
 /// pins the ordering.
-const TRANSPORT_VALUE_IMPORTS: [&str; 22] = [
+const TRANSPORT_VALUE_IMPORTS: [&str; 23] = [
     "authAlternatives",
     "basicCredential",
     "bearerCredential",
@@ -3838,6 +3947,7 @@ const TRANSPORT_VALUE_IMPORTS: [&str; 22] = [
     "jsonQuerystring",
     "multipartBody",
     "mutualTlsCredential",
+    "positionalMultipartBody",
     "queryKeyCredential",
     "serializedQuerystring",
     "streamBody",
@@ -3864,13 +3974,14 @@ fn body_encoder_name(plan: &BodyPlan) -> &'static str {
     match plan {
         BodyPlan::Json { .. } => "jsonBody",
         BodyPlan::TopLevelText { .. } => "textBody",
-        BodyPlan::TopLevelBinary { .. } | BodyPlan::PositionalMultipart { .. } => "binaryBody",
+        BodyPlan::TopLevelBinary { .. } => "binaryBody",
         BodyPlan::TopLevelStream { items: None, .. } => "streamBody",
         BodyPlan::TopLevelStream { items: Some(_), .. } | BodyPlan::Sequence { .. } => {
             "iterableBody"
         }
         BodyPlan::FormUrlencoded { .. } => "urlencodedBody",
         BodyPlan::Multipart { .. } => "multipartBody",
+        BodyPlan::PositionalMultipart { .. } => "positionalMultipartBody",
         BodyPlan::ContentTypeDiscriminated { .. } => "discriminatedBody",
     }
 }
@@ -3906,7 +4017,6 @@ fn write_body_descriptor(
         BodyPlan::Json { media, .. }
         | BodyPlan::TopLevelText { media, .. }
         | BodyPlan::TopLevelBinary { media, .. }
-        | BodyPlan::PositionalMultipart { media, .. }
         | BodyPlan::TopLevelStream {
             media, items: None, ..
         } => {
@@ -3944,6 +4054,33 @@ fn write_body_descriptor(
                 output.push_str(", ");
                 output.push_str(&render_ts_string(media));
             }
+            output.push(')');
+        }
+        BodyPlan::PositionalMultipart { media, parts, .. } => {
+            output.push_str("positionalMultipartBody({\n");
+            push_indent(output, indent + 2);
+            output.push_str("prefix: [\n");
+            for part in &parts.prefix {
+                push_indent(output, indent + 4);
+                write_positional_part(output, part);
+                output.push_str(",\n");
+            }
+            push_indent(output, indent + 2);
+            output.push_str("],\n");
+            push_indent(output, indent + 2);
+            output.push_str("rest: ");
+            match &parts.rest {
+                Some(rest) => write_positional_part(output, rest),
+                None => output.push_str("null"),
+            }
+            output.push_str(",\n");
+            push_indent(output, indent + 2);
+            output.push_str("required: ");
+            output.push_str(&parts.required.to_string());
+            output.push_str(",\n");
+            push_indent(output, indent);
+            output.push_str("}, ");
+            output.push_str(&render_ts_string(media));
             output.push(')');
         }
         BodyPlan::ContentTypeDiscriminated { arms, .. } => {
@@ -4065,6 +4202,51 @@ fn write_multipart_field(
     });
     output.push_str(", payload: ");
     output.push_str(&render_ts_string(field_payload(field)));
+    write_part_content_type(output, field);
+    output.push_str(", filename: ");
+    output.push_str(if field.wrapper.filename {
+        "true"
+    } else {
+        "false"
+    });
+    output.push_str(" },\n");
+}
+
+/// One part descriptor of a body encoded by position, on one line.
+fn write_positional_part(output: &mut String, part: &PositionalPartPlan) {
+    output.push_str("{ naming: { kind: \"unnamed\" }, payload: ");
+    output.push_str(&render_ts_string(field_payload(&part.value)));
+    write_part_content_type(output, &part.value);
+    output.push_str(", wrapper: ");
+    // The element is a wrapper when the caller selects the media or supplies part headers, each independent of the other.
+    output.push_str(if part.value.wrapper.wrapped || !part.headers.is_empty() {
+        "true"
+    } else {
+        "false"
+    });
+    if !part.headers.is_empty() {
+        output.push_str(", headers: [");
+        output.push_str(
+            &part
+                .headers
+                .iter()
+                .map(|header| {
+                    format!(
+                        "{{ name: {}, required: {} }}",
+                        render_ts_string(&header.name),
+                        header.required
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        output.push(']');
+    }
+    output.push_str(" }");
+}
+
+/// The `contentType` member of a multipart part descriptor, followed by `payloads` where the caller selects the media.
+fn write_part_content_type(output: &mut String, field: &FormFieldPlan) {
     output.push_str(", contentType: ");
     match &field.serialization {
         FieldSerializationPlan::Style { .. } => output.push_str("{ kind: \"none\" }"),
@@ -4089,13 +4271,6 @@ fn write_multipart_field(
             output.push_str(" }");
         }
     }
-    output.push_str(", filename: ");
-    output.push_str(if field.wrapper.filename {
-        "true"
-    } else {
-        "false"
-    });
-    output.push_str(" },\n");
 }
 
 fn schema_array_items<'a>(
@@ -11178,6 +11353,198 @@ mod tests {
         assert!(
             runtime_file(&files, "serialize.ts").contains("export function encodeJsonLines("),
             "the arm's encoder region is selected"
+        );
+    }
+
+    fn positional_document(content: Value, components: Value) -> Value {
+        json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "components": components,
+            "paths": { "/upload": { "post": {
+                "operationId": "upload",
+                "requestBody": { "required": true, "content": content },
+                "responses": { "204": { "description": "ok" } }
+            } } }
+        })
+    }
+
+    #[test]
+    fn an_ordered_unnamed_multipart_body_takes_a_tuple_and_encodes_by_position() {
+        // OAS 3.2 §4.15.4.6: the metadata object, then an image whose media the caller selects from `image/*`.
+        let document = positional_document(
+            json!({ "multipart/mixed": {
+                "schema": {
+                    "type": "array",
+                    "prefixItems": [
+                        { "type": "object", "properties": {
+                            "author": { "type": "string" },
+                            "created": { "type": "string", "format": "datetime" },
+                            "copyright": { "type": "string" },
+                            "license": { "type": "string" }
+                        } },
+                        {}
+                    ]
+                },
+                "prefixEncoding": [{}, { "contentType": "image/*" }]
+            } }),
+            json!({}),
+        );
+        let content = emit_validated_operation(document, "upload", true, false);
+        // The metadata object renders as every inline object does, one member per line with its constraint notes.
+        assert!(
+            content.contains(
+                "  body: [{\n    author?: string;\n    /**\n     * @remarks\n     * Constraints\n     * \n     * - format: datetime\n     */\n    created?: string;\n    copyright?: string;\n    license?: string;\n  }, { body: Blob | File; contentType: string }];\n"
+            ),
+            "{content}"
+        );
+        assert!(
+            content.contains(
+                r#"  body: positionalMultipartBody({
+    prefix: [
+      { naming: { kind: "unnamed" }, payload: "json", contentType: { kind: "fixed", value: "application/json" }, wrapper: false },
+      { naming: { kind: "unnamed" }, payload: "binary", contentType: { kind: "selected", admitted: ["image/*"] }, payloads: ["binary"], wrapper: true },
+    ],
+    rest: null,
+    required: 2,
+  }, "multipart/mixed"),"#
+            ),
+            "{content}"
+        );
+        assert!(
+            content.contains("import { execute, executeOrThrow, positionalMultipartBody, type CallOptions, type OperationDescriptor, type Transport } from \"../../runtime/transport.js\";"),
+            "{content}"
+        );
+    }
+
+    #[test]
+    fn an_ordered_multipart_body_takes_its_declared_part_headers() {
+        // OAS 3.2 §4.15.4.7, with its `type` parameter quoted as RFC 9110 requires for a value containing `/`.
+        let headers = || {
+            json!({
+                "Content-ID": { "$ref": "#/components/headers/RFC2557NoContentId" },
+                "Content-Location": { "$ref": "#/components/headers/RFC2557ContentLocation" }
+            })
+        };
+        let document = positional_document(
+            json!({ "multipart/related; type=\"text/html\"": {
+                "schema": {
+                    "prefixItems": [{ "type": "string" }],
+                    "items": { "anyOf": [
+                        { "type": "string" },
+                        { "$comment": "To allow binary, this must always pass" }
+                    ] }
+                },
+                "prefixEncoding": [{ "contentType": "text/html", "headers": headers() }],
+                "itemEncoding": { "contentType": "text/css,text/javascript,image/*", "headers": headers() }
+            } }),
+            json!({ "headers": {
+                "RFC2557NoContentId": {
+                    "description": "Use Content-Location instead of Content-ID",
+                    "schema": false
+                },
+                "RFC2557ContentLocation": {
+                    "required": true,
+                    "schema": {
+                        "$comment": "Use a full URI (not a relative reference)",
+                        "type": "string",
+                        "format": "uri"
+                    }
+                }
+            } }),
+        );
+        let content = emit_validated_operation(document, "upload", true, false);
+        // The rest's `anyOf` renders as every union does; `string | unknown` admits what `unknown` admits.
+        assert!(
+            content.contains(
+                r#"body: [{ body: string; headers: { "Content-Location": string } }, ...{ body: string | unknown; contentType: string; headers: { "Content-Location": string } }[]];"#
+            ),
+            "{content}"
+        );
+        assert!(
+            content.contains(
+                r#"  body: positionalMultipartBody({
+    prefix: [
+      { naming: { kind: "unnamed" }, payload: "text", contentType: { kind: "fixed", value: "text/html" }, wrapper: true, headers: [{ name: "Content-Location", required: true }] },
+    ],
+    rest: { naming: { kind: "unnamed" }, payload: "text", contentType: { kind: "selected", admitted: ["text/css", "text/javascript", "image/*"] }, payloads: ["text", "text", "text"], wrapper: true, headers: [{ name: "Content-Location", required: true }] },
+    required: 1,
+  }, "multipart/related;type=\"text/html\""),"#
+            ),
+            "{content}"
+        );
+    }
+
+    #[test]
+    fn a_positional_body_renders_optional_slots_and_a_rest_of_a_union() {
+        let document = positional_document(
+            json!({ "multipart/mixed": {
+                "schema": {
+                    "type": "array",
+                    "prefixItems": [{ "type": "string" }],
+                    "items": { "type": ["string", "integer"] }
+                },
+                "prefixEncoding": [{}, { "contentType": "image/png" }, { "headers": { "X-Seq": { "schema": { "type": "integer" } } } }],
+                "itemEncoding": {}
+            } }),
+            json!({}),
+        );
+        let content = emit_validated_operation(document, "upload", true, false);
+        // `prefixEncoding` past `prefixItems` adds optional slots of the rest schema; an optional slot and a rest of a union are parenthesized, and an optional header is optional in its wrapper.
+        assert!(
+            content.contains(
+                r#"body: [string, (string | number)?, { body: string | number; headers: { "X-Seq"?: number } }?, ...(string | number)[]];"#
+            ),
+            "{content}"
+        );
+    }
+
+    #[test]
+    fn a_positional_body_with_an_empty_prefix_takes_its_rest_alone() {
+        let document = positional_document(
+            json!({ "multipart/mixed": {
+                "schema": { "type": "array", "items": { "$ref": "#/components/schemas/Note" } },
+                "itemEncoding": { "headers": { "X-Note-Id": { "required": true, "schema": { "$ref": "#/components/schemas/NoteId" } } } }
+            } }),
+            json!({ "schemas": {
+                "Note": { "type": "object", "properties": { "text": { "type": "string" } } },
+                "NoteId": { "type": "string" }
+            } }),
+        );
+        let content = emit_validated_operation(document, "upload", true, false);
+        assert!(
+            content.contains(r#"body: [...{ body: Note; headers: { "X-Note-Id": NoteId } }[]];"#),
+            "{content}"
+        );
+        // The part schema's and the header schema's components are imported for the input type.
+        assert!(
+            content.contains(
+                "import type { Note } from \"../../types/components/note.js\";\nimport type { NoteId } from \"../../types/components/noteid.js\";\n"
+            ),
+            "{content}"
+        );
+        assert!(content.contains("    rest: { naming: { kind: \"unnamed\" }, payload: \"json\", contentType: { kind: \"fixed\", value: \"application/json\" }, wrapper: true, headers: [{ name: \"X-Note-Id\", required: true }] },\n    required: 0,\n"), "{content}");
+    }
+
+    #[test]
+    fn a_positional_arm_of_a_content_discriminated_body_names_its_encoder() {
+        let document = positional_document(
+            json!({
+                "multipart/mixed": { "schema": { "type": "array", "items": { "type": "string" } } },
+                "application/json": { "schema": { "type": "string" } }
+            }),
+            json!({}),
+        );
+        let content = emit_validated_operation(document, "upload", true, false);
+        assert!(
+            content.contains(
+                "  body: discriminatedBody([\n    [\"application/json\", jsonBody(\"application/json\")],\n    [\"multipart/mixed\", positionalMultipartBody({\n      prefix: [\n      ],\n      rest: "
+            ),
+            "{content}"
+        );
+        assert!(
+            content.contains("{ contentType: \"multipart/mixed\"; body: [...string[]] }"),
+            "{content}"
         );
     }
 }
