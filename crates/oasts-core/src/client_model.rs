@@ -1572,7 +1572,7 @@ fn binary_only_part(
         && binary_only_media(declared)
 }
 
-/// Whether every media type in an Encoding Object's `contentType` list carries bytes rather than a string: none is JSON, a JSON text sequence (`application/jsonl`, `application/x-ndjson`, `application/json-seq`, `+json-seq`), `text/*`, XML, YAML (`application/yaml`, `application/x-yaml`, `+yaml`), `application/x-www-form-urlencoded` or `multipart/*`.
+/// Whether every media type in an Encoding Object's `contentType` list carries bytes rather than a string: none is JSON, a JSON text sequence (`application/jsonl`, `application/x-ndjson`, `application/json-seq`, `+json-seq`), `text/*`, XML, YAML (`application/yaml`, `application/x-yaml`, `+yaml`), another textual application type (`application/javascript`, `application/ecmascript`, `application/sql`, `application/graphql`, `application/toml`, `application/xml-dtd`), `application/x-www-form-urlencoded`, `message/*` or `multipart/*`.
 /// A range is judged by what it can match, so `image/*` is binary-only while `application/*` and `*/*` are not; a malformed value says nothing certain and is not binary-only.
 fn binary_only_media(declared: &[String]) -> bool {
     !declared.is_empty()
@@ -1581,10 +1581,11 @@ fn binary_only_media(declared: &[String]) -> bool {
                 let essence = media_essence(&parsed.full);
                 let (ty, subtype) = essence.split_once('/').unwrap_or((essence, ""));
                 if subtype == "*" {
-                    return !matches!(ty, "*" | "application" | "text" | "multipart");
+                    return !matches!(ty, "*" | "application" | "text" | "multipart" | "message");
                 }
                 !(ty == "text"
                     || ty == "multipart"
+                    || ty == "message"
                     || is_json(essence)
                     || crate::media::is_xml(essence)
                     || matches!(
@@ -1594,6 +1595,12 @@ fn binary_only_media(declared: &[String]) -> bool {
                             | "application/jsonl"
                             | "application/x-ndjson"
                             | "application/json-seq"
+                            | "application/javascript"
+                            | "application/ecmascript"
+                            | "application/sql"
+                            | "application/graphql"
+                            | "application/toml"
+                            | "application/xml-dtd"
                     )
                     || subtype.ends_with("+yaml")
                     || subtype.ends_with("+json-seq")

@@ -9020,6 +9020,41 @@ mod tests {
     }
 
     #[test]
+    fn a_textual_application_or_message_part_stays_text() {
+        let document = declared_part_upload_document(
+            "3.1.0",
+            &[
+                ("script", json!({}), "application/javascript"),
+                ("legacyScript", json!({}), "application/ecmascript"),
+                ("query", json!({}), "application/sql"),
+                ("graph", json!({}), "application/graphql"),
+                ("settings", json!({}), "application/toml"),
+                ("doctype", json!({}), "application/xml-dtd"),
+                ("mail", json!({}), "message/rfc822"),
+                ("anyMessage", json!({}), "message/*"),
+            ],
+        );
+        let content = emit_validated_operation(document, "upload", true, false);
+        let fixed = |name: &str, media: &str| {
+            format!(
+                "    {{ name: \"{name}\", required: false, repeated: false, wrapper: false, payload: \"text\", contentType: {{ kind: \"fixed\", value: \"{media}\" }}, filename: false }},\n"
+            )
+        };
+        let expected = [
+            fixed("script", "application/javascript"),
+            fixed("legacyScript", "application/ecmascript"),
+            fixed("query", "application/sql"),
+            fixed("graph", "application/graphql"),
+            fixed("settings", "application/toml"),
+            fixed("doctype", "application/xml-dtd"),
+            fixed("mail", "message/rfc822"),
+            "    { name: \"anyMessage\", required: false, repeated: false, wrapper: true, payload: \"text\", contentType: { kind: \"selected\", admitted: [\"message/*\"] }, payloads: [\"text\"], filename: false },\n".to_owned(),
+        ]
+        .concat();
+        assert!(content.contains(&expected), "{expected}\n{content}");
+    }
+
+    #[test]
     fn a_byte_media_part_is_a_binary_upload_in_every_version() {
         for version in ["3.0.3", "3.1.0", "3.2.0"] {
             let document =
