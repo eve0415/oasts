@@ -3152,18 +3152,21 @@ fn wrapper_content_type(field: &FormFieldPlan) -> String {
 }
 
 /// The caller's array for a body encoded by position: a tuple of its prefix slots, the ones past the required count optional, then the rest slot repeated.
+/// A multipart body carries at least one part (RFC 2046 §5.1.1), so where its schema requires none the first slot is required: the first prefix slot, or one rest element ahead of the repeated rest when there is no prefix.
 fn render_positional_input(
     renderer: &TypesEmitter<'_, '_>,
     parts: &PositionalPartsPlan,
     indent: usize,
     axis: TypeAxis,
 ) -> String {
+    let requires_none = parts.prefix.iter().all(|part| !part.value.required);
     let mut slots = parts
         .prefix
         .iter()
-        .map(|part| {
+        .enumerate()
+        .map(|(index, part)| {
             let rendered = render_positional_part_input(renderer, part, indent, axis);
-            if part.value.required {
+            if part.value.required || (requires_none && index == 0) {
                 rendered
             } else {
                 format!("{}?", parenthesize_slot(rendered))
@@ -3172,7 +3175,11 @@ fn render_positional_input(
         .collect::<Vec<_>>();
     if let Some(rest) = &parts.rest {
         let rendered = render_positional_part_input(renderer, rest, indent, axis);
-        slots.push(format!("...{}[]", parenthesize_slot(rendered)));
+        let repeated = format!("...{}[]", parenthesize_slot(rendered.clone()));
+        if parts.prefix.is_empty() {
+            slots.push(rendered);
+        }
+        slots.push(repeated);
     }
     format!("[{}]", slots.join(", "))
 }
@@ -12498,7 +12505,7 @@ mod tests {
     }
 
     #[test]
-    fn a_positional_body_with_an_empty_prefix_takes_its_rest_alone() {
+    fn a_positional_body_with_an_empty_prefix_takes_one_rest_element_then_the_rest() {
         let document = positional_document(
             json!({ "multipart/mixed": {
                 "schema": { "type": "array", "items": { "$ref": "#/components/schemas/Note" } },
@@ -12511,7 +12518,7 @@ mod tests {
         );
         let content = emit_validated_operation(document, "upload", true, false);
         assert!(
-            content.contains(r#"body: [...{ body: Note; headers: { "X-Note-Id": NoteId } }[]];"#),
+            content.contains(r#"body: [{ body: Note; headers: { "X-Note-Id": NoteId } }, ...{ body: Note; headers: { "X-Note-Id": NoteId } }[]];"#),
             "{content}"
         );
         // The part schema's and the header schema's components are imported for the input type.
@@ -12522,6 +12529,42 @@ mod tests {
             "{content}"
         );
         assert!(content.contains("    rest: { naming: { kind: \"unnamed\" }, payload: \"json\", contentType: { kind: \"fixed\", value: \"application/json\" }, wrapper: true, headers: [{ name: \"X-Note-Id\", required: true }] },\n    required: 0,\n"), "{content}");
+    }
+
+    #[test]
+    fn a_positional_body_whose_schema_requires_no_part_takes_at_least_one() {
+        // A multipart body carries one or more parts (RFC 2046 §5.1.1): the first optional slot becomes required when no slot is, and the slots past a required one stay optional.
+        for (content, body) in [
+            (
+                json!({ "multipart/mixed": {
+                    "schema": { "type": "array", "items": { "type": "string" } },
+                    "prefixEncoding": [{ "contentType": "text/markdown" }, { "contentType": "text/plain" }]
+                } }),
+                "body: [string, string?, ...string[]];",
+            ),
+            (
+                json!({ "multipart/mixed": {
+                    "schema": { "type": "array", "prefixItems": [{ "type": "string" }], "items": { "type": "string" } },
+                    "prefixEncoding": [{}, { "contentType": "text/plain" }]
+                } }),
+                "body: [string, string?, ...string[]];",
+            ),
+            (
+                json!({ "multipart/mixed": {
+                    "schema": { "type": "array", "prefixItems": [{ "type": "array", "items": { "type": "string" } }] },
+                    "prefixEncoding": [{ "contentType": "multipart/mixed", "itemEncoding": { "contentType": "text/plain" } }]
+                } }),
+                "body: [[string, ...string[]]];",
+            ),
+        ] {
+            let content = emit_validated_operation(
+                positional_document(content, json!({})),
+                "upload",
+                true,
+                false,
+            );
+            assert!(content.contains(body), "{content}");
+        }
     }
 
     #[test]
@@ -12567,7 +12610,7 @@ mod tests {
             "{content}"
         );
         assert!(
-            content.contains("{ contentType: \"multipart/mixed\"; body: [...string[]] }"),
+            content.contains("{ contentType: \"multipart/mixed\"; body: [string, ...string[]] }"),
             "{content}"
         );
     }
