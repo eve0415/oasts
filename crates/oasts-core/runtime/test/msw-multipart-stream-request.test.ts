@@ -483,6 +483,35 @@ describe("MSW streamed multipart request body reading", () => {
     },
   );
 
+  test(
+    "a part body over the limit fails the stream before its delimiter arrives",
+    NEVER_HANGS,
+    async () => {
+      const log: PullLog = { pulls: 0, cancelled: [] };
+      await assert.rejects(
+        (async () => {
+          for await (const item of decodeMultipartStreamBody(
+            pulledBody(
+              [u8("--frame\r\nContent-Type: image/jpeg\r\n\r\n0123456789abcdef")],
+              "never",
+              log,
+            ),
+            "frame",
+            { part: IMAGE_PART, limit: 4 },
+            BODY_SOURCE,
+          )) {
+            assert.fail(`no part completes: ${String(item)}`);
+          }
+        })(),
+        (error: unknown) => {
+          assertHandlerError(error, 0, "multipart part 0 exceeds 4 bytes", "incremental bound");
+          return true;
+        },
+      );
+      assert.equal(log.pulls, 1);
+    },
+  );
+
   test("a read failure fails the stream at the part it interrupted", async () => {
     const log: PullLog = { pulls: 0, cancelled: [] };
     const items: unknown[] = [];
