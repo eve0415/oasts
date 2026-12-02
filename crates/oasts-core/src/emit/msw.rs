@@ -931,11 +931,12 @@ fn plan_projected_body(
     };
     let mut diagnostics = Vec::new();
     for media in &body.media_types {
-        // Array-modelled form data names its parts by position, not by properties.
+        // Array-modelled form data names its parts by position, not by properties, and a form-data stream names each part by its item schema.
         if matches!(
             media.essence.as_str(),
             "application/x-www-form-urlencoded" | "multipart/form-data"
-        ) && !encodes_by_position(media, projector)
+        ) && media.sequence.is_none()
+            && !encodes_by_position(media, projector)
             && let Err(error) = collect_form_properties(&media.schema, projector)
         {
             let reason = match error {
@@ -5465,6 +5466,60 @@ paths:
         assert!(
             handler.contains("projectRequestBody<AsyncIterable<Uint8Array>>(request, requestBody)"),
             "{handler}"
+        );
+    }
+
+    #[test]
+    fn a_streamed_form_data_request_reaches_the_handler_keyed_by_each_part_name() {
+        // OAS 3.2 §4.14.5.3: each part's Content-Disposition name is its item's property, or the member name of an item that names no part of its own; the item schema is no object of named fields, so nothing warns that the handler projects none.
+        let document = r#"
+openapi: 3.2.0
+info: { title: Notes, version: 1.0.0 }
+paths:
+  /notes:
+    post:
+      operationId: sendNotes
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            itemSchema: { type: object, properties: { note: { type: string } } }
+      responses:
+        "204": { description: ok }
+  /any:
+    post:
+      operationId: sendAny
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            itemSchema: {}
+      responses:
+        "204": { description: ok }
+"#;
+        let (files, diagnostics) = generate_with_diagnostics(document, MSW_CONFIG);
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let notes = generated(&files, "msw/handlers/sendnotes.ts");
+        assert!(
+            notes.contains("  body: AsyncIterable<{ note: string }>;\n"),
+            "{notes}"
+        );
+        assert!(
+            notes.contains(
+                "{ media: \"multipart/form-data\", kind: \"multipart-stream\", sourcePointer: { logicalSourceId: \"workspace/openapi.yaml\", jsonPointer: \"/paths/~1notes/post/requestBody/content/multipart~1form-data\" }, part: { naming: { kind: \"named\", name: \"note\" }, payload: \"text\", contentType: { kind: \"fixed\", value: \"text/plain\" } }, limit: 67108864 },"
+            ),
+            "{notes}"
+        );
+        let any = generated(&files, "msw/handlers/sendany.ts");
+        assert!(
+            any.contains("  body: AsyncIterable<{ [name: string]: Uint8Array }>;\n"),
+            "{any}"
+        );
+        assert!(
+            any.contains(
+                "part: { naming: { kind: \"caller\" }, payload: \"binary\", contentType: { kind: \"fixed\", value: \"application/octet-stream\" }, filename: true }, limit: 67108864 },"
+            ),
+            "{any}"
         );
     }
 
