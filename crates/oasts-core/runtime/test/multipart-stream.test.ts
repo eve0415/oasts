@@ -429,15 +429,16 @@ describe("streamed multipart decoding", () => {
   test("a read that rejects with an abort in flight reports the abort, not a stream failure", async () => {
     const controller = new AbortController();
     const reason = new Error("caller stopped");
-    // The host decides whether a cancel racing a read resolves it as done or rejects it; this body makes the read reject.
-    const body = new ReadableStream<Uint8Array>({
-      start(stream) {
-        stream.enqueue(ENCODER.encode("--b\r\n\r\none\r\n--b\r\n"));
+    // The host decides whether a cancel racing a read resolves it as done or rejects it; this body rejects the pending read and then the caller aborts, before the decoder sees the rejection.
+    const body = new ReadableStream<Uint8Array>(
+      {
+        pull(stream) {
+          stream.error(new Error("the connection reset"));
+          controller.abort(reason);
+        },
       },
-      pull(stream) {
-        stream.error(new Error("the connection reset"));
-      },
-    });
+      { highWaterMark: 0 },
+    );
     const iterator = decodeMultipartStream(
       body,
       controller.signal,
@@ -445,8 +446,6 @@ describe("streamed multipart decoding", () => {
       PLAN,
       null,
     )[Symbol.asyncIterator]();
-    assert.deepEqual(await iterator.next(), { done: false, value: ENCODER.encode("one") });
-    controller.abort(reason);
     assert.equal(await rejectionOf(iterator.next()), reason);
   });
 
