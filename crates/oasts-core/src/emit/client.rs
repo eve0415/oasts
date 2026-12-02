@@ -13842,6 +13842,97 @@ mod tests {
     }
 
     #[test]
+    fn an_unconstrained_form_data_stream_item_is_a_part_the_server_names() {
+        // OAS 3.2 §4.14.5.3: an item schema that constrains nothing names no property, so each part keeps the name its Content-Disposition gives it, as an unconstrained rest item does.
+        let document = positional_response_document(
+            json!({ "multipart/form-data": { "itemSchema": {} } }),
+            json!({}),
+        );
+        let (files, diagnostics) = emit_validated_files(&document, true, true);
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let content = operation_file(&files, "read");
+        assert_eq!(
+            read_data_type(&content),
+            "AsyncIterable<{ [name: string]: unknown }>"
+        );
+        assert!(
+            content.contains(
+                r#"{ multipartStream: decodeMultipartStream, plan: { slot: { naming: { kind: "caller" }, payload: "wire" }, limit: 67108864 }, onItem: null }"#
+            ),
+            "{content}"
+        );
+    }
+
+    #[test]
+    fn a_streamed_part_is_checked_only_where_its_default_media_is_text() {
+        // OAS 3.2 §4.15.1.1: with no Encoding Object `contentType`, a part with no `type` or a string with `contentEncoding` defaults to `application/octet-stream`, bytes the item schema does not describe, while any other string defaults to `text/plain`, `contentMediaType` or not.
+        let check = |item: Value| {
+            let document = positional_response_document(
+                json!({ "multipart/mixed": { "itemSchema": item } }),
+                json!({}),
+            );
+            let content = emit_validated_operation(document, "read", true, true);
+            content.contains("onItem: checkReadResponse200Part }")
+        };
+        assert!(!check(json!({ "$comment": "raw bytes" })));
+        assert!(!check(
+            json!({ "type": "string", "contentEncoding": "base64" })
+        ));
+        assert!(check(
+            json!({ "type": "string", "contentMediaType": "image/png" })
+        ));
+        assert!(check(json!({ "type": "string" })));
+    }
+
+    #[test]
+    fn a_styled_form_data_stream_part_is_checked_by_its_value_rather_than_its_ignored_content_type()
+    {
+        // OAS 3.2 §4.8.15.1: `style` makes the part RFC 6570 text, so its `contentType` is ignored and the part is text the item schema describes.
+        let document = positional_response_document(
+            json!({ "multipart/form-data": {
+                "itemSchema": { "type": "object", "properties": { "note": { "type": "string" } } },
+                "itemEncoding": { "contentType": "image/png", "style": "form" }
+            } }),
+            json!({}),
+        );
+        let content = emit_validated_operation(document, "read", true, true);
+        assert!(
+            content.contains(
+                r#"{ multipartStream: decodeMultipartStream, plan: { slot: { naming: { kind: "named", name: "note" }, payload: "text" }, limit: 67108864 }, onItem: checkReadResponse200Part }"#
+            ),
+            "{content}"
+        );
+    }
+
+    #[test]
+    fn a_referenced_multipart_stream_item_imports_nothing_into_the_types_artifact() {
+        // The types artifact renders a streamed request body as `unknown` and a streamed response as `AsyncIterable<unknown>`, so the item's component is never named there.
+        let item = || json!({ "multipart/mixed": { "itemSchema": { "$ref": "#/components/schemas/Note" } } });
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "components": { "schemas": { "Note": { "type": "string" } } },
+            "paths": {
+                "/send": { "post": {
+                    "operationId": "send",
+                    "requestBody": { "required": true, "content": item() },
+                    "responses": { "204": { "description": "ok" } }
+                } },
+                "/read": { "get": {
+                    "operationId": "read",
+                    "responses": { "200": { "description": "ok", "content": item() } }
+                } }
+            }
+        });
+        let (files, diagnostics) = emit_validated_files(&document, true, true);
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        for operation in ["send", "read"] {
+            let types = generated_file(&files, &format!("types/operations/{operation}.ts"));
+            assert!(!types.contains("import"), "{types}");
+        }
+    }
+
+    #[test]
     fn an_item_schema_on_a_3_1_multipart_response_is_ignored_and_the_body_decodes_whole() {
         // `itemSchema` is OpenAPI 3.2 (§4.14.3.1.1); a 3.1 document keeps decoding the body by its `schema`.
         let mut document = positional_response_document(
