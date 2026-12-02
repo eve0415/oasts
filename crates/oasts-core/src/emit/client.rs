@@ -9753,6 +9753,43 @@ mod tests {
     }
 
     #[test]
+    fn a_positional_body_admitting_no_part_keeps_its_empty_tuple() {
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": {
+                "/none": { "post": {
+                    "operationId": "sendNone",
+                    "requestBody": { "required": true, "content": { "multipart/mixed": {
+                        "schema": { "type": "array", "prefixItems": [], "items": false }
+                    } } },
+                    "responses": { "204": { "description": "accepted" } }
+                } },
+                "/one": { "post": {
+                    "operationId": "sendOne",
+                    "requestBody": { "required": true, "content": { "multipart/mixed": {
+                        "schema": { "type": "array", "prefixItems": [{ "type": "string" }] },
+                        "prefixEncoding": [{ "contentType": "text/plain" }]
+                    } } },
+                    "responses": { "204": { "description": "accepted" } }
+                } }
+            }
+        });
+        let (files, diagnostics) = emit_all_client_files(&document);
+        assert_eq!(
+            diagnostics
+                .iter()
+                .map(|diagnostic| (diagnostic.code, diagnostic.severity))
+                .collect::<Vec<_>>(),
+            [("OASTS5119", Severity::Warning)]
+        );
+        let none = operation_file(&files, "sendnone");
+        assert!(none.contains("  body: [];\n"), "{none}");
+        let one = operation_file(&files, "sendone");
+        assert!(one.contains("  body: [string];\n"), "{one}");
+    }
+
+    #[test]
     fn a_positional_body_declares_one_check_over_its_parts() {
         let document = positional_document(
             json!({ "multipart/mixed": {

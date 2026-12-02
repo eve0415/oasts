@@ -55,6 +55,8 @@ const CODE_POSITIONAL_ENCODING_IGNORED: &str = "OASTS5116";
 const CODE_MULTIPART_BOUNDARY_IGNORED: &str = "OASTS5117";
 /// By-name `encoding`, and RFC 6570 fields on an array or object value, on OpenAPI 3.2 array-modelled `multipart/form-data`, which encoding by position ignores.
 const CODE_ARRAY_FORM_DATA_ENCODING_IGNORED: &str = "OASTS5118";
+/// An OpenAPI 3.2 request body encoded by position whose schema admits no part, so no call can send it.
+const CODE_POSITIONAL_BODY_ADMITS_NO_PART: &str = "OASTS5119";
 /// A multipart part declaring a concrete `multipart/*` media type without the nested fields that frame its parts, which is carried as bytes instead.
 const CODE_MULTIPART_PART_UNFRAMED: &str = "OASTS5120";
 const CODE_OAUTH2_EMPTY_FLOWS: &str = "OASTS5403";
@@ -4225,6 +4227,17 @@ fn diagnose_form_media(
     }
     // A body encoded by position has no properties to name its parts by: array-modelled form data is diagnosed slot by slot, and the parts of any other multipart body by `diagnose_positional_media`.
     if let Some(slots) = positional_slots(media, projector) {
+        if slots.prefix.is_empty() && slots.rest.is_none() {
+            sink.push(source_diagnostic(
+                CODE_POSITIONAL_BODY_ADMITS_NO_PART,
+                format!(
+                    "request body media '{}' is encoded by position but its schema admits no part, and a multipart body carries at least one part (RFC 2046 §5.1.1), so every call with this body fails with outcome \"request-encode\"",
+                    media.full
+                ),
+                &media.source,
+                Severity::Warning,
+            ));
+        }
         if media.essence == "multipart/form-data" {
             diagnose_array_form_data(media, &slots, projector, deep_object, sink);
         }
@@ -16406,6 +16419,78 @@ mod tests {
         assert_eq!(
             outline("sendForm"),
             "{bundles: multipart/mixed[json, text], tuple: multipart/mixed[text], upload: binary, both: binary}"
+        );
+    }
+
+    #[test]
+    fn a_positional_body_admitting_no_part_warns_that_every_call_fails() {
+        let operations = [
+            // No `prefixItems` and a closed rest: `items: false`, or no `items` and no `itemEncoding` to describe later parts; a `prefixEncoding` entry adds no slot past a closed rest.
+            (
+                "closed",
+                json!({ "multipart/mixed": { "schema": { "type": "array", "prefixItems": [], "items": false } } }),
+            ),
+            (
+                "undescribed",
+                json!({ "multipart/related": { "schema": { "type": "array", "prefixItems": [] } } }),
+            ),
+            (
+                "formData",
+                json!({ "multipart/form-data": {
+                    "schema": { "type": "array", "prefixItems": [], "items": false },
+                    "prefixEncoding": [{ "contentType": "text/plain" }]
+                } }),
+            ),
+            // One slot, or an open rest, admits a part.
+            (
+                "oneSlot",
+                json!({ "multipart/mixed": { "schema": { "type": "array", "prefixItems": [{ "type": "string" }], "items": false } } }),
+            ),
+            (
+                "described",
+                json!({ "multipart/mixed": {
+                    "schema": { "type": "array", "prefixItems": [] },
+                    "itemEncoding": { "contentType": "text/plain" }
+                } }),
+            ),
+        ];
+        let document = operation_document(&operations);
+        let (bodies, diagnostics) = positional_bodies(&document);
+        assert_eq!(
+            ["closed", "undescribed", "formData", "oneSlot", "described"]
+                .map(|id| body_outline(bodies[id].as_ref())),
+            ["[]", "[]", "[]", "[text]", "[...text]"]
+        );
+        let warned = diagnostics
+            .iter()
+            .filter(|(code, ..)| code == CODE_POSITIONAL_BODY_ADMITS_NO_PART)
+            .map(|(_, severity, pointer, message)| (*severity, pointer.clone(), message.clone()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            warned,
+            [
+                ("closed", "multipart~1mixed", "multipart/mixed"),
+                ("undescribed", "multipart~1related", "multipart/related"),
+                ("formData", "multipart~1form-data", "multipart/form-data"),
+            ]
+            .map(|(id, key, media)| (
+                Severity::Warning,
+                format!("/paths/~1{id}/post/requestBody/content/{key}"),
+                format!(
+                    "request body media '{media}' is encoded by position but its schema admits no part, and a multipart body carries at least one part (RFC 2046 §5.1.1), so every call with this body fails with outcome \"request-encode\""
+                )
+            ))
+        );
+
+        // Before OpenAPI 3.2 such a body is not encoded by position, so it is not reported.
+        let mut earlier = operation_document(&operations[..1]);
+        earlier["openapi"] = json!("3.1.0");
+        let (_, diagnostics) = positional_bodies(&earlier);
+        assert!(
+            diagnostics
+                .iter()
+                .all(|(code, ..)| code != CODE_POSITIONAL_BODY_ADMITS_NO_PART),
+            "{diagnostics:#?}"
         );
     }
 
