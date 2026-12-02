@@ -3230,28 +3230,24 @@ fn byte_range_content_type(value: &str) -> String {
 
 /// Whether some part of a request body is typed without `null` (`PartValueType::WithoutNull`), so its module names the global `NonNullable`, which a component import of that name must not shadow.
 fn body_excludes_null(plan: &BodyPlan) -> bool {
-    fn fields_exclude_null<'a>(mut fields: impl Iterator<Item = &'a FormFieldPlan>) -> bool {
-        fields.any(|field| {
-            field.value_type == PartValueType::WithoutNull
-                || match &field.nested {
-                    Some(NestedPartsPlan::Positional(parts)) => parts_exclude_null(parts),
-                    Some(NestedPartsPlan::Named(fields)) => fields_exclude_null(fields.iter()),
-                    None => false,
-                }
-        })
+    fn field_excludes_null(field: &FormFieldPlan) -> bool {
+        field.value_type == PartValueType::WithoutNull
+            || match &field.nested {
+                Some(NestedPartsPlan::Positional(parts)) => parts_exclude_null(parts),
+                Some(NestedPartsPlan::Named(fields)) => fields.iter().any(field_excludes_null),
+                None => false,
+            }
     }
     fn parts_exclude_null(parts: &PositionalPartsPlan) -> bool {
-        fields_exclude_null(
-            parts
-                .prefix
-                .iter()
-                .chain(&parts.rest)
-                .map(|part| &part.value),
-        )
+        parts
+            .prefix
+            .iter()
+            .chain(&parts.rest)
+            .any(|part| field_excludes_null(&part.value))
     }
     match plan {
         BodyPlan::PositionalMultipart { parts, .. } => parts_exclude_null(parts),
-        BodyPlan::Multipart { fields, .. } => fields_exclude_null(fields.iter()),
+        BodyPlan::Multipart { fields, .. } => fields.iter().any(field_excludes_null),
         BodyPlan::ContentTypeDiscriminated { arms, .. } => {
             arms.iter().any(|arm| body_excludes_null(&arm.plan))
         }
@@ -12965,16 +12961,25 @@ mod tests {
             ),
             "{content}"
         );
-        // A part by name keeps the schema's type.
+        // A part by name keeps the schema's type, so a component named after the global is imported under its own name.
         let document = positional_document(
             json!({ "multipart/form-data": {
-                "schema": { "type": "object", "properties": { "note": { "type": ["string", "null"] } } }
+                "schema": { "type": "object", "properties": {
+                    "note": { "type": ["string", "null"] },
+                    "ref": { "$ref": "#/components/schemas/NonNullable" }
+                } }
             } }),
-            json!({}),
+            json!({ "schemas": { "NonNullable": { "type": "string" } } }),
         );
         let content = emit_validated_operation(document, "upload", true, false);
         assert!(content.contains("note?: string | null;"), "{content}");
-        assert!(!content.contains("NonNullable"), "{content}");
+        assert!(
+            content.contains(
+                "import type { NonNullable } from \"../../types/components/nonnullable.js\";"
+            ),
+            "{content}"
+        );
+        assert!(content.contains("ref?: NonNullable;"), "{content}");
         // A part of a nested form-data part is sent by media too, so its nullable field drops `null` and the global stays reserved.
         let document = positional_document(
             json!({ "multipart/mixed": {
