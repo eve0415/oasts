@@ -1638,60 +1638,67 @@ fn positional_parts_plan(
     positional_parts_from(media, &positional_slots(media, projector)?, projector)
 }
 
+/// The part one slot of a request body encoded by position sends, the rest slot and a stream's one slot included, or `None` for a slot of array-modelled `multipart/form-data` whose item schema names no part (OASTS5106).
+fn positional_request_part(
+    media: &MediaType,
+    slot: &PositionalSlot<'_>,
+    projector: &PrimitiveDomainProjector<'_>,
+) -> Option<PositionalPartPlan> {
+    let form_data = media.essence == "multipart/form-data";
+    if !form_data {
+        let property = FormProperty {
+            name: "",
+            schema: slot.schema.clone(),
+            required: slot.required,
+        };
+        let mut value = field_plan(
+            &property,
+            slot.encoding,
+            media,
+            FieldFraming::PerMedia,
+            PartPosition::ByPosition,
+            projector,
+        );
+        // An unnamed part has no Content-Disposition to carry a filename in.
+        value.wrapper.filename = false;
+        return Some(PositionalPartPlan {
+            naming: PartNaming::Unnamed,
+            value,
+            headers: part_headers(slot.encoding, projector).sent,
+        });
+    }
+    let named = form_data_slot(slot, projector)?;
+    let (encoding, _) =
+        form_data_slot_encoding(slot.encoding, &named.value, media.oas_version, projector);
+    let (name, naming) = match named.naming {
+        FormDataSlotNaming::Named(name) => (name, PartNaming::Named(name.to_owned())),
+        FormDataSlotNaming::Caller => ("", PartNaming::Caller),
+    };
+    let property = FormProperty {
+        name,
+        schema: named.value,
+        required: slot.required,
+    };
+    Some(PositionalPartPlan {
+        naming,
+        value: field_plan(
+            &property,
+            encoding.as_deref(),
+            media,
+            FieldFraming::PerMedia,
+            PartPosition::ByPosition,
+            projector,
+        ),
+        headers: Vec::new(),
+    })
+}
+
 fn positional_parts_from(
     media: &MediaType,
     slots: &PositionalSlots<'_>,
     projector: &PrimitiveDomainProjector<'_>,
 ) -> Option<PositionalPartsPlan> {
-    let form_data = media.essence == "multipart/form-data";
-    let part = |slot: &PositionalSlot<'_>| -> Option<PositionalPartPlan> {
-        if !form_data {
-            let property = FormProperty {
-                name: "",
-                schema: slot.schema.clone(),
-                required: slot.required,
-            };
-            let mut value = field_plan(
-                &property,
-                slot.encoding,
-                media,
-                FieldFraming::PerMedia,
-                PartPosition::ByPosition,
-                projector,
-            );
-            // An unnamed part has no Content-Disposition to carry a filename in.
-            value.wrapper.filename = false;
-            return Some(PositionalPartPlan {
-                naming: PartNaming::Unnamed,
-                value,
-                headers: part_headers(slot.encoding, projector).sent,
-            });
-        }
-        let named = form_data_slot(slot, projector)?;
-        let (encoding, _) =
-            form_data_slot_encoding(slot.encoding, &named.value, media.oas_version, projector);
-        let (name, naming) = match named.naming {
-            FormDataSlotNaming::Named(name) => (name, PartNaming::Named(name.to_owned())),
-            FormDataSlotNaming::Caller => ("", PartNaming::Caller),
-        };
-        let property = FormProperty {
-            name,
-            schema: named.value,
-            required: slot.required,
-        };
-        Some(PositionalPartPlan {
-            naming,
-            value: field_plan(
-                &property,
-                encoding.as_deref(),
-                media,
-                FieldFraming::PerMedia,
-                PartPosition::ByPosition,
-                projector,
-            ),
-            headers: Vec::new(),
-        })
-    };
+    let part = |slot: &PositionalSlot<'_>| positional_request_part(media, slot, projector);
     let required = slots.prefix.iter().filter(|slot| slot.required).count();
     let prefix: Vec<PositionalPartPlan> = slots.prefix.iter().map(part).collect::<Option<_>>()?;
     let rest = match &slots.rest {
