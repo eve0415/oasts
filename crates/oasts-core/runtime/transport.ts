@@ -1499,7 +1499,7 @@ async function multipartPayload(kind: MultipartValueContent['payload'], value: u
   return UTF8_ENCODER.encode(json);
 }
 
-// A part whose media mix text and bytes takes an upload only under a byte media. JSON would write a `Blob` as `{}` and a `Uint8Array` as an object of its indices, so under a JSON media of such a part either is refused rather than sent as data it does not carry; a part whose media all take one payload kind, every part by name of a top-level body among them, keeps serializing what it is given.
+// A part whose payloads mix JSON and bytes takes an upload only under a byte media. JSON would write a `Blob` as `{}` and a `Uint8Array` as an object of its indices, so under a JSON media of such a part either is refused rather than sent as data it does not carry, whether the part is placed by name or by position. A part whose media all take one payload kind keeps serializing what it is given; the generated plan of a part by name of a top-level body is always such a part, while a plan built by hand that gives a part by name both payloads is refused the same way.
 function refuseUploadUnderMixedJson(
   payloads: MultipartValueContent['payloads'],
   payload: MultipartValueContent['payload'],
