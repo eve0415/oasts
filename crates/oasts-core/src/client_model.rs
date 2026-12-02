@@ -1356,7 +1356,6 @@ enum PositionalDirection {
 /// Why a multipart media type is not ordered by position.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum NotPositional {
-    ItemSchema,
     Range,
     Streamed,
     FormDataUnconstrained,
@@ -1369,9 +1368,6 @@ impl NotPositional {
     fn reason(self, direction: PositionalDirection) -> &'static str {
         match direction {
             PositionalDirection::Request => match self {
-                Self::ItemSchema => {
-                    "itemSchema is not supported on a multipart media type, which is then sent as it would be without one, not encoded by position"
-                }
                 Self::Range => {
                     "the media type is a range, so the body is sent as the caller's raw bytes, not encoded by position"
                 }
@@ -1392,9 +1388,6 @@ impl NotPositional {
                 }
             },
             PositionalDirection::Response => match self {
-                Self::ItemSchema => {
-                    "itemSchema is not supported on a multipart media type, so the response is not decoded by position"
-                }
                 Self::Range => {
                     "the media type is a range, so the response is not decoded by position"
                 }
@@ -1416,7 +1409,7 @@ impl NotPositional {
 }
 
 /// The slots of a multipart media type ordered by position, or why it is not: the one decision the body plan, the response plan, their diagnostics and the boundary warning all take.
-/// Only an OpenAPI 3.2 multipart media type that is one concrete media type with no `itemSchema` (which keeps it as it is without one) and an array schema is ordered by position; `multipart/form-data` then is array-modelled (§4.14.5.3).
+/// Only an OpenAPI 3.2 multipart media type that is one concrete media type with no `itemSchema` (which makes it a stream of parts instead) and an array schema is ordered by position; `multipart/form-data` then is array-modelled (§4.14.5.3).
 /// A request body must also be sent buffered; a response marked `x-oasts-streaming` is classified first and then read as a byte stream, so the mark is not decided here.
 /// A response other than `multipart/form-data` with no schema, or an unconstrained one, is ordered by position too, as items constrained by nothing (§4.14.5.2).
 /// Slot `i` takes `prefixItems[i]`, or past them the rest schema, and `prefixEncoding[i]`, or past it `itemEncoding` (§4.14.5.2); `prefixEncoding` entries past `prefixItems` add optional slots when later items are admitted.
@@ -1440,9 +1433,6 @@ fn positional_slots_of<'a>(
     direction: PositionalDirection,
     nested: bool,
 ) -> Result<PositionalSlots<'a>, NotPositional> {
-    if media.item_schema_ignored {
-        return Err(NotPositional::ItemSchema);
-    }
     if media.range_kind != MediaRangeKind::Concrete {
         return Err(NotPositional::Range);
     }
@@ -2318,7 +2308,6 @@ fn nested_media<'a>(
             encodings: encoding.encodings.clone(),
             prefix_encodings: encoding.prefix_encodings.clone(),
             item_encoding: encoding.item_encoding.clone(),
-            item_schema_ignored: false,
             streaming_marked: false,
             sequence: None,
             oas_version: version,
@@ -5339,9 +5328,7 @@ impl ResponseMediaProjector for PrimitiveDomainProjector<'_> {
                 | NotPositional::NotArray
                 | NotPositional::Composed,
             ) => MultipartLayout::NotArray,
-            Err(NotPositional::ItemSchema | NotPositional::Range | NotPositional::Streamed) => {
-                MultipartLayout::NotPositional
-            }
+            Err(NotPositional::Range | NotPositional::Streamed) => MultipartLayout::NotPositional,
         }
     }
 
@@ -7128,7 +7115,6 @@ mod tests {
             encodings: Vec::new(),
             prefix_encodings: Vec::new(),
             item_encoding: None,
-            item_schema_ignored: false,
             streaming_marked,
             sequence: None,
             oas_version: OasVersion::V3_1,
@@ -14650,10 +14636,6 @@ mod tests {
                 "formObject",
                 json!({ "multipart/form-data": { "schema": object(), "prefixEncoding": [{}], "itemEncoding": {} } }),
             ),
-            (
-                "itemSchema",
-                json!({ "multipart/mixed": { "schema": array(), "itemSchema": { "type": "string" }, "prefixEncoding": [{}] } }),
-            ),
             // Array-modelled form data and a body encoded by position use them.
             (
                 "formArray",
@@ -14681,7 +14663,7 @@ mod tests {
                 "anyMultipart",
                 json!({ "multipart/*": { "schema": array(), "x-oasts-streaming": true, "prefixEncoding": [{}] } }),
             ),
-            // itemSchema is reported before a range.
+            // A range keeps its itemSchema ignored, so the range is what is reported.
             (
                 "anyItemSchema",
                 json!({ "multipart/*": { "schema": array(), "itemSchema": { "type": "string" }, "itemEncoding": {} } }),
@@ -14719,11 +14701,6 @@ mod tests {
                 ),
                 (
                     Severity::Warning,
-                    "/paths/~1itemSchema/post/requestBody/content/multipart~1mixed",
-                    "prefixEncoding on request body media 'multipart/mixed' is ignored: itemSchema is not supported on a multipart media type, which is then sent as it would be without one, not encoded by position",
-                ),
-                (
-                    Severity::Warning,
                     "/paths/~1formAny/post/requestBody/content/multipart~1form-data",
                     "prefixEncoding on request body media 'multipart/form-data' is ignored: the body has no array schema, so it is encoded by name, not by position",
                 ),
@@ -14745,7 +14722,7 @@ mod tests {
                 (
                     Severity::Warning,
                     "/paths/~1anyItemSchema/post/requestBody/content/multipart~1*",
-                    "itemEncoding on request body media 'multipart/*' is ignored: itemSchema is not supported on a multipart media type, which is then sent as it would be without one, not encoded by position",
+                    "itemEncoding on request body media 'multipart/*' is ignored: the media type is a range, so the body is sent as the caller's raw bytes, not encoded by position",
                 ),
             ]
         );
@@ -15963,10 +15940,6 @@ mod tests {
                     json!({ "multipart/form-data": { "prefixEncoding": [{}] } }),
                 ),
                 (
-                    "itemSchema",
-                    json!({ "multipart/mixed": { "schema": array(), "itemSchema": { "type": "string" }, "prefixEncoding": [{}] } }),
-                ),
-                (
                     "range",
                     json!({ "multipart/*": { "schema": array(), "x-oasts-streaming": true, "prefixEncoding": [{}] } }),
                 ),
@@ -16013,11 +15986,6 @@ mod tests {
                     Severity::Warning,
                     "/paths/~1formAbsent/get/responses/200/content/multipart~1form-data",
                     "prefixEncoding on response media 'multipart/form-data' is ignored: the response has no array schema, so it is decoded by name, not by position",
-                ),
-                (
-                    Severity::Warning,
-                    "/paths/~1itemSchema/get/responses/200/content/multipart~1mixed",
-                    "prefixEncoding on response media 'multipart/mixed' is ignored: itemSchema is not supported on a multipart media type, so the response is not decoded by position",
                 ),
                 (
                     Severity::Warning,

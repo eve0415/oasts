@@ -383,8 +383,6 @@ pub struct MediaType {
     pub prefix_encodings: Vec<EncodingObject>,
     /// OpenAPI 3.2 `itemEncoding`: the Encoding Object of every part after `prefix_encodings`. `None` before 3.2 and wherever the field does not apply.
     pub item_encoding: Option<Box<EncodingObject>>,
-    /// Whether an OpenAPI 3.2 request-body or response `multipart/*` Media Type Object declared `itemSchema`, which is ignored (OASTS2110). Recorded so that such a media type keeps the encoding it has without `itemSchema`, its positional encodings included.
-    pub item_schema_ignored: bool,
     /// Whether the Media Type Object explicitly opts into streaming semantics.
     pub streaming_marked: bool,
     /// How an OpenAPI 3.2 request body or response sequential media type frames its items, decided by the canonical essence. Always `None` before OpenAPI 3.2, where `text/event-stream` is still recognised by its essence, and in parameter, header and querystring content, which is read as one value.
@@ -483,6 +481,8 @@ pub enum Sequence {
     JsonSeq,
     /// `text/event-stream`: each item is a server-sent event object.
     EventStream(SseData),
+    /// An OpenAPI 3.2 `multipart/*` media type with `itemSchema`: each part is one item, typed by `itemSchema` and encoded by `itemEncoding`.
+    Multipart,
 }
 
 /// How an OpenAPI 3.2 server-sent event's `data` field is read.
@@ -1313,7 +1313,6 @@ mod tests {
                 Vec::new(),
                 None,
             ))),
-            item_schema_ignored: false,
             streaming_marked: false,
             sequence: None,
             oas_version: OasVersion::V3_2,

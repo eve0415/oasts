@@ -156,6 +156,8 @@ pub(crate) fn media_stream_kind(media: &MediaType) -> Option<StreamKind> {
                 typed: media.schema_present,
             }))
         }
+        // Not yet read as a stream: such a media type is decoded and encoded as it is without a schema ordering its parts.
+        Some(Sequence::Multipart) => None,
         None => legacy_stream_kind(&media.essence, media.streaming_marked),
     }
 }
@@ -174,7 +176,12 @@ fn legacy_stream_kind(essence: &str, streaming_marked: bool) -> Option<StreamKin
 pub(crate) fn sse_envelope(media: &MediaType) -> Option<&SchemaNode> {
     match &media.sequence {
         Some(Sequence::EventStream(SseData::Json { envelope })) => Some(envelope),
-        Some(Sequence::JsonLines | Sequence::JsonSeq | Sequence::EventStream(SseData::Text))
+        Some(
+            Sequence::JsonLines
+            | Sequence::JsonSeq
+            | Sequence::EventStream(SseData::Text)
+            | Sequence::Multipart,
+        )
         | None => None,
     }
 }
@@ -190,7 +197,7 @@ pub(crate) enum ResponseSchemaProjection {
 /// How an OpenAPI 3.2 multipart response's schema lays its parts out, as decoding by position reads it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum MultipartLayout {
-    /// Decoding by position does not apply: an earlier OpenAPI version, a media type range, or an ignored `itemSchema`.
+    /// Decoding by position does not apply: an earlier OpenAPI version, a media type range, or a stream of parts (`itemSchema`).
     NotPositional,
     /// The parts are decoded by position.
     Positional,
@@ -536,7 +543,6 @@ mod tests {
             encodings: Vec::new(),
             prefix_encodings: Vec::new(),
             item_encoding: None,
-            item_schema_ignored: false,
             streaming_marked: false,
             sequence,
             oas_version: crate::ir::OasVersion::V3_2,
