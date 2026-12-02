@@ -1800,6 +1800,15 @@ async function positionalPart(
   if (element === undefined) {
     throw new TypeError(`positional multipart part ${index} is missing but part ${last} is present`);
   }
+  return positionalPartOf(plan, index, element);
+}
+
+// One element as its part, read as the element at `index` of a body encoded by position, whether the body is the caller's whole array or a stream of its parts.
+async function positionalPartOf(
+  plan: PositionalPartPlan,
+  index: number,
+  element: unknown,
+): Promise<MultipartPart> {
   if (element === null) {
     throw new TypeError(`positional multipart part ${index} cannot be null`);
   }
@@ -2068,6 +2077,78 @@ export function iterableBody(contentType: string, encode: SequenceBodyEncoder): 
     return Promise.resolve({
       body: encode(source.items),
       contentType,
+      duplex: 'half',
+      release: (): void => {
+        void source.close().catch(IGNORE_SOURCE_CLOSE_FAILURE);
+      },
+    });
+  };
+}
+
+/** Frames a stream of parts under the given boundary; `encodeMultipartStream` is the one the operation module passes. */
+export type MultipartStreamEncoder = (
+  parts: AsyncIterable<MultipartPart>,
+  boundary: string,
+) => ReadableStream<Uint8Array>;
+
+// The caller's items, each read as its part when the encoder asks for it.
+// Closing this iterator closes the caller's source at once, even while an item is still awaited, and a part the plan refuses closes the source before the refusal errors the body.
+function streamedParts(plan: PositionalPartPlan, source: ClosableItems): AsyncIterable<MultipartPart> {
+  const items = source.items[Symbol.asyncIterator]();
+  let index = 0;
+  const iterator: AsyncIterator<MultipartPart> = {
+    async next() {
+      const step = await items.next();
+      if (step.done === true) {
+        return { done: true, value: undefined };
+      }
+      const position = index;
+      index += 1;
+      try {
+        return { done: false, value: await positionalPartOf(plan, position, step.value) };
+      } catch (cause) {
+        await source.close(cause).catch(IGNORE_SOURCE_CLOSE_FAILURE);
+        throw cause;
+      }
+    },
+    async return(reason?: unknown) {
+      await source.close(reason);
+      return { done: true, value: undefined };
+    },
+  };
+  return { [Symbol.asyncIterator]: () => iterator };
+}
+
+// 128 random bits, so a part's chance of carrying the boundary by accident is negligible; the encoder still checks every part, since a part cannot be framed again once it is sent.
+function randomMultipartBoundary(): string {
+  let hex = '';
+  for (const byte of crypto.getRandomValues(new Uint8Array(16))) {
+    hex += byte.toString(16).padStart(2, '0');
+  }
+  return `oxb-${hex}`;
+}
+
+// Like `iterableBody`, each part is taken, read and framed only as fetch reads the body, so a failing part errors the body and surfaces as fetch's own rejection, and `release` closes the caller's source for a call that ends before fetch resolves.
+// A `ReadableStream` is refused rather than sent as bytes the caller framed, since the caller cannot put its boundary into the Content-Type this encoder sets.
+/** An OpenAPI 3.2 multipart request body streamed by `itemSchema`: one part per item of the caller's iterable, sent under its declared media type unless a content-discriminated body selects one. */
+export function multipartStreamBody(
+  mediaType: string,
+  plan: PositionalPartPlan,
+  encode: MultipartStreamEncoder,
+): BodyEncoder {
+  return (input, selected) => {
+    if (input instanceof ReadableStream) {
+      throw new TypeError('multipart stream body must be an iterable of parts, not a ReadableStream, since its boundary is chosen here');
+    }
+    if (!isItemIterable(input)) {
+      throw new TypeError('multipart stream body must be an iterable of parts');
+    }
+    const media = multipartMediaWithoutBoundary(selected ?? mediaType);
+    const boundary = randomMultipartBoundary();
+    const source = closableItems(input);
+    return Promise.resolve({
+      body: encode(streamedParts(plan, source), boundary),
+      contentType: `${media}; boundary=${boundary}`,
       duplex: 'half',
       release: (): void => {
         void source.close().catch(IGNORE_SOURCE_CLOSE_FAILURE);

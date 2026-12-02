@@ -1748,6 +1748,60 @@ export function decodeMultipartStream(
   };
 }
 //#endregion
+//#region oxs:helper:multipart-stream-encode
+
+// The encoder of an OpenAPI 3.2 multipart request body streamed part by part (`itemSchema`, §4.14.3.1.1), reached only through the operation module that hands it to `multipartStreamBody`, so a client that sends no such body carries none of it.
+// Each part is framed by the force-included `oxs:helper:multipart` region's `buildEncapsulatedPart` and checked by its collision rule, so for the same parts and boundary the bytes are the buffered encoder's.
+// The later parts are not known when the request starts, so the boundary is chosen before the first part rather than from the parts, and a part that carries it errors the stream instead of choosing another.
+// A source that throws on close is reporting its own cleanup, so that failure never replaces the one being reported.
+const IGNORE_MULTIPART_SOURCE_CLOSE_FAILURE = (): void => {};
+
+/** Frames each part as one encapsulation under `boundary`, taking a part from `parts` only as the stream is read. */
+export function encodeMultipartStream(
+  parts: AsyncIterable<MultipartPart>,
+  boundary: string,
+): ReadableStream<Uint8Array> {
+  // Taken here rather than in `start`, so `pull` has no case for an iterator that does not exist yet.
+  const iterator = parts[Symbol.asyncIterator]();
+  const marker = UTF8_ENCODER.encode(boundary);
+  let framed = 0;
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      const step = await iterator.next();
+      if (step.done === true) {
+        // A multipart body carries one or more body parts (RFC 2046 §5.1.1), so a lone close delimiter is no body at all.
+        if (framed === 0) {
+          throw new TypeError("multipart stream body has no parts to send, and a multipart body needs at least one");
+        }
+        controller.enqueue(UTF8_ENCODER.encode(`\r\n--${boundary}--`));
+        controller.close();
+        return;
+      }
+      let encapsulated: Uint8Array;
+      try {
+        encapsulated = buildEncapsulatedPart(step.value);
+        if (multipartBytesContain(encapsulated, marker)) {
+          throw new TypeError(`multipart stream part ${framed} carries the boundary ${JSON.stringify(boundary)}, which would end it early`);
+        }
+      } catch (cause) {
+        // Erroring the stream does not run `cancel`, so this is what returns the source.
+        // Run inside a promise, so a `return` that throws synchronously or returns a non-promise cannot replace the failure either.
+        await Promise.resolve()
+          .then(() => iterator.return?.(cause))
+          .catch(IGNORE_MULTIPART_SOURCE_CLOSE_FAILURE);
+        throw cause;
+      }
+      const delimiter = framed === 0 ? `--${boundary}\r\n` : `\r\n--${boundary}\r\n`;
+      controller.enqueue(concatMultipartBytes([UTF8_ENCODER.encode(delimiter), encapsulated]));
+      framed += 1;
+    },
+    async cancel(reason: unknown) {
+      await iterator.return?.(reason);
+    },
+    // No read-ahead, so the first part is taken from the source only when the body is first read.
+  }, { highWaterMark: 0 });
+}
+//#endregion
 
 //#region oxs:helper:path-label
 export function serializePathLabel(

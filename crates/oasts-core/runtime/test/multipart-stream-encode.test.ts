@@ -1,0 +1,498 @@
+import assert from "node:assert/strict";
+import { describe, test } from "node:test";
+
+import { decodeMultipartStream, encodeMultipartStream, type MultipartPart } from "../serialize.ts";
+import {
+  createTransport,
+  discriminatedBody,
+  execute,
+  jsonBody,
+  multipartStreamBody,
+  positionalMultipartBody,
+  type MultipartStreamEncoder,
+  type OperationDescriptor,
+  type PositionalPartPlan,
+  type SerializedBody,
+} from "../transport.ts";
+import {
+  DEFAULT_SLOT,
+  MULTIPART_STREAM_DEFAULT_LIMIT,
+  MULTIPART_STREAM_ENCODE_VECTORS,
+  type MultipartStreamEncodeVector,
+} from "./vectors-multipart-stream.ts";
+
+const ENCODER = new TextEncoder();
+const DECODER = new TextDecoder();
+const NOT_YET_ASSIGNED = (): void => {};
+const NEVER_SETTLES = new Promise<never>(() => {});
+
+const BINARY_PART = {
+  naming: { kind: "unnamed" },
+  wrapper: false,
+  payload: "binary",
+  contentType: { kind: "fixed", value: "image/jpeg" },
+} as const satisfies PositionalPartPlan;
+
+const JSON_PART = {
+  naming: { kind: "unnamed" },
+  wrapper: false,
+  payload: "json",
+  contentType: { kind: "fixed", value: "application/json" },
+} as const satisfies PositionalPartPlan;
+
+const BYTE_RANGE_PART = {
+  naming: { kind: "unnamed" },
+  wrapper: true,
+  headers: [{ name: "Content-Range", required: true }],
+  payload: "binary",
+  contentType: { kind: "fixed", value: "video/mp4" },
+} as const satisfies PositionalPartPlan;
+
+/** The stream encoder under a fixed boundary, whatever boundary the wrapper drew. */
+function fixedBoundary(boundary: string): MultipartStreamEncoder {
+  return (parts) => encodeMultipartStream(parts, boundary);
+}
+
+function streamOf(serialized: SerializedBody): ReadableStream<Uint8Array> {
+  assert.ok(serialized.body instanceof ReadableStream);
+  return serialized.body;
+}
+
+async function bytesOf(stream: ReadableStream<Uint8Array>): Promise<Uint8Array> {
+  const chunks: Uint8Array[] = [];
+  for await (const chunk of stream) {
+    chunks.push(chunk);
+  }
+  const all = new Uint8Array(chunks.reduce((length, chunk) => length + chunk.length, 0));
+  let offset = 0;
+  for (const chunk of chunks) {
+    all.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return all;
+}
+
+async function textOf(stream: ReadableStream<Uint8Array>): Promise<string> {
+  return DECODER.decode(await bytesOf(stream));
+}
+
+async function* fromArray<T>(values: readonly T[]): AsyncGenerator<T> {
+  yield* values;
+}
+
+/** The vector's parts as a synchronous and as an asynchronous source. */
+function sources(
+  vector: MultipartStreamEncodeVector,
+): readonly (readonly [string, Iterable<unknown> | AsyncIterable<unknown>])[] {
+  return [
+    ["an iterable", vector.parts],
+    ["an async iterable", fromArray(vector.parts)],
+  ];
+}
+
+type Observed = {
+  readonly source: AsyncIterable<unknown>;
+  readonly nexts: () => number;
+  readonly returns: () => number;
+};
+
+// A source that counts the items taken from it and the times it is closed.
+function observed(values: readonly unknown[]): Observed {
+  let nexts = 0;
+  let returns = 0;
+  const iterator: AsyncIterator<unknown> = {
+    async next() {
+      nexts += 1;
+      return nexts > values.length
+        ? { done: true, value: undefined }
+        : { done: false, value: values[nexts - 1] };
+    },
+    async return() {
+      returns += 1;
+      return { done: true, value: undefined };
+    },
+  };
+  return {
+    source: { [Symbol.asyncIterator]: () => iterator },
+    nexts: () => nexts,
+    returns: () => returns,
+  };
+}
+
+function boundaryOf(contentType: string | null): string {
+  const match = /; boundary=(.*)$/u.exec(contentType ?? "");
+  assert.ok(match !== null, `no boundary in ${String(contentType)}`);
+  return match[1] ?? "";
+}
+
+describe("the multipart stream encode vectors", () => {
+  for (const vector of MULTIPART_STREAM_ENCODE_VECTORS) {
+    for (const [label, parts] of sources(vector)) {
+      test(`${vector.description} (${label})`, async () => {
+        const serialized = await multipartStreamBody(
+          "multipart/mixed",
+          vector.part,
+          fixedBoundary(vector.boundary),
+        )(parts);
+        const body = streamOf(serialized);
+        if (vector.outcome.kind === "bytes") {
+          assert.equal(await textOf(body), vector.outcome.text);
+        } else {
+          await assert.rejects(textOf(body), vector.outcome.message);
+        }
+      });
+    }
+  }
+
+  // The buffered positional encoder draws its boundary from the parts, so the stream encoder is given that same boundary and must write the same bytes.
+  for (const vector of MULTIPART_STREAM_ENCODE_VECTORS) {
+    if (vector.outcome.kind !== "bytes") {
+      continue;
+    }
+    test(`${vector.description} matches the buffered positional encoder's bytes`, async () => {
+      const buffered = await positionalMultipartBody(
+        { prefix: [], rest: vector.part, required: 0 },
+        "multipart/mixed",
+      )(vector.parts);
+      assert.ok(buffered.body instanceof Uint8Array);
+      const boundary = boundaryOf(buffered.contentType);
+      const streamed = await multipartStreamBody(
+        "multipart/mixed",
+        vector.part,
+        fixedBoundary(boundary),
+      )(vector.parts);
+      assert.deepEqual(await bytesOf(streamOf(streamed)), buffered.body);
+    });
+  }
+});
+
+describe("multipartStreamBody", () => {
+  test("draws a random oxb- boundary of 32 hex digits, frames under it and sends it in the Content-Type", async () => {
+    let given = "";
+    const serialized = await multipartStreamBody(
+      "multipart/mixed",
+      JSON_PART,
+      (parts, boundary) => {
+        given = boundary;
+        return encodeMultipartStream(parts, boundary);
+      },
+    )([1]);
+    assert.match(given, /^oxb-[0-9a-f]{32}$/u);
+    assert.equal(serialized.contentType, `multipart/mixed; boundary=${given}`);
+    assert.equal(
+      await textOf(streamOf(serialized)),
+      `--${given}\r\nContent-Type: application/json\r\n\r\n1\r\n--${given}--`,
+    );
+  });
+
+  test("draws a different boundary for every body", async () => {
+    const encode = multipartStreamBody("multipart/mixed", JSON_PART, encodeMultipartStream);
+    const first = boundaryOf((await encode([1])).contentType);
+    const second = boundaryOf((await encode([1])).contentType);
+    assert.notEqual(first, second);
+  });
+
+  test("pairs the body with duplex and keeps the declared media type's other parameters", async () => {
+    const serialized = await multipartStreamBody(
+      'multipart/related; type="text/html"',
+      JSON_PART,
+      encodeMultipartStream,
+    )([1]);
+    assert.equal(serialized.duplex, "half");
+    assert.match(
+      serialized.contentType ?? "",
+      /^multipart\/related; type="text\/html"; boundary=oxb-[0-9a-f]{32}$/u,
+    );
+  });
+
+  test("sends the selected media type with its own boundary in place of a declared one", async () => {
+    const encode = discriminatedBody([
+      ["application/json", jsonBody("application/json")],
+      ["multipart/*", multipartStreamBody("multipart/mixed", JSON_PART, encodeMultipartStream)],
+    ]);
+    const serialized = await encode({
+      contentType: "multipart/related; boundary=declared",
+      body: [1],
+    });
+    const boundary = boundaryOf(serialized.contentType);
+    assert.match(boundary, /^oxb-[0-9a-f]{32}$/u);
+    assert.equal(serialized.contentType, `multipart/related; boundary=${boundary}`);
+    assert.equal(serialized.duplex, "half");
+    assert.ok(serialized.release !== undefined);
+    assert.equal(
+      await textOf(streamOf(serialized)),
+      `--${boundary}\r\nContent-Type: application/json\r\n\r\n1\r\n--${boundary}--`,
+    );
+  });
+
+  test("takes no part from the source until the body is read, then one part per read", async () => {
+    const source = observed([ENCODER.encode("a"), new Blob(["b"])]);
+    const serialized = await multipartStreamBody(
+      "multipart/mixed",
+      BINARY_PART,
+      fixedBoundary("frame"),
+    )(source.source);
+    assert.equal(source.nexts(), 0);
+    const reader = streamOf(serialized).getReader();
+    const first = await reader.read();
+    assert.equal(source.nexts(), 1);
+    assert.equal(DECODER.decode(first.value), "--frame\r\nContent-Type: image/jpeg\r\n\r\na");
+    const second = await reader.read();
+    assert.equal(source.nexts(), 2);
+    assert.equal(DECODER.decode(second.value), "\r\n--frame\r\nContent-Type: image/jpeg\r\n\r\nb");
+    const last = await reader.read();
+    assert.equal(DECODER.decode(last.value), "\r\n--frame--");
+    assert.deepEqual(await reader.read(), { done: true, value: undefined });
+  });
+
+  test("cancelling the body closes the source, even while a part is still awaited", async () => {
+    let reason: unknown = NOT_YET_ASSIGNED;
+    const source: AsyncIterable<unknown> = {
+      [Symbol.asyncIterator]: () => ({
+        next: () => NEVER_SETTLES,
+        return: async (given?: unknown) => {
+          reason = given;
+          return { done: true, value: undefined };
+        },
+      }),
+    };
+    const serialized = await multipartStreamBody(
+      "multipart/mixed",
+      JSON_PART,
+      fixedBoundary("frame"),
+    )(source);
+    const reader = streamOf(serialized).getReader();
+    const pending = reader.read();
+    await reader.cancel("stop");
+    assert.equal(reason, "stop");
+    assert.deepEqual(await pending, { done: true, value: undefined });
+  });
+
+  test("release closes a source that was never read", async () => {
+    const source = observed([1]);
+    const serialized = await multipartStreamBody(
+      "multipart/mixed",
+      JSON_PART,
+      fixedBoundary("frame"),
+    )(source.source);
+    assert.ok(serialized.release !== undefined);
+    serialized.release();
+    assert.equal(source.returns(), 1);
+    assert.equal(source.nexts(), 0);
+  });
+
+  for (const [label, parts, plan, message] of [
+    [
+      "a part missing its required header",
+      [{ body: ENCODER.encode("abcd"), headers: {} }],
+      BYTE_RANGE_PART,
+      /missing required header Content-Range/u,
+    ],
+    [
+      "a second part missing its required header",
+      [
+        { body: ENCODER.encode("abcd"), headers: { "Content-Range": "bytes 0-3/8" } },
+        { body: ENCODER.encode("efgh"), headers: {} },
+      ],
+      BYTE_RANGE_PART,
+      /part 1 is missing required header Content-Range/u,
+    ],
+    ["a null part", [null], JSON_PART, /cannot be null/u],
+    [
+      "a part whose header value has an LF",
+      [{ body: ENCODER.encode("abcd"), headers: { "Content-Range": "a\nb" } }],
+      BYTE_RANGE_PART,
+      /control character/u,
+    ],
+    [
+      "a part carrying the boundary",
+      ["xframey"],
+      JSON_PART,
+      /part 0 carries the boundary "frame"/u,
+    ],
+    [
+      "a second part carrying the boundary",
+      [1, "--frame"],
+      JSON_PART,
+      /part 1 carries the boundary "frame"/u,
+    ],
+  ] as const) {
+    test(`${label} errors the body and closes the source once`, async () => {
+      const source = observed(parts);
+      const serialized = await multipartStreamBody(
+        "multipart/mixed",
+        plan,
+        fixedBoundary("frame"),
+      )(source.source);
+      await assert.rejects(textOf(streamOf(serialized)), message);
+      assert.equal(source.returns(), 1);
+    });
+  }
+
+  test("a refused part errors the body even when closing the source fails", async () => {
+    const source: AsyncIterable<unknown> = {
+      [Symbol.asyncIterator]: () => ({
+        next: async () => ({ done: false, value: null }),
+        return: () => Promise.reject(new Error("cleanup failed")),
+      }),
+    };
+    const serialized = await multipartStreamBody(
+      "multipart/mixed",
+      JSON_PART,
+      fixedBoundary("frame"),
+    )(source);
+    await assert.rejects(textOf(streamOf(serialized)), /cannot be null/u);
+  });
+
+  test("an empty source errors the body, since a multipart body needs a part", async () => {
+    const serialized = await multipartStreamBody(
+      "multipart/mixed",
+      JSON_PART,
+      fixedBoundary("frame"),
+    )([]);
+    await assert.rejects(
+      textOf(streamOf(serialized)),
+      /no parts to send, and a multipart body needs at least one/u,
+    );
+  });
+
+  test("a ReadableStream is refused, since its bytes would carry a boundary of the caller's", () => {
+    const stream = new ReadableStream<Uint8Array>();
+    assert.throws(
+      () => multipartStreamBody("multipart/mixed", JSON_PART, encodeMultipartStream)(stream),
+      /must be an iterable of parts, not a ReadableStream/u,
+    );
+  });
+
+  for (const [label, input] of [
+    ["a string", "--frame--"],
+    ["null", null],
+    ["a plain object", { body: 1 }],
+  ] as const) {
+    test(`${label} is refused`, () => {
+      assert.throws(
+        () => multipartStreamBody("multipart/mixed", JSON_PART, encodeMultipartStream)(input),
+        /^TypeError: multipart stream body must be an iterable of parts$/u,
+      );
+    });
+  }
+});
+
+// The transport always hands the encoder a closable iterator; a source of the caller's own may have no `return` at all.
+function withoutReturn(parts: readonly MultipartPart[]): AsyncIterable<MultipartPart> {
+  let index = 0;
+  return {
+    [Symbol.asyncIterator]: () => ({
+      next: async () => {
+        index += 1;
+        return index > parts.length
+          ? { done: true, value: undefined }
+          : { done: false, value: parts[index - 1] ?? { payload: new Uint8Array() } };
+      },
+    }),
+  };
+}
+
+describe("encodeMultipartStream", () => {
+  test("frames a source with no return method", async () => {
+    const body = encodeMultipartStream(withoutReturn([{ payload: ENCODER.encode("a") }]), "frame");
+    assert.equal(await textOf(body), "--frame\r\n\r\na\r\n--frame--");
+  });
+
+  test("cancels a source with no return method", async () => {
+    const body = encodeMultipartStream(withoutReturn([{ payload: ENCODER.encode("a") }]), "frame");
+    await body.cancel("stop");
+  });
+
+  test("errors on a colliding part of a source with no return method", async () => {
+    const body = encodeMultipartStream(
+      withoutReturn([{ payload: ENCODER.encode("frame") }]),
+      "frame",
+    );
+    await assert.rejects(textOf(body), /part 0 carries the boundary/u);
+  });
+
+  test("keeps the collision as the failure when the source's return throws synchronously", async () => {
+    const source: AsyncIterable<MultipartPart> = {
+      [Symbol.asyncIterator]: () => ({
+        next: async () => ({ done: false, value: { payload: ENCODER.encode("frame") } }),
+        return: () => {
+          throw new Error("cleanup failed");
+        },
+      }),
+    };
+    await assert.rejects(
+      textOf(encodeMultipartStream(source, "frame")),
+      /part 0 carries the boundary/u,
+    );
+  });
+});
+
+describe("a streamed multipart request body sent through the transport", () => {
+  const NO_CONTENT = {
+    match: "204",
+    kind: "exact",
+    status: 204,
+    bodyless: true,
+    media: [],
+    hasContentTypeDiscriminant: false,
+  } as const;
+
+  function upload(plan: PositionalPartPlan): OperationDescriptor {
+    return {
+      operationId: "upload",
+      method: "POST",
+      path: [[{ kind: "literal", text: "/images" }]],
+      params: [],
+      body: multipartStreamBody("multipart/mixed", plan, encodeMultipartStream),
+      accept: null,
+      credentialHeaders: [],
+      security: null,
+      responses: [NO_CONTENT],
+      baseUrl: { kind: "literal", value: "https://example.com/api" },
+      fetchDefaults: {},
+    };
+  }
+
+  test("is read by fetch and decodes part by part under the Content-Type it was sent with", async () => {
+    const received: unknown[] = [];
+    const result = await execute(
+      createTransport({
+        fetch: async (request: Request) => {
+          assert.ok(request.body !== null);
+          const contentType = request.headers.get("content-type") ?? "";
+          const parts = decodeMultipartStream(
+            request.body,
+            new AbortController().signal,
+            [["boundary", boundaryOf(contentType)]],
+            { slot: DEFAULT_SLOT, limit: MULTIPART_STREAM_DEFAULT_LIMIT },
+            null,
+          );
+          for await (const part of parts) {
+            received.push(part);
+          }
+          return new Response(null, { status: 204 });
+        },
+      }),
+      upload(BINARY_PART),
+      { body: fromArray([ENCODER.encode("JPEG1"), new Blob(["JPEG2"])]) },
+    );
+    assert.equal(result.ok, true);
+    assert.deepEqual(received, [ENCODER.encode("JPEG1"), ENCODER.encode("JPEG2")]);
+  });
+
+  test("that fails mid-stream surfaces as a network failure", async () => {
+    const result = await execute(
+      createTransport({
+        fetch: async (request: Request) => {
+          assert.ok(request.body !== null);
+          await bytesOf(request.body);
+          return new Response(null, { status: 204 });
+        },
+      }),
+      upload(BYTE_RANGE_PART),
+      { body: [{ body: ENCODER.encode("abcd"), headers: {} }] },
+    );
+    assert.ok("outcome" in result && result.outcome === "network");
+  });
+});
