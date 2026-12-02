@@ -991,6 +991,8 @@ struct RequestCheck {
     content_type: Option<(String, String)>,
     /// For every slot past the prefix of a body ordered by position: the elements the check runs once per element of, `access` and `base_path` reading `item` and its `index` among them.
     each: Option<EachElement>,
+    /// Skip the call when the value is a `Blob`: the upload a caller sends under a byte media of a part whose media mix text and bytes.
+    uploads: bool,
 }
 
 /// The elements past the prefix of a body ordered by position. A tuple's `slice` widens its element type to every slot's, so they are taken by rest destructuring, which keeps the rest slot's type.
@@ -1424,6 +1426,7 @@ fn request_validation_checks(
             guarded: true,
             content_type: None,
             each: None,
+            uploads: false,
         });
     }
     // Called exactly where the validator artifacts export one, which is only for a typed value.
@@ -1453,6 +1456,7 @@ fn request_validation_checks(
                         guarded: position.guarded,
                         content_type: None,
                         each: None,
+                        uploads: false,
                     });
                 }
             }
@@ -1463,6 +1467,7 @@ fn request_validation_checks(
                 guarded: true,
                 content_type: None,
                 each: None,
+                uploads: false,
             }),
         }
     }
@@ -1536,6 +1541,7 @@ fn request_validation_checks(
                 guarded: position.guarded,
                 content_type,
                 each,
+                uploads: position.uploads,
             });
         }
     }
@@ -2020,19 +2026,32 @@ fn result_function_body(
                     "  for (const [index, item] of {}.entries()) {{\n",
                     each.elements
                 ));
-                body.push_str(&format!(
-                    "    {}({}, {}, requestIssues);\n",
+                let call = format!(
+                    "{}({}, {}, requestIssues);",
                     check.validator, check.access, check.base_path
-                ));
+                );
+                if check.uploads {
+                    body.push_str(&format!(
+                        "    if (!({} instanceof Blob)) {{\n      {call}\n    }}\n",
+                        check.access
+                    ));
+                } else {
+                    body.push_str(&format!("    {call}\n"));
+                }
                 body.push_str("  }\n");
                 continue;
             }
-            let condition = match (&check.content_type, check.guarded) {
-                (Some((discriminant, media)), _) => {
+            let condition = match (&check.content_type, check.guarded, check.uploads) {
+                (Some((discriminant, media)), _, _) => {
                     Some(format!("{discriminant} === {}", render_ts_string(media)))
                 }
-                (None, true) => Some(format!("{} !== undefined", check.access)),
-                (None, false) => None,
+                (None, true, true) => Some(format!(
+                    "{access} !== undefined && !({access} instanceof Blob)",
+                    access = check.access
+                )),
+                (None, true, false) => Some(format!("{} !== undefined", check.access)),
+                (None, false, true) => Some(format!("!({} instanceof Blob)", check.access)),
+                (None, false, false) => None,
             };
             if let Some(condition) = condition {
                 body.push_str(&format!("  if ({condition}) {{\n"));
@@ -12363,6 +12382,45 @@ mod tests {
         assert!(
             content.contains(
                 r#"body: [string, (string | number)?, { body: string | number; headers: { "X-Seq"?: number } }?, ...(string | number)[]];"#
+            ),
+            "{content}"
+        );
+    }
+
+    #[test]
+    fn a_part_mixing_text_and_byte_media_checks_its_text_and_skips_an_upload() {
+        // `minProperties` narrows no primitive type, so the parts stay mixed and a string passes it, while a `Blob` is an object with no own properties that the check would refuse; the second part extends the prefix from the rest, so it is optional.
+        let document = positional_document(
+            json!({ "multipart/mixed": {
+                "schema": {
+                    "type": "array",
+                    "prefixItems": [{ "minProperties": 1 }],
+                    "items": { "minProperties": 1 }
+                },
+                "prefixEncoding": [
+                    { "contentType": "text/plain, image/png" },
+                    { "contentType": "text/plain, image/png" }
+                ],
+                "itemEncoding": { "contentType": "text/css, image/*" }
+            } }),
+            json!({}),
+        );
+        let content = emit_validated_operation(document, "upload", true, false);
+        assert!(
+            content.contains(
+                r#"  if (!(input.body[0]?.body instanceof Blob)) {
+    validateUploadRequestBodyItem0(input.body[0]?.body, ["body", 0, "body"], requestIssues);
+  }
+  if (input.body[1]?.body !== undefined && !(input.body[1]?.body instanceof Blob)) {
+    validateUploadRequestBodyItem1(input.body[1]?.body, ["body", 1, "body"], requestIssues);
+  }
+  const [, , ...bodyItems] = input.body;
+  for (const [index, item] of bodyItems.entries()) {
+    if (!(item?.body instanceof Blob)) {
+      validateUploadRequestBodyItems(item?.body, ["body", 2 + index, "body"], requestIssues);
+    }
+  }
+"#
             ),
             "{content}"
         );

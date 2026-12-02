@@ -5976,6 +5976,8 @@ pub(super) struct RequestBodyPosition<'a> {
     pub access: RequestBodyAccess,
     /// Whether the client must test the value for presence before calling.
     pub guarded: bool,
+    /// Whether the value can be the `Blob | File` a caller sends under a byte media of a part whose media mix text and bytes, which its schema does not describe, so the client skips the call for an upload.
+    pub uploads: bool,
 }
 
 /// Every request-body validator position for one operation, derived once for all three emitters.
@@ -6023,6 +6025,7 @@ pub(super) fn request_body_validator_positions<'a>(
                     schema: &entry.schema,
                     access: RequestBodyAccess::Whole,
                     guarded: !body.required,
+                    uploads: false,
                 }]
             })
             .unwrap_or_default(),
@@ -6082,6 +6085,7 @@ pub(super) fn form_field_positions<'a>(
             // An absent body makes every field access absent too, so a required field still needs
             // the guard when the body itself is optional.
             guarded: !field.required || !body_required,
+            uploads: false,
         });
     }
     positions
@@ -6089,6 +6093,7 @@ pub(super) fn form_field_positions<'a>(
 
 /// One position per slot of a body ordered by position whose value its schema describes: `{base}Item{index}` for a prefix slot and `{base}Items` for the rest.
 /// A binary upload renders `Blob | File` and a nested part the tuple or object of its own parts, wrappers and uploads included, so neither is checked; nor is a caller-named part of array-modelled form data, whose member key is the caller's.
+/// A part whose media mix text and bytes is checked for its text media alone, the client skipping the call when the caller sends an upload under a byte media.
 pub(super) fn positional_part_positions<'a>(
     parts: &'a PositionalPartsPlan,
     base: &str,
@@ -6118,6 +6123,7 @@ pub(super) fn positional_part_positions<'a>(
                     key,
                 },
                 guarded: !part.value.required || !body_required,
+                uploads: part.value.admits_upload(),
             });
         }
     }
@@ -6134,6 +6140,7 @@ pub(super) fn positional_part_positions<'a>(
             },
             // The client walks the elements that are present, through an absent body as through none.
             guarded: false,
+            uploads: rest.value.admits_upload(),
         });
     }
     positions
@@ -6174,6 +6181,7 @@ fn discriminated_arm_positions<'a>(
                 media: arm.media.clone(),
             },
             guarded: false,
+            uploads: false,
         })
         .collect()
 }
