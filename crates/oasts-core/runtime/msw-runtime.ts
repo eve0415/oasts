@@ -410,15 +410,10 @@ function concatBytes(chunks: readonly Uint8Array[]): Uint8Array<ArrayBuffer> {
 
 // The bare boundary anywhere in a part, as the client encoder checks, so a part that would end the body early, or open a delimiter of its own, is never sent.
 function bytesContain(bytes: Uint8Array, candidate: Uint8Array): boolean {
-  // Only the positions of the boundary's first byte are candidates.
-  const first = candidate[0];
-  for (
-    let start = bytes.indexOf(first);
-    start >= 0 && start + candidate.length <= bytes.length;
-    start = bytes.indexOf(first, start + 1)
-  ) {
+  const lastStart = bytes.length - candidate.length;
+  for (let start = 0; start <= lastStart; start += 1) {
     let matches = true;
-    for (let offset = 1; offset < candidate.length; offset += 1) {
+    for (let offset = 0; offset < candidate.length; offset += 1) {
       if (bytes[start + offset] !== candidate[offset]) {
         matches = false;
         break;
@@ -456,10 +451,12 @@ async function encapsulatedStreamPart(
   if (body === null || body === undefined) {
     throw new TypeError(`multipart stream part ${index} has no body`);
   }
-  const selectedFilename = wrapper?.["filename"];
-  if (selectedFilename !== undefined && typeof selectedFilename !== "string") {
+  const suppliedFilename = wrapper?.["filename"];
+  if (suppliedFilename !== undefined && typeof suppliedFilename !== "string") {
     throw new TypeError(`multipart stream part ${index} filename must be a string`);
   }
+  // Narrowed by `typeof`, which a consumer compiling with strictNullChecks off still narrows by.
+  const selectedFilename = typeof suppliedFilename === "string" ? suppliedFilename : undefined;
   const media = streamPartMedia(part, wrapper?.["contentType"], index);
   if (
     media.payload === "json" &&
@@ -709,12 +706,10 @@ function streamPartHeaders(
   if (supplied !== undefined && !isObject(supplied)) {
     throw new TypeError(`multipart stream part ${index} headers must be an object`);
   }
+  const headers: Readonly<Record<PropertyKey, unknown>> = isObject(supplied) ? supplied : {};
   const lines: (readonly [string, string])[] = [];
   for (const header of declared) {
-    const value =
-      supplied !== undefined && Object.hasOwn(supplied, header.name)
-        ? supplied[header.name]
-        : undefined;
+    const value = Object.hasOwn(headers, header.name) ? headers[header.name] : undefined;
     if (value === undefined) {
       if (header.required) {
         throw new TypeError(
