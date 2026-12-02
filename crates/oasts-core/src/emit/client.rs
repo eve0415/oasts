@@ -13925,6 +13925,48 @@ mod tests {
     }
 
     #[test]
+    fn a_streamed_form_data_request_names_each_part_after_its_item() {
+        // OAS 3.2 §4.14.5.3: the property name of each item populates its part's Content-Disposition name, and an item that names no part of its own takes the caller's one member as the name.
+        for (item, input, part) in [
+            (
+                json!({ "type": "object", "properties": { "note": { "type": "string" } } }),
+                "{ note: string }",
+                "{ naming: { kind: \"named\", name: \"note\" }, payload: \"text\", contentType: { kind: \"fixed\", value: \"text/plain\" }, wrapper: false }",
+            ),
+            (
+                json!({ "type": "object", "properties": { "file": { "contentMediaType": "image/png" } }, "required": ["file"] }),
+                "{ file: Blob | File }",
+                "{ naming: { kind: \"named\", name: \"file\" }, payload: \"binary\", contentType: { kind: \"fixed\", value: \"application/octet-stream\" }, wrapper: false, filename: true }",
+            ),
+            (
+                json!({ "type": "object", "additionalProperties": { "type": "string" }, "maxProperties": 1 }),
+                "{ [name: string]: string }",
+                "{ naming: { kind: \"caller\" }, payload: \"text\", contentType: { kind: \"fixed\", value: \"text/plain\" }, wrapper: false }",
+            ),
+        ] {
+            let document = streamed_request_document(
+                "3.2.0",
+                json!({ "multipart/form-data": { "itemSchema": item } }),
+            );
+            let (files, diagnostics) = emit_validated_files(&document, true, true);
+            assert!(diagnostics.is_empty(), "{input}: {diagnostics:#?}");
+            let content = operation_file(&files, "send");
+            assert!(
+                content.contains(&format!(
+                    "export type SendInput = {{\n  body: AsyncIterable<{input}> | Iterable<{input}>;\n}};"
+                )),
+                "{content}"
+            );
+            assert!(
+                content.contains(&format!(
+                    "  body: multipartStreamBody(\"multipart/form-data\", {part}, encodeMultipartStream),\n"
+                )),
+                "{content}"
+            );
+        }
+    }
+
+    #[test]
     fn only_a_client_that_streams_multipart_request_parts_ships_the_part_stream_encoder() {
         let buffered = streamed_request_document(
             "3.2.0",
