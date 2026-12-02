@@ -330,6 +330,8 @@ pub struct FormFieldPlan {
     pub position: PartPosition,
     /// The parts of an OpenAPI 3.2 nested multipart part (§4.15.2), whose body is a multipart body of its own framed under the one `multipart/*` media type its Encoding Object declares; each part of a repeated field nests one item.
     pub nested: Option<NestedPartsPlan>,
+    /// Whether the value is typed without `null`: an OpenAPI 3.2 part taking a payload per media (`FieldFraming::PerMedia`) whose schema admits null and constrains something, since the encoder refuses a null part; a part by name keeps the schema's type.
+    pub non_null: bool,
     pub source: SourceRef,
 }
 
@@ -2156,6 +2158,12 @@ fn field_plan(
         ),
         FieldSerializationPlan::Content { .. } | FieldSerializationPlan::Style { .. } => None,
     };
+    // A schema that constrains nothing types `unknown`, which stays as written rather than becoming every non-null value.
+    let non_null = framing == FieldFraming::PerMedia
+        && matches!(
+            projector.project(schema),
+            Projection::Known(domain) if domain.contains(Domain::NULL) && domain != Domain::FULL
+        );
     FormFieldPlan {
         name: property.name.to_owned(),
         required: property.required,
@@ -2164,6 +2172,7 @@ fn field_plan(
         wrapper,
         position,
         nested,
+        non_null,
         source: meta_source(schema).clone(),
     }
 }

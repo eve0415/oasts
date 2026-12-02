@@ -3359,8 +3359,8 @@ impl<'model, 'input> Emitter<'model, 'input> {
     }
 }
 
-/// The global generic a module names when it types a querystring without `null` (`render_querystring_value`).
-const NULL_EXCLUDING_GENERIC: &str = "NonNullable";
+/// The global generic a module names when it types a querystring (`render_querystring_value`) or an OpenAPI 3.2 multipart part (`FormFieldPlan::non_null`) without `null`.
+pub(super) const NULL_EXCLUDING_GENERIC: &str = "NonNullable";
 
 /// The global generic an operation's module names for its querystring, which a component import of that name must not shadow. Only a null-excluding querystring names one, so every other module keeps its import bindings.
 pub(super) fn querystring_globals(

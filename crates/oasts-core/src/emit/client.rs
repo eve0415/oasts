@@ -32,11 +32,12 @@ use super::validators::{
     has_wrapped_field, operation_parameter_validator_names, querystring_validator_position,
 };
 use super::{
-    ClientDocKind, Emitter as TypesEmitter, GeneratedFile, ParameterGroup, RequestBodyAccess,
-    StreamedUnits, TypeAxis, TypePosition, assign_import_aliases, encode_comment_text,
-    import_clause, import_extension, push_indent, render_property_key, render_ts_string,
-    renders_top_level_union, request_body_validator_positions, response_media_names,
-    sse_envelope_name, uppercase_first, write_client_operation_tsdoc, write_source_metadata,
+    ClientDocKind, Emitter as TypesEmitter, GeneratedFile, NULL_EXCLUDING_GENERIC, ParameterGroup,
+    RequestBodyAccess, StreamedUnits, TypeAxis, TypePosition, assign_import_aliases,
+    encode_comment_text, import_clause, import_extension, push_indent, render_property_key,
+    render_ts_string, renders_top_level_union, request_body_validator_positions,
+    response_media_names, sse_envelope_name, uppercase_first, write_client_operation_tsdoc,
+    write_source_metadata,
 };
 
 pub(crate) fn emit_client_from_model(
@@ -509,6 +510,9 @@ fn emit_operation(
             // `string` default still borrows it and owns nothing per module.
             let mut globals = super::representation_globals(&model.config.types);
             globals.extend(super::querystring_globals(model, operation));
+            if plan.body_plan.as_ref().is_some_and(body_excludes_null) {
+                globals.insert(NULL_EXCLUDING_GENERIC);
+            }
             let extended;
             // A module writing `SseEvent` imports it from the runtime, so a component of that name is aliased away from it.
             globals.extend(super::operation_stream_globals(operation));
@@ -3208,6 +3212,42 @@ fn byte_range_content_type(value: &str) -> String {
     literal
 }
 
+/// Whether some part of a request body is typed without `null` (`FormFieldPlan::non_null`), so its module names the global `NonNullable`, which a component import of that name must not shadow.
+fn body_excludes_null(plan: &BodyPlan) -> bool {
+    fn fields_exclude_null<'a>(mut fields: impl Iterator<Item = &'a FormFieldPlan>) -> bool {
+        fields.any(|field| {
+            field.non_null
+                || match &field.nested {
+                    Some(NestedPartsPlan::Positional(parts)) => parts_exclude_null(parts),
+                    Some(NestedPartsPlan::Named(fields)) => fields_exclude_null(fields.iter()),
+                    None => false,
+                }
+        })
+    }
+    fn parts_exclude_null(parts: &PositionalPartsPlan) -> bool {
+        fields_exclude_null(
+            parts
+                .prefix
+                .iter()
+                .chain(&parts.rest)
+                .map(|part| &part.value),
+        )
+    }
+    match plan {
+        BodyPlan::PositionalMultipart { parts, .. } => parts_exclude_null(parts),
+        BodyPlan::Multipart { fields, .. } => fields_exclude_null(fields.iter()),
+        BodyPlan::ContentTypeDiscriminated { arms, .. } => {
+            arms.iter().any(|arm| body_excludes_null(&arm.plan))
+        }
+        BodyPlan::Json { .. }
+        | BodyPlan::TopLevelText { .. }
+        | BodyPlan::TopLevelBinary { .. }
+        | BodyPlan::TopLevelStream { .. }
+        | BodyPlan::Sequence { .. }
+        | BodyPlan::FormUrlencoded { .. } => false,
+    }
+}
+
 /// The value one part of a form field or a positional slot takes: its schema's type, `Blob | File` for an upload, or, for a nested multipart part, the tuple or object its own parts make up.
 /// A part taking a payload per media (`FieldFraming::PerMedia`) whose every media sends text takes a string where its schema types `unknown`, since a text payload is a string, as `*/*` or `application/*` over an unconstrained schema sends; a part by name keeps its schema's type.
 fn field_value_input(
@@ -3235,6 +3275,8 @@ fn field_value_input(
             });
             if framing == FieldFraming::PerMedia && text_only && rendered == "unknown" {
                 "string".to_owned()
+            } else if field.non_null {
+                format!("{NULL_EXCLUDING_GENERIC}<{rendered}>")
             } else {
                 rendered
             }
@@ -7364,6 +7406,7 @@ mod tests {
             wrapper,
             position: PartPosition::ByName,
             nested: None,
+            non_null: false,
             source: SourceRef::default(),
         }
     }
@@ -7386,6 +7429,7 @@ mod tests {
             },
             position: PartPosition::ByName,
             nested: None,
+            non_null: false,
             source: SourceRef::default(),
         }
     }
@@ -12748,6 +12792,49 @@ mod tests {
             ),
             "{content}"
         );
+    }
+
+    #[test]
+    fn a_nullable_part_on_the_per_media_paths_is_typed_without_null() {
+        let document = positional_document(
+            json!({ "multipart/mixed": {
+                "schema": { "type": "array",
+                    "prefixItems": [
+                        { "type": ["string", "null"] },
+                        { "$ref": "#/components/schemas/NonNullable" },
+                        {}
+                    ],
+                    "items": { "type": ["object", "null"], "properties": { "a": { "type": "string" } } } },
+                "prefixEncoding": [{}, {}, { "contentType": "application/json" }]
+            } }),
+            json!({ "schemas": {
+                "NonNullable": { "type": ["object", "null"], "properties": { "id": { "type": "string" } } }
+            } }),
+        );
+        let content = emit_validated_operation(document, "upload", true, false);
+        // The encoder refuses a null part, so a nullable slot drops `null`, and a component named after the global is imported under another name; a schema constraining nothing stays `unknown`.
+        assert!(
+            content.contains(
+                "import type { NonNullable as NonNullableBody } from \"../../types/components/nonnullable.js\";"
+            ),
+            "{content}"
+        );
+        assert!(
+            content.contains(
+                "body: [NonNullable<string | null>, NonNullable<NonNullableBody>, unknown, ...(NonNullable<{\n    a?: string;\n  } | null>)[]];"
+            ),
+            "{content}"
+        );
+        // A part by name keeps the schema's type.
+        let document = positional_document(
+            json!({ "multipart/form-data": {
+                "schema": { "type": "object", "properties": { "note": { "type": ["string", "null"] } } }
+            } }),
+            json!({}),
+        );
+        let content = emit_validated_operation(document, "upload", true, false);
+        assert!(content.contains("note?: string | null;"), "{content}");
+        assert!(!content.contains("NonNullable"), "{content}");
     }
 
     #[test]

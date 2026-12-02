@@ -190,6 +190,25 @@ paths:
       responses:
         '204':
           description: Stored
+  /remarks:
+    # The encoder refuses a null part, so a nullable slot is typed without `null`.
+    post:
+      operationId: sendRemarks
+      requestBody:
+        required: true
+        content:
+          multipart/mixed:
+            schema:
+              type: array
+              prefixItems:
+                - type:
+                    - string
+                    - 'null'
+            prefixEncoding:
+              - contentType: text/plain
+      responses:
+        '204':
+          description: Stored
   /bundles:
     # A JSON array followed by a nested multipart/mixed of XML, plain text and a PNG image (§4.15.4.10), sent and received.
     # §4.15.4.10 types the XML part `type: object`; it is typed here as the string of its serialized text, since oasts serializes no XML.

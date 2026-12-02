@@ -17,6 +17,7 @@ import type { ReadPageResult } from "../generated/client/operations/readpage.js"
 import type { ReadTailResult } from "../generated/client/operations/readtail.js";
 import type { SendBundleInput } from "../generated/client/operations/sendbundle.js";
 import type { SendNotesInput } from "../generated/client/operations/sendnotes.js";
+import type { SendRemarksInput } from "../generated/client/operations/sendremarks.js";
 import type { SubmitAttachmentsInput } from "../generated/client/operations/submitattachments.js";
 import type { SubmitFormInput } from "../generated/client/operations/submitform.js";
 import type { UploadAssetsInput } from "../generated/client/operations/uploadassets.js";
@@ -56,6 +57,10 @@ type AssertPublishPageInput = Expect<
 type UploadAsset = { body: string; contentType: "text/css" } | { body: Blob | File; contentType: "image/png" };
 type AssertUploadAssetsInput = Expect<Equal<UploadAssetsInput["body"], [UploadAsset, ...UploadAsset[]]>>;
 type AssertSendNotesInput = Expect<Equal<SendNotesInput["body"], [string, ...string[]]>>;
+// The encoder refuses a null part, so a nullable slot takes its schema's type without `null`.
+type AssertSendRemarksInput = Expect<Equal<SendRemarksInput["body"], [string]>>;
+// @ts-expect-error A part cannot be null.
+export const nullRemark: SendRemarksInput["body"] = [null];
 // `items: false` closes the tuple.
 type AssertClosedPartsInput = Expect<Equal<ClosedPartsInput["body"], [string, Metadata]>>;
 // A nested multipart/mixed part is the tuple of its own parts.

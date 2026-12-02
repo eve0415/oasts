@@ -3409,6 +3409,7 @@ mod tests {
                 },
                 position: crate::client_model::PartPosition::ByName,
                 nested: None,
+                non_null: false,
                 source: source.clone(),
             },
             FormFieldRenderSchema {
