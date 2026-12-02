@@ -10,10 +10,10 @@ use crate::config::{DeepObjectEncoding, ResolvedBaseUrl, ResolvedConfig, Uncheck
 use crate::diag::{Diagnostic, DiagnosticSink, Severity};
 use crate::headers::forbidden_request_header_name;
 use crate::ir::{
-    AdditionalProperties, EncodingHeader, EncodingObject, Ir, MediaType, NamedSecurityScheme,
-    OAuthFlow, OasVersion, Operation, ParamLocation, ParamStyle, PrimitiveType, QuerystringParam,
-    ResponseStatus, SchemaMeta, SchemaNode, SecKind, SecurityRequirement, ServerEntry, SourceRef,
-    TupleRest, ValidationApplicators,
+    AdditionalProperties, ArrayConstraints, EncodingHeader, EncodingObject, Ir, MediaType,
+    NamedSecurityScheme, OAuthFlow, OasVersion, Operation, ParamLocation, ParamStyle,
+    PrimitiveType, QuerystringParam, ResponseStatus, SchemaMeta, SchemaNode, SecKind,
+    SecurityRequirement, ServerEntry, SourceRef, TupleRest, ValidationApplicators,
 };
 use crate::loader::append_pointer;
 use crate::media::{MediaRangeKind, is_json, media_essence};
@@ -1660,13 +1660,20 @@ fn positional_parts_from(
         })
     };
     let required = slots.prefix.iter().filter(|slot| slot.required).count();
-    let (min_parts, checks) = positional_array_checks(media, projector);
+    let prefix: Vec<PositionalPartPlan> = slots.prefix.iter().map(part).collect::<Option<_>>()?;
+    let rest = match &slots.rest {
+        Some(slot) => Some(part(slot)?),
+        None => None,
+    };
+    // An upload is never checked against a schema, and a nested part's value carries uploads of its own, so where a part can carry either, the parts are counted but not compared.
+    let compares_values = prefix
+        .iter()
+        .chain(&rest)
+        .all(|part| !part.value.admits_upload() && part.value.nested.is_none());
+    let (min_parts, checks) = positional_array_checks(media, compares_values, projector);
     Some(PositionalPartsPlan {
-        prefix: slots.prefix.iter().map(part).collect::<Option<_>>()?,
-        rest: match &slots.rest {
-            Some(slot) => Some(part(slot)?),
-            None => None,
-        },
+        prefix,
+        rest,
         required,
         min_parts,
         checks,
@@ -1674,24 +1681,35 @@ fn positional_parts_from(
 }
 
 /// The `minItems` of a body encoded by position and its array keywords as an array schema over the values of its parts (`PositionalPartsPlan::checks`): `minItems`, `maxItems` and `uniqueItems` (OAS 3.2 §4.14.5.2 sends one part per item, so they count and compare parts), and `contains` with its bounds.
+/// `uniqueItems` and `contains` compare part values, so they are left out unless `compares_values` says no part can carry an upload, which is binary data no schema keyword evaluates (OAS 3.2 §4.24.4.3.1).
 fn positional_array_checks(
     media: &MediaType,
+    compares_values: bool,
     projector: &PrimitiveDomainProjector<'_>,
 ) -> (usize, Option<SchemaNode>) {
     let meta = projector
         .resolve_schema(&media.schema)
         .unwrap_or(&media.schema)
         .meta();
-    let constraints = meta.array_constraints.as_deref().filter(|constraints| {
-        constraints.min_items.is_some()
-            || constraints.max_items.is_some()
-            || constraints.unique_items
-    });
+    let constraints = meta
+        .array_constraints
+        .as_deref()
+        .map(|constraints| ArrayConstraints {
+            unique_items: constraints.unique_items && compares_values,
+            ..constraints.clone()
+        })
+        .filter(|constraints| {
+            constraints.min_items.is_some()
+                || constraints.max_items.is_some()
+                || constraints.unique_items
+        });
     let contains = meta
         .validation_applicators
         .as_deref()
-        .and_then(|applicators| applicators.contains.clone());
+        .and_then(|applicators| applicators.contains.clone())
+        .filter(|_| compares_values);
     let min_parts = constraints
+        .as_ref()
         .and_then(|constraints| constraints.min_items)
         .map_or(0, |min| usize::try_from(min).unwrap_or(usize::MAX));
     if constraints.is_none() && contains.is_none() {
@@ -1707,7 +1725,7 @@ fn positional_array_checks(
         }),
         finite: None,
         meta: SchemaMeta {
-            array_constraints: constraints.cloned().map(Box::new),
+            array_constraints: constraints.map(Box::new),
             validation_applicators: contains.map(|contains| {
                 Box::new(ValidationApplicators {
                     contains: Some(contains),

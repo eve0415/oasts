@@ -9752,6 +9752,45 @@ mod tests {
     }
 
     #[test]
+    fn a_positional_body_that_can_carry_uploads_counts_its_parts_without_comparing_them() {
+        // An upload is binary data no schema keyword evaluates, so `uniqueItems` and `contains` are left out wherever a part can be one: a byte part, the byte arm of a mixed part, or a nested part; `maxItems` still counts the parts.
+        for (encoding, rest) in [
+            (json!({ "contentType": "image/png" }), json!({})),
+            (json!({ "contentType": "text/plain, image/png" }), json!({})),
+            (
+                json!({ "contentType": "multipart/mixed", "prefixEncoding": [{ "contentType": "text/plain" }] }),
+                json!({ "type": "array", "prefixItems": [{ "type": "string" }] }),
+            ),
+        ] {
+            let document = positional_document(
+                json!({ "multipart/mixed": {
+                    "schema": { "type": "array", "items": rest, "maxItems": 2, "uniqueItems": true, "contains": { "type": "string" } },
+                    "itemEncoding": encoding
+                } }),
+                json!({}),
+            );
+            let (files, _) = emit_validation_files(&document, true, false, "generated");
+            let declarations = generated_file(&files, "validators/operations/upload.ts");
+            assert!(
+                declarations.contains(
+                    "export function validateUploadRequestBodyParts(value: unknown, path: readonly (string | number)[], issues: Issue[], _evaluatedProperty?: (key: string) => void, _evaluatedItem?: (index: number) => void): void {\n  if (isArray(value)) {\n    if (value.length > 2) {\n      issues.push(issue(path, \"more items than maxItems 2\"));\n    }\n  } else {\n"
+                ),
+                "{encoding}\n{declarations}"
+            );
+        }
+        // Without `maxItems` nothing is left to check over the parts.
+        let document = positional_document(
+            json!({ "multipart/mixed": {
+                "schema": { "type": "array", "items": {}, "uniqueItems": true },
+                "itemEncoding": { "contentType": "image/png" }
+            } }),
+            json!({}),
+        );
+        let content = emit_validated_operation(document, "upload", true, false);
+        assert!(!content.contains("positionalPartValues"), "{content}");
+    }
+
+    #[test]
     fn a_positional_body_admitting_no_part_keeps_its_empty_tuple() {
         let document = json!({
             "openapi": "3.2.0",
