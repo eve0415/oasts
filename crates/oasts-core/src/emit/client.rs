@@ -12634,7 +12634,8 @@ mod tests {
         );
         let content = emit_validated_operation(document, "upload", true, false);
         assert!(
-            content.contains("file?: { body: Blob | File; contentType: string; filename?: string };"),
+            content
+                .contains("file?: { body: Blob | File; contentType: string; filename?: string };"),
             "{content}"
         );
     }
