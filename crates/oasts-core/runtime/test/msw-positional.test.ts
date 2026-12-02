@@ -628,6 +628,69 @@ describe("MSW request bodies ordered by position", () => {
     assert.deepEqual(await projectRequestBody(request, descriptor(parts)), [bytes("--in--")]);
   });
 
+  test("decodes a part whose sender names the boundary of its multipart body as its bytes, whatever that boundary is", async () => {
+    const plan = {
+      prefix: [
+        {
+          naming: { kind: "unnamed" },
+          payload: "binary",
+          contentType: { kind: "selected", admitted: ["multipart/mixed"], callerBoundary: [true] },
+          payloads: ["binary"],
+          wrapper: true,
+        },
+        {
+          naming: { kind: "unnamed" },
+          payload: "binary",
+          contentType: {
+            kind: "selected",
+            admitted: ['multipart/related; type="text/html"'],
+            callerBoundary: [true],
+          },
+          payloads: ["binary"],
+          wrapper: true,
+        },
+      ],
+      rest: null,
+      required: 2,
+    } as const satisfies PositionalMultipartPlan;
+    const parts = {
+      prefix: [
+        {
+          naming: { kind: "unnamed" },
+          payload: "binary",
+          contentType: { kind: "selected", admitted: ["multipart/mixed"] },
+          payloads: ["binary"],
+        },
+        {
+          naming: { kind: "unnamed" },
+          payload: "binary",
+          contentType: { kind: "selected", admitted: ['multipart/related; type="text/html"'] },
+          payloads: ["binary"],
+        },
+      ],
+      rest: null,
+      closed: true,
+      required: 2,
+    } as const satisfies PositionalPartsDescriptor;
+    const request = await encoded(positionalMultipartBody(plan, "multipart/mixed"), [
+      { body: new Blob(["--in--"]), contentType: "multipart/mixed; boundary=in" },
+      { body: new Blob(["--x--"]), contentType: 'multipart/related; boundary=x; type="text/html"' },
+    ]);
+    assert.deepEqual(await projectRequestBody(request, descriptor(parts)), [
+      bytes("--in--"),
+      bytes("--x--"),
+    ]);
+    // A parameter other than the boundary still has to match.
+    await refused(
+      framed(
+        ["Content-Type: multipart/mixed; boundary=in\r\n\r\n", "--in--"],
+        ['Content-Type: multipart/related; boundary=x; type="text/plain"\r\n\r\n', "--x--"],
+      ),
+      descriptor(parts),
+      /^multipart part Content-Type matches no declared media type$/u,
+    );
+  });
+
   test("an empty body is absent, since a multipart body has no closing delimiter to parse", async () => {
     await assert.rejects(
       () =>

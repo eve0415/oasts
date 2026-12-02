@@ -1341,7 +1341,7 @@ function selectPartMedia(contentType: string, admitted: readonly string[]): numb
   return selected;
 }
 
-// The declared media that matches a part's Content-Type most specifically, or -1 when none does.
+// The declared media that matches a part's Content-Type most specifically, or -1 when none does; a part declared as a multipart media type carries a multipart body whose sender chooses its boundary, as under a fixed media type.
 function matchPartMedia(actual: ParsedBodyMediaType, admitted: readonly string[]): number {
   let selected = -1;
   let selectedScore = -1;
@@ -1350,7 +1350,7 @@ function matchPartMedia(actual: ParsedBodyMediaType, admitted: readonly string[]
     if (declared === null) {
       continue;
     }
-    const score = requestMediaScore(declared, actual, false);
+    const score = requestMediaScore(declared, actual, declared.type === "multipart");
     if (score > selectedScore) {
       selected = index;
       selectedScore = score;
