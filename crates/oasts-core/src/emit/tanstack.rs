@@ -1064,6 +1064,7 @@ fn body_is_keyable(plan: &BodyPlan) -> bool {
 /// Whether a multipart part takes a `Blob | File`, itself or through any part it nests.
 fn part_uploads(field: &FormFieldPlan) -> bool {
     field.is_binary_upload()
+        || field.admits_upload()
         || match &field.nested {
             Some(NestedPartsPlan::Positional(parts)) => positional_parts_upload(parts),
             Some(NestedPartsPlan::Named(fields)) => fields.iter().any(part_uploads),
@@ -4330,7 +4331,7 @@ paths:
 
     #[test]
     fn a_query_body_ordered_by_position_is_keyed_unless_a_part_uploads() {
-        // Parts by position, array-modelled form data and nested parts hash as the plain values and wrappers the client takes; a `Blob | File` at any depth hashes as `{}`.
+        // Parts by position, array-modelled form data and nested parts hash as the plain values and wrappers the client takes; a `Blob | File` at any depth hashes as `{}`, including the byte media of a part ordered by position whose media mix text and bytes, while a part named in form data sends every media as text.
         let document = r#"
 openapi: 3.2.0
 info: { title: t, version: '1' }
@@ -4405,6 +4406,27 @@ paths:
             encoding:
               inner: { contentType: multipart/form-data, encoding: { photo: { contentType: image/png } } }
       responses: { "200": { description: ok, content: { application/json: { schema: { type: string } } } } }
+  /mixed:
+    query:
+      operationId: searchByMixed
+      requestBody:
+        required: true
+        content:
+          multipart/mixed:
+            schema: { type: array, items: {} }
+            itemEncoding: { contentType: 'text/plain,image/png' }
+      responses: { "200": { description: ok, content: { application/json: { schema: { type: string } } } } }
+  /named-mixed:
+    query:
+      operationId: searchByNamedMixed
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema: { type: object, properties: { note: {} } }
+            encoding:
+              note: { contentType: 'text/plain,image/png' }
+      responses: { "200": { description: ok, content: { application/json: { schema: { type: string } } } } }
   /document:
     get:
       operationId: readDocument
@@ -4429,6 +4451,7 @@ paths:
             [
                 format!("operation 'searchByForm' {reason}"),
                 format!("operation 'searchByImage' {reason}"),
+                format!("operation 'searchByMixed' {reason}"),
                 format!("operation 'searchByNested' {reason}"),
                 format!("operation 'searchByNestedForm' {reason}"),
             ],
@@ -4441,7 +4464,12 @@ paths:
         descriptors.sort_unstable();
         assert_eq!(
             descriptors,
-            ["readdocument.ts", "searchbundles.ts", "searchtext.ts"]
+            [
+                "readdocument.ts",
+                "searchbundles.ts",
+                "searchbynamedmixed.ts",
+                "searchtext.ts"
+            ]
         );
         for (file, path_key) in [
             ("tanstack/operations/searchtext.ts", "apiTextAll"),
