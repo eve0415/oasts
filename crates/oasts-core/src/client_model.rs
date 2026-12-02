@@ -13952,19 +13952,23 @@ mod tests {
         );
         // A nested part takes the same rule, by position and, under nested form data, by name.
         let nested = parts("nested");
-        let Some(NestedPartsPlan::Positional(inner)) = &nested.prefix[0].value.nested else {
-            panic!("a nested part ordered by position");
-        };
-        assert_eq!(
-            part_media_summary(&inner.prefix[0].value),
-            text_and_png([PayloadKind::Text, PayloadKind::Binary], false)
+        assert!(
+            matches!(
+                &nested.prefix[0].value.nested,
+                Some(NestedPartsPlan::Positional(inner))
+                    if part_media_summary(&inner.prefix[0].value)
+                        == text_and_png([PayloadKind::Text, PayloadKind::Binary], false)
+            ),
+            "{nested:#?}"
         );
-        let Some(NestedPartsPlan::Named(fields)) = &nested.prefix[1].value.nested else {
-            panic!("a nested form-data part");
-        };
-        assert_eq!(
-            part_media_summary(&fields[0]),
-            text_and_png([PayloadKind::Text, PayloadKind::Binary], true)
+        assert!(
+            matches!(
+                &nested.prefix[1].value.nested,
+                Some(NestedPartsPlan::Named(fields))
+                    if part_media_summary(&fields[0])
+                        == text_and_png([PayloadKind::Text, PayloadKind::Binary], true)
+            ),
+            "{nested:#?}"
         );
         assert_eq!(diagnostics, vec![]);
     }
@@ -15458,15 +15462,49 @@ mod tests {
             ]
         );
         // A nested form-data part decodes its parts the same way.
-        let Some(MultipartResponsePlan::Named(nested)) = &positional.prefix[4].shape.nested else {
-            panic!("a nested form-data part");
-        };
+        assert!(
+            matches!(
+                &positional.prefix[4].shape.nested,
+                Some(MultipartResponsePlan::Named(nested))
+                    if nested.parts[0].shape.payload == MultipartResponsePayload::Selected
+                        && nested.parts[0].shape.selected == mixed_arms
+            ),
+            "{positional:#?}"
+        );
+    }
+
+    #[test]
+    fn a_response_part_mixing_a_byte_media_with_a_malformed_one_keeps_the_value_as_declared() {
+        // A value that is no media type says nothing certain about bytes, so it is a text arm that no received Content-Type matches, kept as written.
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": { "/r": { "get": {
+                "operationId": "readOdd",
+                "responses": { "200": { "description": "ok", "content": { "multipart/mixed": {
+                    "schema": { "type": "array", "prefixItems": [{}] },
+                    "prefixEncoding": [{ "contentType": "image/png, not-a-media" }]
+                } } } }
+            } } }
+        });
+        let (plans, _) = response_plans(&document);
+        let positional = plans["readOdd"]
+            .multipart
+            .as_ref()
+            .and_then(MultipartResponsePlan::as_positional)
+            .expect("a response decoded by position");
         assert_eq!(
             (
-                nested.parts[0].shape.payload,
-                nested.parts[0].shape.selected.clone()
+                positional.prefix[0].shape.payload,
+                positional.prefix[0].shape.selected.clone()
             ),
-            (MultipartResponsePayload::Selected, mixed_arms)
+            (
+                MultipartResponsePayload::Selected,
+                vec![
+                    ("image/png".to_owned(), PayloadKind::Binary),
+                    ("not-a-media".to_owned(), PayloadKind::Text),
+                ]
+            )
         );
     }
 
@@ -15486,16 +15524,15 @@ mod tests {
                 } } }
             });
             let (plans, _) = response_plans(&document);
-            let Some(MultipartResponsePlan::Named(plan)) = &plans["readForm"].multipart else {
-                panic!("a by-name multipart response");
-            };
-            assert_eq!(
-                (
-                    plan.parts[0].shape.payload,
-                    plan.parts[0].shape.selected.clone()
+            let multipart = &plans["readForm"].multipart;
+            assert!(
+                matches!(
+                    multipart,
+                    Some(MultipartResponsePlan::Named(plan))
+                        if plan.parts[0].shape.payload == MultipartResponsePayload::Wire
+                            && plan.parts[0].shape.selected.is_empty()
                 ),
-                (MultipartResponsePayload::Wire, vec![]),
-                "{version}"
+                "{version}: {multipart:#?}"
             );
         }
     }

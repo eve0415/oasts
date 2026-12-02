@@ -5180,7 +5180,8 @@ fn render_multipart_shape(shape: &MultipartResponseShape) -> String {
 fn render_response_content(shape: &MultipartResponseShape) -> String {
     match &shape.nested {
         None if shape.payload == MultipartResponsePayload::Selected => format!(
-            "\"selected\", admitted: [{}], payloads: [{}]",
+            "{}, admitted: [{}], payloads: [{}]",
+            render_ts_string(shape.payload.as_str()),
             shape
                 .selected
                 .iter()
@@ -12767,21 +12768,32 @@ mod tests {
             json!({ "multipart/mixed": {
                 "schema": {
                     "type": "array",
-                    "prefixItems": [{ "$ref": "#/components/schemas/Anything" }],
+                    "prefixItems": [
+                        { "$ref": "#/components/schemas/Anything" },
+                        { "type": "object", "properties": { "pages": { "type": "array", "items": {} } } }
+                    ],
                     "items": {}
                 },
-                "prefixEncoding": [{ "contentType": "application/json, image/png" }],
+                "prefixEncoding": [
+                    { "contentType": "application/json, image/png" },
+                    { "contentType": "multipart/form-data", "encoding": { "pages": { "contentType": "text/html, image/png" } } }
+                ],
                 "itemEncoding": { "contentType": "text/css, text/javascript, image/*" }
             } }),
             json!({ "schemas": { "Anything": { "description": "Any value" } } }),
         );
         let content = emit_validated_operation(document, "read", true, false);
+        // A nested form-data property repeated by name repeats the union.
         assert_eq!(
             read_data_type(&content),
-            "[Anything | Uint8Array, ...(string | Uint8Array)[]]"
+            "[Anything | Uint8Array, {\n    pages?: (string | Uint8Array)[];\n    [key: string]: unknown;\n  }, ...(string | Uint8Array)[]]"
         );
         assert!(
-            content.contains(r#"plan: { prefix: [{ naming: { kind: "unnamed" }, payload: "selected", admitted: ["application/json", "image/png"], payloads: ["json", "binary"] }], rest: { naming: { kind: "unnamed" }, payload: "selected", admitted: ["text/css", "text/javascript", "image/*"], payloads: ["text", "text", "binary"] }, required: 1 }"#),
+            content.contains(r#"plan: { prefix: [{ naming: { kind: "unnamed" }, payload: "selected", admitted: ["application/json", "image/png"], payloads: ["json", "binary"] }, "#),
+            "{content}"
+        );
+        assert!(
+            content.contains(r#"], rest: { naming: { kind: "unnamed" }, payload: "selected", admitted: ["text/css", "text/javascript", "image/*"], payloads: ["text", "text", "binary"] }, required: 2 }"#),
             "{content}"
         );
         assert!(
