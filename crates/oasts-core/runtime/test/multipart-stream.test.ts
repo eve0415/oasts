@@ -369,6 +369,30 @@ describe("streamed multipart decoding", () => {
     assert.deepEqual(seen, [ENCODER.encode("one")]);
   });
 
+  test("an abort after the last part of a chunk rejects with the signal's reason, whatever follows the part", async () => {
+    for (const text of ["--b\r\n\r\none\r\n--b--", "--b\r\n\r\none\r\n--bx"]) {
+      const controller = new AbortController();
+      const reason = new Error("caller stopped");
+      const seen: unknown[] = [];
+      const rejection = await rejectionOf(
+        (async () => {
+          for await (const item of decodeMultipartStream(
+            bodyOf([[...ENCODER.encode(text)]]),
+            controller.signal,
+            [["boundary", "b"]],
+            PLAN,
+            null,
+          )) {
+            seen.push(item);
+            controller.abort(reason);
+          }
+        })(),
+      );
+      assert.equal(rejection, reason, text);
+      assert.deepEqual(seen, [ENCODER.encode("one")], text);
+    }
+  });
+
   test("an abort during a pending read rejects with the signal's reason", NEVER_HANGS, async () => {
     const controller = new AbortController();
     const reason = new Error("caller stopped");

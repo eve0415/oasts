@@ -1686,6 +1686,10 @@ async function* multipartStreamItems(
         // Counted only once the consumer has the item.
         itemsYielded = saturatingAdd(itemsYielded, 1);
       }
+      // A consumer that aborted while handling the last part of a chunk is told so whatever follows that part in the chunk.
+      if (signal.aborted) {
+        throw signal.reason;
+      }
       // The epilogue after the close delimiter is never read, and a pending framing error is raised without waiting for another chunk.
       if (framer.closed) {
         return;
