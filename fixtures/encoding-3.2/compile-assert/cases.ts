@@ -1,5 +1,5 @@
 // Type-level assertions for the OpenAPI 3.2 multipart bodies this fixture orders by position: unnamed parts (§4.15.4.6), parts with a required header (§4.15.4.7), nested multipart (§4.15.4.10), multipart/form-data modelled as an array, and responses whose schema says nothing about their parts.
-// The file has no runtime behavior and is typechecked only after the emitter writes the sibling `../generated` and `../generated-msw` trees.
+// The file has no runtime behavior and is typechecked only after the emitter writes the sibling `../generated`, `../generated-msw` and `../generated-tanstack` trees.
 //
 // Imports use `.js` suffixes because emit.importExtension resolves to `.js` over the on-disk `.ts`.
 
@@ -31,6 +31,8 @@ import type { SubmitAttachmentsResolverInput } from "../generated-msw/msw/handle
 import type { SubmitFormResolverInput } from "../generated-msw/msw/handlers/submitform.js";
 import type { UploadAssetsResolverInput } from "../generated-msw/msw/handlers/uploadassets.js";
 import type { UploadDocumentResolverInput } from "../generated-msw/msw/handlers/uploaddocument.js";
+import type { Metadata as TanstackMetadata } from "../generated-tanstack/types/components/metadata.js";
+import type { ReadDocumentQueryData } from "../generated-tanstack/tanstack/operations/readdocument.js";
 
 // Invariant type equality: true only when A and B are mutually assignable in both variance positions.
 // One-way assignability would let a too-wide declared type pass silently.
@@ -104,6 +106,10 @@ type AssertUploadAvatarInput = Expect<Equal<UploadAvatarInput["body"]["avatar"],
 // 3. A response ordered by position decodes to a tuple: an unconstrained part with a byte-only Content-Type is bytes, and the open rest decodes each further part by its own Content-Type.
 type AssertReadDocumentData = Expect<
   Equal<Extract<ReadDocumentResult, { ok: true }>["data"], [Metadata, Uint8Array, ...unknown[]]>
+>;
+// A query over that response resolves to the same tuple.
+type AssertReadDocumentQueryData = Expect<
+  Equal<ReadDocumentQueryData, [TanstackMetadata, Uint8Array, ...unknown[]]>
 >;
 type AssertReadBundleData = Expect<
   Equal<

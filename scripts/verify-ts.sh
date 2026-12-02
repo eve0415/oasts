@@ -623,8 +623,9 @@ pnpm exec tsc --strict --noEmit --skipLibCheck false --target es2022 --module es
 echo "compile-assert matrix ok: streaming-3.2"
 # Multipart responses ordered by position reach their query descriptors through the client, which decodes them.
 generate_and_verify encoding-3.2 oasts-tanstack.yaml "$work/encoding-3.2-tanstack" tanstack "encoding-3.2"
-# The encoding compile-assert reads the client and msw trees together, so the client tree is generated beside it in the msw row's directory, which already carries the node_modules link.
-(cd "$work/encoding-3.2-msw" && "$OLDPWD/$bin" generate --config oasts.yaml)
+# The encoding compile-assert reads the client, msw and tanstack trees together, so the client and tanstack trees are generated beside it in the msw row's directory, which already carries the node_modules link.
+(cd "$work/encoding-3.2-msw" && "$OLDPWD/$bin" generate --config oasts.yaml \
+  && "$OLDPWD/$bin" generate --config oasts-tanstack.yaml)
 pnpm exec tsc --strict --noEmit --skipLibCheck false --target es2022 --module esnext \
   --moduleResolution bundler "$work/encoding-3.2-msw/compile-assert/cases.ts"
 echo "compile-assert matrix ok: encoding-3.2"
