@@ -1313,8 +1313,8 @@ export function decodePositionalMultipartResponse(
   });
 }
 //#endregion
-
 //#region oxs:helper:multipart-stream
+
 // The incremental decoder of an OpenAPI 3.2 multipart response streamed part by part (`itemSchema`, §4.14.3.1.1), reached only through the response descriptor, so a client that declares no such response carries none of it.
 // `oxs:helper:multipart-response` and `oxs:helper:stream-raw` are always selected alongside this region, so their part reader, part decoder, `DecodeError`, `saturatingAdd`, `abortCancel` and `IGNORE_CANCEL_FAILURE` are used from there rather than restated here.
 // `SequenceStreamFailure` arrives under a local alias because `oxs:helper:sequence-decode` imports the same name, and a client may select both regions.
