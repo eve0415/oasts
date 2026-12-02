@@ -750,6 +750,8 @@ const server = bundle.setupServer(
         fromLatin1(
           '--outer\r\nContent-Type: application/json\r\n\r\n{"kind":"cover"}\r\n' +
             '--outer\r\nContent-Type: multipart/mixed; boundary=inner\r\n\r\n--inner\r\nContent-Type: text/plain\r\n\r\nleaf\r\n--inner--\r\n' +
+            "--outer\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nnote\r\n" +
+            `--outer\r\nContent-Type: application/x-unknown\r\n\r\n${pngText}\r\n` +
             "--outer--\r\n",
         ),
         { status: 200, headers: { "Content-Type": "multipart/mixed; boundary=outer" } },
@@ -786,9 +788,9 @@ const boundaryOf = (contentType, media) => {
   return contentType.slice(`${media}; boundary=`.length);
 };
 try {
-  // 1. Unnamed parts in order, each with only its Content-Type: the JSON metadata and the image under the type the caller chose from `image/*`.
+  // 1. Unnamed parts in order, each with only its Content-Type: the JSON metadata and the image under the type the caller chose from `image/*`, which wins over the Blob's own type.
   const upload = await bundle.uploadDocument(transport, {
-    body: [meta, { body: new Blob([png], { type: "image/png" }), contentType: "image/png" }],
+    body: [meta, { body: new Blob([png], { type: "application/octet-stream" }), contentType: "image/png" }],
   });
   assert.equal(upload.ok, true, JSON.stringify(upload));
   assert.equal(upload.status, 204);
@@ -845,23 +847,29 @@ try {
   assert.equal(document.ok, true, JSON.stringify(document));
   assert.deepEqual(document.data, [meta, png]);
 
-  // 5. Form data modelled as an array: each part is named after its item's property, in order, and the handler receives the one-member objects.
+  // 5. Form data modelled as an array: each part is named after its item's property, in order, a named File carries its filename, and the handler receives the one-member objects.
   const form = await bundle.submitForm(transport, {
-    body: [{ meta }, { file: new Blob([png], { type: "image/png" }) }, { note: "first" }, { note: "second" }],
+    body: [{ meta }, { file: new File([png], "scan.png", { type: "image/png" }) }, { note: "first" }, { note: "second" }],
   });
   assert.equal(form.ok, true, JSON.stringify(form));
-  assert.deepEqual(
-    [...wire[4].sent.matchAll(/Content-Disposition: form-data; name="([^"]+)"/g)].map((match) => match[1]),
-    ["meta", "file", "note", "note"],
+  const formBoundary = boundaryOf(wire[4].contentType, "multipart/form-data");
+  assert.equal(
+    wire[4].sent,
+    `--${formBoundary}\r\nContent-Disposition: form-data; name="meta"\r\nContent-Type: application/json\r\n\r\n${metaJson}\r\n` +
+      `--${formBoundary}\r\nContent-Disposition: form-data; name="file"; filename="scan.png"\r\nContent-Type: image/png\r\n\r\n${pngText}\r\n` +
+      `--${formBoundary}\r\nContent-Disposition: form-data; name="note"\r\nContent-Type: text/plain\r\n\r\nfirst\r\n` +
+      `--${formBoundary}\r\nContent-Disposition: form-data; name="note"\r\nContent-Type: text/plain\r\n\r\nsecond\r\n--${formBoundary}--`,
   );
   assert.deepEqual(received[3], [{ meta }, { file: png }, { note: "first" }, { note: "second" }]);
 
-  // 6. With no schema, each part decodes by its own Content-Type, and a nested multipart part stays its raw bytes.
+  // 6. With no schema, each part decodes by its own Content-Type: JSON as JSON, a text media as a string, and a nested multipart part or a media oasts does not know as its raw bytes.
   const mixed = await bundle.readMixed(transport, {});
   assert.equal(mixed.ok, true, JSON.stringify(mixed));
   assert.deepEqual(mixed.data, [
     { kind: "cover" },
     fromLatin1("--inner\r\nContent-Type: text/plain\r\n\r\nleaf\r\n--inner--"),
+    "note",
+    png,
   ]);
 
   // 7. Past the root, each part of the page decodes by the media its Content-Type matches: the stylesheet as text and the image as bytes, each with its Content-Location header as received.
