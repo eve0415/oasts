@@ -13,10 +13,13 @@ import type { ReadBundleResult } from "../generated/client/operations/readbundle
 import type { ReadDocumentResult } from "../generated/client/operations/readdocument.js";
 import type { ReadFormResult } from "../generated/client/operations/readform.js";
 import type { ReadMixedResult } from "../generated/client/operations/readmixed.js";
+import type { ReadPageResult } from "../generated/client/operations/readpage.js";
 import type { ReadTailResult } from "../generated/client/operations/readtail.js";
 import type { SendBundleInput } from "../generated/client/operations/sendbundle.js";
+import type { SendNotesInput } from "../generated/client/operations/sendnotes.js";
 import type { SubmitAttachmentsInput } from "../generated/client/operations/submitattachments.js";
 import type { SubmitFormInput } from "../generated/client/operations/submitform.js";
+import type { UploadAssetsInput } from "../generated/client/operations/uploadassets.js";
 import type { UploadAvatarInput } from "../generated/client/operations/uploadavatar.js";
 import type { UploadDocumentInput } from "../generated/client/operations/uploaddocument.js";
 import type { ClosedPartsResolverInput } from "../generated-msw/msw/handlers/closedparts.js";
@@ -24,6 +27,7 @@ import type { PublishPageResolverInput } from "../generated-msw/msw/handlers/pub
 import type { SendBundleResolverInput } from "../generated-msw/msw/handlers/sendbundle.js";
 import type { SubmitAttachmentsResolverInput } from "../generated-msw/msw/handlers/submitattachments.js";
 import type { SubmitFormResolverInput } from "../generated-msw/msw/handlers/submitform.js";
+import type { UploadAssetsResolverInput } from "../generated-msw/msw/handlers/uploadassets.js";
 import type { UploadDocumentResolverInput } from "../generated-msw/msw/handlers/uploaddocument.js";
 
 // Invariant type equality: true only when A and B are mutually assignable in both variance positions.
@@ -37,16 +41,21 @@ type Expect<T extends true> = T;
 type AssertUploadDocumentInput = Expect<
   Equal<UploadDocumentInput["body"], [Metadata, { body: Blob | File; contentType: string }]>
 >;
-// Declared part headers wrap the value; a header whose schema is `false` must not be sent, so `Content-ID` is absent, and the `anyOf` of a string and an always-passing schema admits any value.
+// Declared part headers wrap the value; a header whose schema is `false` must not be sent, so `Content-ID` is absent.
+// The `anyOf` of a string and an always-passing schema constrains nothing, so each part past the root takes the payload of the media the caller picks: a string for CSS or JavaScript, and an upload for an image, whose concrete type the caller names from `image/*`.
+type PageAsset =
+  | { body: string; contentType: "text/css" | "text/javascript"; headers: { "Content-Location": string } }
+  | { body: Blob | File; contentType: string; headers: { "Content-Location": string } };
 type AssertPublishPageInput = Expect<
   Equal<
     PublishPageInput["body"],
-    [
-      { body: string; headers: { "Content-Location": string } },
-      ...{ body: unknown; contentType: string; headers: { "Content-Location": string } }[],
-    ]
+    [{ body: string; headers: { "Content-Location": string } }, ...PageAsset[]]
   >
 >;
+// A body whose every part is optional still takes at least one, since a multipart body has one or more parts.
+type UploadAsset = { body: string; contentType: "text/css" } | { body: Blob | File; contentType: "image/png" };
+type AssertUploadAssetsInput = Expect<Equal<UploadAssetsInput["body"], [UploadAsset, ...UploadAsset[]]>>;
+type AssertSendNotesInput = Expect<Equal<SendNotesInput["body"], [string, ...string[]]>>;
 // `items: false` closes the tuple.
 type AssertClosedPartsInput = Expect<Equal<ClosedPartsInput["body"], [string, Metadata]>>;
 // A nested multipart/mixed part is the tuple of its own parts.
@@ -60,6 +69,8 @@ export const pageWithLocation: PublishPageInput["body"] = [
 ];
 // @ts-expect-error The root part of the page declares Content-Location as required.
 export const pageWithoutLocation: PublishPageInput["body"] = [{ body: "<p>hi</p>", headers: {} }];
+// @ts-expect-error A multipart body has at least one part, even when its schema requires none.
+export const noAssets: UploadAssetsInput["body"] = [];
 
 // 2. multipart/form-data modelled as an array is a tuple of one-member objects, each keyed by its part's name; past the prefix, `items: {}` lets the caller name each part.
 type AssertSubmitFormInput = Expect<
@@ -98,6 +109,16 @@ type AssertReadTailData = Expect<
     ]
   >
 >;
+// Each part past the root decodes by the media its Content-Type matches: CSS and JavaScript as text, and an image as bytes.
+type AssertReadPageData = Expect<
+  Equal<
+    Extract<ReadPageResult, { ok: true }>["data"],
+    [
+      { body: string; headers: { "Content-Location": string } },
+      ...{ body: string | Uint8Array; headers: { "Content-Location": string } }[],
+    ]
+  >
+>;
 type AssertReadFormData = Expect<
   Equal<
     Extract<ReadFormResult, { ok: true }>["data"],
@@ -109,8 +130,12 @@ type AssertReadFormData = Expect<
 type AssertUploadDocumentResolver = Expect<
   Equal<UploadDocumentResolverInput["body"], [MswMetadata, Uint8Array]>
 >;
+// A part whose media mixes text and bytes arrives as a string or as bytes, by the media it was sent under.
 type AssertPublishPageResolver = Expect<
-  Equal<PublishPageResolverInput["body"], [string, ...unknown[]]>
+  Equal<PublishPageResolverInput["body"], [string, ...(string | Uint8Array)[]]>
+>;
+type AssertUploadAssetsResolver = Expect<
+  Equal<UploadAssetsResolverInput["body"], (string | Uint8Array)[]>
 >;
 type AssertClosedPartsResolver = Expect<
   Equal<ClosedPartsResolverInput["body"], [string, MswMetadata]>

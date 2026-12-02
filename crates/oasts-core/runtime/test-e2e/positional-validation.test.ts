@@ -39,7 +39,7 @@ type Client = {
   readonly operations: ReadonlyMap<string, ExportedFunction>;
 };
 
-const OPERATIONS = ["publishPage", "submitForm", "submitAttachments"];
+const OPERATIONS = ["publishPage", "submitForm", "submitAttachments", "uploadAssets"];
 const meta = { author: "Ada Lovelace" };
 const location = { "Content-Location": "https://encoding.example.test/index.html" };
 const sent: string[] = [];
@@ -174,6 +174,16 @@ for (const engine of ["generated", "zod"] as const) {
       assert.deepEqual(sent, []);
     });
   }
+
+  // A part whose media mix text and bytes is checked for its text alone: `minProperties` passes a stylesheet and would refuse a `Blob`, an object with no own properties, so a PNG image under its byte media is sent unchecked.
+  test(`${engine}: a part sent under its byte media skips the check its text media takes`, async () => {
+    const result = await call(engine, "uploadAssets", [
+      { body: "p {}", contentType: "text/css" },
+      { body: new Blob([Uint8Array.of(0x89, 0x50, 0x4e, 0x47)]), contentType: "image/png" },
+    ]);
+    assert.equal(result["outcome"], 204, JSON.stringify(result));
+    assert.deepEqual(sent, ["https://encoding.example.test/pages/assets"]);
+  });
 
   // The rest slot's schema admits any value (`anyOf` with an always-passing branch), so its check reports nothing and the encoder refuses the hole.
   test(`${engine}: a hole the rest slot's check admits resolves with request-encode`, async () => {

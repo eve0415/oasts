@@ -671,7 +671,7 @@ try {
 NODE
 echo "ok: JSON Lines and JSON text sequence round trip (generated client to generated MSW handler under setupServer)"
 
-# OpenAPI 3.2 multipart bodies ordered by position end to end through consumed output: unnamed parts (§4.15.4.6), parts with a required header (§4.15.4.7), a nested multipart/mixed part (§4.15.4.10) and multipart/form-data modelled as an array, each encoded by the generated client and decoded by the generated MSW handler, and two responses decoded by the generated client.
+# OpenAPI 3.2 multipart bodies ordered by position end to end through consumed output: unnamed parts (§4.15.4.6), parts with a required header whose media mixes text and bytes (§4.15.4.7), a nested multipart/mixed part (§4.15.4.10) and multipart/form-data modelled as an array, each encoded by the generated client and decoded by the generated MSW handler, and three responses decoded by the generated client.
 # A transport `fetch` wrapper keeps a copy of each request body as bytes, so the wire text is compared literally with the boundary the encoder chose substituted in.
 generate_fixture encoding-js .js fixtures/encoding-3.2 oasts-msw.yaml
 encoding_fixture="$work/encoding-js"
@@ -683,6 +683,7 @@ printf '%s\n' \
   'export { readDocument } from "./generated-msw/client/operations/readdocument.js";' \
   'export { submitForm } from "./generated-msw/client/operations/submitform.js";' \
   'export { readMixed } from "./generated-msw/client/operations/readmixed.js";' \
+  'export { readPage } from "./generated-msw/client/operations/readpage.js";' \
   'export { createTransport } from "./generated-msw/runtime/transport.js";' \
   'export { uploadDocumentHandler } from "./generated-msw/msw/handlers/uploaddocument.js";' \
   'export { publishPageHandler } from "./generated-msw/msw/handlers/publishpage.js";' \
@@ -690,6 +691,7 @@ printf '%s\n' \
   'export { readDocumentHandler } from "./generated-msw/msw/handlers/readdocument.js";' \
   'export { submitFormHandler } from "./generated-msw/msw/handlers/submitform.js";' \
   'export { readMixedHandler } from "./generated-msw/msw/handlers/readmixed.js";' \
+  'export { readPageHandler } from "./generated-msw/msw/handlers/readpage.js";' \
   'export { HttpResponse } from "msw";' \
   'export { setupServer } from "msw/node";' \
   >"$encoding_fixture/encoding-entry.ts"
@@ -754,6 +756,19 @@ const server = bundle.setupServer(
       ),
     { baseUrl },
   ),
+  bundle.readPageHandler(
+    () =>
+      new bundle.HttpResponse(
+        fromLatin1(
+          "--page\r\nContent-Type: text/html\r\nContent-Location: https://encoding.example.test/index.html\r\n\r\n<p>hi</p>\r\n" +
+            "--page\r\nContent-Type: text/css\r\nContent-Location: https://encoding.example.test/site.css\r\n\r\np {}\r\n" +
+            `--page\r\nContent-Type: image/png\r\nContent-Location: https://encoding.example.test/logo.png\r\n\r\n${pngText}\r\n` +
+            "--page--\r\n",
+        ),
+        { status: 200, headers: { "Content-Type": 'multipart/related; type="text/html"; boundary=page' } },
+      ),
+    { baseUrl },
+  ),
 );
 server.listen({ onUnhandledFrame: "error" });
 const wire = [];
@@ -784,11 +799,16 @@ try {
   );
   assert.deepEqual(received[0], [meta, png]);
 
-  // 2. Every part of the page carries its required Content-Location header, and the outer media keeps its `type` parameter.
+  // 2. Every part of the page carries its required Content-Location header, and the outer media keeps its `type` parameter; past the root, the stylesheet is sent as text and the image, under the type the caller chose from `image/*`, as its bytes.
   const page = await bundle.publishPage(transport, {
     body: [
       { body: "<p>hi</p>", headers: { "Content-Location": "https://encoding.example.test/index.html" } },
       { body: "p {}", contentType: "text/css", headers: { "Content-Location": "https://encoding.example.test/site.css" } },
+      {
+        body: new Blob([png], { type: "image/png" }),
+        contentType: "image/png",
+        headers: { "Content-Location": "https://encoding.example.test/logo.png" },
+      },
     ],
   });
   assert.equal(page.ok, true, JSON.stringify(page));
@@ -796,9 +816,10 @@ try {
   assert.equal(
     wire[1].sent,
     `--${pageBoundary}\r\nContent-Type: text/html\r\nContent-Location: https://encoding.example.test/index.html\r\n\r\n<p>hi</p>\r\n` +
-      `--${pageBoundary}\r\nContent-Type: text/css\r\nContent-Location: https://encoding.example.test/site.css\r\n\r\np {}\r\n--${pageBoundary}--`,
+      `--${pageBoundary}\r\nContent-Type: text/css\r\nContent-Location: https://encoding.example.test/site.css\r\n\r\np {}\r\n` +
+      `--${pageBoundary}\r\nContent-Type: image/png\r\nContent-Location: https://encoding.example.test/logo.png\r\n\r\n${pngText}\r\n--${pageBoundary}--`,
   );
-  assert.deepEqual(received[1], ["<p>hi</p>", "p {}"]);
+  assert.deepEqual(received[1], ["<p>hi</p>", "p {}", png]);
 
   // 3. The second part is itself a multipart/mixed body with its own boundary, and the handler receives its parts as a nested tuple.
   const sent = await bundle.sendBundle(transport, {
@@ -842,8 +863,17 @@ try {
     { kind: "cover" },
     fromLatin1("--inner\r\nContent-Type: text/plain\r\n\r\nleaf\r\n--inner--"),
   ]);
+
+  // 7. Past the root, each part of the page decodes by the media its Content-Type matches: the stylesheet as text and the image as bytes, each with its Content-Location header as received.
+  const pageRead = await bundle.readPage(transport, {});
+  assert.equal(pageRead.ok, true, JSON.stringify(pageRead));
+  assert.deepEqual(pageRead.data, [
+    { body: "<p>hi</p>", headers: { "Content-Location": "https://encoding.example.test/index.html" } },
+    { body: "p {}", headers: { "Content-Location": "https://encoding.example.test/site.css" } },
+    { body: png, headers: { "Content-Location": "https://encoding.example.test/logo.png" } },
+  ]);
   assert.equal(received.length, 4);
-  assert.equal(wire.length, 6);
+  assert.equal(wire.length, 7);
 } finally {
   server.close();
 }

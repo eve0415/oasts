@@ -100,6 +100,7 @@ paths:
                 - {}
                 - contentType: image/*
   /pages:
+    # The ordered multipart example with a required header (§4.15.4.7): the root HTML part, then parts whose media the caller picks per part, CSS and JavaScript as text and an image as bytes, sent and received.
     post:
       operationId: publishPage
       requestBody:
@@ -107,6 +108,67 @@ paths:
       responses:
         '204':
           description: Published
+    get:
+      operationId: readPage
+      responses:
+        '200':
+          description: The page
+          content:
+            'multipart/related; type="text/html"':
+              schema:
+                prefixItems:
+                  - type: string
+                items:
+                  anyOf:
+                    - type: string
+                    - $comment: To allow binary, this must always pass
+              prefixEncoding:
+                - contentType: text/html
+                  headers:
+                    Content-Location:
+                      $ref: '#/components/headers/RFC2557ContentLocation'
+              itemEncoding:
+                contentType: text/css,text/javascript,image/*
+                headers:
+                  Content-Location:
+                    $ref: '#/components/headers/RFC2557ContentLocation'
+  /pages/assets:
+    # Every part is optional, so the caller sends at least one; each is a stylesheet as text or a PNG image as bytes.
+    # `minProperties` narrows no primitive type, so a stylesheet passes it and a PNG image, which it does not describe, is not checked against it.
+    post:
+      operationId: uploadAssets
+      requestBody:
+        required: true
+        content:
+          multipart/mixed:
+            schema:
+              type: array
+              items:
+                minProperties: 1
+            itemEncoding:
+              contentType: text/css,image/png
+      responses:
+        '204':
+          description: Stored
+  /notes:
+    # A part `prefixEncoding` describes past the empty `prefixItems` is optional, so the first one is the part the caller must send.
+    post:
+      operationId: sendNotes
+      requestBody:
+        required: true
+        content:
+          multipart/mixed:
+            schema:
+              type: array
+              items:
+                type: string
+            prefixEncoding:
+              - contentType: text/markdown
+            itemEncoding:
+              contentType: text/plain
+      responses:
+        '204':
+          description: Stored
   /bundles:
     # A JSON array followed by a nested multipart/mixed of XML, plain text and a PNG image (§4.15.4.10), sent and received.
     # §4.15.4.10 types the XML part `type: object`; it is typed here as the string of its serialized text, since oasts serializes no XML.
