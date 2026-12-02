@@ -409,6 +409,19 @@ export const MULTIPART_STREAM_DECODE_VECTORS: readonly MultipartStreamDecodeVect
       message: /part 0 headers exceed 16384 bytes/u,
     },
   },
+  // 11f
+  {
+    cite: "Oasts bound: header block",
+    description:
+      "A stream cut after a header block of exactly 16384 bytes and a line that is not empty fails on the bound: no empty line ends those 16386 bytes.",
+    boundary: "frame",
+    chunks: [u8(`--frame\r\nX-Pad: ${PAD_FOR_16384_CRLF}\r\n\rx`)],
+    outcome: {
+      kind: "framing-error",
+      partsYielded: 0,
+      message: /part 0 headers exceed 16384 bytes/u,
+    },
+  },
   // 12
   {
     cite: "OpenAPI 3.2.1 section 4.14.3.2 (maxLength in octets)",
@@ -451,6 +464,29 @@ export const MULTIPART_STREAM_DECODE_VECTORS: readonly MultipartStreamDecodeVect
     boundary: "frame",
     limit: 4,
     chunks: [u8("--frame\r\n\r\nabcdefgh")],
+    outcome: { kind: "framing-error", partsYielded: 0, message: /part 0 exceeds 4 bytes/u },
+  },
+  // 12e
+  {
+    cite: "OpenAPI 3.2.1 section 4.14.3.2 (maxLength in octets), buffered splitter: no closing delimiter",
+    description:
+      "A stream cut inside a delimiter is bounded without that delimiter and the line break before it, so a body of exactly the limit is cut short, not over the limit.",
+    boundary: "frame",
+    limit: 4,
+    chunks: [u8("--frame\r\n\r\nabcd\r\n--fra")],
+    outcome: {
+      kind: "framing-error",
+      partsYielded: 0,
+      message: "multipart body has no closing boundary delimiter",
+    },
+  },
+  // 12f
+  {
+    cite: "OpenAPI 3.2.1 section 4.14.3.2 (maxLength in octets)",
+    description: "A stream cut inside a delimiter after a body over the limit fails on the bound.",
+    boundary: "frame",
+    limit: 4,
+    chunks: [u8("--frame\r\n\r\nabcde\r\n--fra")],
     outcome: { kind: "framing-error", partsYielded: 0, message: /part 0 exceeds 4 bytes/u },
   },
   // 13
