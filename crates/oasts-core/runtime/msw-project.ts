@@ -201,7 +201,12 @@ export type UrlencodedFieldDescriptor = BodyFieldDescriptor &
 export type MultipartContentTypeDescriptor =
   | { readonly kind: "none" }
   | { readonly kind: "fixed"; readonly value: string }
-  | { readonly kind: "selected"; readonly admitted: readonly string[] };
+  | {
+      readonly kind: "selected";
+      readonly admitted: readonly string[];
+      // Index-aligned with `admitted`: whether that media carries a multipart body its sender framed, under a boundary the sender chose.
+      readonly callerBoundary?: readonly boolean[];
+    };
 
 // A part whose body is a single value, decoded by its payload kind.
 export type MultipartValueDescriptor = {
@@ -1272,7 +1277,7 @@ function multipartPayload(
     }
     return content.payload;
   }
-  const selected = selectPartMedia(contentType, content.contentType.admitted);
+  const selected = selectPartMedia(contentType, content.contentType);
   const payload = content.payloads?.[selected];
   if (payload === undefined) {
     throw new TypeError(`multipart part ${label} has no payload decoder`);
@@ -1329,20 +1334,27 @@ function mixedPartMediaScore(declared: ParsedBodyMediaType, actual: ParsedBodyMe
   return declared.type === actual.type ? 1 : -1;
 }
 
-function selectPartMedia(contentType: string, admitted: readonly string[]): number {
+function selectPartMedia(
+  contentType: string,
+  policy: { readonly admitted: readonly string[]; readonly callerBoundary?: readonly boolean[] },
+): number {
   const actual = parseBodyMediaType(contentType);
   if (actual === null || actual.type === "*" || actual.subtype === "*") {
     throw new TypeError("multipart part Content-Type is not concrete");
   }
-  const selected = matchPartMedia(actual, admitted);
+  const selected = matchPartMedia(actual, policy.admitted, policy.callerBoundary ?? []);
   if (selected < 0) {
     throw new TypeError("multipart part Content-Type matches no declared media type");
   }
   return selected;
 }
 
-// The declared media that matches a part's Content-Type most specifically, or -1 when none does; a part declared as a multipart media type carries a multipart body whose sender chooses its boundary, as under a fixed media type.
-function matchPartMedia(actual: ParsedBodyMediaType, admitted: readonly string[]): number {
+// The declared media that matches a part's Content-Type most specifically, or -1 when none does; a media `callerBoundary` marks carries a multipart body whose sender chose its boundary, which takes no part in matching.
+function matchPartMedia(
+  actual: ParsedBodyMediaType,
+  admitted: readonly string[],
+  callerBoundary: readonly boolean[],
+): number {
   let selected = -1;
   let selectedScore = -1;
   for (const [index, value] of admitted.entries()) {
@@ -1350,7 +1362,7 @@ function matchPartMedia(actual: ParsedBodyMediaType, admitted: readonly string[]
     if (declared === null) {
       continue;
     }
-    const score = requestMediaScore(declared, actual, declared.type === "multipart");
+    const score = requestMediaScore(declared, actual, callerBoundary.at(index) ?? false);
     if (score > selectedScore) {
       selected = index;
       selectedScore = score;

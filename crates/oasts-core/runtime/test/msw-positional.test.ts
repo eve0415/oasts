@@ -658,13 +658,17 @@ describe("MSW request bodies ordered by position", () => {
         {
           naming: { kind: "unnamed" },
           payload: "binary",
-          contentType: { kind: "selected", admitted: ["multipart/mixed"] },
+          contentType: { kind: "selected", admitted: ["multipart/mixed"], callerBoundary: [true] },
           payloads: ["binary"],
         },
         {
           naming: { kind: "unnamed" },
           payload: "binary",
-          contentType: { kind: "selected", admitted: ['multipart/related; type="text/html"'] },
+          contentType: {
+            kind: "selected",
+            admitted: ['multipart/related; type="text/html"'],
+            callerBoundary: [true],
+          },
           payloads: ["binary"],
         },
       ],
@@ -688,6 +692,32 @@ describe("MSW request bodies ordered by position", () => {
       ),
       descriptor(parts),
       /^multipart part Content-Type matches no declared media type$/u,
+    );
+    // A selected multipart media its sender does not frame, such as one declared before OpenAPI 3.2, still matches as declared.
+    const declared = {
+      prefix: [
+        {
+          naming: { kind: "unnamed" },
+          payload: "binary",
+          contentType: { kind: "selected", admitted: ["multipart/mixed", "image/png"] },
+          payloads: ["binary", "binary"],
+        },
+      ],
+      rest: null,
+      closed: true,
+      required: 1,
+    } as const satisfies PositionalPartsDescriptor;
+    await refused(
+      framed(["Content-Type: multipart/mixed; boundary=in\r\n\r\n", "--in--"]),
+      descriptor(declared),
+      /^multipart part Content-Type matches no declared media type$/u,
+    );
+    assert.deepEqual(
+      await projectRequestBody(
+        framed(["Content-Type: multipart/mixed\r\n\r\n", "--in--"]),
+        descriptor(declared),
+      ),
+      [bytes("--in--")],
     );
   });
 
