@@ -1298,7 +1298,35 @@ function mixedPartPayload(
   payloads: readonly ("json" | "text" | "binary")[],
 ): "json" | "text" | "binary" {
   const actual = parseBodyMediaType(contentType ?? "text/plain");
-  return (actual === null ? undefined : payloads[matchPartMedia(actual, admitted)]) ?? "binary";
+  return (actual === null ? undefined : payloads[mixedPartMedia(actual, admitted)]) ?? "binary";
+}
+
+// The declared media a part mixing text and bytes is decoded under, as the client decodes a response part of the same kind: its own type and subtype whatever the parameters, since every media of one type and subtype takes the same payload, then a range of its type, then `*/*`, the first declared winning a tie; -1 when none matches.
+function mixedPartMedia(actual: ParsedBodyMediaType, admitted: readonly string[]): number {
+  let selected = -1;
+  let selectedScore = -1;
+  for (const [index, value] of admitted.entries()) {
+    const declared = parseBodyMediaType(value);
+    if (declared === null) {
+      continue;
+    }
+    const score = mixedPartMediaScore(declared, actual);
+    if (score > selectedScore) {
+      selected = index;
+      selectedScore = score;
+    }
+  }
+  return selected;
+}
+
+function mixedPartMediaScore(declared: ParsedBodyMediaType, actual: ParsedBodyMediaType): number {
+  if (declared.subtype !== "*") {
+    return declared.type === actual.type && declared.subtype === actual.subtype ? 2 : -1;
+  }
+  if (declared.type === "*") {
+    return 0;
+  }
+  return declared.type === actual.type ? 1 : -1;
 }
 
 function selectPartMedia(contentType: string, admitted: readonly string[]): number {

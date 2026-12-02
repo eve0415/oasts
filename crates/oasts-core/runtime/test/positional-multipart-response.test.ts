@@ -8,6 +8,7 @@ import {
   type PositionalResponsePlan,
 } from "../serialize.ts";
 import { createTransport, execute, type OperationDescriptor } from "../transport.ts";
+import { PART_MEDIA_VECTORS } from "./vectors-part-media.ts";
 
 const ENCODER = new TextEncoder();
 const PNG = [0x89, 0x50, 0x4e, 0x47];
@@ -146,6 +147,32 @@ describe("positional multipart response", () => {
       Uint8Array.from(PNG),
     ]);
   });
+
+  for (const vector of PART_MEDIA_VECTORS) {
+    test(`selects a mixed part's payload as the MSW decoder does: ${vector.cite}`, () => {
+      const mixed: PositionalResponsePartPlan = {
+        naming: UNNAMED,
+        payload: "selected",
+        admitted: vector.admitted,
+        payloads: vector.payloads,
+      };
+      // Every part carries `1`, which decodes to a number as JSON, a string as text and one byte as bytes.
+      const body = bytes(
+        ...vector.parts.map(([contentType]) =>
+          contentType === undefined
+            ? "--b\r\n\r\n1\r\n"
+            : `--b\r\nContent-Type: ${contentType}\r\n\r\n1\r\n`,
+        ),
+        "--b--",
+      );
+      const expected = { json: 1, text: "1", binary: Uint8Array.of(0x31) };
+
+      assert.deepEqual(
+        decode(body, { prefix: [], rest: mixed, required: 0 }),
+        vector.parts.map(([, payload]) => expected[payload]),
+      );
+    });
+  }
 
   test("decodes a part whose Content-Type none of its media types admits as its raw bytes", () => {
     // §4.15.4.7's resources: a script sent as `application/javascript`, a part with no Content-Type, which is `text/plain`, and a malformed Content-Type each match none of the listed media.

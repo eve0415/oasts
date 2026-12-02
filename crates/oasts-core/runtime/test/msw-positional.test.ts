@@ -16,6 +16,7 @@ import {
   type BodyEncoder,
   type PositionalMultipartPlan,
 } from "../transport.ts";
+import { PART_MEDIA_VECTORS } from "./vectors-part-media.ts";
 
 const SOURCE = {
   logicalSourceId: "$single",
@@ -187,6 +188,33 @@ describe("MSW request bodies ordered by position", () => {
       ["p {}", Uint8Array.from(png)],
     );
   });
+
+  for (const vector of PART_MEDIA_VECTORS) {
+    test(`selects a mixed part's payload as the client decoder does: ${vector.cite}`, async () => {
+      const asset = {
+        naming: { kind: "unnamed" },
+        payload: "text",
+        contentType: { kind: "selected", admitted: vector.admitted },
+        payloads: vector.payloads,
+      } as const satisfies PositionalPartDescriptor;
+      // Every part carries `1`, which decodes to a number as JSON, a string as text and one byte as bytes.
+      const request = framedAs(
+        "multipart/mixed",
+        ...vector.parts.map(([contentType]): Encapsulation =>
+          contentType === undefined ? ["\r\n", "1"] : [`Content-Type: ${contentType}\r\n\r\n`, "1"],
+        ),
+      );
+      const expected = { json: 1, text: "1", binary: Uint8Array.of(0x31) };
+
+      assert.deepEqual(
+        await projectRequestBody(
+          request,
+          descriptor({ prefix: [], rest: asset, closed: false, required: 0 }),
+        ),
+        vector.parts.map(([, payload]) => expected[payload]),
+      );
+    });
+  }
 
   test("decodes a part mixing text and bytes whose Content-Type none of its media admits as its raw bytes", async () => {
     // §4.15.4.7's resources sent by another client: a script as `application/javascript`, a part with no Content-Type, which is `text/plain`, and a malformed Content-Type match none of the listed media, while a part named by the image range is its bytes too and a stylesheet still decodes as text.

@@ -1105,7 +1105,7 @@ function decodePartContent(
   }
 }
 
-// The payload of the admitted media type a part's Content-Type matches most narrowly: its own type and subtype, then a range of its type, then `*/*`. A part with no Content-Type is `text/plain` (RFC 2046 §5.1), and one that matches none of them is its raw bytes, which the type of a part mixing text and byte media always admits and which lose nothing it carried.
+// The payload of the admitted media type a part's Content-Type matches most narrowly: its own type and subtype whatever the parameters, since every media of one type and subtype takes the same payload, then a range of its type, then `*/*`. A part with no Content-Type is `text/plain` (RFC 2046 §5.1), and one that matches none of them is its raw bytes, which the type of a part mixing text and byte media always admits and which lose nothing it carried.
 function selectedPartPayload(
   admitted: readonly string[],
   payloads: readonly Exclude<MultipartResponsePayload, "wire">[],
