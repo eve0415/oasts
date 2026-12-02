@@ -3814,14 +3814,20 @@ fn render_multipart_part_type(
         };
     }
     if shape.payload == MultipartResponsePayload::Selected {
-        // Text media decode to a string, byte media to bytes, and JSON media to the value the schema types.
+        // Text media decode to a string, byte media to bytes, and JSON media to the value the schema types, one item of it for a part repeated by name.
+        let schema = if shape.repeated {
+            schema_array_items(renderer.model, &shape.schema, &mut HashSet::new())
+                .unwrap_or(&shape.schema)
+        } else {
+            &shape.schema
+        };
         let mut members: Vec<String> = Vec::new();
         for (_, payload) in &shape.selected {
             let member = match payload {
                 PayloadKind::Text => "string".to_owned(),
                 PayloadKind::Binary => "Uint8Array".to_owned(),
                 PayloadKind::Json => {
-                    renderer.render_type(&shape.schema, TypePosition::Response, axis, indent)
+                    renderer.render_type(schema, TypePosition::Response, axis, indent)
                 }
             };
             if !members.contains(&member) {
@@ -4881,7 +4887,7 @@ fn write_part_content_type(output: &mut String, field: &FormFieldPlan) {
     }
 }
 
-fn schema_array_items<'a>(
+pub(super) fn schema_array_items<'a>(
     model: &'a EmissionModel<'_>,
     schema: &'a SchemaNode,
     visited: &mut HashSet<(String, String)>,
@@ -12770,23 +12776,29 @@ mod tests {
                     "type": "array",
                     "prefixItems": [
                         { "$ref": "#/components/schemas/Anything" },
-                        { "type": "object", "properties": { "pages": { "type": "array", "items": {} } } }
+                        { "type": "object", "properties": {
+                            "pages": { "type": "array", "items": {} },
+                            "notes": { "type": "array", "items": { "$ref": "#/components/schemas/Anything" } }
+                        } }
                     ],
                     "items": {}
                 },
                 "prefixEncoding": [
                     { "contentType": "application/json, image/png" },
-                    { "contentType": "multipart/form-data", "encoding": { "pages": { "contentType": "text/html, image/png" } } }
+                    { "contentType": "multipart/form-data", "encoding": {
+                        "pages": { "contentType": "text/html, image/png" },
+                        "notes": { "contentType": "application/json, image/png" }
+                    } }
                 ],
                 "itemEncoding": { "contentType": "text/css, text/javascript, image/*" }
             } }),
             json!({ "schemas": { "Anything": { "description": "Any value" } } }),
         );
         let content = emit_validated_operation(document, "read", true, false);
-        // A nested form-data property repeated by name repeats the union.
+        // A nested form-data property repeated by name repeats the union, a JSON media decoding one item of its array.
         assert_eq!(
             read_data_type(&content),
-            "[Anything | Uint8Array, {\n    pages?: (string | Uint8Array)[];\n    [key: string]: unknown;\n  }, ...(string | Uint8Array)[]]"
+            "[Anything | Uint8Array, {\n    pages?: (string | Uint8Array)[];\n    notes?: (Anything | Uint8Array)[];\n    [key: string]: unknown;\n  }, ...(string | Uint8Array)[]]"
         );
         assert!(
             content.contains(r#"plan: { prefix: [{ naming: { kind: "unnamed" }, payload: "selected", admitted: ["application/json", "image/png"], payloads: ["json", "binary"] }, "#),

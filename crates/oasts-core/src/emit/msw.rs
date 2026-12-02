@@ -23,9 +23,10 @@
 //! no handler and the reason is still named — what changes is that the rest of the document
 //! survives. A missing handler is visible at the import site, so nothing here is silent.
 
+use foldhash::{HashSet, HashSetExt};
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::client::parenthesize_slot;
+use super::client::{parenthesize_slot, schema_array_items};
 use super::paths::relative_import;
 use super::{
     Emission, EmissionModel, Emitter as TypesEmitter, EmitterFactory, GeneratedFile,
@@ -1956,15 +1957,21 @@ fn render_part_value_type(
             render_projected_form_type(renderer, model, fields, true, indent)
         }
         None => match mixed_part_payloads(field) {
-            // A part whose media mix text and bytes arrives as a string, as bytes, or as the value a JSON media carries, by the media it was sent under.
+            // A part whose media mix text and bytes arrives as a string, as bytes, or as the value a JSON media carries, by the media it was sent under, one item of it for a part repeated by name.
             Some(payloads) => {
+                let schema = if field_repeats(model, field) {
+                    schema_array_items(model, &field.schema, &mut HashSet::new())
+                        .unwrap_or(&field.schema)
+                } else {
+                    &field.schema
+                };
                 let mut members: Vec<String> = Vec::new();
                 for payload in payloads {
                     let member = match payload {
                         PayloadKind::Text => "string".to_owned(),
                         PayloadKind::Binary => "Uint8Array".to_owned(),
                         PayloadKind::Json => renderer.render_type(
-                            &field.schema,
+                            schema,
                             TypePosition::Request,
                             TypeAxis::Application,
                             indent,
@@ -4413,10 +4420,10 @@ paths:
               type: array
               prefixItems:
                 - { type: object, properties: { file: {} } }
-                - { type: object, properties: { parts: { type: object, properties: { page: {} } } } }
+                - { type: object, properties: { parts: { type: object, properties: { page: {}, notes: { type: array, items: { $ref: '#/components/schemas/Anything' } } } } } }
             prefixEncoding:
               - contentType: text/plain,image/png
-              - { contentType: multipart/form-data, encoding: { page: { contentType: 'text/html,application/pdf' } } }
+              - { contentType: multipart/form-data, encoding: { page: { contentType: 'text/html,application/pdf' }, notes: { contentType: 'application/json,image/png' } } }
       responses: { "204": { description: ok } }
 components:
   schemas:
@@ -4442,7 +4449,7 @@ components:
         );
         let form = generated(&files, "msw/handlers/submitform.ts");
         assert!(
-            form.contains("  body: [{ file: string | Uint8Array }, { parts: {\n    page?: string | Uint8Array;\n  } }];\n"),
+            form.contains("  body: [{ file: string | Uint8Array }, { parts: {\n    page?: string | Uint8Array;\n    notes?: (Anything | Uint8Array)[];\n  } }];\n"),
             "{form}"
         );
         assert!(
