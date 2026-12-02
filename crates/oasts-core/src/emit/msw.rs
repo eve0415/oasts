@@ -5347,7 +5347,7 @@ paths:
             wrapper,
             position: PartPosition::ByName,
             nested: None,
-            non_null: false,
+            value_type: crate::client_model::PartValueType::Schema,
             source: source.clone(),
         };
         let binary_field = FormFieldPlan {
@@ -5367,7 +5367,7 @@ paths:
             wrapper,
             position: PartPosition::ByName,
             nested: None,
-            non_null: false,
+            value_type: crate::client_model::PartValueType::Schema,
             source: source.clone(),
         };
         let empty_field = FormFieldPlan {
@@ -5387,7 +5387,7 @@ paths:
             wrapper,
             position: PartPosition::ByName,
             nested: None,
-            non_null: false,
+            value_type: crate::client_model::PartValueType::Schema,
             source: source.clone(),
         };
 
@@ -5475,7 +5475,7 @@ paths:
             },
             position: PartPosition::ByName,
             nested: None,
-            non_null: false,
+            value_type: crate::client_model::PartValueType::Schema,
             source: SourceRef::default(),
         };
         let positional = FormFieldPlan {

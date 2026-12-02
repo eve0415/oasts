@@ -336,9 +336,20 @@ pub struct FormFieldPlan {
     pub position: PartPosition,
     /// The parts of an OpenAPI 3.2 nested multipart part (§4.15.2), whose body is a multipart body of its own framed under the one `multipart/*` media type its Encoding Object declares; each part of a repeated field nests one item.
     pub nested: Option<NestedPartsPlan>,
-    /// Whether the value is typed without `null`: an OpenAPI 3.2 part taking a payload per media (`FieldFraming::PerMedia`) whose schema admits null and constrains something, since the encoder refuses a null part; a part by name keeps the schema's type.
-    pub non_null: bool,
+    /// How the value's type departs from its schema's, which only an OpenAPI 3.2 part taking a payload per media (`FieldFraming::PerMedia`) does; a part by name keeps the schema's type.
+    pub value_type: PartValueType,
     pub source: SourceRef,
+}
+
+/// The type a part's value takes beside its schema's (`FormFieldPlan::value_type`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PartValueType {
+    /// The schema's own type.
+    Schema,
+    /// The schema's type without `null`: the schema admits null and constrains something, and the encoder refuses a null part.
+    WithoutNull,
+    /// A string: the schema constrains nothing and every media the part admits sends text, such as `*/*` or `application/*`, whose payload is a string.
+    Text,
 }
 
 /// How a nested multipart part's value is split into the parts of its own body.
@@ -2233,12 +2244,21 @@ fn field_plan(
         ),
         FieldSerializationPlan::Content { .. } | FieldSerializationPlan::Style { .. } => None,
     };
-    // A schema that constrains nothing types `unknown`, which stays as written rather than becoming every non-null value.
-    let non_null = framing == FieldFraming::PerMedia
-        && matches!(
-            projector.project(schema),
-            Projection::Known(domain) if domain.contains(Domain::NULL) && domain != Domain::FULL
-        );
+    // A schema that constrains nothing is never typed without `null`: it is a string where every media sends text, and `unknown` otherwise.
+    let text_only = serialization.content_media().is_some_and(|media| {
+        media
+            .payloads
+            .iter()
+            .all(|payload| *payload == PayloadKind::Text)
+    });
+    let value_type = match projector.project(schema) {
+        _ if framing != FieldFraming::PerMedia => PartValueType::Schema,
+        Projection::Known(Domain::FULL) if text_only => PartValueType::Text,
+        Projection::Known(domain) if domain.contains(Domain::NULL) && domain != Domain::FULL => {
+            PartValueType::WithoutNull
+        }
+        _ => PartValueType::Schema,
+    };
     FormFieldPlan {
         name: property.name.to_owned(),
         required: property.required,
@@ -2247,7 +2267,7 @@ fn field_plan(
         wrapper,
         position,
         nested,
-        non_null,
+        value_type,
         source: meta_source(schema).clone(),
     }
 }
