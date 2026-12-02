@@ -645,6 +645,33 @@ describe("streamed multipart decoding", () => {
     },
   );
 
+  test("a stream cut inside a delimiter is bounded without that delimiter and its line break", () => {
+    // A header block of exactly the bound: the field name and its separator, the value, and the CR LF that ends the line.
+    const header = `X-Pad: ${"a".repeat(MULTIPART_STREAM_HEADER_LIMIT - 9)}\r\n`;
+    const cases = [
+      ["--b\r\n\r\nabcd\r\n--", "multipart body has no closing boundary delimiter"],
+      ["--b\r\n\r\nabcd\r\n-", "multipart body has no closing boundary delimiter"],
+      ["--b\n\nabcd\n--", "multipart body has no closing boundary delimiter"],
+      ["--b\r\n\r\nabcde\r\n--", "multipart part 0 exceeds 4 bytes"],
+      ["--b\r\n\r\nabcd-", "multipart part 0 exceeds 4 bytes"],
+      [`--b\r\n${header}\r\n--`, "multipart body has no closing boundary delimiter"],
+      [`--b\r\n${header}\rx`, "multipart part 0 headers exceed 16384 bytes"],
+    ] as const;
+    for (const [text, message] of cases) {
+      const bytes = ENCODER.encode(text);
+      for (const chunks of [[bytes], [...bytes].map((byte) => Uint8Array.of(byte))]) {
+        const framer = createMultipartFramer("b", 4);
+        const completed = chunks.flatMap((chunk) => framer.push(chunk));
+        assert.deepEqual(completed, [], text);
+        assertMessage(
+          rejectionOfSync(() => framer.finish()),
+          message,
+          text,
+        );
+      }
+    }
+  });
+
   test("a framer that failed keeps throwing the same error", () => {
     const framer = createMultipartFramer("b", MULTIPART_STREAM_DEFAULT_LIMIT);
     assert.deepEqual(framer.push(ENCODER.encode("--b\r\n\r\none\r\n--bx")), [

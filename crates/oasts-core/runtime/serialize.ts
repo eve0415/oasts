@@ -1546,6 +1546,17 @@ export function createMultipartFramer(boundary: string, limit: number): Multipar
     return null;
   };
 
+  // Where a held-back tail that could still start a delimiter begins: the first line start from which the rest is a prefix of `--boundary`.
+  const delimiterStartIn = (held: Uint8Array): number => {
+    for (let start = 0; start < held.length; start += 1) {
+      const atLineStart = start === 0 ? pendingAtLineStart : held[start - 1] === LINE_FEED;
+      if (atLineStart && bytesMatchAt(marker.subarray(0, held.length - start), held.subarray(start), 0)) {
+        return start;
+      }
+    }
+    return held.length;
+  };
+
   const fail = (error: DecodeError | null): void => {
     failure = error;
   };
@@ -1577,10 +1588,11 @@ export function createMultipartFramer(boundary: string, limit: number): Multipar
             : "multipart body ends inside a boundary delimiter",
         );
       }
-      // No delimiter can follow, so the bytes still held back belong to the part, which is judged by the bounds as it stands before being reported as cut short.
-      append(pending);
+      // No delimiter can follow: a held-back start of one at a line start, and the line break before it, are left out, the rest belongs to the part, and the part is judged by the bounds as if that delimiter had completed it before it is reported as cut short.
+      append(pending.subarray(0, delimiterStartIn(pending)));
       pending = new Uint8Array(0);
-      throw checkBounds(length - MULTIPART_STREAM_TRAILING_BREAK) ?? new DecodeError("multipart body has no closing boundary delimiter");
+      const cut = complete();
+      throw cut instanceof DecodeError ? cut : new DecodeError("multipart body has no closing boundary delimiter");
     },
     get closed() {
       return phase === "closed";
