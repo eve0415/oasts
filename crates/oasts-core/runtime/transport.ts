@@ -21,6 +21,7 @@ import {
   type ParamValue,
   type ParsedMediaType,
   type PositionalPartNaming,
+  type PositionalResponsePartPlan,
   type PositionalResponsePlan,
   type UrlencodedField,
   type UrlencodedStyleField,
@@ -304,6 +305,26 @@ export type SequenceResponseDecoder = {
   readonly onItem: SseEventHook | null;
 };
 
+// An OpenAPI 3.2 multipart response streamed part by part (`itemSchema`), shipped as its decoder for the reason a JSON sequence is, and told apart by the property it carries.
+// Every part decodes under `slot`, as the rest slot of a body decoded by position does, and a part body longer than `limit` bytes fails the stream.
+export type MultipartStreamPlan = {
+  readonly slot: PositionalResponsePartPlan;
+  readonly limit: number;
+};
+
+// `multipartStream` is always `decodeMultipartStream`. It takes the received media parameters because the boundary lives there, and throws before returning the iterable when they carry none.
+export type MultipartStreamResponseDecoder = {
+  readonly multipartStream: (
+    body: ReadableStream<Uint8Array>,
+    signal: AbortSignal,
+    parameters: ParsedMediaType['parameters'],
+    plan: MultipartStreamPlan,
+    onItem: SseEventHook | null,
+  ) => AsyncIterable<unknown>;
+  readonly plan: MultipartStreamPlan;
+  readonly onItem: SseEventHook | null;
+};
+
 export type RawResponseDecoder = {
   readonly raw: (
     body: ReadableStream<Uint8Array>,
@@ -334,6 +355,7 @@ export type ResponseMediaDecoder =
   | PositionalMultipartResponseDecoder
   | SseResponseDecoder
   | SequenceResponseDecoder
+  | MultipartStreamResponseDecoder
   | RawResponseDecoder;
 
 // The decoders that need the whole body in hand. Naming the complement as its own type is what lets
@@ -348,11 +370,19 @@ type BufferedResponseDecoder =
 
 function isStreamingResponseDecoder(
   decoder: ResponseMediaDecoder,
-): decoder is SseResponseDecoder | SequenceResponseDecoder | RawResponseDecoder {
+): decoder is
+  | SseResponseDecoder
+  | SequenceResponseDecoder
+  | MultipartStreamResponseDecoder
+  | RawResponseDecoder {
   return (
-    typeof decoder !== 'string' && ('sse' in decoder || 'sequence' in decoder || 'raw' in decoder)
+    typeof decoder !== 'string' &&
+    ('sse' in decoder || 'sequence' in decoder || 'multipartStream' in decoder || 'raw' in decoder)
   );
 }
+
+// Cancelling a body nothing will read can reject, and that rejection says nothing the failure being returned does not.
+const IGNORE_BODY_CANCEL_FAILURE = (): void => {};
 
 export type ResponsePlan = {
   readonly match: string;
@@ -2516,6 +2546,35 @@ async function assembleResponse(
             response,
             match,
             `streaming response branch ${plan.match} received no body`,
+          );
+        }
+        if ('multipartStream' in decoder) {
+          let parts: AsyncIterable<unknown>;
+          try {
+            parts = decoder.multipartStream(
+              response.body,
+              signal,
+              selected.actual.parameters,
+              decoder.plan,
+              decoder.onItem,
+            );
+          } catch (cause) {
+            // The boundary is checked before any byte is read, with the buffered decoder's rule, so both paths refuse the same responses; the unread body is released rather than left open.
+            void response.body.cancel().catch(IGNORE_BODY_CANCEL_FAILURE);
+            return decodeFailure(
+              provenanceUrl,
+              response,
+              match,
+              `response body decoding failed for ${selected.entry[0]}`,
+              cause,
+            );
+          }
+          return matchedResponseResult(
+            plan,
+            response.status,
+            parts,
+            selected.entry[0],
+            responseMeta(provenanceUrl, response),
           );
         }
         return matchedResponseResult(
