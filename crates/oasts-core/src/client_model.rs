@@ -16628,12 +16628,7 @@ mod tests {
         earlier["openapi"] = json!("3.1.0");
         let (bodies, diagnostics) = positional_bodies(&earlier);
         assert_eq!(body_outline(bodies["byName"].as_ref()), "{bundle: text}");
-        assert!(
-            diagnostics
-                .iter()
-                .all(|(code, ..)| code != CODE_MULTIPART_PART_UNFRAMED),
-            "{diagnostics:#?}"
-        );
+        assert_eq!(diagnostics, vec![]);
 
         // A response part is decoded as bytes under such a media type, and so is the multipart arm of a list.
         let response = json!({

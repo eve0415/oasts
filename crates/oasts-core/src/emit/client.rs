@@ -12961,6 +12961,28 @@ mod tests {
         let content = emit_validated_operation(document, "upload", true, false);
         assert!(content.contains("note?: string | null;"), "{content}");
         assert!(!content.contains("NonNullable"), "{content}");
+        // A part of a nested form-data part is sent by media too, so its nullable field drops `null` and the global stays reserved.
+        let document = positional_document(
+            json!({ "multipart/mixed": {
+                "schema": { "type": "array", "prefixItems": [
+                    { "type": "object", "properties": { "note": { "type": ["string", "null"] }, "ref": { "$ref": "#/components/schemas/NonNullable" } } }
+                ] },
+                "prefixEncoding": [{ "contentType": "multipart/form-data", "encoding": { "note": { "contentType": "text/plain" } } }]
+            } }),
+            json!({ "schemas": { "NonNullable": { "type": "string" } } }),
+        );
+        let content = emit_validated_operation(document, "upload", true, false);
+        assert!(
+            content.contains(
+                "import type { NonNullable as NonNullableBody } from \"../../types/components/nonnullable.js\";"
+            ),
+            "{content}"
+        );
+        assert!(
+            content
+                .contains("    note?: NonNullable<string | null>;\n    ref?: NonNullableBody;\n"),
+            "{content}"
+        );
     }
 
     #[test]
@@ -13060,6 +13082,21 @@ mod tests {
         );
         let content = emit_validated_operation(document, "upload", true, false);
         assert!(!content.contains("positionalPartValues"), "{content}");
+        // `maxItems` or `uniqueItems` on its own is a whole-body check too.
+        for schema in [
+            json!({ "type": "array", "items": { "type": "string" }, "maxItems": 2 }),
+            json!({ "type": "array", "items": { "type": "string" }, "uniqueItems": true }),
+        ] {
+            let document = positional_document(
+                json!({ "multipart/mixed": { "schema": schema, "itemEncoding": { "contentType": "text/plain" } } }),
+                json!({}),
+            );
+            let content = emit_validated_operation(document, "upload", true, false);
+            assert!(
+                content.contains("  validateUploadRequestBodyParts(positionalPartValues(input.body, [], { wrapped: false }), [\"body\"], requestIssues);\n"),
+                "{content}"
+            );
+        }
         // `contains` on its own is still a whole-body check.
         let document = positional_document(
             json!({ "multipart/mixed": {
