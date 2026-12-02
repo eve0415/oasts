@@ -832,7 +832,8 @@ async function* multipartStreamBodyItems(
     }
   } finally {
     // Reached from a normal end, a failure and a resolver's `break` alike; a failed body rejects the cancel too.
-    await reader.cancel().catch(IGNORE_BODY_CANCEL_FAILURE);
+    // Not awaited: MSW hands the handler one branch of a teed body, whose cancel settles only once the other branch is cancelled too, so awaiting it would never end the stream or deliver its failure.
+    void reader.cancel().catch(IGNORE_BODY_CANCEL_FAILURE);
   }
 }
 

@@ -512,6 +512,51 @@ describe("MSW streamed multipart request body reading", () => {
     },
   );
 
+  test(
+    "a branch of a teed body ends at the close delimiter and fails at a part, though its cancel never settles",
+    NEVER_HANGS,
+    async () => {
+      // MSW reads a request body through one branch of a tee whose other branch nobody reads, so cancelling it never settles.
+      const [ended] = pulledBody(TWO_IMAGES, "never", { pulls: 0, cancelled: [] }).tee();
+      const items: unknown[] = [];
+      for await (const item of decodeMultipartStreamBody(
+        ended,
+        "frame",
+        { part: IMAGE_PART, limit: MULTIPART_STREAM_DEFAULT_LIMIT },
+        BODY_SOURCE,
+      )) {
+        items.push(item);
+      }
+      assert.deepEqual(items, [ENCODER.encode("a"), ENCODER.encode("b")]);
+      const [failed] = pulledBody(
+        [u8("--frame\r\nContent-Type: image/jpeg\r\n\r\na\r\n--frame-x")],
+        "never",
+        { pulls: 0, cancelled: [] },
+      ).tee();
+      await assert.rejects(
+        (async () => {
+          for await (const item of decodeMultipartStreamBody(
+            failed,
+            "frame",
+            { part: IMAGE_PART, limit: MULTIPART_STREAM_DEFAULT_LIMIT },
+            BODY_SOURCE,
+          )) {
+            assert.deepEqual(item, ENCODER.encode("a"));
+          }
+        })(),
+        (error: unknown) => {
+          assertHandlerError(
+            error,
+            1,
+            "multipart boundary delimiter carries trailing data",
+            "teed",
+          );
+          return true;
+        },
+      );
+    },
+  );
+
   test("a read failure fails the stream at the part it interrupted", async () => {
     const log: PullLog = { pulls: 0, cancelled: [] };
     const items: unknown[] = [];
