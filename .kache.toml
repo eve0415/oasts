@@ -1,0 +1,3 @@
+# kache's worktree-seeding remap (-Zremap-cwd-prefix=/src) also reaches coverage builds and moves their source paths out of the workspace.
+[cache]
+bypass_argv = ["instrument-coverage"]
