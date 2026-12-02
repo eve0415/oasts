@@ -3141,6 +3141,8 @@ fn mixed_wrapper_members(
                         .map(|value| render_ts_string(value))
                         .collect::<Vec<_>>()
                         .join(" | ")
+                } else if let (PayloadKind::Binary, [value]) = (payload, values.as_slice()) {
+                    byte_range_content_type(value)
                 } else {
                     "string".to_owned()
                 };
@@ -3157,6 +3159,24 @@ fn mixed_wrapper_members(
             })
             .collect(),
     )
+}
+
+/// The `contentType` a caller names under a byte media range of a mixed part, such as `image/*`: a template literal admitting any concrete type within the range, `image/${string}`, so a type from another top-level type fails to compile; a value that does not parse is any string.
+fn byte_range_content_type(value: &str) -> String {
+    let Ok(parsed) = crate::media::canonical_encoding_content_type(value) else {
+        return "string".to_owned();
+    };
+    let essence = media_essence(&parsed.full);
+    let top_level = essence.split_once('/').map_or(essence, |(ty, _)| ty);
+    let mut literal = String::from("`");
+    for character in top_level.chars() {
+        if matches!(character, '`' | '\\' | '$') {
+            literal.push('\\');
+        }
+        literal.push(character);
+    }
+    literal.push_str("/${string}`");
+    literal
 }
 
 /// The value one part of a form field or a positional slot takes: its schema's type, `Blob | File` for an upload, or, for a nested multipart part, the tuple or object its own parts make up.
@@ -12407,7 +12427,7 @@ mod tests {
         // The rest's `anyOf` constrains nothing, so the caller picks its media per part: a string for CSS or JavaScript, or an upload under a type it names from `image/*`, each with the declared headers.
         assert!(
             content.contains(
-                r#"body: [{ body: string; headers: { "Content-Location": string } }, ...({ body: string; contentType: "text/css" | "text/javascript"; headers: { "Content-Location": string } } | { body: Blob | File; contentType: string; headers: { "Content-Location": string } })[]];"#
+                r#"body: [{ body: string; headers: { "Content-Location": string } }, ...({ body: string; contentType: "text/css" | "text/javascript"; headers: { "Content-Location": string } } | { body: Blob | File; contentType: `image/${string}`; headers: { "Content-Location": string } })[]];"#
             ),
             "{content}"
         );
@@ -12566,10 +12586,10 @@ mod tests {
             json!({}),
         );
         let content = emit_validated_operation(document, "upload", true, false);
-        // Text media share a member taking a string, JSON media one taking the value, and each byte media its own taking an upload, with a filename where a Content-Disposition can carry one; a range makes its member's contentType any string; a nested repeated part repeats the union.
+        // Text media share a member taking a string, JSON media one taking the value, and each byte media its own taking an upload, with a filename where a Content-Disposition can carry one; a byte range makes its member's contentType any type within the range and a text range any string; a nested repeated part repeats the union.
         assert!(
             content.contains(
-                r#"body: [{ doc: { body: string; contentType: "text/plain" | "text/markdown" } | { body: Blob | File; contentType: "image/png"; filename?: string } | { body: Blob | File; contentType: string; filename?: string } }, { data: { body: unknown; contentType: "application/json" } | { body: Blob | File; contentType: "image/png"; filename?: string } }, { parts: {
+                r#"body: [{ doc: { body: string; contentType: "text/plain" | "text/markdown" } | { body: Blob | File; contentType: "image/png"; filename?: string } | { body: Blob | File; contentType: `image/${string}`; filename?: string } }, { data: { body: unknown; contentType: "application/json" } | { body: Blob | File; contentType: "image/png"; filename?: string } }, { parts: {
     pages?: ({ body: string; contentType: "text/html" } | { body: Blob | File; contentType: "application/pdf"; filename?: string })[];
   } }, ...{ [name: string]: { body: string; contentType: string } | { body: Blob | File; contentType: "image/png"; filename?: string } }[]];"#
             ),
@@ -12580,6 +12600,41 @@ mod tests {
             content.contains(
                 r#"{ naming: { kind: "named", name: "doc" }, payload: "text", contentType: { kind: "selected", admitted: ["text/plain", "image/png", "text/markdown", "image/*"] }, payloads: ["text", "binary", "text", "binary"], wrapper: true, filename: true },"#
             ),
+            "{content}"
+        );
+    }
+
+    #[test]
+    fn a_byte_range_of_a_mixed_part_takes_a_content_type_within_its_top_level_type() {
+        let document = positional_document(
+            json!({ "multipart/mixed": {
+                "schema": { "type": "array", "prefixItems": [{}, {}] },
+                "prefixEncoding": [
+                    { "contentType": "text/plain, font/*" },
+                    { "contentType": "text/*, x`$y/*" }
+                ]
+            } }),
+            json!({}),
+        );
+        let content = emit_validated_operation(document, "upload", true, false);
+        // A range's top-level type is a token, whose backtick and dollar sign the template literal escapes; a text range stays any string.
+        assert!(
+            content.contains(
+                r#"body: [{ body: string; contentType: "text/plain" } | { body: Blob | File; contentType: `font/${string}` }, { body: string; contentType: string } | { body: Blob | File; contentType: `x\`\$y/${string}` }];"#
+            ),
+            "{content}"
+        );
+        // A part by name of form data takes one payload for every media it admits, so its upload under a range keeps any string.
+        let document = positional_document(
+            json!({ "multipart/form-data": {
+                "schema": { "type": "object", "properties": { "file": { "type": "string", "format": "binary" } } },
+                "encoding": { "file": { "contentType": "image/*" } }
+            } }),
+            json!({}),
+        );
+        let content = emit_validated_operation(document, "upload", true, false);
+        assert!(
+            content.contains("file?: { body: Blob | File; contentType: string; filename?: string };"),
             "{content}"
         );
     }

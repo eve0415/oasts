@@ -45,7 +45,7 @@ type AssertUploadDocumentInput = Expect<
 // The `anyOf` of a string and an always-passing schema constrains nothing, so each part past the root takes the payload of the media the caller picks: a string for CSS or JavaScript, and an upload for an image, whose concrete type the caller names from `image/*`.
 type PageAsset =
   | { body: string; contentType: "text/css" | "text/javascript"; headers: { "Content-Location": string } }
-  | { body: Blob | File; contentType: string; headers: { "Content-Location": string } };
+  | { body: Blob | File; contentType: `image/${string}`; headers: { "Content-Location": string } };
 type AssertPublishPageInput = Expect<
   Equal<
     PublishPageInput["body"],
@@ -71,6 +71,17 @@ export const pageWithLocation: PublishPageInput["body"] = [
 export const pageWithoutLocation: PublishPageInput["body"] = [{ body: "<p>hi</p>", headers: {} }];
 // @ts-expect-error A multipart body has at least one part, even when its schema requires none.
 export const noAssets: UploadAssetsInput["body"] = [];
+// An image part names a concrete type within `image/*`, and a type from another top-level type is refused.
+const assetLocation = { "Content-Location": "https://encoding.example.test/logo.svg" };
+export const pageWithImage: PublishPageInput["body"] = [
+  { body: "<p>hi</p>", headers: assetLocation },
+  { body: new Blob(["<svg/>"]), contentType: "image/svg+xml", headers: assetLocation },
+];
+// @ts-expect-error `font/woff2` is not within the image part's `image/*` range.
+export const pageWithFontAsImage: PublishPageInput["body"] = [
+  { body: "<p>hi</p>", headers: assetLocation },
+  { body: new Blob(["font"]), contentType: "font/woff2", headers: assetLocation },
+];
 
 // 2. multipart/form-data modelled as an array is a tuple of one-member objects, each keyed by its part's name; past the prefix, `items: {}` lets the caller name each part.
 type AssertSubmitFormInput = Expect<
