@@ -1915,7 +1915,9 @@ fn render_projected_form_type(
         }
         output.push_str(": ");
         if multipart
-            && (field.nested.is_some() || multipart_field_payload(field) == PayloadKind::Binary)
+            && (field.nested.is_some()
+                || multipart_field_payload(field) == PayloadKind::Binary
+                || mixed_part_payloads(field).is_some())
         {
             let value = render_part_value_type(renderer, model, field, indent + 2);
             if field_repeats(model, field) {
@@ -1953,14 +1955,49 @@ fn render_part_value_type(
         Some(NestedPartsPlan::Named(fields)) => {
             render_projected_form_type(renderer, model, fields, true, indent)
         }
-        None if multipart_field_payload(field) == PayloadKind::Binary => "Uint8Array".to_owned(),
-        None => renderer.render_type(
-            &field.schema,
-            TypePosition::Request,
-            TypeAxis::Application,
-            indent,
-        ),
+        None => match mixed_part_payloads(field) {
+            // A part whose media mix text and bytes arrives as a string, as bytes, or as the value a JSON media carries, by the media it was sent under.
+            Some(payloads) => {
+                let mut members: Vec<String> = Vec::new();
+                for payload in payloads {
+                    let member = match payload {
+                        PayloadKind::Text => "string".to_owned(),
+                        PayloadKind::Binary => "Uint8Array".to_owned(),
+                        PayloadKind::Json => renderer.render_type(
+                            &field.schema,
+                            TypePosition::Request,
+                            TypeAxis::Application,
+                            indent,
+                        ),
+                    };
+                    if !members.contains(&member) {
+                        members.push(member);
+                    }
+                }
+                members.join(" | ")
+            }
+            None if multipart_field_payload(field) == PayloadKind::Binary => {
+                "Uint8Array".to_owned()
+            }
+            None => renderer.render_type(
+                &field.schema,
+                TypePosition::Request,
+                TypeAxis::Application,
+                indent,
+            ),
+        },
     }
+}
+
+/// The payload kind of each media a part admits, when they mix text and bytes (`FieldFraming::PerMedia`), and `None` for any other part.
+fn mixed_part_payloads(field: &FormFieldPlan) -> Option<&[PayloadKind]> {
+    if field.is_binary_upload() || !field.admits_upload() {
+        return None;
+    }
+    field
+        .serialization
+        .content_media()
+        .map(|media| media.payloads.as_slice())
 }
 
 /// The array a body ordered by position decodes to: its prefix slots, those past the required count optional, then its rest slot repeated. A part of array-modelled form data is the one-member object its name keys (OAS 3.2 §4.14.5.3).
@@ -2066,7 +2103,11 @@ fn collect_part_imports(
                 collect_part_imports(renderer, field, imports);
             }
         }
-        None if multipart_field_payload(field) == PayloadKind::Binary => {}
+        // A part whose media mix text and bytes names its schema only through a JSON media.
+        None if mixed_part_payloads(field).map_or(
+            multipart_field_payload(field) == PayloadKind::Binary,
+            |payloads| !payloads.contains(&PayloadKind::Json),
+        ) => {}
         None => renderer.collect_operation_imports(
             &field.schema,
             TypePosition::Request,
@@ -4334,6 +4375,79 @@ components:
         assert!(
             page.contains(r#"parts: { prefix: [{ naming: { kind: "unnamed" }, payload: "text", contentType: { kind: "fixed", value: "text/html" } }, { naming: { kind: "unnamed" }, payload: "text", contentType: { kind: "fixed", value: "text/css" } }], rest: { naming: { kind: "unnamed" }, payload: "text", contentType: { kind: "fixed", value: "text/css" } }, closed: false, required: 1 } },"#),
             "{page}"
+        );
+    }
+
+    #[test]
+    fn a_part_mixing_text_and_byte_media_reaches_the_handler_as_a_string_or_bytes() {
+        // §4.15.4.7's resources: CSS and JavaScript arrive as text and an image as bytes, by the media each part was sent under; a JSON media adds the value its schema types.
+        let document = r#"
+openapi: 3.2.0
+info: { title: Mixed parts, version: 1.0.0 }
+paths:
+  /page:
+    post:
+      operationId: publishPage
+      requestBody:
+        required: true
+        content:
+          multipart/related:
+            schema:
+              type: array
+              prefixItems: [{ type: string }, { $ref: '#/components/schemas/Anything' }, { $ref: '#/components/schemas/Other' }]
+              items: { anyOf: [{ type: string }, {}] }
+            prefixEncoding:
+              - contentType: text/html
+              - contentType: image/png,application/json
+              - contentType: image/png,text/plain
+            itemEncoding: { contentType: 'text/css,text/javascript,image/*' }
+      responses: { "204": { description: ok } }
+  /form:
+    post:
+      operationId: submitForm
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: array
+              prefixItems:
+                - { type: object, properties: { file: {} } }
+                - { type: object, properties: { parts: { type: object, properties: { page: {} } } } }
+            prefixEncoding:
+              - contentType: text/plain,image/png
+              - { contentType: multipart/form-data, encoding: { page: { contentType: 'text/html,application/pdf' } } }
+      responses: { "204": { description: ok } }
+components:
+  schemas:
+    Anything: { description: Any value }
+    Other: { description: Any other value }
+"#;
+        let files = generate(document, MSW_CONFIG);
+        let page = generated(&files, "msw/handlers/publishpage.ts");
+        assert!(
+            page.contains(
+                "  body: [string, Uint8Array | Anything, Uint8Array | string, ...(string | Uint8Array)[]];\n"
+            ),
+            "{page}"
+        );
+        assert!(
+            page.contains("import type { Anything } from \"../../types/components/anything.js\";"),
+            "{page}"
+        );
+        assert!(!page.contains("components/other.js"), "{page}");
+        assert!(
+            page.contains(r#"rest: { naming: { kind: "unnamed" }, payload: "text", contentType: { kind: "selected", admitted: ["text/css", "text/javascript", "image/*"] }, payloads: ["text", "text", "binary"] }"#),
+            "{page}"
+        );
+        let form = generated(&files, "msw/handlers/submitform.ts");
+        assert!(
+            form.contains("  body: [{ file: string | Uint8Array }, { parts: {\n    page?: string | Uint8Array;\n  } }];\n"),
+            "{form}"
+        );
+        assert!(
+            form.contains(r#"{ naming: { kind: "named", name: "file" }, payload: "text", contentType: { kind: "selected", admitted: ["text/plain", "image/png"] }, payloads: ["text", "binary"], filename: true }"#),
+            "{form}"
         );
     }
 

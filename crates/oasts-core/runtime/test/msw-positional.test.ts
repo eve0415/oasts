@@ -160,6 +160,34 @@ describe("MSW request bodies ordered by position", () => {
     ]);
   });
 
+  test("decodes each part of a list mixing text and bytes by the media it was sent under", async () => {
+    // §4.15.4.7's resources: the client sends a stylesheet as text and an image as its bytes, and the handler receives a string and the bytes, the PNG signature's CR LF and SUB intact.
+    const png = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+    const asset = {
+      naming: { kind: "unnamed" },
+      payload: "text",
+      contentType: { kind: "selected", admitted: ["text/css", "text/javascript", "image/*"] },
+      payloads: ["text", "text", "binary"],
+    } as const satisfies PositionalPartDescriptor;
+    const request = await encoded(
+      positionalMultipartBody(
+        { prefix: [], rest: { ...asset, wrapper: true }, required: 0 },
+        "multipart/related",
+      ),
+      [
+        { body: "p {}", contentType: "text/css" },
+        { body: new Blob([Uint8Array.from(png)]), contentType: "image/png" },
+      ],
+    );
+    assert.deepEqual(
+      await projectRequestBody(
+        request,
+        descriptor({ prefix: [], rest: asset, closed: false, required: 0 }, "multipart/related"),
+      ),
+      ["p {}", Uint8Array.from(png)],
+    );
+  });
+
   test("matches a declared boundary key whatever boundary the client encoder sends", async () => {
     const declared = "multipart/mixed; boundary=xyz";
     const request = await encoded(positionalMultipartBody(DOCUMENT_PLAN, declared), [
