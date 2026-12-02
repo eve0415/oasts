@@ -430,6 +430,8 @@ pub struct PartMediaPlan {
     pub all_concrete: bool,
     pub binary_upload: bool,
     pub declared: bool,
+    /// Which admitted media types are OpenAPI 3.2 `multipart/*` types oasts does not frame (`unframed_multipart_media`), index-aligned with `values`, or empty when none is: the caller's bytes are already a multipart body, so the caller names its boundary in the part's `contentType`.
+    pub caller_boundary: Vec<bool>,
 }
 
 /// How a content-based form field is serialized onto the wire for one admitted media type.
@@ -2218,7 +2220,10 @@ fn field_plan(
             position,
             projector,
         );
-        let wrapped = part_media.values.len() > 1 || !part_media.all_concrete;
+        // A part whose caller names the boundary of its bytes is wrapped even under one media type, since the `contentType` carries that boundary.
+        let wrapped = part_media.values.len() > 1
+            || !part_media.all_concrete
+            || part_media.caller_boundary.contains(&true);
         // A filename travels with an upload, so a part that admits one under some media can carry it.
         let filename = part_media.payloads.contains(&PayloadKind::Binary);
         let all_concrete = part_media.all_concrete;
@@ -2494,13 +2499,20 @@ fn content_field_parts(
     // Parse each declared media once, taking both facets from that single parse: the canonical
     // string and whether it is a concrete media (not a range). The default-media branch is always a
     // concrete literal, so it needs no parse.
-    let (values, all_concrete, binary_upload, declared, byte_arms) = match encoding
+    let (values, all_concrete, binary_upload, declared, byte_arms, caller_boundary) = match encoding
         .and_then(|encoding| encoding.content_type.as_ref())
     {
         None => {
             let (media, binary) =
                 default_part_media(schema, version, position, projector, &mut HashSet::new());
-            (vec![media.to_owned()], true, binary, false, Vec::new())
+            (
+                vec![media.to_owned()],
+                true,
+                binary,
+                false,
+                Vec::new(),
+                Vec::new(),
+            )
         }
         Some(values) => {
             let mut canonicals = Vec::with_capacity(values.len());
@@ -2542,7 +2554,19 @@ fn content_field_parts(
             } else {
                 Vec::new()
             };
-            (canonicals, all_concrete, binary_upload, true, byte_arms)
+            let caller_boundary = if unframed.contains(&true) {
+                unframed
+            } else {
+                Vec::new()
+            };
+            (
+                canonicals,
+                all_concrete,
+                binary_upload,
+                true,
+                byte_arms,
+                caller_boundary,
+            )
         }
     };
     // A binary upload is binary for every admitted media, independent of the media string, so it
@@ -2570,6 +2594,7 @@ fn content_field_parts(
             all_concrete,
             binary_upload,
             declared,
+            caller_boundary,
         },
         encoding.map(|encoding| encoding.source.clone()),
     )

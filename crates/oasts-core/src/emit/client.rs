@@ -1716,7 +1716,12 @@ fn upload_selection(selected: &str, media: &PartMediaPlan) -> String {
         .map(|payload| render_ts_string(payload.as_str()))
         .collect::<Vec<_>>()
         .join(", ");
-    format!("selectsUploadMedia({selected}, [{admitted}], [{payloads}])")
+    if media.caller_boundary.contains(&true) {
+        let flags = render_flags(&media.caller_boundary);
+        format!("selectsUploadMedia({selected}, [{admitted}], [{payloads}], [{flags}])")
+    } else {
+        format!("selectsUploadMedia({selected}, [{admitted}], [{payloads}])")
+    }
 }
 
 /// Whether a wrapped form field repeats its wrapper, and whether that repetition is optional, so the accessor unwraps each item's `.body`.
@@ -3167,31 +3172,31 @@ fn mixed_wrapper_members(
         .serialization
         .content_media()
         .expect("a part admitting an upload is content-serialized");
-    let mut groups: Vec<(PayloadKind, Vec<&str>)> = Vec::new();
-    for (value, payload) in media.values.iter().zip(&media.payloads) {
+    let mut groups: Vec<(PayloadKind, Vec<(usize, &str)>)> = Vec::new();
+    for (index, (value, payload)) in media.values.iter().zip(&media.payloads).enumerate() {
         match groups
             .iter_mut()
             .find(|(kind, _)| *kind == *payload && *payload != PayloadKind::Binary)
         {
-            Some((_, values)) => values.push(value),
-            None => groups.push((*payload, vec![value])),
+            Some((_, values)) => values.push((index, value)),
+            None => groups.push((*payload, vec![(index, value)])),
         }
     }
     Some(
         groups
             .into_iter()
             .map(|(payload, values)| {
-                let concrete = values.iter().all(|value| {
+                let concrete = values.iter().all(|(_, value)| {
                     crate::media::canonical_encoding_content_type(value)
                         .is_ok_and(|parsed| parsed.range_kind == MediaRangeKind::Concrete)
                 });
                 let content_type = if concrete {
                     values
                         .iter()
-                        .map(|value| render_ts_string(value))
+                        .map(|(index, value)| caller_content_type(media, *index, value))
                         .collect::<Vec<_>>()
                         .join(" | ")
-                } else if let (PayloadKind::Binary, [value]) = (payload, values.as_slice()) {
+                } else if let (PayloadKind::Binary, [(_, value)]) = (payload, values.as_slice()) {
                     byte_range_content_type(value)
                 } else {
                     "string".to_owned()
@@ -3217,15 +3222,30 @@ fn byte_range_content_type(value: &str) -> String {
     let top_level = essence
         .split_once('/')
         .map_or(essence.as_str(), |(ty, _)| ty);
-    let mut literal = String::from("`");
-    for character in top_level.chars() {
-        if matches!(character, '`' | '\\' | '$') {
-            literal.push('\\');
-        }
-        literal.push(character);
+    format!("`{}/${{string}}`", template_text(top_level))
+}
+
+/// The `contentType` a caller names for one concrete admitted media type of a part: the media type as a literal, or, where the caller's bytes are a multipart body oasts does not frame (`PartMediaPlan::caller_boundary`), a template literal of the media type with any declared `boundary` left out, followed by the boundary the caller's bytes use, `multipart/mixed; boundary=${string}`.
+fn caller_content_type(media: &PartMediaPlan, index: usize, value: &str) -> String {
+    if media.caller_boundary.get(index) != Some(&true) {
+        return render_ts_string(value);
     }
-    literal.push_str("/${string}`");
-    literal
+    // Planning marks only a concrete `multipart/*` media type, which parses.
+    let declared = crate::media::canonical_without_parameter(value, "boundary")
+        .expect("a caller-boundary media type is well formed");
+    format!("`{}; boundary=${{string}}`", template_text(&declared))
+}
+
+/// Text placed in a TypeScript template literal, with the characters that would end it or open a placeholder escaped.
+fn template_text(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for character in text.chars() {
+        if matches!(character, '`' | '\\' | '$') {
+            escaped.push('\\');
+        }
+        escaped.push(character);
+    }
+    escaped
 }
 
 /// Whether some part of a request body is typed without `null` (`PartValueType::WithoutNull`), so its module names the global `NonNullable`, which a component import of that name must not shadow.
@@ -3299,7 +3319,8 @@ fn wrapper_content_type(field: &FormFieldPlan) -> String {
         media
             .values
             .iter()
-            .map(|value| render_ts_string(value))
+            .enumerate()
+            .map(|(index, value)| caller_content_type(media, index, value))
             .collect::<Vec<_>>()
             .join(" | ")
     } else {
@@ -4892,7 +4913,22 @@ fn write_selected_content_type(output: &mut String, media: &PartMediaPlan) {
             .collect::<Vec<_>>()
             .join(", "),
     );
-    output.push_str("] }");
+    output.push(']');
+    if media.caller_boundary.contains(&true) {
+        output.push_str(", callerBoundary: [");
+        output.push_str(&render_flags(&media.caller_boundary));
+        output.push(']');
+    }
+    output.push_str(" }");
+}
+
+/// Index-aligned flags as a comma-separated TypeScript list.
+fn render_flags(flags: &[bool]) -> String {
+    flags
+        .iter()
+        .map(bool::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn write_simple_body(output: &mut String, encoder: &str, media: &str) {
@@ -7518,6 +7554,7 @@ mod tests {
                 all_concrete: true,
                 binary_upload: false,
                 declared: true,
+                caller_boundary: Vec::new(),
             }),
             "binary"
         );
@@ -7530,6 +7567,7 @@ mod tests {
             all_concrete: true,
             binary_upload: false,
             declared: true,
+            caller_boundary: Vec::new(),
         };
         assert_eq!(media_payload(&json_charset), "json");
         assert_eq!(
@@ -7553,6 +7591,7 @@ mod tests {
                 all_concrete: true,
                 binary_upload: true,
                 declared: false,
+                caller_boundary: Vec::new(),
             }),
             "binary"
         );
@@ -8284,6 +8323,7 @@ mod tests {
                     all_concrete: true,
                     binary_upload: false,
                     declared: true,
+                    caller_boundary: Vec::new(),
                 },
                 FieldWrapperPlan {
                     wrapped: true,
@@ -8333,6 +8373,7 @@ mod tests {
                 all_concrete: true,
                 binary_upload: false,
                 declared: true,
+                caller_boundary: Vec::new(),
             },
             FieldWrapperPlan {
                 wrapped: true,
@@ -8349,6 +8390,7 @@ mod tests {
                 all_concrete: false,
                 binary_upload: false,
                 declared: true,
+                caller_boundary: Vec::new(),
             },
             FieldWrapperPlan {
                 wrapped: true,
@@ -8365,6 +8407,7 @@ mod tests {
                 all_concrete: true,
                 binary_upload: true,
                 declared: false,
+                caller_boundary: Vec::new(),
             },
             FieldWrapperPlan {
                 wrapped: false,
@@ -8381,6 +8424,7 @@ mod tests {
                 all_concrete: true,
                 binary_upload: false,
                 declared: false,
+                caller_boundary: Vec::new(),
             },
             FieldWrapperPlan {
                 wrapped: false,
@@ -8458,6 +8502,7 @@ mod tests {
                                     all_concrete: true,
                                     binary_upload: false,
                                     declared: false,
+                                    caller_boundary: Vec::new(),
                                 },
                                 FieldWrapperPlan {
                                     wrapped: false,
@@ -8474,6 +8519,7 @@ mod tests {
                                     all_concrete: true,
                                     binary_upload: false,
                                     declared: true,
+                                    caller_boundary: Vec::new(),
                                 },
                                 FieldWrapperPlan {
                                     wrapped: true,
@@ -8490,6 +8536,7 @@ mod tests {
                                     all_concrete: true,
                                     binary_upload: true,
                                     declared: false,
+                                    caller_boundary: Vec::new(),
                                 },
                                 FieldWrapperPlan {
                                     wrapped: false,
@@ -12652,6 +12699,99 @@ mod tests {
     rest: { naming: { kind: "unnamed" }, payload: "text", contentType: { kind: "selected", admitted: ["text/css", "text/javascript", "image/*"] }, payloads: ["text", "text", "binary"], wrapper: true, headers: [{ name: "Content-Location", required: true }] },
     required: 1,
   }, "multipart/related;type=\"text/html\""),"#
+            ),
+            "{content}"
+        );
+    }
+
+    #[test]
+    fn a_part_carrying_a_multipart_body_oasts_does_not_frame_takes_the_callers_boundary() {
+        let document = positional_document(
+            json!({ "multipart/mixed": {
+                "schema": {
+                    "type": "array",
+                    "prefixItems": [{}, {}, { "type": "object" }, {}, { "type": "string", "format": "binary" }, {}]
+                },
+                "prefixEncoding": [
+                    { "contentType": "multipart/mixed" },
+                    { "contentType": "text/plain, multipart/mixed" },
+                    { "contentType": "multipart/related; boundary=abc; type=\"text/html\"" },
+                    { "contentType": "image/png, multipart/mixed" },
+                    { "contentType": "multipart/mixed" },
+                    { "contentType": "multipart/mixed; note=a`$b" }
+                ]
+            } }),
+            json!({}),
+        );
+        let (files, _) = emit_validated_files(&document, true, false);
+        let content = operation_file(&files, "upload");
+        // Each such media type is a template literal of the declared type, a declared boundary left out, so a `contentType` without a boundary fails to compile; an upload and a list of byte media take it too.
+        assert!(
+            content.contains(
+                r#"body: [{ body: Blob | File; contentType: `multipart/mixed; boundary=${string}` }, { body: string; contentType: "text/plain" } | { body: Blob | File; contentType: `multipart/mixed; boundary=${string}` }, { body: Blob | File; contentType: `multipart/related; type="text/html"; boundary=${string}` }, { body: Blob | File; contentType: "image/png" | `multipart/mixed; boundary=${string}` }, { body: Blob | File; contentType: `multipart/mixed; boundary=${string}` }, { body: Blob | File; contentType: `multipart/mixed; note=a\`\$b; boundary=${string}` }];"#
+            ),
+            "{content}"
+        );
+        assert!(
+            content.contains(
+                r#"    prefix: [
+      { naming: { kind: "unnamed" }, payload: "binary", contentType: { kind: "selected", admitted: ["multipart/mixed"], callerBoundary: [true] }, payloads: ["binary"], wrapper: true },
+      { naming: { kind: "unnamed" }, payload: "text", contentType: { kind: "selected", admitted: ["text/plain", "multipart/mixed"], callerBoundary: [false, true] }, payloads: ["text", "binary"], wrapper: true },
+      { naming: { kind: "unnamed" }, payload: "binary", contentType: { kind: "selected", admitted: ["multipart/related; boundary=abc; type=\"text/html\""], callerBoundary: [true] }, payloads: ["binary"], wrapper: true },
+      { naming: { kind: "unnamed" }, payload: "binary", contentType: { kind: "selected", admitted: ["image/png", "multipart/mixed"], callerBoundary: [false, true] }, payloads: ["binary", "binary"], wrapper: true },
+      { naming: { kind: "unnamed" }, payload: "binary", contentType: { kind: "selected", admitted: ["multipart/mixed"], callerBoundary: [true] }, payloads: ["binary"], wrapper: true },
+      { naming: { kind: "unnamed" }, payload: "binary", contentType: { kind: "selected", admitted: ["multipart/mixed; note=a`$b"], callerBoundary: [true] }, payloads: ["binary"], wrapper: true },
+    ],"#
+            ),
+            "{content}"
+        );
+        // The check of a part mixing text and bytes matches a byte media as the encoder does, whatever boundary the caller names.
+        assert!(
+            content.contains(
+                r#"if (!selectsUploadMedia(input.body[1]?.contentType, ["text/plain", "multipart/mixed"], ["text", "binary"], [false, true])) {"#
+            ),
+            "{content}"
+        );
+
+        let by_name = |version: &str, part: Value| {
+            json!({
+                "openapi": version,
+                "info": { "title": "t", "version": "1" },
+                "paths": { "/upload": { "post": {
+                    "operationId": "upload",
+                    "requestBody": { "required": true, "content": { "multipart/form-data": {
+                        "schema": { "type": "object", "required": ["archive"], "properties": { "archive": part } },
+                        "encoding": { "archive": { "contentType": "multipart/mixed" } }
+                    } } },
+                    "responses": { "204": { "description": "ok" } }
+                } } }
+            })
+        };
+        let (files, _) = emit_validated_files(&by_name("3.2.0", json!({})), true, false);
+        let content = operation_file(&files, "upload");
+        assert!(
+            content.contains(
+                "    archive: { body: Blob | File; contentType: `multipart/mixed; boundary=${string}`; filename?: string };"
+            ),
+            "{content}"
+        );
+        assert!(
+            content.contains(
+                r#"{ name: "archive", required: true, repeated: false, wrapper: true, payload: "binary", contentType: { kind: "selected", admitted: ["multipart/mixed"], callerBoundary: [true] }, payloads: ["binary"], filename: true },"#
+            ),
+            "{content}"
+        );
+        // Before OpenAPI 3.2 an upload under a multipart media type is sent under it as declared.
+        let (files, _) = emit_validated_files(
+            &by_name("3.1.0", json!({ "type": "string", "format": "binary" })),
+            true,
+            false,
+        );
+        let content = operation_file(&files, "upload");
+        assert!(content.contains("    archive: Blob | File;"), "{content}");
+        assert!(
+            content.contains(
+                r#"{ name: "archive", required: true, repeated: false, wrapper: false, payload: "binary", contentType: { kind: "fixed", value: "multipart/mixed" }, filename: true },"#
             ),
             "{content}"
         );

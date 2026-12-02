@@ -74,6 +74,13 @@ pub(crate) fn declares_parameter(media: &str, name: &str) -> bool {
         && parse_media(media).is_ok_and(|parsed| parsed.parameters.contains_key(name))
 }
 
+/// A media type in the `; `-spaced canonical form of `canonical_encoding_content_type`, with the named parameter left out, or `None` for a malformed one.
+pub(crate) fn canonical_without_parameter(media: &str, name: &str) -> Option<String> {
+    let mut parsed = parse_media(media).ok()?;
+    parsed.parameters.remove(name);
+    Some(canonical_full(&parsed.essence, parsed.parameters, true))
+}
+
 /// Whether a media type or range can match `multipart/form-data`, whose parts are named and so take `encoding` by name (OAS 3.2 §4.14.5.1).
 pub(crate) fn admits_form_data(essence: &str) -> bool {
     matches!(essence, "*/*" | "multipart/*" | "multipart/form-data")

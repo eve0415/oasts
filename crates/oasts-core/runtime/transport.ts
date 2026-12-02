@@ -168,7 +168,12 @@ export type UrlencodedFieldPlan =
 export type MultipartContentTypePolicy =
   | { readonly kind: 'none' }
   | { readonly kind: 'fixed'; readonly value: string }
-  | { readonly kind: 'selected'; readonly admitted: readonly string[] };
+  | {
+      readonly kind: 'selected';
+      readonly admitted: readonly string[];
+      // Index-aligned with `admitted`: whether the caller's bytes under that media are a multipart body oasts does not frame, whose boundary the caller's `contentType` names.
+      readonly callerBoundary?: readonly boolean[];
+    };
 
 // A part whose body is a single value, serialized by its payload kind.
 type MultipartValueContent = {
@@ -1267,16 +1272,19 @@ const mediaItself = (entry: string): string => entry;
 
 // Returns the matching entry alongside its index. Callers that key a parallel array by position
 // take the index; the content-discriminated body takes the entry, which is how it reaches its
-// encoder without indexing back into the array the index came from.
+// encoder without indexing back into the array the index came from. An entry `callerBoundary`
+// marks matches whatever `boundary` the caller names, which the selection carries as `boundary`.
 function selectedMediaType<T>(
   input: unknown,
   admitted: readonly T[],
   mediaOf: (entry: T) => string,
+  callerBoundary: readonly boolean[] = [],
 ): {
   readonly declared: string;
   readonly concrete: string;
   readonly index: number;
   readonly entry: T;
+  readonly boundary: string | undefined;
 } {
   if (typeof input !== 'string') {
     throw new TypeError('a concrete contentType selection is required');
@@ -1296,7 +1304,9 @@ function selectedMediaType<T>(
       const exact =
         parsed.type === actual.type &&
         parsed.subtype === actual.subtype &&
-        sameParameters(parsed, actual);
+        (callerBoundary[index]
+          ? sameParameters(withoutBoundary(parsed), withoutBoundary(actual))
+          : sameParameters(parsed, actual));
       const range =
         parsed.type === actual.type && parsed.subtype === '*' && parsed.parameters.length === 0;
       const any = parsed.type === '*' && parsed.subtype === '*' && parsed.parameters.length === 0;
@@ -1305,11 +1315,28 @@ function selectedMediaType<T>(
         (tier === 'range' && range) ||
         (tier === 'any' && any)
       ) {
-        return { declared, concrete: serializeMediaType(actual), index, entry };
+        const boundary = actual.parameters.find(([name]) => name === 'boundary')?.[1];
+        return { declared, concrete: serializeMediaType(actual), index, entry, boundary };
       }
     }
   }
   throw new TypeError('contentType does not match an admitted media type');
+}
+
+function withoutBoundary(parsed: ParsedMediaType): ParsedMediaType {
+  return { ...parsed, parameters: parsed.parameters.filter(([name]) => name !== 'boundary') };
+}
+
+// The selected media of a part whose caller selects it, refusing a multipart body oasts does not frame when the caller names no boundary for it, since its parts cannot be read without one.
+function selectedPartMedia(
+  selected: unknown,
+  policy: { readonly admitted: readonly string[]; readonly callerBoundary?: readonly boolean[] },
+): { readonly concrete: string; readonly index: number } {
+  const chosen = selectedMediaType(selected, policy.admitted, mediaItself, policy.callerBoundary);
+  if (policy.callerBoundary?.[chosen.index] === true && !chosen.boundary) {
+    throw new TypeError('contentType must name the boundary of the multipart body it carries');
+  }
+  return chosen;
 }
 
 /** Whether `selected` names a byte media of a part whose media mix text and bytes, matched as the encoder matches it, so a request check skips the upload its schema does not describe; a selection the encoder refuses names none, and the check still runs. */
@@ -1317,9 +1344,12 @@ export function selectsUploadMedia(
   selected: unknown,
   admitted: readonly string[],
   payloads: readonly MultipartValueContent['payload'][],
+  callerBoundary: readonly boolean[] = [],
 ): boolean {
   try {
-    return payloads[selectedMediaType(selected, admitted, mediaItself).index] === 'binary';
+    return (
+      payloads[selectedMediaType(selected, admitted, mediaItself, callerBoundary).index] === 'binary'
+    );
   } catch {
     return false;
   }
@@ -1532,9 +1562,10 @@ function multipartMedia(
     }
     return { contentType: plan.contentType.value, payload: plan.payload };
   }
-  const admitted =
-    plan.contentType.kind === 'fixed' ? [plan.contentType.value] : plan.contentType.admitted;
-  const chosen = selectedMediaType(selected, admitted, mediaItself);
+  const chosen = selectedPartMedia(
+    selected,
+    plan.contentType.kind === 'fixed' ? { admitted: [plan.contentType.value] } : plan.contentType,
+  );
   // `payloads` is absent only for the fixed single-media wrapper case, which has one payload kind.
   const payload = plan.payloads === undefined ? plan.payload : plan.payloads[chosen.index];
   if (payload === undefined) {
@@ -1835,7 +1866,7 @@ function positionalMedia(
   if (plan.contentType.kind === 'fixed') {
     return { contentType: plan.contentType.value, payload: plan.payload };
   }
-  const chosen = selectedMediaType(selected, plan.contentType.admitted, mediaItself);
+  const chosen = selectedPartMedia(selected, plan.contentType);
   const payload = plan.payloads === undefined ? plan.payload : plan.payloads[chosen.index];
   if (payload === undefined) {
     throw new TypeError(

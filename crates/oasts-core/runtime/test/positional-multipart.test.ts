@@ -6,6 +6,7 @@ import {
   createTransport,
   discriminatedBody,
   execute,
+  multipartBody,
   positionalMultipartBody,
   positionalPartValues,
   selectsUploadMedia,
@@ -726,6 +727,117 @@ describe("array-modelled multipart/form-data request body", () => {
   });
 });
 
+describe("a part carrying a multipart body oasts does not frame", () => {
+  const framed = "--Ab\r\nContent-Type: text/plain\r\n\r\nhi\r\n--Ab--";
+  const plan = {
+    prefix: [
+      {
+        naming: { kind: "unnamed" },
+        payload: "binary",
+        contentType: { kind: "selected", admitted: ["multipart/mixed"], callerBoundary: [true] },
+        payloads: ["binary"],
+        wrapper: true,
+      },
+      {
+        naming: { kind: "unnamed" },
+        payload: "text",
+        // The range arm takes text, so a byte body selected under it would be refused.
+        contentType: {
+          kind: "selected",
+          admitted: ["text/plain", "multipart/mixed", "multipart/*"],
+          callerBoundary: [false, true, false],
+        },
+        payloads: ["text", "binary", "text"],
+        wrapper: true,
+      },
+    ],
+    rest: null,
+    required: 1,
+  } as const satisfies PositionalMultipartPlan;
+  const body = positionalMultipartBody(plan, "multipart/mixed");
+
+  test("sends the caller's bytes under the Content-Type it names, boundary included", async () => {
+    const request = await sent(body, [
+      { body: new Blob([framed]), contentType: "multipart/Mixed; boundary=Ab" },
+      { body: new Blob([framed]), contentType: 'multipart/mixed; boundary="Ab"' },
+    ]);
+    const media = "multipart/mixed; boundary=";
+    const contentType = String(request.contentType);
+    assert.ok(contentType.startsWith(media), contentType);
+    const boundary = contentType.slice(media.length);
+    assert.equal(
+      request.text,
+      `--${boundary}\r\nContent-Type: multipart/mixed; boundary=Ab\r\n\r\n${framed}\r\n` +
+        `--${boundary}\r\nContent-Type: multipart/mixed; boundary=Ab\r\n\r\n${framed}\r\n` +
+        `--${boundary}--`,
+    );
+  });
+
+  test("refuses a Content-Type that names no boundary, an empty one, or a parameter the media type does not declare", async () => {
+    for (const [contentType, message] of [
+      ["multipart/mixed", "contentType must name the boundary of the multipart body it carries"],
+      [
+        'multipart/mixed; boundary=""',
+        "contentType must name the boundary of the multipart body it carries",
+      ],
+      [
+        'multipart/mixed; boundary="A\r\nb"',
+        "contentType must be a well-formed concrete media type",
+      ],
+      [
+        "multipart/mixed; boundary=Ab; charset=utf-8",
+        "contentType does not match an admitted media type",
+      ],
+    ] as const) {
+      assert.equal(
+        await encodeFailure(body, [{ body: new Blob([framed]), contentType }]),
+        message,
+        contentType,
+      );
+    }
+    // A list keeps the rule for its multipart arm alone.
+    assert.equal(
+      await encodeFailure(body, [
+        { body: new Blob([framed]), contentType: "multipart/mixed; boundary=Ab" },
+        { body: new Blob([framed]), contentType: "multipart/mixed" },
+      ]),
+      "contentType must name the boundary of the multipart body it carries",
+    );
+  });
+
+  test("takes the caller's boundary for a part by name", async () => {
+    const byName = multipartBody([
+      {
+        name: "archive",
+        required: true,
+        repeated: false,
+        wrapper: true,
+        payload: "binary",
+        contentType: { kind: "selected", admitted: ["multipart/mixed"], callerBoundary: [true] },
+        payloads: ["binary"],
+        filename: false,
+      },
+    ]);
+    const request = await sent(byName, {
+      archive: { body: new Blob([framed]), contentType: "multipart/mixed; boundary=Ab" },
+    });
+    const media = "multipart/form-data; boundary=";
+    const contentType = String(request.contentType);
+    assert.ok(contentType.startsWith(media), contentType);
+    const boundary = contentType.slice(media.length);
+    assert.equal(
+      request.text,
+      `--${boundary}\r\nContent-Disposition: form-data; name="archive"\r\nContent-Type: multipart/mixed; boundary=Ab\r\n\r\n${framed}\r\n--${boundary}--`,
+    );
+    assert.equal(
+      await encodeFailure(byName, {
+        archive: { body: new Blob([framed]), contentType: "multipart/mixed" },
+      }),
+      "contentType must name the boundary of the multipart body it carries",
+    );
+  });
+});
+
 describe("selectsUploadMedia", () => {
   const admitted = ["text/css", "image/png", "image/*", "application/json"];
   const payloads = ["text", "binary", "binary", "json"] as const;
@@ -746,6 +858,17 @@ describe("selectsUploadMedia", () => {
       assert.equal(selectsUploadMedia(selected, admitted, payloads), expected);
     });
   }
+
+  test("matches a multipart arm whose caller names the boundary whatever boundary it names, and leaves the refusal of none to the encoder", () => {
+    const multipart = ["text/plain", "multipart/mixed"];
+    const kinds = ["text", "binary"] as const;
+    assert.equal(
+      selectsUploadMedia("multipart/mixed; boundary=Ab", multipart, kinds, [false, true]),
+      true,
+    );
+    assert.equal(selectsUploadMedia("multipart/mixed", multipart, kinds, [false, true]), true);
+    assert.equal(selectsUploadMedia("multipart/mixed; boundary=Ab", multipart, kinds), false);
+  });
 });
 
 describe("positionalPartValues", () => {

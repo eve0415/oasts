@@ -3399,6 +3399,7 @@ mod tests {
                         all_concrete: true,
                         binary_upload: true,
                         declared: false,
+                        caller_boundary: Vec::new(),
                     },
                     encoding_source: None,
                 },
