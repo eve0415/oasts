@@ -13116,6 +13116,19 @@ mod tests {
                 "{content}"
             );
         }
+        // A closed tuple has no rest to read past its prefix.
+        let document = positional_document(
+            json!({ "multipart/mixed": {
+                "schema": { "type": "array", "prefixItems": [{ "type": "string" }, { "type": "string" }], "items": false, "uniqueItems": true },
+                "prefixEncoding": [{ "contentType": "text/plain" }, { "contentType": "text/plain" }]
+            } }),
+            json!({}),
+        );
+        let content = emit_validated_operation(document, "upload", true, false);
+        assert!(
+            content.contains("  validateUploadRequestBodyParts(positionalPartValues(input.body, [{ wrapped: false }, { wrapped: false }], null), [\"body\"], requestIssues);\n"),
+            "{content}"
+        );
         // `contains` on its own is still a whole-body check.
         let document = positional_document(
             json!({ "multipart/mixed": {
