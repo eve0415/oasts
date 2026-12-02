@@ -3163,11 +3163,12 @@ fn stream_response_plan(
 
 /// The bytes one streamed part body may hold: the `maxLength` of a value carried as bytes, which counts octets there (§4.14.3.2), and otherwise `MULTIPART_STREAM_PART_LIMIT`.
 /// A part decoded by the media it arrives under may be text, whose `maxLength` counts characters rather than bytes, so it keeps the default.
+/// A nested part carries an array, which never decodes to bytes, so it keeps the default as well.
 fn stream_part_limit(
     shape: &MultipartResponseShape,
     projector: &PrimitiveDomainProjector<'_>,
 ) -> u64 {
-    if shape.payload != MultipartResponsePayload::Binary || shape.nested.is_some() {
+    if shape.payload != MultipartResponsePayload::Binary {
         return MULTIPART_STREAM_PART_LIMIT;
     }
     let resolved = projector
@@ -5504,7 +5505,7 @@ fn stream_item_checked(
     };
     Some(
         match encoding.and_then(|encoding| encoding.content_type.as_deref()) {
-            Some(declared) => !declared.is_empty() && declared.iter().all(|value| textual(value)),
+            Some(declared) => declared.iter().all(|value| textual(value)),
             None => textual(
                 default_part_media(
                     &value,
@@ -15965,6 +15966,14 @@ mod tests {
                     "text",
                     json!({ "multipart/mixed": { "itemSchema": { "type": "string", "maxLength": 10 } } }),
                 ),
+                // A nested part is split into parts of its own, so a length on it bounds no part body.
+                (
+                    "nested",
+                    json!({ "multipart/mixed": {
+                        "itemSchema": { "type": "array", "prefixItems": [{ "type": "string" }], "maxLength": 10 },
+                        "itemEncoding": { "contentType": "multipart/mixed", "prefixEncoding": [{}] }
+                    } }),
+                ),
             ],
         );
         document["components"]["schemas"]["Clip"] = bounded(1024);
@@ -15983,6 +15992,10 @@ mod tests {
                 ),
                 ("below", Some(("stream<binary>".to_owned(), 1024, false))),
                 ("form", Some(("stream<binary>".to_owned(), 2048, false))),
+                (
+                    "nested",
+                    Some(("stream<[text, ...wire]>".to_owned(), 67_108_864, false))
+                ),
                 ("text", Some(("stream<text>".to_owned(), 67_108_864, true))),
             ]
         );
