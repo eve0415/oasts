@@ -867,27 +867,47 @@ fn body_transform_refusals(
             .transform_facts()
             .reaches_kind(&items.schema, TransformKind::IntegerBigInt) =>
         {
-            let framing = match items.kind {
-                // A multipart stream request body is planned as the caller's bytes, never as items, so it never reaches here.
-                SequenceKind::JsonLines | SequenceKind::JsonSeq | SequenceKind::Multipart => {
-                    "each item is framed with JSON.stringify, which cannot write a bigint"
-                }
-                SequenceKind::SseJson => {
-                    "each event's data is framed with JSON.stringify, which cannot write a bigint"
-                }
-                SequenceKind::SseText { .. } => {
-                    "each event is framed from its data, event, id and retry fields as text, which refuses a bigint there and drops any other field"
-                }
-            };
             diagnostics.push(source_diagnostic(
                 CODE_UNCONVERTIBLE_TRANSFORM,
                 format!(
-                    "request body '{media}': the item schema applies an int64 transform, but {framing}; set the integer representation back to number"
+                    "request body '{media}': the item schema applies an int64 transform, but {}; set the integer representation back to number",
+                    request_item_framing(items.kind)
                 ),
                 source,
             ));
         }
+        // The parts of an OpenAPI 3.2 multipart stream are framed after dispatch as the caller supplies them, as a part encoded by position is, so a date/time or bigint value one carries reaches its encoder unconverted.
+        Some(BodyPlan::MultipartSequence { media, part, .. })
+            if super::client::form_field_transforms(model, &part.value) =>
+        {
+            diagnostics.push(source_diagnostic(
+                CODE_UNCONVERTIBLE_TRANSFORM,
+                format!(
+                    "request body '{media}': the item schema applies a date/time or bigint conversion, but {}; set the representation back to string, or the integer representation back to number",
+                    request_item_framing(SequenceKind::Multipart)
+                ),
+                &part.value.source,
+            ));
+        }
         _ => {}
+    }
+}
+
+/// How an OpenAPI 3.2 sequential request body frames each item, which is why a conversion its item schema applies never reaches the wire.
+fn request_item_framing(kind: SequenceKind) -> &'static str {
+    match kind {
+        SequenceKind::JsonLines | SequenceKind::JsonSeq => {
+            "each item is framed with JSON.stringify, which cannot write a bigint"
+        }
+        SequenceKind::SseJson => {
+            "each event's data is framed with JSON.stringify, which cannot write a bigint"
+        }
+        SequenceKind::SseText { .. } => {
+            "each event is framed from its data, event, id and retry fields as text, which refuses a bigint there and drops any other field"
+        }
+        SequenceKind::Multipart => {
+            "each part is framed as the caller supplies it, so its encoder does not carry the conversion through"
+        }
     }
 }
 
@@ -1909,6 +1929,7 @@ fn collect_non_json_body_roots(
         | BodyPlan::TopLevelText { .. }
         | BodyPlan::TopLevelBinary { .. }
         | BodyPlan::PositionalMultipart { .. }
+        | BodyPlan::MultipartSequence { .. }
         | BodyPlan::TopLevelStream { .. }
         | BodyPlan::Sequence { .. } => {}
     }
@@ -1939,6 +1960,7 @@ fn request_body_schema(
         | BodyPlan::TopLevelText { .. }
         | BodyPlan::TopLevelBinary { .. }
         | BodyPlan::PositionalMultipart { .. }
+        | BodyPlan::MultipartSequence { .. }
         | BodyPlan::TopLevelStream { .. }
         | BodyPlan::Sequence { .. } => SchemaNode::Any {
             meta: operation_schema_meta(source),
@@ -7445,6 +7467,50 @@ mod operation_pair_tests {
             ],
             "{diagnostics:#?}"
         );
+    }
+
+    #[test]
+    fn a_converting_item_schema_of_a_streamed_multipart_request_is_refused() {
+        // OAS 3.2 §4.14.3.1.1: each item is one part, framed after dispatch as the caller supplies it, so no codec converts it on the way out.
+        let streamed = |item: Value, content_type: &str| {
+            json!({
+                "openapi": "3.2.0",
+                "info": { "title": "t", "version": "1" },
+                "paths": { "/parts": { "post": {
+                    "operationId": "sendParts",
+                    "requestBody": { "required": true, "content": { "multipart/mixed": {
+                        "itemSchema": item,
+                        "itemEncoding": { "contentType": content_type }
+                    } } },
+                    "responses": { "204": { "description": "ok" } }
+                } } }
+            })
+        };
+        let refusal = "request body 'multipart/mixed': the item schema applies a date/time or bigint conversion, but each part is framed as the caller supplies it, so its encoder does not carry the conversion through; set the representation back to string, or the integer representation back to number";
+        for (item, content_type, mode) in [
+            (
+                json!({ "type": "string", "format": "date-time" }),
+                "text/plain",
+                date_mode as fn(&mut ResolvedConfig),
+            ),
+            (
+                json!({ "type": "integer", "format": "int64" }),
+                "application/json",
+                bigint_mode,
+            ),
+        ] {
+            let (_files, diagnostics, has_errors) =
+                compile_document(streamed(item, content_type), mode);
+            assert!(has_errors, "{diagnostics:#?}");
+            assert_eq!(refused(&diagnostics), [refusal], "{diagnostics:#?}");
+        }
+        // An item no representation converts is sent as it is.
+        let (_files, diagnostics, has_errors) = compile_document(
+            streamed(json!({ "type": "string" }), "text/plain"),
+            date_mode,
+        );
+        assert!(!has_errors, "{diagnostics:#?}");
+        assert!(refused(&diagnostics).is_empty(), "{diagnostics:#?}");
     }
 
     #[test]

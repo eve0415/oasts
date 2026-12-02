@@ -717,6 +717,8 @@ fn merge_emission(
 /// The TypeScript globals the types and client artifacts name for a stream: bytes are `ReadableStream<Uint8Array>`, a response stream of items is `AsyncIterable<Item>`, and an OpenAPI 3.2 sequential request body takes all three, `ReadableStream<Uint8Array> | AsyncIterable<Item> | Iterable<Item>`.
 pub(super) fn stream_payload_globals(kind: StreamKind, request: bool) -> &'static [&'static str] {
     match (kind, request) {
+        // A stream of multipart parts takes no pre-framed bytes, since the encoder chooses its boundary.
+        (StreamKind::Sequence(SequenceKind::Multipart), true) => &["AsyncIterable", "Iterable"],
         (StreamKind::Sequence(_), true) => &["AsyncIterable", "Iterable", "ReadableStream"],
         (StreamKind::Sse | StreamKind::Raw, true) | (StreamKind::Raw, false) => &["ReadableStream"],
         (StreamKind::Sse | StreamKind::Sequence(_), false) => &["AsyncIterable"],
@@ -4193,7 +4195,7 @@ impl Emitter<'_, '_> {
         // An OpenAPI 3.2 sequential request body takes that tradeoff the other way: it accepts the items themselves, framed only as fetch reads the body, with no per-item transform or validation, so they are typed on the wire surface, and a framing failure surfaces as fetch's own rejection, which the result reports as the `network` outcome.
         // A byte stream is still accepted as items the caller already framed.
         match (stream, position) {
-            // Not yet sent part by part: an OpenAPI 3.2 multipart stream request body is the caller's bytes, rendered by its essence as a multipart body without a stream is.
+            // An OpenAPI 3.2 multipart stream request body is rendered by its essence, as a buffered multipart body is: the part type the caller hands over is the client plan's, not the schema's alone.
             (Some(StreamKind::Sequence(SequenceKind::Multipart)), TypePosition::Request) => {}
             (Some(StreamKind::Sse | StreamKind::Raw), TypePosition::Request) => {
                 return "ReadableStream<Uint8Array>".to_owned();
@@ -6064,11 +6066,12 @@ pub(super) fn request_body_validator_positions<'a>(
             .unwrap_or_default(),
         // None of these carries a schema value a validator or a transform could bind to: a text
         // body renders `string` whatever its schema says, binary bodies are opaque bytes, and a
-        // streaming or sequential body has no whole value at all.
+        // streaming or sequential body has no whole value at all, a stream of multipart parts included.
         BodyPlan::TopLevelText { .. }
         | BodyPlan::TopLevelBinary { .. }
         | BodyPlan::TopLevelStream { .. }
-        | BodyPlan::Sequence { .. } => Vec::new(),
+        | BodyPlan::Sequence { .. }
+        | BodyPlan::MultipartSequence { .. } => Vec::new(),
         // Checked part by part, because a check of the whole value would see the caller's part wrappers and files rather than the items its schema describes.
         BodyPlan::PositionalMultipart { parts, .. } => {
             positional_part_positions(parts, &base, body.required)

@@ -10,7 +10,7 @@ use crate::client_model::{
     OperationPlan, ParameterPlan, PartHeaderPlan, PartMediaPlan, PartNaming, PartPosition,
     PartValueType, PayloadDisposition, PayloadKind, PositionalPartPlan, PositionalPartsPlan,
     PositionalResponsePart, PositionalResponsePlan, QuerystringEncoding, QuerystringPlan,
-    ResponseMatchKind, ResponseMediaPlan, ResponsePlan, StreamItems,
+    ResponseMatchKind, ResponseMediaPlan, ResponsePlan,
 };
 use crate::config::{
     AuthEnforcement, CacheMode, CredentialsMode, DocumentationConfig, FetchDefaults, RedirectMode,
@@ -94,8 +94,8 @@ pub(crate) fn emit_client_from_model(
             if body_sends_event_stream(body) {
                 helper_ids.insert(SSE_ENCODE_REGION.to_owned());
             }
-            for_each_stream_items(body, &mut |items| {
-                helper_ids.insert(sequence_encoder(items.kind).0.to_owned());
+            for_each_stream_kind(body, &mut |kind| {
+                helper_ids.insert(sequence_encoder(kind).0.to_owned());
             });
         }
         let relative_path = format!("{}/operations/{file_base}.ts", model.dirs.client);
@@ -403,8 +403,8 @@ fn emit_operation(
             })
     }) || plan.body_plan.as_ref().is_some_and(|body| {
         let mut names = false;
-        for_each_stream_items(body, &mut |items| {
-            names |= StreamKind::Sequence(items.kind).names_sse_event(true);
+        for_each_stream_kind(body, &mut |kind| {
+            names |= StreamKind::Sequence(kind).names_sse_event(true);
         });
         names
     });
@@ -748,8 +748,8 @@ fn emit_operation(
         helper_names.insert(RAW_STREAM_READER);
     }
     if let Some(body) = &plan.body_plan {
-        for_each_stream_items(body, &mut |items| {
-            helper_names.insert(sequence_encoder(items.kind).1);
+        for_each_stream_kind(body, &mut |kind| {
+            helper_names.insert(sequence_encoder(kind).1);
         });
     }
     if !helper_names.is_empty() {
@@ -2468,6 +2468,7 @@ const CLIENT_MODULE_BINDINGS: &[&str] = &[
     "jsonBody",
     "jsonQuerystring",
     "multipartBody",
+    "multipartStreamBody",
     "mutualTlsCredential",
     "positionalMultipartBody",
     "positionalPartValues",
@@ -2481,9 +2482,11 @@ const CLIENT_MODULE_BINDINGS: &[&str] = &[
     // runtime/serialize
     "decodeJsonSequence",
     "decodeMultipartResponse",
+    "decodeMultipartStream",
     "decodePositionalMultipartResponse",
     "encodeJsonLines",
     "encodeJsonSeq",
+    "encodeMultipartStream",
     "encodeSseEvents",
     "encodeSseTextEvents",
     // validators/runtime
@@ -2619,7 +2622,8 @@ fn body_uses_json_alias(plan: &BodyPlan) -> bool {
         | BodyPlan::Sequence { .. }
         | BodyPlan::FormUrlencoded { .. }
         | BodyPlan::Multipart { .. }
-        | BodyPlan::PositionalMultipart { .. } => false,
+        | BodyPlan::PositionalMultipart { .. }
+        | BodyPlan::MultipartSequence { .. } => false,
     }
 }
 
@@ -2671,15 +2675,24 @@ fn collect_positional_part_imports(
     imports: &mut BTreeMap<String, BTreeSet<String>>,
 ) {
     for part in parts.prefix.iter().chain(&parts.rest) {
-        collect_form_field_imports(renderer, std::slice::from_ref(&part.value), axis, imports);
-        for header in &part.headers {
-            renderer.collect_operation_imports(
-                &header.schema,
-                TypePosition::Request,
-                TypeAxis::Wire,
-                imports,
-            );
-        }
+        collect_positional_part_import(renderer, part, axis, imports);
+    }
+}
+
+fn collect_positional_part_import(
+    renderer: &TypesEmitter<'_, '_>,
+    part: &PositionalPartPlan,
+    axis: TypeAxis,
+    imports: &mut BTreeMap<String, BTreeSet<String>>,
+) {
+    collect_form_field_imports(renderer, std::slice::from_ref(&part.value), axis, imports);
+    for header in &part.headers {
+        renderer.collect_operation_imports(
+            &header.schema,
+            TypePosition::Request,
+            TypeAxis::Wire,
+            imports,
+        );
     }
 }
 
@@ -2714,6 +2727,9 @@ fn collect_body_imports(
         BodyPlan::PositionalMultipart { parts, .. } => {
             collect_positional_part_imports(renderer, parts, axis, imports);
         }
+        BodyPlan::MultipartSequence { part, .. } => {
+            collect_positional_part_import(renderer, part, axis, imports);
+        }
         BodyPlan::Json { .. }
         | BodyPlan::TopLevelText { .. }
         | BodyPlan::TopLevelBinary { .. }
@@ -2721,16 +2737,17 @@ fn collect_body_imports(
     }
 }
 
-/// Visits the items of every OpenAPI 3.2 sequential arm of a body, a discriminated body's arms included.
-fn for_each_stream_items<'plan>(plan: &'plan BodyPlan, visit: &mut impl FnMut(&'plan StreamItems)) {
+/// Visits how every OpenAPI 3.2 sequential arm of a body frames its items, a discriminated body's arms included: a stream of multipart parts as `SequenceKind::Multipart`.
+fn for_each_stream_kind(plan: &BodyPlan, visit: &mut impl FnMut(SequenceKind)) {
     match plan {
         BodyPlan::TopLevelStream {
             items: Some(items), ..
         }
-        | BodyPlan::Sequence { items, .. } => visit(items),
+        | BodyPlan::Sequence { items, .. } => visit(items.kind),
+        BodyPlan::MultipartSequence { .. } => visit(SequenceKind::Multipart),
         BodyPlan::ContentTypeDiscriminated { arms, .. } => {
             for arm in arms {
-                for_each_stream_items(&arm.plan, visit);
+                for_each_stream_kind(&arm.plan, visit);
             }
         }
         BodyPlan::Json { .. }
@@ -2774,7 +2791,8 @@ fn json_body_count(plan: &BodyPlan) -> usize {
         | BodyPlan::Sequence { .. }
         | BodyPlan::FormUrlencoded { .. }
         | BodyPlan::Multipart { .. }
-        | BodyPlan::PositionalMultipart { .. } => 0,
+        | BodyPlan::PositionalMultipart { .. }
+        | BodyPlan::MultipartSequence { .. } => 0,
     }
 }
 
@@ -2987,6 +3005,11 @@ fn render_body_input(
         BodyPlan::TopLevelBinary { .. } => "Uint8Array".to_owned(),
         BodyPlan::PositionalMultipart { parts, .. } => {
             render_positional_input(renderer, parts, indent, axis)
+        }
+        // Each item is what the rest element of a body encoded by position takes; a part is read only once the stream is, so a source still producing parts is taken as it is.
+        BodyPlan::MultipartSequence { part, .. } => {
+            let item = render_positional_part_input(renderer, part, indent, axis);
+            format!("AsyncIterable<{item}> | Iterable<{item}>")
         }
         BodyPlan::TopLevelStream { items: None, .. } => "ReadableStream<Uint8Array>".to_owned(),
         // The same rule the types artifact renders the body with, so the two cannot disagree.
@@ -3283,6 +3306,7 @@ fn body_excludes_null(plan: &BodyPlan) -> bool {
     }
     match plan {
         BodyPlan::PositionalMultipart { parts, .. } => parts_exclude_null(parts),
+        BodyPlan::MultipartSequence { part, .. } => field_excludes_null(&part.value),
         BodyPlan::Multipart { fields, .. } => fields.iter().any(field_excludes_null),
         BodyPlan::ContentTypeDiscriminated { arms, .. } => {
             arms.iter().any(|arm| body_excludes_null(&arm.plan))
@@ -4741,7 +4765,7 @@ fn auth_kind_param(kind: &AuthKind) -> Option<&str> {
 /// clause; keeping it a fixed sorted table rather than a collected set is what makes the clause
 /// byte-stable across runs without allocating a set per module. `transport_value_imports_are_sorted`
 /// pins the ordering.
-const TRANSPORT_VALUE_IMPORTS: [&str; 25] = [
+const TRANSPORT_VALUE_IMPORTS: [&str; 26] = [
     "authAlternatives",
     "basicCredential",
     "bearerCredential",
@@ -4756,6 +4780,7 @@ const TRANSPORT_VALUE_IMPORTS: [&str; 25] = [
     "jsonBody",
     "jsonQuerystring",
     "multipartBody",
+    "multipartStreamBody",
     "mutualTlsCredential",
     "positionalMultipartBody",
     "positionalPartValues",
@@ -4794,6 +4819,7 @@ fn body_encoder_name(plan: &BodyPlan) -> &'static str {
         BodyPlan::FormUrlencoded { .. } => "urlencodedBody",
         BodyPlan::Multipart { .. } => "multipartBody",
         BodyPlan::PositionalMultipart { .. } => "positionalMultipartBody",
+        BodyPlan::MultipartSequence { .. } => "multipartStreamBody",
         BodyPlan::ContentTypeDiscriminated { .. } => "discriminatedBody",
     }
 }
@@ -4895,6 +4921,15 @@ fn write_body_descriptor(
             push_indent(output, indent);
             output.push_str("}, ");
             output.push_str(&render_ts_string(media));
+            output.push(')');
+        }
+        BodyPlan::MultipartSequence { media, part, .. } => {
+            output.push_str("multipartStreamBody(");
+            output.push_str(&render_ts_string(media));
+            output.push_str(", ");
+            write_positional_part(output, model, part);
+            output.push_str(", ");
+            output.push_str(sequence_encoder(SequenceKind::Multipart).1);
             output.push(')');
         }
         BodyPlan::ContentTypeDiscriminated { arms, .. } => {
@@ -5525,6 +5560,8 @@ const POSITIONAL_RESPONSE_DECODER: &str = "decodePositionalMultipartResponse";
 /// The OpenAPI 3.2 multipart stream decoder, which builds on `multipart-response` and `stream-raw`.
 const MULTIPART_STREAM_REGION: &str = "multipart-stream";
 const MULTIPART_STREAM_DECODER: &str = "decodeMultipartStream";
+/// The OpenAPI 3.2 multipart stream encoder, which frames each part with the force-included `multipart` region's functions.
+const MULTIPART_STREAM_ENCODE_REGION: &str = "multipart-stream-encode";
 
 /// The two streaming regions and their exports. `sse-decode` builds on `stream-raw`'s saturating
 /// progress counter, so selecting the first always selects the second; a raw-only client selects
@@ -5597,18 +5634,17 @@ fn body_sends_event_stream(plan: &BodyPlan) -> bool {
         | BodyPlan::Sequence { .. }
         | BodyPlan::FormUrlencoded { .. }
         | BodyPlan::Multipart { .. }
-        | BodyPlan::PositionalMultipart { .. } => false,
+        | BodyPlan::PositionalMultipart { .. }
+        | BodyPlan::MultipartSequence { .. } => false,
     }
 }
 
 /// The `serialize.ts` region and export that frame one OpenAPI 3.2 sequential request body's items. Unlike the caller-composed encoder above, the operation module imports this one, because `iterableBody` calls it.
 fn sequence_encoder(kind: SequenceKind) -> (&'static str, &'static str) {
     match kind {
-        // A multipart stream request body is planned as the caller's bytes, never as items, so it never reaches here.
-        SequenceKind::JsonLines | SequenceKind::Multipart => {
-            (SEQUENCE_ENCODE_REGION, "encodeJsonLines")
-        }
+        SequenceKind::JsonLines => (SEQUENCE_ENCODE_REGION, "encodeJsonLines"),
         SequenceKind::JsonSeq => (SEQUENCE_ENCODE_REGION, "encodeJsonSeq"),
+        SequenceKind::Multipart => (MULTIPART_STREAM_ENCODE_REGION, "encodeMultipartStream"),
         SequenceKind::SseJson => (SSE_ENCODE_REGION, "encodeSseEvents"),
         SequenceKind::SseText { .. } => (SSE_ENCODE_REGION, "encodeSseTextEvents"),
     }
@@ -13766,32 +13802,62 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_multipart_request_body_streamed_by_item_schema_is_sent_as_the_callers_bytes() {
-        // OAS 3.2 §4.15.4.8 as a request body: until parts are encoded one by one, the caller supplies the whole multipart body.
-        let document = json!({
-            "openapi": "3.2.0",
+    /// An operation `send` whose required request body has the one media type given.
+    fn streamed_request_document(version: &str, content: Value) -> Value {
+        json!({
+            "openapi": version,
             "info": { "title": "t", "version": "1" },
             "paths": { "/images": { "post": {
                 "operationId": "send",
-                "requestBody": { "required": true, "content": { "multipart/mixed": {
-                    "itemSchema": { "$comment": "A single data image from the device" },
-                    "itemEncoding": { "contentType": "image/jpg" }
-                } } },
+                "requestBody": { "required": true, "content": content },
                 "responses": { "204": { "description": "ok" } }
             } } }
-        });
+        })
+    }
+
+    #[test]
+    fn a_multipart_request_body_streamed_by_item_schema_frames_each_upload_as_a_part() {
+        // OAS 3.2 §4.15.4.8 as a request body: every image is one part, taken from the caller's iterable as the body is sent.
+        let document = streamed_request_document(
+            "3.2.0",
+            json!({ "multipart/mixed": {
+                "itemSchema": { "$comment": "A single data image from the device" },
+                "itemEncoding": { "contentType": "image/jpg" }
+            } }),
+        );
         let (files, diagnostics) = emit_validated_files(&document, true, true);
         assert!(diagnostics.is_empty(), "{diagnostics:#?}");
         let content = operation_file(&files, "send");
         assert!(
-            content.contains("export type SendInput = {\n  body: Uint8Array;\n};"),
+            content.contains(
+                "export type SendInput = {\n  body: AsyncIterable<Blob | File> | Iterable<Blob | File>;\n};"
+            ),
             "{content}"
         );
         assert!(
-            content.contains("  body: binaryBody(\"multipart/mixed\"),\n"),
+            content.contains(
+                "  body: multipartStreamBody(\"multipart/mixed\", { naming: { kind: \"unnamed\" }, payload: \"binary\", contentType: { kind: \"fixed\", value: \"image/jpg\" }, wrapper: false }, encodeMultipartStream),\n"
+            ),
             "{content}"
         );
+        assert!(
+            content.contains(
+                "import { encodeMultipartStream } from \"../../runtime/serialize.js\";\n"
+            ),
+            "{content}"
+        );
+        assert!(
+            content.contains("import { execute, executeOrThrow, multipartStreamBody, type CallOptions, type OperationDescriptor, type Transport } from \"../../runtime/transport.js\";\n"),
+            "{content}"
+        );
+        // The parts are never validated, so the body binds no check.
+        assert!(!content.contains("validate"), "{content}");
+        let serialize = runtime_file(&files, "serialize.ts");
+        assert!(
+            serialize.contains("export function encodeMultipartStream("),
+            "{serialize}"
+        );
+        assert!(!serialize.contains("decodeMultipartStream"), "{serialize}");
         let types = generated_file(&files, "types/operations/send.ts");
         assert!(
             types.contains(
@@ -13803,6 +13869,211 @@ mod tests {
             types.contains("export type SendRequest = {\n  body: unknown;\n};"),
             "{types}"
         );
+    }
+
+    #[test]
+    fn only_a_client_that_streams_multipart_request_parts_ships_the_part_stream_encoder() {
+        let buffered = streamed_request_document(
+            "3.2.0",
+            json!({ "multipart/mixed": { "schema": { "type": "array", "items": { "type": "string" } } } }),
+        );
+        let (files, diagnostics) = emit_validated_files(&buffered, true, false);
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        assert!(operation_file(&files, "send").contains("positionalMultipartBody("));
+        let serialize = runtime_file(&files, "serialize.ts");
+        assert!(
+            serialize.contains("function buildEncapsulatedPart("),
+            "{serialize}"
+        );
+        assert!(!serialize.contains("encodeMultipartStream"), "{serialize}");
+    }
+
+    #[test]
+    fn a_streamed_byte_range_request_part_takes_its_required_content_range_beside_its_body() {
+        // OAS 3.2 §4.15.4.9 as a request body: each range is sent with the Content-Range its Encoding Object requires.
+        let document = streamed_request_document(
+            "3.2.0",
+            json!({ "multipart/byteranges": {
+                "itemSchema": { "$comment": "one range" },
+                "itemEncoding": {
+                    "contentType": "video/mp4",
+                    "headers": { "Content-Range": { "required": true, "schema": { "type": "string" } } }
+                }
+            } }),
+        );
+        let (files, diagnostics) = emit_validated_files(&document, true, true);
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let content = operation_file(&files, "send");
+        assert!(
+            content.contains(
+                r#"  body: AsyncIterable<{ body: Blob | File; headers: { "Content-Range": string } }> | Iterable<{ body: Blob | File; headers: { "Content-Range": string } }>;"#
+            ),
+            "{content}"
+        );
+        assert!(
+            content.contains(
+                r#"  body: multipartStreamBody("multipart/byteranges", { naming: { kind: "unnamed" }, payload: "binary", contentType: { kind: "fixed", value: "video/mp4" }, wrapper: true, headers: [{ name: "Content-Range", required: true }] }, encodeMultipartStream),"#
+            ),
+            "{content}"
+        );
+    }
+
+    #[test]
+    fn a_streamed_json_request_part_takes_its_item_schema_type_and_imports_it() {
+        // An object item defaults to application/json (§4.15.1.1), and the operation module names its component, which the types artifact's `unknown` never does.
+        let mut document = streamed_request_document(
+            "3.2.0",
+            json!({ "multipart/mixed": { "itemSchema": { "$ref": "#/components/schemas/Note" } } }),
+        );
+        document["components"] = json!({ "schemas": { "Note": {
+            "type": "object",
+            "required": ["text"],
+            "properties": { "text": { "type": "string" } }
+        } } });
+        let (files, diagnostics) = emit_validated_files(&document, true, true);
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let content = operation_file(&files, "send");
+        assert!(
+            content.contains("import type { Note } from \"../../types/components/note.js\";\n"),
+            "{content}"
+        );
+        assert!(
+            content.contains("  body: AsyncIterable<Note> | Iterable<Note>;\n"),
+            "{content}"
+        );
+        assert!(
+            content.contains(
+                r#"  body: multipartStreamBody("multipart/mixed", { naming: { kind: "unnamed" }, payload: "json", contentType: { kind: "fixed", value: "application/json" }, wrapper: false }, encodeMultipartStream),"#
+            ),
+            "{content}"
+        );
+        let types = generated_file(&files, "types/operations/send.ts");
+        assert!(!types.contains("import"), "{types}");
+    }
+
+    #[test]
+    fn a_streamed_multipart_arm_of_a_discriminated_body_frames_parts_under_the_selected_media() {
+        let document = streamed_request_document(
+            "3.2.0",
+            json!({
+                "application/json": { "schema": { "type": "string" } },
+                "multipart/mixed": { "itemSchema": { "type": "string" } }
+            }),
+        );
+        let (files, diagnostics) = emit_validated_files(&document, true, false);
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let content = operation_file(&files, "send");
+        assert!(
+            content.contains(
+                r#"  body: { contentType: "application/json"; body: SendRequest["body"] } | { contentType: "multipart/mixed"; body: AsyncIterable<string> | Iterable<string> };"#
+            ),
+            "{content}"
+        );
+        assert!(
+            content.contains(
+                r#"    ["multipart/mixed", multipartStreamBody("multipart/mixed", { naming: { kind: "unnamed" }, payload: "text", contentType: { kind: "fixed", value: "text/plain" }, wrapper: false }, encodeMultipartStream)],"#
+            ),
+            "{content}"
+        );
+        assert!(
+            content.contains(
+                "import { encodeMultipartStream } from \"../../runtime/serialize.js\";\n"
+            ),
+            "{content}"
+        );
+    }
+
+    #[test]
+    fn a_nullable_streamed_request_part_is_typed_without_null() {
+        // The encoder refuses a null part, so a nullable item drops `null`, and a component named after the global is imported under another name.
+        let mut document = streamed_request_document(
+            "3.2.0",
+            json!({ "multipart/mixed": { "itemSchema": { "$ref": "#/components/schemas/NonNullable" } } }),
+        );
+        document["components"] = json!({ "schemas": {
+            "NonNullable": { "type": ["object", "null"], "properties": { "id": { "type": "string" } } }
+        } });
+        let (files, diagnostics) = emit_validated_files(&document, true, false);
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let content = operation_file(&files, "send");
+        assert!(
+            content.contains(
+                "import type { NonNullable as NonNullableBody } from \"../../types/components/nonnullable.js\";\n"
+            ),
+            "{content}"
+        );
+        assert!(
+            content.contains(
+                "  body: AsyncIterable<NonNullable<NonNullableBody>> | Iterable<NonNullable<NonNullableBody>>;\n"
+            ),
+            "{content}"
+        );
+    }
+
+    #[test]
+    fn a_streamed_multipart_request_reserves_no_readable_stream_global() {
+        // The caller hands over parts, never pre-framed bytes, so a component named `ReadableStream` keeps its own name.
+        let mut document = streamed_request_document(
+            "3.2.0",
+            json!({ "multipart/mixed": { "itemSchema": { "$ref": "#/components/schemas/ReadableStream" } } }),
+        );
+        document["components"] = json!({ "schemas": { "ReadableStream": { "type": "string" } } });
+        let (files, diagnostics) = emit_validated_files(&document, true, false);
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let content = operation_file(&files, "send");
+        assert!(
+            content.contains(
+                "import type { ReadableStream } from \"../../types/components/readablestream.js\";\n"
+            ),
+            "{content}"
+        );
+        assert!(
+            content.contains("  body: AsyncIterable<ReadableStream> | Iterable<ReadableStream>;\n"),
+            "{content}"
+        );
+    }
+
+    #[test]
+    fn an_item_schema_on_a_3_1_multipart_request_is_ignored_and_the_body_stays_bytes() {
+        // `itemSchema` is OpenAPI 3.2 (§4.14.3.1.1); a 3.1 multipart body other than form data is the caller's bytes, as without it.
+        let document = streamed_request_document(
+            "3.1.0",
+            json!({ "multipart/mixed": { "itemSchema": { "type": "string" } } }),
+        );
+        let (files, diagnostics) = emit_validated_files(&document, true, false);
+        let reported = diagnostics
+            .iter()
+            .map(|diagnostic| {
+                (
+                    diagnostic.code,
+                    diagnostic.json_pointer.as_deref().unwrap_or_default(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            reported,
+            [
+                (
+                    "OASTS2201",
+                    "/paths/~1images/post/requestBody/content/multipart~1mixed/itemSchema"
+                ),
+                // As without `itemSchema`: a 3.1 multipart body has no object schema to name its parts by.
+                (
+                    "OASTS5113",
+                    "/paths/~1images/post/requestBody/content/multipart~1mixed"
+                )
+            ]
+        );
+        let content = operation_file(&files, "send");
+        assert!(
+            content.contains("export type SendInput = {\n  body: Uint8Array;\n};"),
+            "{content}"
+        );
+        assert!(
+            content.contains("  body: binaryBody(\"multipart/mixed\"),\n"),
+            "{content}"
+        );
+        assert!(!runtime_file(&files, "serialize.ts").contains("encodeMultipartStream"));
     }
 
     #[test]

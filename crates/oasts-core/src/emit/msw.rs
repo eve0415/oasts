@@ -1229,9 +1229,11 @@ fn inspect_body_projection(
                 inspect_body_projection(model, &arm.plan, diagnostics);
             }
         }
+        // Not yet decoded part by part: a handler takes a streamed multipart request body as its bytes, as for a binary body.
         BodyPlan::Json { schema: None, .. }
         | BodyPlan::TopLevelText { .. }
-        | BodyPlan::TopLevelBinary { .. } => {}
+        | BodyPlan::TopLevelBinary { .. }
+        | BodyPlan::MultipartSequence { .. } => {}
     }
 }
 
@@ -1436,7 +1438,8 @@ fn render_request_body_descriptor(
         | BodyPlan::Sequence { .. }
         | BodyPlan::FormUrlencoded { .. }
         | BodyPlan::Multipart { .. }
-        | BodyPlan::PositionalMultipart { .. } => {
+        | BodyPlan::PositionalMultipart { .. }
+        | BodyPlan::MultipartSequence { .. } => {
             output.push_str("    ");
             write_request_body_media_descriptor(&mut output, model, plan)?;
             output.push_str(",\n");
@@ -1454,7 +1457,9 @@ fn write_request_body_media_descriptor(
     let (media, kind, source) = match plan {
         BodyPlan::Json { media, source, .. } => (media, "json", source),
         BodyPlan::TopLevelText { media, source, .. } => (media, "text", source),
-        BodyPlan::TopLevelBinary { media, source, .. } => (media, "binary", source),
+        // Not yet decoded part by part: a handler takes a streamed multipart request body as its bytes.
+        BodyPlan::TopLevelBinary { media, source, .. }
+        | BodyPlan::MultipartSequence { media, source, .. } => (media, "binary", source),
         BodyPlan::PositionalMultipart { media, source, .. } => {
             (media, "multipart-positional", source)
         }
@@ -1873,7 +1878,10 @@ fn render_request_body_type(
             },
         ),
         BodyPlan::TopLevelText { .. } => "string".to_owned(),
-        BodyPlan::TopLevelBinary { .. } => "Uint8Array".to_owned(),
+        // Not yet decoded part by part: a handler takes a streamed multipart request body as its bytes.
+        BodyPlan::TopLevelBinary { .. } | BodyPlan::MultipartSequence { .. } => {
+            "Uint8Array".to_owned()
+        }
         BodyPlan::PositionalMultipart { parts, .. } => {
             render_positional_handler_type(renderer, model, parts, indent)
         }
@@ -2103,7 +2111,8 @@ fn collect_request_body_imports(
         BodyPlan::Json { schema: None, .. }
         | BodyPlan::TopLevelText { .. }
         | BodyPlan::TopLevelBinary { .. }
-        | BodyPlan::TopLevelStream { .. } => {}
+        | BodyPlan::TopLevelStream { .. }
+        | BodyPlan::MultipartSequence { .. } => {}
     }
 }
 
@@ -4898,6 +4907,35 @@ paths:
             handler.contains(
                 "const responsePayloads = { [\"multipart/byteranges\"]: \"binary\" } as const;"
             ),
+            "{handler}"
+        );
+        assert!(!handler.contains("AsyncIterable"), "{handler}");
+    }
+
+    #[test]
+    fn a_multipart_request_streamed_by_item_schema_reaches_the_handler_as_bytes() {
+        // OAS 3.2 §4.15.4.8 as a request: the client frames each image as a part; a handler reads the whole multipart body as its bytes, as for a binary body.
+        let document = r#"
+openapi: 3.2.0
+info: { title: Images, version: 1.0.0 }
+paths:
+  /images:
+    post:
+      operationId: sendImages
+      requestBody:
+        required: true
+        content:
+          multipart/mixed:
+            itemSchema: { $comment: A single data image from the device }
+            itemEncoding: { contentType: image/jpg }
+      responses:
+        "204": { description: ok }
+"#;
+        let files = generate(document, MSW_CONFIG);
+        let handler = generated(&files, "msw/handlers/sendimages.ts");
+        assert!(handler.contains("body: Uint8Array;"), "{handler}");
+        assert!(
+            handler.contains("{ media: \"multipart/mixed\", kind: \"binary\", sourcePointer: "),
             "{handler}"
         );
         assert!(!handler.contains("AsyncIterable"), "{handler}");

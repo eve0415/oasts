@@ -226,6 +226,13 @@ pub enum BodyPlan {
         parts: Box<PositionalPartsPlan>,
         source: SourceRef,
     },
+    /// An OpenAPI 3.2 multipart request body streamed by `itemSchema` (§4.14.3.1.1): the caller's items, one part each, framed after dispatch under a random boundary. The one slot is planned as the rest slot of a body encoded by position, and like a sequence's items the parts are never validated or transformed.
+    MultipartSequence {
+        media: String,
+        /// Boxed: a part plan is much larger than any other body plan's fields.
+        part: Box<PositionalPartPlan>,
+        source: SourceRef,
+    },
     ContentTypeDiscriminated {
         arms: Vec<BodyPlanArm>,
         all_concrete: bool,
@@ -1193,12 +1200,23 @@ pub(crate) fn body_plan_for_media(
                     source: media.source.clone(),
                 }
             }
-            // Not yet framed part by part: the parts of an OpenAPI 3.2 multipart stream are sent as the caller's own bytes, as a multipart body that nothing orders by position is.
-            StreamKind::Sequence(SequenceKind::Multipart) => BodyPlan::TopLevelBinary {
-                media: media.full.clone(),
-                schema,
-                source: media.source.clone(),
-            },
+            StreamKind::Sequence(SequenceKind::Multipart) => {
+                match stream_slot(media)
+                    .and_then(|slot| positional_request_part(media, &slot, projector))
+                {
+                    Some(part) => BodyPlan::MultipartSequence {
+                        media: media.full.clone(),
+                        part: Box::new(part),
+                        source: media.source.clone(),
+                    },
+                    // A form-data item that names no part is refused (OASTS5106), so nothing is generated from this plan; it stays the caller's bytes only so planning stays total.
+                    None => BodyPlan::TopLevelBinary {
+                        media: media.full.clone(),
+                        schema,
+                        source: media.source.clone(),
+                    },
+                }
+            }
         }
     } else if is_json(&media.essence) {
         BodyPlan::Json {
@@ -4385,6 +4403,22 @@ fn diagnose_form_media(
     }
     // A stream of parts has no properties to name them by either: its single slot is diagnosed as the rest slot of array-modelled form data is, and its item schema is never read as an object of named parts.
     if let Some(slot) = stream_slot(media) {
+        if matches!(
+            projector
+                .resolve_schema(&slot.schema)
+                .unwrap_or(&slot.schema),
+            SchemaNode::Never { .. }
+        ) {
+            sink.push(source_diagnostic(
+                CODE_POSITIONAL_BODY_ADMITS_NO_PART,
+                format!(
+                    "request body media '{}' streams its parts by itemSchema but its item schema admits no part, and a multipart body carries at least one part (RFC 2046 §5.1.1), so every call with this body fails with outcome \"network\" once its stream is read",
+                    media.full
+                ),
+                &media.source,
+                Severity::Warning,
+            ));
+        }
         if media.essence == "multipart/form-data" {
             let slots = PositionalSlots {
                 prefix: Vec::new(),
@@ -14551,8 +14585,16 @@ mod tests {
             matches!(any_arm, Some(BodyPlan::TopLevelBinary { .. })),
             "{any_arm:#?}"
         );
+        // A stream of parts: its one slot is the item schema's, a string sent as text.
         assert!(
-            matches!(bodies["itemSchema"], Some(BodyPlan::TopLevelBinary { .. })),
+            matches!(
+                &bodies["itemSchema"],
+                Some(BodyPlan::MultipartSequence { media, part, .. })
+                    if media == "multipart/mixed"
+                        && part.naming == PartNaming::Unnamed
+                        && matches!(part.value.schema, SchemaNode::Primitive { ty: PrimitiveType::String, .. })
+                        && !part.value.admits_upload()
+            ),
             "{:#?}",
             bodies["itemSchema"]
         );
@@ -15715,6 +15757,85 @@ mod tests {
     }
 
     #[test]
+    fn a_streamed_multipart_request_body_whose_item_schema_admits_no_part_fails_every_call() {
+        // `itemSchema: false` admits no item (§4.14.3.1.1), and the only input it types, an empty iterable, errors the body once fetch reads it, since a multipart body carries at least one part (RFC 2046 §5.1.1).
+        let document = operation_document(&[
+            (
+                "mixed",
+                json!({ "multipart/mixed": { "itemSchema": false } }),
+            ),
+            (
+                "form",
+                json!({ "multipart/form-data": { "itemSchema": false } }),
+            ),
+            (
+                "one",
+                json!({ "multipart/mixed": { "itemSchema": { "type": "string" } } }),
+            ),
+        ]);
+        let (bodies, mut diagnostics) = positional_bodies(&document);
+        diagnostics.sort_by(|left, right| left.2.cmp(&right.2).then(left.0.cmp(&right.0)));
+        assert!(
+            matches!(&bodies["mixed"], Some(BodyPlan::MultipartSequence { part, .. }) if matches!(part.value.schema, SchemaNode::Never { .. })),
+            "{:#?}",
+            bodies["mixed"]
+        );
+        let message = |media: &str| {
+            format!(
+                "request body media '{media}' streams its parts by itemSchema but its item schema admits no part, and a multipart body carries at least one part (RFC 2046 §5.1.1), so every call with this body fails with outcome \"network\" once its stream is read"
+            )
+        };
+        assert_eq!(
+            diagnostics
+                .iter()
+                .map(|(code, severity, pointer, message)| (
+                    code.as_str(),
+                    *severity,
+                    pointer.as_str(),
+                    message.as_str()
+                ))
+                .filter(|(code, ..)| *code == CODE_POSITIONAL_BODY_ADMITS_NO_PART
+                    || *code == CODE_FORM_SCHEMA_PROPERTIES)
+                .map(|(code, severity, pointer, message)| (
+                    code,
+                    severity,
+                    pointer,
+                    message.starts_with("request body media")
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    CODE_FORM_SCHEMA_PROPERTIES,
+                    Severity::Error,
+                    "/paths/~1form/post/requestBody/content/multipart~1form-data",
+                    false
+                ),
+                (
+                    CODE_POSITIONAL_BODY_ADMITS_NO_PART,
+                    Severity::Warning,
+                    "/paths/~1form/post/requestBody/content/multipart~1form-data",
+                    true
+                ),
+                (
+                    CODE_POSITIONAL_BODY_ADMITS_NO_PART,
+                    Severity::Warning,
+                    "/paths/~1mixed/post/requestBody/content/multipart~1mixed",
+                    true
+                ),
+            ]
+        );
+        let no_part = diagnostics
+            .iter()
+            .filter(|(code, ..)| code == CODE_POSITIONAL_BODY_ADMITS_NO_PART)
+            .map(|(.., message)| message.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            no_part,
+            [message("multipart/form-data"), message("multipart/mixed")]
+        );
+    }
+
+    #[test]
     fn a_streamed_multipart_request_body_is_diagnosed_through_its_one_slot() {
         // OAS 3.2 §4.14.3.1.1: `itemSchema` types every part and `itemEncoding` describes every part, so the stream's one slot is diagnosed as the rest slot of a body encoded by position is.
         let string = || json!({ "type": "string" });
@@ -15773,11 +15894,22 @@ mod tests {
         ]);
         let (bodies, mut diagnostics) = positional_bodies(&document);
         diagnostics.sort_by(|left, right| left.2.cmp(&right.2));
-        // Until a stream encoder exists, a streamed request body is sent as the caller's bytes.
-        assert!(matches!(
-            bodies["images"],
-            Some(BodyPlan::TopLevelBinary { .. })
-        ));
+        // Each part is framed from one of the caller's items, here an upload under the declared media.
+        assert!(
+            matches!(
+                &bodies["images"],
+                Some(BodyPlan::MultipartSequence { part, .. })
+                    if part.naming == PartNaming::Unnamed && part.value.is_binary_upload() && part.headers.is_empty()
+            ),
+            "{:#?}",
+            bodies["images"]
+        );
+        // A form-data item that names no part is refused (OASTS5106 below), so its plan is never emitted.
+        assert!(
+            matches!(bodies["formUnnamed"], Some(BodyPlan::TopLevelBinary { .. })),
+            "{:#?}",
+            bodies["formUnnamed"]
+        );
         let pointer = |id: &str, rest: &str| {
             format!("/paths/~1{id}/post/requestBody/content/multipart~1{rest}")
         };
