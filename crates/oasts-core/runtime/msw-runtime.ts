@@ -267,6 +267,129 @@ function framedStream(
   });
 }
 
+/** A media type's type and subtype, lowercased, and its parameters, sorted by name, with a `charset` value lowercased; RFC 9110 §8.3.1. */
+export type ParsedMediaType = {
+  readonly type: string;
+  readonly subtype: string;
+  readonly parameters: readonly (readonly [string, string])[];
+};
+
+const MEDIA_TCHAR = "!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+const MEDIA_QUOTED_PAIR_PATTERN = /^[\t\x20-\x7e\x80-\xff]$/u;
+const MEDIA_QDTEXT_PATTERN = /^[\t\x20-!#-[\]-~\x80-\xff]$/u;
+const MEDIA_SAFE_PARAMETER_VALUE_PATTERN = /^[\t\x20-\x7e]*$/u;
+
+/** Parses a media type as RFC 9110 §8.3.1 writes one, or returns `null` for anything else, a repeated parameter or a value with a control character included. */
+export function parseMediaType(input: string): ParsedMediaType | null {
+  const typeEnd = consumeMediaToken(input, 0);
+  if (typeEnd === 0 || input[typeEnd] !== "/") {
+    return null;
+  }
+  const subtypeStart = typeEnd + 1;
+  const subtypeEnd = consumeMediaToken(input, subtypeStart);
+  if (subtypeEnd === subtypeStart) {
+    return null;
+  }
+
+  const parameters: [string, string][] = [];
+  const parameterNames = new Set<string>();
+  let index = subtypeEnd;
+  while (index < input.length) {
+    index = consumeMediaOws(input, index);
+    if (index === input.length || input[index] !== ";") {
+      return null;
+    }
+    index = consumeMediaOws(input, index + 1);
+    const nameStart = index;
+    index = consumeMediaToken(input, index);
+    if (index === nameStart || input[index] !== "=") {
+      return null;
+    }
+    const name = input.slice(nameStart, index).toLowerCase();
+    index += 1;
+    let value = "";
+    const tokenEnd = consumeMediaToken(input, index);
+    if (tokenEnd > index) {
+      value = input.slice(index, tokenEnd);
+      index = tokenEnd;
+    } else {
+      if (input[index] !== '"') {
+        return null;
+      }
+      index += 1;
+      let closed = false;
+      while (index < input.length) {
+        // charAt over [] because the loop condition already proves the index is in range, and it
+        // types as string rather than string | undefined without adding a check that never fires.
+        const character = input.charAt(index);
+        if (character === '"') {
+          closed = true;
+          index += 1;
+          break;
+        }
+        if (character === "\\") {
+          index += 1;
+          const escaped = input[index];
+          if (escaped === undefined || !MEDIA_QUOTED_PAIR_PATTERN.test(escaped)) {
+            return null;
+          }
+          value += escaped;
+          index += 1;
+        } else {
+          if (!MEDIA_QDTEXT_PATTERN.test(character)) {
+            return null;
+          }
+          value += character;
+          index += 1;
+        }
+      }
+      if (!closed) {
+        return null;
+      }
+    }
+    if (!MEDIA_SAFE_PARAMETER_VALUE_PATTERN.test(value) || parameterNames.has(name)) {
+      return null;
+    }
+    parameterNames.add(name);
+    parameters.push([name, name === "charset" ? value.toLowerCase() : value]);
+  }
+  parameters.sort(([left], [right]) => compareMediaAscii(left, right));
+  return {
+    type: input.slice(0, typeEnd).toLowerCase(),
+    subtype: input.slice(subtypeStart, subtypeEnd).toLowerCase(),
+    parameters,
+  };
+}
+
+function consumeMediaToken(input: string, start: number): number {
+  let index = start;
+  // The length check runs first, so charAt is only ever asked for an in-range index — which matters
+  // because `includes("")` is true for every string and would otherwise never terminate.
+  while (index < input.length && MEDIA_TCHAR.includes(input.charAt(index))) {
+    index += 1;
+  }
+  return index;
+}
+
+function consumeMediaOws(input: string, start: number): number {
+  let index = start;
+  while (input[index] === " " || input[index] === "\t") {
+    index += 1;
+  }
+  return index;
+}
+
+function compareMediaAscii(left: string, right: string): number {
+  const sharedLength = Math.min(left.length, right.length);
+  for (let index = 0; index < sharedLength; index += 1) {
+    const difference = left.charCodeAt(index) - right.charCodeAt(index);
+    if (difference !== 0) {
+      return difference;
+    }
+  }
+  return left.length - right.length;
+}
+
 /**
  * The ways a real `Request` can fail to project onto the declared operation input.
  *

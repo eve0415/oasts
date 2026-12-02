@@ -1,6 +1,12 @@
 import { HttpHandler, type DefaultBodyType, type HttpResponseResolver, type PathParams } from "msw";
 
-import { OastsHandlerError, type ApplicationPath, type SourcePointer } from "./msw-runtime.ts";
+import {
+  OastsHandlerError,
+  parseMediaType,
+  type ApplicationPath,
+  type ParsedMediaType,
+  type SourcePointer,
+} from "./msw-runtime.ts";
 
 /**
  * The body type MSW is told a handler may send.
@@ -266,15 +272,9 @@ export type RequestBodyDescriptor = {
 type RequiredRequestBodyDescriptor = RequestBodyDescriptor & { readonly required: true };
 type OptionalRequestBodyDescriptor = RequestBodyDescriptor & { readonly required: false };
 
-type ParsedBodyMediaType = {
-  readonly type: string;
-  readonly subtype: string;
-  readonly parameters: readonly (readonly [string, string])[];
-};
-
 type SelectedRequestBodyMedia = {
   readonly descriptor: RequestBodyMediaDescriptor;
-  readonly actual: ParsedBodyMediaType;
+  readonly actual: ParsedMediaType;
 };
 
 type MultipartPart = {
@@ -285,11 +285,7 @@ type MultipartPart = {
 };
 
 const BODY_UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
-const BODY_TCHAR = "!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 const BODY_TOKEN_PATTERN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/u;
-const BODY_QUOTED_PAIR_PATTERN = /^[\t\x20-\x7e\x80-\xff]$/u;
-const BODY_QDTEXT_PATTERN = /^[\t\x20-!#-[\]-~\x80-\xff]$/u;
-const BODY_SAFE_PARAMETER_VALUE_PATTERN = /^[\t\x20-\x7e]*$/u;
 
 export function projectRequestBody<T>(
   request: Request,
@@ -426,14 +422,14 @@ function selectRequestBodyMedia(
   if (contentType === null) {
     throw new TypeError("request body has no Content-Type header");
   }
-  const actual = parseBodyMediaType(contentType);
+  const actual = parseMediaType(contentType);
   if (actual === null || actual.type === "*" || actual.subtype === "*") {
     throw new TypeError("request Content-Type is not a concrete media type");
   }
   let selected: RequestBodyMediaDescriptor | undefined;
   let selectedScore = -1;
   for (const candidate of media) {
-    const declared = parseBodyMediaType(candidate.media);
+    const declared = parseMediaType(candidate.media);
     if (declared === null) {
       continue;
     }
@@ -450,8 +446,8 @@ function selectRequestBodyMedia(
 }
 
 function requestMediaScore(
-  declared: ParsedBodyMediaType,
-  actual: ParsedBodyMediaType,
+  declared: ParsedMediaType,
+  actual: ParsedMediaType,
   multipart: boolean,
 ): number {
   if (declared.type === "*" && declared.subtype === "*" && declared.parameters.length === 0) {
@@ -468,7 +464,7 @@ function requestMediaScore(
     return -1;
   }
   // The sender chooses a multipart boundary, so a boundary on either side takes no part in matching.
-  const withoutBoundary = (parameters: ParsedBodyMediaType["parameters"]) =>
+  const withoutBoundary = (parameters: ParsedMediaType["parameters"]) =>
     multipart ? parameters.filter(([name]) => name !== "boundary") : parameters;
   return sameBodyParameters(
     withoutBoundary(declared.parameters),
@@ -492,7 +488,7 @@ function sameBodyParameters(
 }
 
 function selectedBodyDiscriminant(selected: SelectedRequestBodyMedia): string {
-  const declared = parseBodyMediaType(selected.descriptor.media);
+  const declared = parseMediaType(selected.descriptor.media);
   if (declared !== null && declared.type !== "*" && declared.subtype !== "*") {
     return selected.descriptor.media;
   }
@@ -890,7 +886,7 @@ function bodyQueryPairs(body: string): readonly QueryPair[] {
 
 function decodeMultipartBody(
   bytes: Uint8Array,
-  contentType: ParsedBodyMediaType,
+  contentType: ParsedMediaType,
   fields: readonly MultipartFieldDescriptor[],
 ): Readonly<Record<string, unknown>> {
   const parts = splitMultipartBody(bytes, multipartBoundary(contentType)).map(parseMultipartPart);
@@ -932,7 +928,7 @@ function positionalParts(descriptor: RequestBodyMediaDescriptor): PositionalPart
 // An OpenAPI 3.2 multipart body ordered by position (§4.14.5.2): part `i` is item `i` of the decoded array.
 function decodePositionalBody(
   bytes: Uint8Array,
-  contentType: ParsedBodyMediaType,
+  contentType: ParsedMediaType,
   parts: PositionalPartsDescriptor,
 ): readonly unknown[] {
   const encapsulations = splitMultipartBody(bytes, multipartBoundary(contentType));
@@ -986,7 +982,7 @@ function decodePositionalPart(
   return member;
 }
 
-function multipartBoundary(contentType: ParsedBodyMediaType): string {
+function multipartBoundary(contentType: ParsedMediaType): string {
   const boundary = contentType.parameters.find(([name]) => name === "boundary")?.[1];
   if (boundary === undefined || !validMultipartBoundary(boundary)) {
     throw new TypeError("multipart Content-Type has no valid boundary");
@@ -1230,8 +1226,8 @@ function decodeNestedPart(
   if (contentType === undefined) {
     throw new TypeError(`multipart part ${label} has no Content-Type`);
   }
-  const actual = parseBodyMediaType(contentType);
-  const declared = parseBodyMediaType(content.contentType.value);
+  const actual = parseMediaType(contentType);
+  const declared = parseMediaType(content.contentType.value);
   if (actual === null || declared === null || requestMediaScore(declared, actual, true) !== 2) {
     throw new TypeError(`multipart part ${label} has the wrong Content-Type`);
   }
@@ -1265,8 +1261,8 @@ function multipartPayload(
     throw new TypeError(`multipart part ${label} has no Content-Type`);
   }
   if (content.contentType.kind === "fixed") {
-    const actual = parseBodyMediaType(contentType);
-    const declared = parseBodyMediaType(content.contentType.value);
+    const actual = parseMediaType(contentType);
+    const declared = parseMediaType(content.contentType.value);
     // A part declared as a multipart media type is a nested multipart body, whose sender chooses its boundary.
     if (
       actual === null ||
@@ -1302,16 +1298,16 @@ function mixedPartPayload(
   admitted: readonly string[],
   payloads: readonly ("json" | "text" | "binary")[],
 ): "json" | "text" | "binary" {
-  const actual = parseBodyMediaType(contentType ?? "text/plain");
+  const actual = parseMediaType(contentType ?? "text/plain");
   return (actual === null ? undefined : payloads[mixedPartMedia(actual, admitted)]) ?? "binary";
 }
 
 // The declared media a part mixing text and bytes is decoded under, as the client decodes a response part of the same kind: its own type and subtype whatever the parameters, since every media of one type and subtype takes the same payload, then a range of its type, then `*/*`, the first declared winning a tie; -1 when none matches.
-function mixedPartMedia(actual: ParsedBodyMediaType, admitted: readonly string[]): number {
+function mixedPartMedia(actual: ParsedMediaType, admitted: readonly string[]): number {
   let selected = -1;
   let selectedScore = -1;
   for (const [index, value] of admitted.entries()) {
-    const declared = parseBodyMediaType(value);
+    const declared = parseMediaType(value);
     if (declared === null) {
       continue;
     }
@@ -1324,7 +1320,7 @@ function mixedPartMedia(actual: ParsedBodyMediaType, admitted: readonly string[]
   return selected;
 }
 
-function mixedPartMediaScore(declared: ParsedBodyMediaType, actual: ParsedBodyMediaType): number {
+function mixedPartMediaScore(declared: ParsedMediaType, actual: ParsedMediaType): number {
   if (declared.subtype !== "*") {
     return declared.type === actual.type && declared.subtype === actual.subtype ? 2 : -1;
   }
@@ -1338,7 +1334,7 @@ function selectPartMedia(
   contentType: string,
   policy: { readonly admitted: readonly string[]; readonly callerBoundary?: readonly boolean[] },
 ): number {
-  const actual = parseBodyMediaType(contentType);
+  const actual = parseMediaType(contentType);
   if (actual === null || actual.type === "*" || actual.subtype === "*") {
     throw new TypeError("multipart part Content-Type is not concrete");
   }
@@ -1351,14 +1347,14 @@ function selectPartMedia(
 
 // The declared media that matches a part's Content-Type most specifically, or -1 when none does; a media `callerBoundary` marks carries a multipart body whose sender chose its boundary, which takes no part in matching.
 function matchPartMedia(
-  actual: ParsedBodyMediaType,
+  actual: ParsedMediaType,
   admitted: readonly string[],
   callerBoundary: readonly boolean[],
 ): number {
   let selected = -1;
   let selectedScore = -1;
   for (const [index, value] of admitted.entries()) {
-    const declared = parseBodyMediaType(value);
+    const declared = parseMediaType(value);
     if (declared === null) {
       continue;
     }
@@ -1371,117 +1367,7 @@ function matchPartMedia(
   return selected;
 }
 
-function parseBodyMediaType(input: string): ParsedBodyMediaType | null {
-  const typeEnd = consumeBodyToken(input, 0);
-  if (typeEnd === 0 || input[typeEnd] !== "/") {
-    return null;
-  }
-  const subtypeStart = typeEnd + 1;
-  const subtypeEnd = consumeBodyToken(input, subtypeStart);
-  if (subtypeEnd === subtypeStart) {
-    return null;
-  }
-
-  const parameters: [string, string][] = [];
-  const parameterNames = new Set<string>();
-  let index = subtypeEnd;
-  while (index < input.length) {
-    index = consumeBodyOws(input, index);
-    if (index === input.length || input[index] !== ";") {
-      return null;
-    }
-    index = consumeBodyOws(input, index + 1);
-    const nameStart = index;
-    index = consumeBodyToken(input, index);
-    if (index === nameStart || input[index] !== "=") {
-      return null;
-    }
-    const name = input.slice(nameStart, index).toLowerCase();
-    index += 1;
-    let value = "";
-    const tokenEnd = consumeBodyToken(input, index);
-    if (tokenEnd > index) {
-      value = input.slice(index, tokenEnd);
-      index = tokenEnd;
-    } else {
-      if (input[index] !== '"') {
-        return null;
-      }
-      index += 1;
-      let closed = false;
-      while (index < input.length) {
-        // charAt over [] because the loop condition already proves the index is in range, and it
-        // types as string rather than string | undefined without adding a check that never fires.
-        const character = input.charAt(index);
-        if (character === '"') {
-          closed = true;
-          index += 1;
-          break;
-        }
-        if (character === "\\") {
-          index += 1;
-          const escaped = input[index];
-          if (escaped === undefined || !BODY_QUOTED_PAIR_PATTERN.test(escaped)) {
-            return null;
-          }
-          value += escaped;
-          index += 1;
-        } else {
-          if (!BODY_QDTEXT_PATTERN.test(character)) {
-            return null;
-          }
-          value += character;
-          index += 1;
-        }
-      }
-      if (!closed) {
-        return null;
-      }
-    }
-    if (!BODY_SAFE_PARAMETER_VALUE_PATTERN.test(value) || parameterNames.has(name)) {
-      return null;
-    }
-    parameterNames.add(name);
-    parameters.push([name, name === "charset" ? value.toLowerCase() : value]);
-  }
-  parameters.sort(([left], [right]) => compareBodyAscii(left, right));
-  return {
-    type: input.slice(0, typeEnd).toLowerCase(),
-    subtype: input.slice(subtypeStart, subtypeEnd).toLowerCase(),
-    parameters,
-  };
-}
-
-function consumeBodyToken(input: string, start: number): number {
-  let index = start;
-  // The length check runs first, so charAt is only ever asked for an in-range index — which matters
-  // because `includes("")` is true for every string and would otherwise never terminate.
-  while (index < input.length && BODY_TCHAR.includes(input.charAt(index))) {
-    index += 1;
-  }
-  return index;
-}
-
-function consumeBodyOws(input: string, start: number): number {
-  let index = start;
-  while (input[index] === " " || input[index] === "\t") {
-    index += 1;
-  }
-  return index;
-}
-
-function compareBodyAscii(left: string, right: string): number {
-  const sharedLength = Math.min(left.length, right.length);
-  for (let index = 0; index < sharedLength; index += 1) {
-    const difference = left.charCodeAt(index) - right.charCodeAt(index);
-    if (difference !== 0) {
-      return difference;
-    }
-  }
-  return left.length - right.length;
-}
-
-function serializeBodyMediaType(parsed: ParsedBodyMediaType): string {
+function serializeBodyMediaType(parsed: ParsedMediaType): string {
   let serialized = `${parsed.type}/${parsed.subtype}`;
   for (const [name, value] of parsed.parameters) {
     const emitted = BODY_TOKEN_PATTERN.test(value)
