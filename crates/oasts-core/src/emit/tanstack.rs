@@ -4331,7 +4331,7 @@ paths:
 
     #[test]
     fn a_query_body_ordered_by_position_is_keyed_unless_a_part_uploads() {
-        // Parts by position, array-modelled form data and nested parts hash as the plain values and wrappers the client takes; a `Blob | File` at any depth hashes as `{}`, including the byte media of a part ordered by position whose media mix text and bytes, while a part named in form data sends every media as text.
+        // Parts by position, array-modelled form data and nested parts hash as the plain values and wrappers the client takes; a `Blob | File` at any depth hashes as `{}`, including the byte media of a part whose media mix text and bytes, by position or nested in a body by name, while a part named directly in form data sends every media as text.
         let document = r#"
 openapi: 3.2.0
 info: { title: t, version: '1' }
@@ -4406,6 +4406,19 @@ paths:
             encoding:
               inner: { contentType: multipart/form-data, encoding: { photo: { contentType: image/png } } }
       responses: { "200": { description: ok, content: { application/json: { schema: { type: string } } } } }
+  /nested-mixed:
+    query:
+      operationId: searchByNestedMixed
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties: { inner: { type: object, properties: { note: {} } } }
+            encoding:
+              inner: { contentType: multipart/form-data, encoding: { note: { contentType: 'text/plain,image/png' } } }
+      responses: { "200": { description: ok, content: { application/json: { schema: { type: string } } } } }
   /mixed:
     query:
       operationId: searchByMixed
@@ -4454,6 +4467,7 @@ paths:
                 format!("operation 'searchByMixed' {reason}"),
                 format!("operation 'searchByNested' {reason}"),
                 format!("operation 'searchByNestedForm' {reason}"),
+                format!("operation 'searchByNestedMixed' {reason}"),
             ],
             "{diagnostics:#?}"
         );
