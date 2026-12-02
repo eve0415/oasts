@@ -778,6 +778,9 @@ fn emit_operation(
     if let Some(body) = &plan.body_plan {
         mark_body_encoders(body, &mut transport_values);
     }
+    if request_checks.iter().any(|check| check.upload.is_some()) {
+        transport_values[transport_import_index("selectsUploadMedia")] = true;
+    }
     output.push_str("import {");
     for (index, name) in TRANSPORT_VALUE_IMPORTS.iter().enumerate() {
         if transport_values[index] {
@@ -991,8 +994,8 @@ struct RequestCheck {
     content_type: Option<(String, String)>,
     /// For every slot past the prefix of a body ordered by position: the elements the check runs once per element of, `access` and `base_path` reading `item` and its `index` among them.
     each: Option<EachElement>,
-    /// Skip the call when the value is a `Blob`: the upload a caller sends under a byte media of a part whose media mix text and bytes.
-    uploads: bool,
+    /// For a part whose media mix text and bytes: the `selectsUploadMedia` call that is true when the caller's `contentType` selects a byte media, whose upload the schema does not describe, so the check is skipped.
+    upload: Option<String>,
 }
 
 /// The elements past the prefix of a body ordered by position. A tuple's `slice` widens its element type to every slot's, so they are taken by rest destructuring, which keeps the rest slot's type.
@@ -1426,7 +1429,7 @@ fn request_validation_checks(
             guarded: true,
             content_type: None,
             each: None,
-            uploads: false,
+            upload: None,
         });
     }
     // Called exactly where the validator artifacts export one, which is only for a typed value.
@@ -1456,7 +1459,7 @@ fn request_validation_checks(
                         guarded: position.guarded,
                         content_type: None,
                         each: None,
-                        uploads: false,
+                        upload: None,
                     });
                 }
             }
@@ -1467,7 +1470,7 @@ fn request_validation_checks(
                 guarded: true,
                 content_type: None,
                 each: None,
-                uploads: false,
+                upload: None,
             }),
         }
     }
@@ -1527,6 +1530,26 @@ fn request_validation_checks(
                 | RequestBodyAccess::Arm { .. }
                 | RequestBodyAccess::Item { .. } => None,
             };
+            // The `contentType` a slot's wrapper names, read through the same hops as its `body`.
+            let selected_media = match &access {
+                RequestBodyAccess::Item { index, key, .. } => Some(slot_member_access(
+                    slot_element(
+                        &input_member(InputMember::Body, root),
+                        *index,
+                        body.required,
+                    ),
+                    key.as_deref(),
+                    Some("contentType"),
+                )),
+                RequestBodyAccess::Items { key, .. } => Some(slot_member_access(
+                    "item".to_owned(),
+                    key.as_deref(),
+                    Some("contentType"),
+                )),
+                RequestBodyAccess::Whole
+                | RequestBodyAccess::Field { .. }
+                | RequestBodyAccess::Arm { .. } => None,
+            };
             checks.push(RequestCheck {
                 access: body_member_access(
                     &access,
@@ -1541,7 +1564,10 @@ fn request_validation_checks(
                 guarded: position.guarded,
                 content_type,
                 each,
-                uploads: position.uploads,
+                upload: position
+                    .uploads
+                    .zip(selected_media)
+                    .map(|(media, selected)| upload_selection(&selected, media)),
             });
         }
     }
@@ -1591,23 +1617,29 @@ fn body_member_access(
             index,
             wrapped,
             key,
-        } => {
-            let element = if body_required {
-                format!("{base}[{index}]")
-            } else {
-                format!("{base}?.[{index}]")
-            };
-            slot_member_access(element, key.as_deref(), *wrapped)
-        }
+        } => slot_member_access(
+            slot_element(&base, *index, body_required),
+            key.as_deref(),
+            wrapped.then_some("body"),
+        ),
         RequestBodyAccess::Items { wrapped, key, .. } => {
-            slot_member_access("item".to_owned(), key.as_deref(), *wrapped)
+            slot_member_access("item".to_owned(), key.as_deref(), wrapped.then_some("body"))
         }
     }
 }
 
-/// The value a slot's schema describes, read from its element: the member a named part of array-modelled form data keys, then the wrapper's `body`.
+/// The element of a prefix slot, read from the body `base`, optional-chained when the body is optional.
+fn slot_element(base: &str, index: usize, body_required: bool) -> String {
+    if body_required {
+        format!("{base}[{index}]")
+    } else {
+        format!("{base}?.[{index}]")
+    }
+}
+
+/// A member of a slot read from its element: the member a named part of array-modelled form data keys, then the wrapper member `member` names, `body` for the value a slot's schema describes.
 /// Each hop is optional-chained, because the tuple type does not stop a caller passing a hole, `null` or too few elements, and a read through such an element must yield `undefined` for the validator to report instead of throwing.
-fn slot_member_access(element: String, key: Option<&str>, wrapped: bool) -> String {
+fn slot_member_access(element: String, key: Option<&str>, member: Option<&str>) -> String {
     let mut access = element;
     if let Some(key) = key {
         let property = render_property_key(key);
@@ -1620,10 +1652,28 @@ fn slot_member_access(element: String, key: Option<&str>, wrapped: bool) -> Stri
             access.push(']');
         }
     }
-    if wrapped {
-        access.push_str("?.body");
+    if let Some(member) = member {
+        access.push_str("?.");
+        access.push_str(member);
     }
     access
+}
+
+/// The runtime test of whether `selected` names a byte media of `media`, matched as the encoder matches it, so the check skips exactly the parts the encoder sends as an upload.
+fn upload_selection(selected: &str, media: &PartMediaPlan) -> String {
+    let admitted = media
+        .values
+        .iter()
+        .map(|value| render_ts_string(value))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let payloads = media
+        .payloads
+        .iter()
+        .map(|payload| render_ts_string(payload.as_str()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("selectsUploadMedia({selected}, [{admitted}], [{payloads}])")
 }
 
 /// Whether a wrapped form field repeats its wrapper, and whether that repetition is optional, so the accessor unwraps each item's `.body`.
@@ -2030,28 +2080,24 @@ fn result_function_body(
                     "{}({}, {}, requestIssues);",
                     check.validator, check.access, check.base_path
                 );
-                if check.uploads {
-                    body.push_str(&format!(
-                        "    if (!({} instanceof Blob)) {{\n      {call}\n    }}\n",
-                        check.access
-                    ));
+                if let Some(upload) = &check.upload {
+                    body.push_str(&format!("    if (!{upload}) {{\n      {call}\n    }}\n"));
                 } else {
                     body.push_str(&format!("    {call}\n"));
                 }
                 body.push_str("  }\n");
                 continue;
             }
-            let condition = match (&check.content_type, check.guarded, check.uploads) {
+            let condition = match (&check.content_type, check.guarded, &check.upload) {
                 (Some((discriminant, media)), _, _) => {
                     Some(format!("{discriminant} === {}", render_ts_string(media)))
                 }
-                (None, true, true) => Some(format!(
-                    "{access} !== undefined && !({access} instanceof Blob)",
-                    access = check.access
-                )),
-                (None, true, false) => Some(format!("{} !== undefined", check.access)),
-                (None, false, true) => Some(format!("!({} instanceof Blob)", check.access)),
-                (None, false, false) => None,
+                (None, true, Some(upload)) => {
+                    Some(format!("{} !== undefined && !{upload}", check.access))
+                }
+                (None, true, None) => Some(format!("{} !== undefined", check.access)),
+                (None, false, Some(upload)) => Some(format!("!{upload}")),
+                (None, false, None) => None,
             };
             if let Some(condition) = condition {
                 body.push_str(&format!("  if ({condition}) {{\n"));
@@ -2356,6 +2402,7 @@ const CLIENT_MODULE_BINDINGS: &[&str] = &[
     "mutualTlsCredential",
     "positionalMultipartBody",
     "queryKeyCredential",
+    "selectsUploadMedia",
     "serializedQuerystring",
     "textBody",
     "textQuerystring",
@@ -4485,7 +4532,7 @@ fn auth_kind_param(kind: &AuthKind) -> Option<&str> {
 /// clause; keeping it a fixed sorted table rather than a collected set is what makes the clause
 /// byte-stable across runs without allocating a set per module. `transport_value_imports_are_sorted`
 /// pins the ordering.
-const TRANSPORT_VALUE_IMPORTS: [&str; 23] = [
+const TRANSPORT_VALUE_IMPORTS: [&str; 24] = [
     "authAlternatives",
     "basicCredential",
     "bearerCredential",
@@ -4503,6 +4550,7 @@ const TRANSPORT_VALUE_IMPORTS: [&str; 23] = [
     "mutualTlsCredential",
     "positionalMultipartBody",
     "queryKeyCredential",
+    "selectsUploadMedia",
     "serializedQuerystring",
     "streamBody",
     "textBody",
@@ -12420,17 +12468,18 @@ mod tests {
             json!({}),
         );
         let content = emit_validated_operation(document, "upload", true, false);
+        // The skip asks the runtime whether the named `contentType` selects a byte media, by the matching the encoder applies, rather than whether the value is a `Blob`.
         assert!(
             content.contains(
-                r#"  if (!(input.body[0]?.body instanceof Blob)) {
+                r#"  if (!selectsUploadMedia(input.body[0]?.contentType, ["text/plain", "image/png"], ["text", "binary"])) {
     validateUploadRequestBodyItem0(input.body[0]?.body, ["body", 0, "body"], requestIssues);
   }
-  if (input.body[1]?.body !== undefined && !(input.body[1]?.body instanceof Blob)) {
+  if (input.body[1]?.body !== undefined && !selectsUploadMedia(input.body[1]?.contentType, ["text/plain", "image/png"], ["text", "binary"])) {
     validateUploadRequestBodyItem1(input.body[1]?.body, ["body", 1, "body"], requestIssues);
   }
   const [, , ...bodyItems] = input.body;
   for (const [index, item] of bodyItems.entries()) {
-    if (!(item?.body instanceof Blob)) {
+    if (!selectsUploadMedia(item?.contentType, ["text/css", "image/*"], ["text", "binary"])) {
       validateUploadRequestBodyItems(item?.body, ["body", 2 + index, "body"], requestIssues);
     }
   }
@@ -12438,6 +12487,57 @@ mod tests {
             ),
             "{content}"
         );
+        assert!(
+            content.contains(
+                "import { execute, positionalMultipartBody, selectsUploadMedia, type CallOptions, type OperationDescriptor, type Transport } from \"../../runtime/transport.js\";"
+            ),
+            "{content}"
+        );
+        // A named part of array-modelled form data names its media inside its member, and a part whose media all take text imports nothing.
+        let document = positional_document(
+            json!({ "multipart/form-data": {
+                "schema": {
+                    "type": "array",
+                    "prefixItems": [
+                        { "type": "object", "properties": { "doc": { "minProperties": 1 } } },
+                        { "type": "object", "properties": { "title": { "minProperties": 1 } } }
+                    ],
+                    "items": { "type": "object", "properties": { "note": { "minProperties": 1 } } }
+                },
+                "prefixEncoding": [
+                    { "contentType": "application/json, image/png" },
+                    { "contentType": "text/plain, text/markdown" }
+                ],
+                "itemEncoding": { "contentType": "text/plain, image/png" }
+            } }),
+            json!({}),
+        );
+        let content = emit_validated_operation(document, "upload", true, false);
+        assert!(
+            content.contains(
+                r#"  if (!selectsUploadMedia(input.body[0]?.doc?.contentType, ["application/json", "image/png"], ["json", "binary"])) {
+    validateUploadRequestBodyItem0(input.body[0]?.doc?.body, ["body", 0, "doc", "body"], requestIssues);
+  }
+  validateUploadRequestBodyItem1(input.body[1]?.title?.body, ["body", 1, "title", "body"], requestIssues);
+  const [, , ...bodyItems] = input.body;
+  for (const [index, item] of bodyItems.entries()) {
+    if (!selectsUploadMedia(item?.note?.contentType, ["text/plain", "image/png"], ["text", "binary"])) {
+      validateUploadRequestBodyItems(item?.note?.body, ["body", 2 + index, "note", "body"], requestIssues);
+    }
+  }
+"#
+            ),
+            "{content}"
+        );
+        let text_only = positional_document(
+            json!({ "multipart/mixed": {
+                "schema": { "type": "array", "prefixItems": [{ "minProperties": 1 }] },
+                "prefixEncoding": [{ "contentType": "text/plain, text/markdown" }]
+            } }),
+            json!({}),
+        );
+        let content = emit_validated_operation(text_only, "upload", true, false);
+        assert!(!content.contains("selectsUploadMedia"), "{content}");
     }
 
     #[test]

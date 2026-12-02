@@ -356,10 +356,20 @@ impl FormFieldPlan {
     /// Whether some media this field admits sends an upload handle: every one for a binary upload, and the byte media alone of a part whose admitted media mix text and bytes (`FieldFraming::PerMedia`).
     #[must_use]
     pub fn admits_upload(&self) -> bool {
-        matches!(
-            &self.serialization,
-            FieldSerializationPlan::Content { media, .. } if media.payloads.contains(&PayloadKind::Binary)
-        )
+        self.upload_media().is_some()
+    }
+
+    /// The admitted media and their payloads when some media this field admits sends an upload handle, as `admits_upload` says, so a caller can tell which media do.
+    #[must_use]
+    pub fn upload_media(&self) -> Option<&PartMediaPlan> {
+        match &self.serialization {
+            FieldSerializationPlan::Content { media, .. }
+                if media.payloads.contains(&PayloadKind::Binary) =>
+            {
+                Some(media)
+            }
+            _ => None,
+        }
     }
 }
 

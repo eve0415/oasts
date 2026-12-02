@@ -7,6 +7,7 @@ import {
   discriminatedBody,
   execute,
   positionalMultipartBody,
+  selectsUploadMedia,
   type ExecutionResult,
   type OperationDescriptor,
   type PositionalMultipartPlan,
@@ -226,6 +227,46 @@ describe("positional multipart request body", () => {
         { body: new Blob(["p{}"]), contentType: "text/css", headers: location("site.css") },
       ]),
       "text multipart fields require a string or bigint",
+    );
+  });
+
+  test("refuses an upload under the JSON media of a part mixing JSON and bytes, and sends it under the byte media", async () => {
+    const plan: PositionalMultipartPlan = {
+      prefix: [
+        {
+          naming: { kind: "unnamed" },
+          payload: "json",
+          payloads: ["json", "binary"],
+          contentType: { kind: "selected", admitted: ["application/json", "image/png"] },
+          wrapper: true,
+        },
+      ],
+      rest: null,
+      required: 1,
+    };
+    const body = positionalMultipartBody(plan, "multipart/mixed");
+    // JSON would write a Blob as `{}` and bytes as an object of their indices.
+    for (const upload of [
+      new Blob(["png"]),
+      new File(["png"], "logo.png"),
+      Uint8Array.of(0x89, 0x50),
+    ]) {
+      assert.equal(
+        await encodeFailure(body, [{ body: upload, contentType: "application/json" }]),
+        "positional multipart part 0 takes an upload only under a byte media type, not under its JSON media type",
+      );
+    }
+    const value = await sent(body, [{ body: { pages: 2 }, contentType: "application/json" }]);
+    const valueBoundary = String(value.contentType).slice("multipart/mixed; boundary=".length);
+    assert.equal(
+      value.text,
+      `--${valueBoundary}\r\nContent-Type: application/json\r\n\r\n{"pages":2}\r\n--${valueBoundary}--`,
+    );
+    const upload = await sent(body, [{ body: new Blob(["png"]), contentType: "image/png" }]);
+    const uploadBoundary = String(upload.contentType).slice("multipart/mixed; boundary=".length);
+    assert.equal(
+      upload.text,
+      `--${uploadBoundary}\r\nContent-Type: image/png\r\n\r\npng\r\n--${uploadBoundary}--`,
     );
   });
 
@@ -682,4 +723,26 @@ describe("array-modelled multipart/form-data request body", () => {
       );
     }
   });
+});
+
+describe("selectsUploadMedia", () => {
+  const admitted = ["text/css", "image/png", "image/*", "application/json"];
+  const payloads = ["text", "binary", "binary", "json"] as const;
+
+  // Matched as the encoder matches a caller's selection: its own type first, case-insensitively and without parameters it does not declare, then a range of its type.
+  for (const [selected, expected] of [
+    ["image/png", true],
+    ["IMAGE/PNG", true],
+    ["image/jpeg", true],
+    ["text/css", false],
+    ["application/json", false],
+    ["text/javascript", false],
+    ["image/*", false],
+    ["not a media type", false],
+    [undefined, false],
+  ] as const) {
+    test(`${String(selected)} ${expected ? "selects" : "does not select"} a byte media`, () => {
+      assert.equal(selectsUploadMedia(selected, admitted, payloads), expected);
+    });
+  }
 });

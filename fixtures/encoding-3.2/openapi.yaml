@@ -150,6 +150,27 @@ paths:
       responses:
         '204':
           description: Stored
+  /pages/records:
+    # The first part is text or a PNG image and the second JSON or a PNG image; neither schema narrows a primitive type, so each part takes the payload of the media its caller names, and its check runs unless that media is the image.
+    post:
+      operationId: attachRecords
+      requestBody:
+        required: true
+        content:
+          multipart/mixed:
+            schema:
+              type: array
+              prefixItems:
+                - maxProperties: 0
+                - minProperties: 1
+              items:
+                maxProperties: 0
+            prefixEncoding:
+              - contentType: text/plain, image/png
+              - contentType: application/json, image/png
+      responses:
+        '204':
+          description: Stored
   /notes:
     # A part `prefixEncoding` describes past the empty `prefixItems` is optional, so the first one is the part the caller must send.
     post:

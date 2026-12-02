@@ -151,6 +151,20 @@ const BUNDLE_BYTES =
   `--${OUTER}\r\nContent-Type: application/json\r\n\r\n[1,2]\r\n` +
   `--${OUTER}\r\nContent-Type: multipart/mixed; boundary=${INNER}\r\n\r\n${INNER_BODY}\r\n--${OUTER}--`;
 
+// A wrapped part by name admitting JSON and a PNG image, with the payload each takes.
+function jsonOrImage(payloads: readonly ("json" | "text" | "binary")[]): MultipartFieldPlan {
+  return {
+    name: "doc",
+    required: true,
+    repeated: false,
+    wrapper: true,
+    payload: "json",
+    payloads,
+    contentType: { kind: "selected", admitted: ["application/json", "image/png"] },
+    filename: false,
+  };
+}
+
 describe("nested multipart request part", () => {
   test("frames the spec's nested multipart/mixed example with a boundary of its own", async () => {
     const request = await sent(
@@ -232,6 +246,37 @@ describe("nested multipart request part", () => {
       latin1(request.bytes),
       `--${outer}\r\nContent-Type: multipart/form-data; boundary=${inner}\r\n\r\n` +
         `--${inner}\r\nContent-Disposition: form-data; name="a"\r\nContent-Type: text/plain\r\n\r\nx\r\n--${inner}--\r\n--${outer}--`,
+    );
+  });
+
+  test("refuses an upload under the JSON media of a nested part by name mixing JSON and bytes, which a top-level part by name sends as JSON", async () => {
+    const plan: PositionalMultipartPlan = {
+      prefix: [
+        {
+          naming: unnamed,
+          payload: "multipart",
+          contentType: fixed("multipart/form-data"),
+          wrapper: false,
+          nested: [jsonOrImage(["json", "binary"])],
+        },
+      ],
+      rest: null,
+      required: 1,
+    };
+    assert.equal(
+      await encodeFailure(positionalMultipartBody(plan, "multipart/mixed"), [
+        { doc: { body: new Blob(["png"]), contentType: "application/json" } },
+      ]),
+      "multipart field doc takes an upload only under a byte media type, not under its JSON media type",
+    );
+    // A part by name whose media all take JSON keeps serializing what it is given, as it always has.
+    const request = await sent(multipartBody([jsonOrImage(["json", "json"])]), {
+      doc: { body: new Blob(["png"]), contentType: "application/json" },
+    });
+    const form = String(request.contentType).slice("multipart/form-data; boundary=".length);
+    assert.equal(
+      latin1(request.bytes),
+      `--${form}\r\nContent-Disposition: form-data; name="doc"\r\nContent-Type: application/json\r\n\r\n{}\r\n--${form}--`,
     );
   });
 

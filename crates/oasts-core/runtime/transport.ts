@@ -1312,6 +1312,19 @@ function selectedMediaType<T>(
   throw new TypeError('contentType does not match an admitted media type');
 }
 
+/** Whether `selected` names a byte media of a part whose media mix text and bytes, matched as the encoder matches it, so a request check skips the upload its schema does not describe; a selection the encoder refuses names none, and the check still runs. */
+export function selectsUploadMedia(
+  selected: unknown,
+  admitted: readonly string[],
+  payloads: readonly MultipartValueContent['payload'][],
+): boolean {
+  try {
+    return payloads[selectedMediaType(selected, admitted, mediaItself).index] === 'binary';
+  } catch {
+    return false;
+  }
+}
+
 /** A `application/x-www-form-urlencoded` request body over the declared fields. */
 export function urlencodedBody(
   contentType: string,
@@ -1453,6 +1466,22 @@ async function multipartPayload(kind: MultipartValueContent['payload'], value: u
   return UTF8_ENCODER.encode(json);
 }
 
+// A part whose media mix text and bytes takes an upload only under a byte media. JSON would write a `Blob` as `{}` and a `Uint8Array` as an object of its indices, so under a JSON media of such a part either is refused rather than sent as data it does not carry; a part whose media all take one payload kind, every part by name of a top-level body among them, keeps serializing what it is given.
+function refuseUploadUnderMixedJson(
+  payloads: MultipartValueContent['payloads'],
+  payload: MultipartValueContent['payload'],
+  body: unknown,
+  label: string,
+): void {
+  if (
+    payload === 'json' &&
+    payloads?.includes('binary') === true &&
+    (body instanceof Blob || body instanceof Uint8Array)
+  ) {
+    throw new TypeError(`${label} takes an upload only under a byte media type, not under its JSON media type`);
+  }
+}
+
 // Resolves the part Content-Type and the body payload kind from one media selection so they can
 // never disagree. A wrapped part admits caller media selection; the payload kind must follow the
 // selected admitted index, not payloads[0] — otherwise a non-first selection stamps the selected
@@ -1504,7 +1533,7 @@ async function multipartPart(plan: MultipartFieldPlan, value: unknown): Promise<
   const content =
     plan.payload === 'multipart'
       ? await nestedMultipartContent(plan, body)
-      : await valueMultipartContent(multipartMedia(plan, wrapper?.contentType), body);
+      : await valueMultipartContent(plan.payloads, multipartMedia(plan, wrapper?.contentType), body, `multipart field ${plan.name}`);
   const filename = plan.filename ? selectedFilename ?? blobFilename(body) : undefined;
   return {
     name: plan.name,
@@ -1515,9 +1544,12 @@ async function multipartPart(plan: MultipartFieldPlan, value: unknown): Promise<
 }
 
 async function valueMultipartContent(
+  payloads: MultipartValueContent['payloads'],
   media: { readonly contentType: string | undefined; readonly payload: MultipartValueContent['payload'] },
   body: unknown,
+  label: string,
 ): Promise<{ readonly payload: Uint8Array; readonly contentType: string | undefined }> {
+  refuseUploadUnderMixedJson(payloads, media.payload, body, label);
   return { payload: await multipartPayload(media.payload, body), contentType: media.contentType };
 }
 
@@ -1696,7 +1728,7 @@ async function positionalPart(
   const content =
     plan.payload === 'multipart'
       ? await nestedMultipartContent(plan, body)
-      : await valueMultipartContent(positionalMedia(plan, wrapper?.contentType, index), body);
+      : await valueMultipartContent(plan.payloads, positionalMedia(plan, wrapper?.contentType, index), body, `positional multipart part ${index}`);
   const headers = positionalHeaders(plan, wrapper?.headers, index);
   const filename =
     plan.filename === true

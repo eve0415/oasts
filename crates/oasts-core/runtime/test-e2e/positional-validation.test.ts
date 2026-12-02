@@ -39,7 +39,13 @@ type Client = {
   readonly operations: ReadonlyMap<string, ExportedFunction>;
 };
 
-const OPERATIONS = ["publishPage", "submitForm", "submitAttachments", "uploadAssets"];
+const OPERATIONS = [
+  "attachRecords",
+  "publishPage",
+  "submitForm",
+  "submitAttachments",
+  "uploadAssets",
+];
 const meta = { author: "Ada Lovelace" };
 const location = { "Content-Location": "https://encoding.example.test/index.html" };
 const sent: string[] = [];
@@ -183,6 +189,55 @@ for (const engine of ["generated", "zod"] as const) {
     ]);
     assert.equal(result["outcome"], 204, JSON.stringify(result));
     assert.deepEqual(sent, ["https://encoding.example.test/pages/assets"]);
+  });
+
+  // The skip follows the media the caller names, as the encoder matches it, not the value: a `Blob` named as a stylesheet is checked, and refused by `minProperties` under the generated engine, while the zod engine admits it and the encoder refuses a `Blob` under a text media.
+  test(`${engine}: an upload sent under a text media is checked against the part's schema`, async () => {
+    const result = await call(engine, "uploadAssets", [
+      { body: "p {}", contentType: "text/css" },
+      { body: new Blob([Uint8Array.of(0x89, 0x50, 0x4e, 0x47)]), contentType: "text/css" },
+    ]);
+    if (engine === "generated") {
+      assert.equal(result["outcome"], "request-validation", JSON.stringify(result));
+      assert.deepEqual(result["issues"], [
+        { message: "fewer properties than minProperties 1", path: ["body", 1, "body"] },
+      ]);
+    } else {
+      assert.equal(result["outcome"], "request-encode", JSON.stringify(result));
+      assert.equal(result["message"], "text multipart fields require a string or bigint");
+    }
+    assert.deepEqual(sent, []);
+  });
+
+  // Under a JSON media an upload is checked too, and the encoder refuses one the check admits rather than sending it as `{}`.
+  test(`${engine}: an upload sent under a JSON media is checked and never sent as JSON`, async () => {
+    const result = await call(engine, "attachRecords", [
+      { body: "", contentType: "text/plain" },
+      { body: new Blob([Uint8Array.of(0x89, 0x50, 0x4e, 0x47)]), contentType: "application/json" },
+    ]);
+    if (engine === "generated") {
+      assert.equal(result["outcome"], "request-validation", JSON.stringify(result));
+      assert.deepEqual(result["issues"], [
+        { message: "fewer properties than minProperties 1", path: ["body", 1, "body"] },
+      ]);
+    } else {
+      assert.equal(result["outcome"], "request-encode", JSON.stringify(result));
+      assert.equal(
+        result["message"],
+        "positional multipart part 1 takes an upload only under a byte media type, not under its JSON media type",
+      );
+    }
+    assert.deepEqual(sent, []);
+  });
+
+  // A media named in another case is the image it names, so the upload is sent unchecked.
+  test(`${engine}: an upload sent under a byte media named in another case skips the check`, async () => {
+    const result = await call(engine, "attachRecords", [
+      { body: "", contentType: "text/plain" },
+      { body: new Blob([Uint8Array.of(0x89, 0x50, 0x4e, 0x47)]), contentType: "IMAGE/PNG" },
+    ]);
+    assert.equal(result["outcome"], 204, JSON.stringify(result));
+    assert.deepEqual(sent, ["https://encoding.example.test/pages/records"]);
   });
 
   // The rest slot's schema admits any value (`anyOf` with an always-passing branch), so its check reports nothing and the encoder refuses the hole.
