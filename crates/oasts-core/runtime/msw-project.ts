@@ -184,6 +184,7 @@ export type RequestBodyMediaKind =
   | "urlencoded"
   | "multipart"
   | "multipart-positional"
+  | "multipart-stream"
   | "json-lines"
   | "json-seq";
 
@@ -254,12 +255,20 @@ export type PositionalPartsDescriptor = {
   | { readonly rest: null; readonly closed: true }
 );
 
+// The one part every part of an OpenAPI 3.2 multipart body streamed by `itemSchema` decodes under, as the rest part of a body ordered by position does, with the part headers its Encoding Object declares, which an item then carries.
+export type MultipartStreamPartDescriptor = PositionalPartDescriptor & {
+  readonly headers?: readonly { readonly name: string; readonly required: boolean }[];
+};
+
 export type RequestBodyMediaDescriptor = {
   readonly media: string;
   readonly kind: RequestBodyMediaKind;
   readonly sourcePointer: SourcePointer;
   readonly fields?: readonly (UrlencodedFieldDescriptor | MultipartFieldDescriptor)[];
   readonly parts?: PositionalPartsDescriptor;
+  // A streamed body's part, and the bytes one part body may hold.
+  readonly part?: MultipartStreamPartDescriptor;
+  readonly limit?: number;
 };
 
 export type RequestBodyDescriptor = {
@@ -347,12 +356,13 @@ const EMPTY_BODY_REPRESENTABLE = {
   urlencoded: true,
   multipart: false,
   "multipart-positional": false,
+  "multipart-stream": false,
   "json-lines": true,
   "json-seq": true,
 } as const satisfies Record<RequestBodyMediaKind, boolean>;
 
 function isMultipartKind(kind: RequestBodyMediaKind): boolean {
-  return kind === "multipart" || kind === "multipart-positional";
+  return kind === "multipart" || kind === "multipart-positional" || kind === "multipart-stream";
 }
 
 function absentRequestBody(descriptor: RequestBodyDescriptor): undefined {
@@ -506,6 +516,14 @@ async function decodeRequestBody(
     return decodeSequenceBody(
       request.body,
       selected.descriptor.kind,
+      selected.descriptor.sourcePointer,
+    );
+  }
+  if (selected.descriptor.kind === "multipart-stream") {
+    return decodeMultipartStreamBody(
+      request.body,
+      multipartBoundary(selected.actual),
+      multipartStreamPlan(selected.descriptor),
       selected.descriptor.sourcePointer,
     );
   }
@@ -720,6 +738,490 @@ function jsonSeqBodyFramer(): SequenceBodyFramer {
       return records;
     },
   };
+}
+
+function multipartStreamPlan(descriptor: RequestBodyMediaDescriptor): MultipartStreamBodyPlan {
+  if (descriptor.part === undefined || descriptor.limit === undefined) {
+    throw new TypeError("multipart stream descriptor has no part");
+  }
+  return { part: descriptor.part, limit: descriptor.limit };
+}
+
+/** How every part of a streamed multipart body decodes, and the bytes one part body may hold. */
+export type MultipartStreamBodyPlan = {
+  readonly part: MultipartStreamPartDescriptor;
+  readonly limit: number;
+};
+
+/**
+ * Decodes an OpenAPI 3.2 multipart request body streamed by `itemSchema` (§4.14.3.1.1) into its items, one per part, each decoded under `plan.part` as the rest part of a body ordered by position is, read lazily as the resolver iterates.
+ *
+ * A part whose Encoding Object declares headers is the item `{ body, headers }`, whose `headers` carries those names only, as the raw strings received, and a part missing a required one fails the stream.
+ * The items are read after the handler has handed the resolver its input, so a failure surfaces from the iteration itself, after the parts before it: a read, framing or part failure, a part header block over 16384 bytes and a part body over `plan.limit` bytes reject it with an `OastsHandlerError` of code `multipart-decode` at `["body", n]`, where `n` is the index of the part that failed or could not complete.
+ * The epilogue after the close delimiter is never read, a resolver's `break` cancels the body, and the iterable is single-consumer.
+ */
+export function decodeMultipartStreamBody(
+  body: ReadableStream<Uint8Array> | null,
+  boundary: string,
+  plan: MultipartStreamBodyPlan,
+  sourcePointer: SourcePointer,
+): AsyncIterable<unknown> {
+  if (body === null) {
+    throw new TypeError("multipart stream body is absent");
+  }
+  let consumed = false;
+  return {
+    [Symbol.asyncIterator](): AsyncIterator<unknown> {
+      if (consumed) {
+        throw new TypeError("a streamed multipart request body can only be consumed once");
+      }
+      consumed = true;
+      return multipartStreamBodyItems(body, boundary, plan, sourcePointer);
+    },
+  };
+}
+
+async function* multipartStreamBodyItems(
+  body: ReadableStream<Uint8Array>,
+  boundary: string,
+  plan: MultipartStreamBodyPlan,
+  sourcePointer: SourcePointer,
+): AsyncGenerator {
+  const framer = createMultipartBodyFramer(boundary, plan.limit);
+  let index = 0;
+  const failure = (cause: unknown): OastsHandlerError =>
+    bodyError("multipart-decode", sourcePointer, ["body", index], cause);
+  let reader: ReadableStreamDefaultReader<Uint8Array>;
+  try {
+    reader = body.getReader();
+  } catch (cause) {
+    throw failure(cause);
+  }
+  try {
+    for (;;) {
+      let encapsulations: readonly Uint8Array[];
+      try {
+        const step = await reader.read();
+        encapsulations = step.done ? framer.finish() : framer.push(step.value);
+      } catch (cause) {
+        throw failure(cause);
+      }
+      // Decoded one part at a time, so every part before a malformed one still reaches the resolver.
+      for (const encapsulation of encapsulations) {
+        let item: unknown;
+        try {
+          item = streamedBodyPart(plan.part, encapsulation, index);
+        } catch (cause) {
+          throw failure(cause);
+        }
+        index += 1;
+        yield item;
+      }
+      // The epilogue after the close delimiter is never read, and a pending framing error is raised without waiting for another chunk.
+      // A finished stream never gets here: `finish` either finds the stream closed, which returned above, or throws.
+      if (framer.closed) {
+        return;
+      }
+      if (framer.failed) {
+        try {
+          framer.finish();
+        } catch (cause) {
+          throw failure(cause);
+        }
+      }
+    }
+  } finally {
+    // Reached from a normal end, a failure and a resolver's `break` alike; a failed body rejects the cancel too.
+    await reader.cancel().catch(IGNORE_BODY_CANCEL_FAILURE);
+  }
+}
+
+// The item one encapsulation decodes to: its value, the one-member object for a part of `multipart/form-data`, and for any other part a `{ body, headers }` wrapper where its Encoding Object declares headers.
+function streamedBodyPart(
+  part: MultipartStreamPartDescriptor,
+  encapsulation: Uint8Array,
+  index: number,
+): unknown {
+  const { headers, body } = multipartStreamPartHeaders(encapsulation);
+  const value = positionalPartValue(part, index, headers, body);
+  if (part.naming.kind !== "unnamed" || part.headers === undefined) {
+    return value;
+  }
+  const received: Record<string, unknown> = {};
+  for (const header of part.headers) {
+    const field = headers.get(header.name.toLowerCase());
+    if (field !== undefined) {
+      define(received, header.name, field);
+    } else if (header.required) {
+      throw new TypeError(
+        `multipart part ${index} has no ${header.name} header, which its Encoding Object requires`,
+      );
+    }
+  }
+  return { body: value, headers: received };
+}
+
+// The framer and the part-header reader below are this module's own copies of the client runtime's streaming multipart decoder, because the MSW artifact imports nothing from it.
+// One set of frozen vectors drives both copies, so they frame the same bytes into the same parts and read the same header fields, whatever the chunking.
+// They follow the client's buffered splitter, which takes a preamble, an epilogue, transport padding and bare LF line breaks, rather than this module's buffered multipart reader, which refuses all four.
+
+const STREAM_CARRIAGE_RETURN = 0x0d;
+const STREAM_LINE_FEED = 0x0a;
+const STREAM_HYPHEN = 0x2d;
+const STREAM_SPACE = 0x20;
+const STREAM_HORIZONTAL_TAB = 0x09;
+const STREAM_HEADER_DECODER = new TextDecoder();
+// Bytes before the empty line that ends a part's header fields, that line excluded.
+const MULTIPART_STREAM_HEADER_LIMIT = 16384;
+// One more byte than the bound decides it: the empty line itself is never counted, so a header block of exactly the bound is told apart from a longer one once a CR LF could follow it.
+const MULTIPART_STREAM_HEADER_SCAN = MULTIPART_STREAM_HEADER_LIMIT + 2;
+// The line break before a delimiter belongs to it, so a bound counts these bytes only once the delimiter after them is seen.
+const MULTIPART_STREAM_TRAILING_BREAK = 2;
+
+/**
+ * The framing half of the streaming multipart decoder, split from the part decoding so the shared vectors drive it on its own.
+ * A framing error or an exceeded bound found in a chunk is held back until the encapsulations the chunk completed before it are returned: the next `push` or `finish` throws it, and `failed` says it is pending.
+ */
+export type MultipartBodyFramer = {
+  /** Frames one upstream chunk and returns the encapsulations it completed, in order. */
+  push(chunk: Uint8Array): readonly Uint8Array[];
+  /** Ends the stream, and throws when the close delimiter was never seen. */
+  finish(): readonly Uint8Array[];
+  /** True once the close delimiter has been read; every later byte is epilogue and is not examined. */
+  readonly closed: boolean;
+  /** True once a framing error or an exceeded bound is pending. */
+  readonly failed: boolean;
+};
+
+// Drops the line break that belongs to the delimiter rather than to the part body: at most one LF, then at most one CR.
+function withoutStreamBreak(bytes: Uint8Array, start: number, end: number): Uint8Array {
+  let stop = end;
+  if (stop > start && bytes[stop - 1] === STREAM_LINE_FEED) {
+    stop -= 1;
+  }
+  if (stop > start && bytes[stop - 1] === STREAM_CARRIAGE_RETURN) {
+    stop -= 1;
+  }
+  return bytes.subarray(start, stop);
+}
+
+// Where a part's header block ends, scanned once over the first bytes of an encapsulation: lines end at LF, and an empty line is LF or CR LF alone.
+type StreamHeaderScan = {
+  scanned: number;
+  lineStart: number;
+  // The bytes of the current line so far, and whether they are a lone CR, which an LF would still turn into the empty line.
+  lineLength: number;
+  lineIsCr: boolean;
+  // The index the body starts at, past the empty line, and the length of the header block before it; -1 until the empty line is seen.
+  bodyStart: number;
+  headerBytes: number;
+};
+
+function streamHeaderScan(): StreamHeaderScan {
+  return {
+    scanned: 0,
+    lineStart: 0,
+    lineLength: 0,
+    lineIsCr: false,
+    bodyStart: -1,
+    headerBytes: -1,
+  };
+}
+
+function scanStreamHeaders(scan: StreamHeaderScan, head: Uint8Array, end: number): void {
+  while (scan.bodyStart < 0 && scan.scanned < end) {
+    const found = head.subarray(scan.scanned, end).indexOf(STREAM_LINE_FEED);
+    // The bytes up to the next LF, or to `end` without one, continue the current line.
+    const run = found < 0 ? end - scan.scanned : found;
+    if (run > 0) {
+      scan.lineIsCr =
+        scan.lineLength === 0 && run === 1 && head[scan.scanned] === STREAM_CARRIAGE_RETURN;
+      scan.lineLength += run;
+      scan.scanned += run;
+    }
+    if (found < 0) {
+      return;
+    }
+    scan.scanned += 1;
+    if (scan.lineLength === 0 || scan.lineIsCr) {
+      scan.headerBytes = scan.lineStart;
+      scan.bodyStart = scan.scanned;
+      return;
+    }
+    scan.lineStart = scan.scanned;
+    scan.lineLength = 0;
+    scan.lineIsCr = false;
+  }
+}
+
+// The header bytes a scan has certainly seen: a current line that is still empty or a lone CR may yet be the empty line, so it does not count.
+function scannedStreamHeaderBytes(scan: StreamHeaderScan): number {
+  if (scan.bodyStart >= 0) {
+    return scan.headerBytes;
+  }
+  return scan.lineLength === 0 || scan.lineIsCr ? scan.lineStart : scan.scanned;
+}
+
+function joinStreamBytes(first: Uint8Array, second: Uint8Array): Uint8Array {
+  if (first.length === 0) {
+    return second;
+  }
+  const joined = new Uint8Array(first.length + second.length);
+  joined.set(first, 0);
+  joined.set(second, first.length);
+  return joined;
+}
+
+/** A framer for one multipart body under `boundary`, failing a part whose header block passes 16384 bytes or whose body passes `limit` bytes. */
+export function createMultipartBodyFramer(boundary: string, limit: number): MultipartBodyFramer {
+  const marker = new TextEncoder().encode(`--${boundary}`);
+  // `preamble` and `part` search for the next delimiter, `delimiter` reads what follows one.
+  let phase: "preamble" | "part" | "delimiter" | "closed" = "preamble";
+  // Bytes that may still start a delimiter, and whether the first of them starts a line.
+  let pending: Uint8Array = new Uint8Array(0);
+  let pendingAtLineStart = true;
+  // After a delimiter's boundary: nothing read yet, one dash, or transport padding.
+  let after: "start" | "dash" | "padding" = "start";
+  // The current encapsulation: its bytes so far, the first of them kept apart for the header scan, and its index.
+  let chunks: Uint8Array[] = [];
+  let length = 0;
+  // Only the first bytes can hold a header block within the bound, so only they are kept for the scan.
+  const head = new Uint8Array(MULTIPART_STREAM_HEADER_SCAN);
+  let headLength = 0;
+  let scan = streamHeaderScan();
+  let index = 0;
+  let failure: TypeError | null = null;
+
+  const startPart = (): void => {
+    phase = "part";
+    pending = new Uint8Array(0);
+    // The byte after the LF that ends a delimiter line starts a line, so a delimiter right there is found, as the client's buffered splitter finds it.
+    pendingAtLineStart = true;
+    chunks = [];
+    length = 0;
+    headLength = 0;
+    scan = streamHeaderScan();
+  };
+
+  const headerBound = (): TypeError =>
+    new TypeError(`multipart part ${index} headers exceed ${MULTIPART_STREAM_HEADER_LIMIT} bytes`);
+  const bodyBound = (): TypeError =>
+    new TypeError(`multipart part ${index} exceeds ${limit} bytes`);
+
+  // The bounds over the bytes certainly in the current encapsulation; `certain` leaves out the bytes the delimiter could still claim.
+  const checkBounds = (certain: number): TypeError | null => {
+    scanStreamHeaders(scan, head, Math.min(certain, headLength));
+    if (scannedStreamHeaderBytes(scan) > MULTIPART_STREAM_HEADER_LIMIT) {
+      return headerBound();
+    }
+    return scan.bodyStart >= 0 && certain - scan.bodyStart > limit ? bodyBound() : null;
+  };
+
+  const append = (bytes: Uint8Array): void => {
+    if (bytes.length === 0) {
+      return;
+    }
+    const kept = bytes.subarray(0, MULTIPART_STREAM_HEADER_SCAN - headLength);
+    head.set(kept, headLength);
+    headLength += kept.length;
+    chunks.push(bytes);
+    length += bytes.length;
+  };
+
+  // The completed encapsulation, without the line break that belongs to its delimiter, judged by the bounds once its every byte is known.
+  const complete = (): Uint8Array | TypeError => {
+    const whole = new Uint8Array(length);
+    let offset = 0;
+    for (const chunk of chunks) {
+      whole.set(chunk, offset);
+      offset += chunk.length;
+    }
+    const encapsulation = withoutStreamBreak(whole, 0, whole.length);
+    const final = streamHeaderScan();
+    scanStreamHeaders(
+      final,
+      encapsulation,
+      Math.min(encapsulation.length, MULTIPART_STREAM_HEADER_SCAN),
+    );
+    // No line of a completed encapsulation can still become the empty line, so without one every byte the scan saw is a header byte.
+    if ((final.bodyStart < 0 ? final.scanned : final.headerBytes) > MULTIPART_STREAM_HEADER_LIMIT) {
+      return headerBound();
+    }
+    return final.bodyStart >= 0 && encapsulation.length - final.bodyStart > limit
+      ? bodyBound()
+      : encapsulation;
+  };
+
+  // Searches `data` for a delimiter at a line start, keeping what follows it for the caller; bytes before it belong to the current segment.
+  const search = (
+    data: Uint8Array,
+  ): { readonly before: Uint8Array; readonly rest: Uint8Array } | null => {
+    // A delimiter starts with a dash, so only the dashes are candidates.
+    for (
+      let start = data.indexOf(STREAM_HYPHEN);
+      start >= 0 && start + marker.length <= data.length;
+      start = data.indexOf(STREAM_HYPHEN, start + 1)
+    ) {
+      const atLineStart = start === 0 ? pendingAtLineStart : data[start - 1] === STREAM_LINE_FEED;
+      if (atLineStart && bodyBytesMatchAt(data, marker, start)) {
+        return { before: data.subarray(0, start), rest: data.subarray(start + marker.length) };
+      }
+    }
+    return null;
+  };
+
+  // Frames `data` from the current phase on, pushing every completed encapsulation; returns the error that stops it, if any.
+  const consume = (data: Uint8Array, completed: Uint8Array[]): TypeError | null => {
+    let rest = data;
+    while (rest.length > 0) {
+      if (phase === "closed") {
+        return null;
+      }
+      if (phase === "delimiter") {
+        let cursor = 0;
+        while (cursor < rest.length && phase === "delimiter") {
+          const byte = rest[cursor];
+          cursor += 1;
+          if (after === "start" && byte === STREAM_HYPHEN) {
+            after = "dash";
+          } else if (after === "dash") {
+            if (byte !== STREAM_HYPHEN) {
+              return new TypeError("multipart boundary delimiter carries trailing data");
+            }
+            phase = "closed";
+          } else if (byte === STREAM_LINE_FEED) {
+            startPart();
+          } else if (
+            byte === STREAM_SPACE ||
+            byte === STREAM_HORIZONTAL_TAB ||
+            byte === STREAM_CARRIAGE_RETURN
+          ) {
+            after = "padding";
+          } else {
+            return new TypeError("multipart boundary delimiter carries trailing data");
+          }
+        }
+        rest = rest.subarray(cursor);
+        continue;
+      }
+      const window = joinStreamBytes(pending, rest);
+      const found = search(window);
+      if (found === null) {
+        // Every byte that cannot start a delimiter is decided; the rest waits for the next chunk.
+        const keep = Math.max(0, window.length - marker.length + 1);
+        pendingAtLineStart =
+          keep === 0 ? pendingAtLineStart : window[keep - 1] === STREAM_LINE_FEED;
+        if (phase === "part") {
+          append(window.subarray(0, keep));
+        }
+        pending = window.slice(keep);
+        return phase === "part" ? checkBounds(length - MULTIPART_STREAM_TRAILING_BREAK) : null;
+      }
+      if (phase === "part") {
+        append(found.before);
+        const encapsulation = complete();
+        if (encapsulation instanceof TypeError) {
+          return encapsulation;
+        }
+        completed.push(encapsulation);
+        index += 1;
+      }
+      phase = "delimiter";
+      after = "start";
+      pending = new Uint8Array(0);
+      rest = found.rest;
+    }
+    return null;
+  };
+
+  // Where a held-back tail that could still start a delimiter begins: the first line start from which the rest is a prefix of `--boundary`.
+  const delimiterStartIn = (held: Uint8Array): number => {
+    for (let start = 0; start < held.length; start += 1) {
+      const atLineStart = start === 0 ? pendingAtLineStart : held[start - 1] === STREAM_LINE_FEED;
+      if (
+        atLineStart &&
+        bodyBytesMatchAt(marker.subarray(0, held.length - start), held.subarray(start), 0)
+      ) {
+        return start;
+      }
+    }
+    return held.length;
+  };
+
+  return {
+    push(chunk) {
+      if (failure !== null) {
+        throw failure;
+      }
+      const completed: Uint8Array[] = [];
+      failure = consume(chunk, completed);
+      return completed;
+    },
+    finish() {
+      if (failure !== null) {
+        throw failure;
+      }
+      if (phase === "closed") {
+        return [];
+      }
+      if (phase === "preamble") {
+        throw new TypeError("multipart body has no boundary delimiter");
+      }
+      if (phase === "delimiter") {
+        // A lone dash after the boundary is trailing data; nothing or padding alone ends inside the delimiter.
+        throw new TypeError(
+          after === "dash"
+            ? "multipart boundary delimiter carries trailing data"
+            : "multipart body ends inside a boundary delimiter",
+        );
+      }
+      // No delimiter can follow: a held-back start of one at a line start, and the line break before it, are left out, the rest belongs to the part, and the part is judged by the bounds as if that delimiter had completed it before it is reported as cut short.
+      append(pending.subarray(0, delimiterStartIn(pending)));
+      pending = new Uint8Array(0);
+      const cut = complete();
+      throw cut instanceof TypeError
+        ? cut
+        : new TypeError("multipart body has no closing boundary delimiter");
+    },
+    get closed() {
+      return phase === "closed";
+    },
+    get failed() {
+      return failure !== null;
+    },
+  };
+}
+
+/**
+ * Splits one streamed encapsulation into its header fields, by lowercased name, and its body, as the client's part-header reader does: a line ends at LF, values are trimmed, the first of two fields with one name is kept, and a line with no colon, an obs-fold continuation included, is malformed (RFC 9112 §5.2).
+ * Exported beside the framer so the shared vectors drive it on its own.
+ */
+export function multipartStreamPartHeaders(encapsulation: Uint8Array): {
+  readonly headers: ReadonlyMap<string, string>;
+  readonly body: Uint8Array;
+} {
+  const headers = new Map<string, string>();
+  let index = 0;
+  for (;;) {
+    const end = encapsulation.indexOf(STREAM_LINE_FEED, index);
+    if (end < 0) {
+      throw new TypeError("multipart part has no header terminator");
+    }
+    const line = withoutStreamBreak(encapsulation, index, end + 1);
+    index = end + 1;
+    if (line.length === 0) {
+      return { headers, body: encapsulation.subarray(index) };
+    }
+    const text = STREAM_HEADER_DECODER.decode(line);
+    const separator = text.indexOf(":");
+    if (separator <= 0) {
+      throw new TypeError("multipart part header field is malformed");
+    }
+    const name = text.slice(0, separator).trim().toLowerCase();
+    if (!headers.has(name)) {
+      headers.set(name, text.slice(separator + 1).trim());
+    }
+  }
 }
 
 function urlencodedFields(
@@ -965,12 +1467,22 @@ function decodePositionalPart(
   slot: PositionalPartDescriptor,
   index: number,
 ): unknown {
+  const { headers, body } = multipartPartHeaders(encapsulation, slot.naming.kind === "unnamed");
+  return positionalPartValue(slot, index, headers, body);
+}
+
+// The value of a part decoded by position, from its header fields, by lowercased name, and its body.
+function positionalPartValue(
+  slot: PositionalPartDescriptor,
+  index: number,
+  headers: ReadonlyMap<string, string>,
+  body: Uint8Array,
+): unknown {
   const label = String(index);
   if (slot.naming.kind === "unnamed") {
-    const { headers, body } = multipartPartHeaders(encapsulation, true);
     return decodePartContent(slot, label, headers.get("content-type"), body);
   }
-  const part = parseMultipartPart(encapsulation);
+  const part = formDataPart(headers, body);
   if (slot.naming.kind === "named" && part.name !== slot.naming.name) {
     throw new TypeError(`multipart part ${index} is not named ${JSON.stringify(slot.naming.name)}`);
   }
@@ -1098,6 +1610,11 @@ function multipartPartHeaders(
 
 function parseMultipartPart(encapsulation: Uint8Array): MultipartPart {
   const { headers, body } = multipartPartHeaders(encapsulation);
+  return formDataPart(headers, body);
+}
+
+// A form-data part carries its Content-Disposition and at most a Content-Type (RFC 7578 §4.8); any other field is refused rather than ignored.
+function formDataPart(headers: ReadonlyMap<string, string>, body: Uint8Array): MultipartPart {
   for (const name of headers.keys()) {
     if (name !== "content-disposition" && name !== "content-type") {
       throw new TypeError(`multipart part carries unsupported header ${name}`);

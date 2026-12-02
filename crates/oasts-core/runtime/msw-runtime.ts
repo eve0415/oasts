@@ -36,6 +36,39 @@ export type ResponsePayloadKind =
 
 type SequentialPayloadKind = Exclude<ResponsePayloadKind, "json" | "text" | "binary" | "stream">;
 
+/** How one part of an OpenAPI 3.2 multipart response streamed by `itemSchema` is written, as the client writes a part of a request body encoded by position: how it is named, whether the resolver's item is a `{ body, contentType?, headers?, filename? }` wrapper, the part headers it carries, and how its body is serialized under which Content-Type. */
+export type MultipartStreamPartDescriptor = {
+  readonly naming:
+    | { readonly kind: "unnamed" }
+    | { readonly kind: "named"; readonly name: string }
+    | { readonly kind: "caller" };
+  readonly wrapper: boolean;
+  readonly headers?: readonly { readonly name: string; readonly required: boolean }[];
+  readonly filename?: boolean;
+  readonly payload: "json" | "text" | "binary";
+  // Index-aligned with a selected `contentType`'s `admitted`, where the resolver picks the media.
+  readonly payloads?: readonly ("json" | "text" | "binary")[];
+  readonly contentType:
+    | { readonly kind: "none" }
+    | { readonly kind: "fixed"; readonly value: string }
+    | {
+        readonly kind: "selected";
+        readonly admitted: readonly string[];
+        // Index-aligned with `admitted`: whether the resolver's bytes under that media are a multipart body of their own, whose boundary its `contentType` names.
+        readonly callerBoundary?: readonly boolean[];
+      };
+};
+
+/** An OpenAPI 3.2 multipart response streamed by `itemSchema` (§4.14.3.1.1): one part per item the resolver returns, framed under a boundary chosen here and sent as `media`, the declared media type with any `boundary` left out, plus that boundary. */
+export type MultipartStreamResponsePayload = {
+  readonly kind: "multipart-stream";
+  readonly media: string;
+  readonly part: MultipartStreamPartDescriptor;
+};
+
+/** How one declared response media is written: a payload kind, or the description of a multipart stream's parts, which the kernel needs to frame them. */
+export type ResponsePayload = ResponsePayloadKind | MultipartStreamResponsePayload;
+
 /**
  * Builds the response a resolver asked for.
  *
@@ -49,13 +82,13 @@ export function respondWith(
   status: number,
   contentType: string | null,
   body: unknown,
-  payloads: Readonly<Record<string, ResponsePayloadKind>>,
+  payloads: Readonly<Record<string, ResponsePayload>>,
 ): HttpResponse<never>;
 export function respondWith(
   status: number,
   contentType: string | null,
   body: unknown,
-  payloads: Readonly<Record<string, ResponsePayloadKind>>,
+  payloads: Readonly<Record<string, ResponsePayload>>,
 ) {
   if (contentType === undefined || (contentType === null && body !== null)) {
     throw new TypeError("a no-payload response cannot carry contentType or body");
@@ -69,6 +102,13 @@ export function respondWith(
     // Unreachable through the typed surface, which admits only declared content types. Untyped
     // JavaScript can still get here, and guessing would put the wrong bytes on the wire.
     throw new TypeError(`content type ${contentType} is not declared for this response`);
+  }
+  if (typeof payload === "object") {
+    const boundary = randomMultipartBoundary();
+    return new HttpResponse(multipartStreamOf(body, payload.part, boundary), {
+      status,
+      headers: { "Content-Type": `${payload.media}; boundary=${boundary}` },
+    });
   }
   // A stream is handed to the Response constructor as-is: the resolver owns the framing (the
   // client runtime's SSE frame encoder is exported for exactly that), and cancellation and
@@ -267,6 +307,437 @@ function framedStream(
   });
 }
 
+// The multipart stream framing below is this module's own copy of the client runtime's request part encoder, because this module imports nothing from it.
+// One set of frozen vectors drives both copies, so for the same parts and boundary they write the same bytes, and the client's stream decoder reads them back.
+
+const MULTIPART_ENCODER = new TextEncoder();
+const MULTIPART_HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/u;
+
+// 128 random bits, so a part's chance of carrying the boundary by accident is negligible; every part is still checked, since a part cannot be framed again once it is sent.
+function randomMultipartBoundary(): string {
+  let hex = "";
+  for (const byte of crypto.getRandomValues(new Uint8Array(16))) {
+    hex += byte.toString(16).padStart(2, "0");
+  }
+  return `oxb-${hex}`;
+}
+
+// Checked before iterability, because a stream and a byte array are themselves iterable: the boundary is chosen here, so bytes the resolver framed under a boundary of its own could not be sent under this one.
+function multipartStreamOf(
+  body: unknown,
+  part: MultipartStreamPartDescriptor,
+  boundary: string,
+): ReadableStream<Uint8Array> {
+  if (body instanceof ReadableStream || ArrayBuffer.isView(body)) {
+    throw new TypeError(
+      "a multipart stream response body must be an iterable of parts, not bytes already framed, since its boundary is chosen here",
+    );
+  }
+  if (!isItemIterable(body)) {
+    throw new TypeError("a multipart stream response body must be an iterable of parts");
+  }
+  return encodeMultipartStreamResponse(body, part, boundary);
+}
+
+/**
+ * Frames each item as one part under `boundary`, written as `part` describes, taking an item from `items` only as the stream is read.
+ * A part missing a required header, carrying a control character in a header value or the boundary anywhere, or an item that is not what `part` takes, errors the stream after the parts before it and closes the source; so do no items at all, since a multipart body carries at least one part (RFC 2046 §5.1.1).
+ */
+export function encodeMultipartStreamResponse(
+  items: AsyncIterable<unknown> | Iterable<unknown>,
+  part: MultipartStreamPartDescriptor,
+  boundary: string,
+): ReadableStream<Uint8Array> {
+  const iterator = Symbol.asyncIterator in items ? items[Symbol.asyncIterator]() : fromSync(items);
+  const marker = MULTIPART_ENCODER.encode(boundary);
+  let framed = 0;
+  return new ReadableStream<Uint8Array>(
+    {
+      async pull(controller) {
+        const step = await iterator.next();
+        if (step.done === true) {
+          if (framed === 0) {
+            throw new TypeError(
+              "multipart stream response has no parts to send, and a multipart body needs at least one",
+            );
+          }
+          controller.enqueue(MULTIPART_ENCODER.encode(`\r\n--${boundary}--`));
+          controller.close();
+          return;
+        }
+        let encapsulated: Uint8Array;
+        try {
+          encapsulated = await encapsulatedStreamPart(part, step.value, framed);
+          if (bytesContain(encapsulated, marker)) {
+            throw new TypeError(
+              `multipart stream part ${framed} carries the boundary ${JSON.stringify(boundary)}, which would end it early`,
+            );
+          }
+        } catch (cause) {
+          // Erroring the stream does not run `cancel`, so this is what returns the source.
+          // Run inside a promise, so a `return` that throws synchronously or returns a non-promise cannot replace the failure either.
+          await Promise.resolve()
+            .then(() => iterator.return?.(cause))
+            .catch(IGNORE_SOURCE_CLOSE_FAILURE);
+          throw cause;
+        }
+        const delimiter = framed === 0 ? `--${boundary}\r\n` : `\r\n--${boundary}\r\n`;
+        controller.enqueue(concatBytes([MULTIPART_ENCODER.encode(delimiter), encapsulated]));
+        framed += 1;
+      },
+      async cancel(reason: unknown) {
+        await iterator.return?.(reason);
+      },
+    },
+    // No read-ahead, so the first item is taken from the source only when the body is first read.
+    { highWaterMark: 0 },
+  );
+}
+
+function concatBytes(chunks: readonly Uint8Array[]): Uint8Array<ArrayBuffer> {
+  let length = 0;
+  for (const chunk of chunks) {
+    length += chunk.length;
+  }
+  const joined = new Uint8Array(length);
+  let offset = 0;
+  for (const chunk of chunks) {
+    joined.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return joined;
+}
+
+// The bare boundary anywhere in a part, as the client encoder checks, so a part that would end the body early, or open a delimiter of its own, is never sent.
+function bytesContain(bytes: Uint8Array, candidate: Uint8Array): boolean {
+  // Only the positions of the boundary's first byte are candidates.
+  const first = candidate[0];
+  for (
+    let start = bytes.indexOf(first);
+    start >= 0 && start + candidate.length <= bytes.length;
+    start = bytes.indexOf(first, start + 1)
+  ) {
+    let matches = true;
+    for (let offset = 1; offset < candidate.length; offset += 1) {
+      if (bytes[start + offset] !== candidate[offset]) {
+        matches = false;
+        break;
+      }
+    }
+    if (matches) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isObject(value: unknown): value is Readonly<Record<PropertyKey, unknown>> {
+  return typeof value === "object" && value !== null;
+}
+
+// One item as its encapsulated part: the header lines, the blank line and the payload, as the client frames a part of a request body encoded by position.
+async function encapsulatedStreamPart(
+  part: MultipartStreamPartDescriptor,
+  item: unknown,
+  index: number,
+): Promise<Uint8Array> {
+  if (item === null || item === undefined) {
+    throw new TypeError(`multipart stream part ${index} cannot be null or undefined`);
+  }
+  const { name, value } = streamPartName(part.naming, item, index);
+  let wrapper: Readonly<Record<PropertyKey, unknown>> | undefined;
+  if (part.wrapper) {
+    if (!isObject(value)) {
+      throw new TypeError(`multipart stream part ${index} wrapper must be an object`);
+    }
+    wrapper = value;
+  }
+  const body = wrapper === undefined ? value : wrapper["body"];
+  if (body === null || body === undefined) {
+    throw new TypeError(`multipart stream part ${index} has no body`);
+  }
+  const selectedFilename = wrapper?.["filename"];
+  if (selectedFilename !== undefined && typeof selectedFilename !== "string") {
+    throw new TypeError(`multipart stream part ${index} filename must be a string`);
+  }
+  const media = streamPartMedia(part, wrapper?.["contentType"], index);
+  if (
+    media.payload === "json" &&
+    part.payloads?.includes("binary") === true &&
+    (body instanceof Blob || body instanceof Uint8Array)
+  ) {
+    throw new TypeError(
+      `multipart stream part ${index} takes bytes only under a byte media type, not under its JSON media type`,
+    );
+  }
+  const payload = await streamPartPayload(media.payload, body, index);
+  const filename =
+    part.filename === true
+      ? (selectedFilename ?? (body instanceof File ? body.name : undefined))
+      : undefined;
+  const lines: string[] = [];
+  if (name !== undefined) {
+    let disposition = `Content-Disposition: form-data; name="${dispositionName(name, index)}"`;
+    if (filename !== undefined) {
+      disposition += `; filename="${dispositionFilename(filename)}"`;
+    }
+    lines.push(disposition);
+  }
+  if (media.contentType !== undefined) {
+    lines.push(`Content-Type: ${media.contentType}`);
+  }
+  for (const [header, headerValue] of streamPartHeaders(part, wrapper?.["headers"], index)) {
+    lines.push(headerLine(header, headerValue, index));
+  }
+  // A part with no header field is its blank line and its body (RFC 2046 §5.1.1).
+  const head = lines.length === 0 ? "\r\n" : `${lines.join("\r\n")}\r\n\r\n`;
+  return concatBytes([MULTIPART_ENCODER.encode(head), payload]);
+}
+
+// A part of array-modelled form data is an object with exactly one own enumerable member: its key is the part name, which a named part declares, and its value is what the part carries.
+function streamPartName(
+  naming: MultipartStreamPartDescriptor["naming"],
+  item: unknown,
+  index: number,
+): { readonly name: string | undefined; readonly value: unknown } {
+  if (naming.kind === "unnamed") {
+    return { name: undefined, value: item };
+  }
+  if (!isObject(item)) {
+    throw new TypeError(
+      `multipart stream part ${index} must be an object with one member, which names the part`,
+    );
+  }
+  const keys = Reflect.ownKeys(item).filter((key) =>
+    Object.prototype.propertyIsEnumerable.call(item, key),
+  );
+  const [key] = keys;
+  if (keys.length !== 1) {
+    throw new TypeError(
+      `multipart stream part ${index} must have exactly one member, which names the part; it has ${keys.length}`,
+    );
+  }
+  if (typeof key !== "string") {
+    throw new TypeError(
+      `multipart stream part ${index} is keyed by a symbol, which cannot name a part`,
+    );
+  }
+  if (naming.kind === "named" && key !== naming.name) {
+    throw new TypeError(
+      `multipart stream part ${index} must be named ${JSON.stringify(naming.name)}, not ${JSON.stringify(key)}`,
+    );
+  }
+  return { name: key, value: item[key] };
+}
+
+// A part name is written into Content-Disposition as a quoted string, so it may hold no control character, C1 controls included, which would reach the wire as UTF-8.
+function dispositionName(name: string, index: number): string {
+  for (let offset = 0; offset < name.length; offset += 1) {
+    const code = name.charCodeAt(offset);
+    if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) {
+      // The name is left out of the message, which would otherwise carry the control character itself.
+      throw new TypeError(
+        `multipart stream part ${index} has a name that contains a control character`,
+      );
+    }
+  }
+  return name.replaceAll("\\", "\\\\").replaceAll('"', '\\"');
+}
+
+// Every byte outside printable ASCII, and `%`, `"` and `\`, is percent-encoded, as the client writes a filename.
+function dispositionFilename(filename: string): string {
+  let encoded = "";
+  for (const byte of MULTIPART_ENCODER.encode(filename)) {
+    if (byte >= 0x20 && byte <= 0x7e && byte !== 0x25 && byte !== 0x22 && byte !== 0x5c) {
+      encoded += String.fromCharCode(byte);
+    } else {
+      encoded += `%${byte.toString(16).toUpperCase().padStart(2, "0")}`;
+    }
+  }
+  return encoded;
+}
+
+// A header value is written into the part's header block as is, so a line break or any other control character but a horizontal tab (RFC 9110 §5.5) would let it end the field and write another.
+function headerLine(name: string, value: string, index: number): string {
+  if (!MULTIPART_HEADER_NAME.test(name)) {
+    throw new TypeError(
+      `multipart stream part ${index} header name ${JSON.stringify(name)} is not a token`,
+    );
+  }
+  for (let offset = 0; offset < value.length; offset += 1) {
+    const code = value.charCodeAt(offset);
+    if ((code < 0x20 && code !== 0x09) || code === 0x7f) {
+      throw new TypeError(
+        `multipart stream part ${index} header ${name} value contains a control character`,
+      );
+    }
+  }
+  return `${name}: ${value}`;
+}
+
+// The Content-Type a part is sent under and the payload its body is serialized as, from one media selection so the two never disagree.
+function streamPartMedia(
+  part: MultipartStreamPartDescriptor,
+  selected: unknown,
+  index: number,
+): { readonly contentType: string | undefined; readonly payload: "json" | "text" | "binary" } {
+  if (part.contentType.kind === "none") {
+    return { contentType: undefined, payload: part.payload };
+  }
+  if (part.contentType.kind === "fixed") {
+    return { contentType: part.contentType.value, payload: part.payload };
+  }
+  const chosen = selectedStreamMedia(selected, part.contentType, index);
+  const payload = part.payloads === undefined ? part.payload : part.payloads[chosen.index];
+  if (payload === undefined) {
+    throw new TypeError(
+      `multipart stream part ${index} has no payload kind for the selected media type`,
+    );
+  }
+  return { contentType: chosen.concrete, payload };
+}
+
+// The admitted media a resolver's `contentType` names, matched as the client matches a caller's: an admitted media of the same type, subtype and parameters, then a range of its type, then `*/*`, the first admitted winning within each.
+function selectedStreamMedia(
+  selected: unknown,
+  policy: { readonly admitted: readonly string[]; readonly callerBoundary?: readonly boolean[] },
+  index: number,
+): { readonly concrete: string; readonly index: number } {
+  if (typeof selected !== "string") {
+    throw new TypeError(`multipart stream part ${index} requires a contentType selection`);
+  }
+  const actual = parseMediaType(selected);
+  if (actual === null || actual.type === "*" || actual.subtype === "*") {
+    throw new TypeError(
+      `multipart stream part ${index} contentType must be a well-formed concrete media type`,
+    );
+  }
+  const callerBoundary = policy.callerBoundary ?? [];
+  for (const tier of ["exact", "range", "any"] as const) {
+    for (const [position, value] of policy.admitted.entries()) {
+      const declared = parseMediaType(value);
+      if (
+        declared === null ||
+        !mediaMatches(tier, declared, actual, callerBoundary.at(position) === true)
+      ) {
+        continue;
+      }
+      if (
+        callerBoundary.at(position) === true &&
+        !actual.parameters.some(([parameter]) => parameter === "boundary")
+      ) {
+        throw new TypeError(
+          `multipart stream part ${index} contentType must name the boundary of the multipart body it carries`,
+        );
+      }
+      return { concrete: serializeWireMediaType(actual), index: position };
+    }
+  }
+  throw new TypeError(
+    `multipart stream part ${index} contentType does not match an admitted media type`,
+  );
+}
+
+function mediaMatches(
+  tier: "exact" | "range" | "any",
+  declared: ParsedMediaType,
+  actual: ParsedMediaType,
+  callerBoundary: boolean,
+): boolean {
+  if (tier === "any") {
+    return declared.type === "*" && declared.subtype === "*" && declared.parameters.length === 0;
+  }
+  if (tier === "range") {
+    return (
+      declared.type === actual.type && declared.subtype === "*" && declared.parameters.length === 0
+    );
+  }
+  // The resolver frames a body that carries a multipart body of its own, so its boundary takes no part in matching.
+  const parameters = (parsed: ParsedMediaType) =>
+    callerBoundary ? parsed.parameters.filter(([name]) => name !== "boundary") : parsed.parameters;
+  const left = parameters(declared);
+  const right = parameters(actual);
+  return (
+    declared.type === actual.type &&
+    declared.subtype === actual.subtype &&
+    left.length === right.length &&
+    left.every(([name, value], position) => {
+      const other = right[position];
+      return other !== undefined && other[0] === name && other[1] === value;
+    })
+  );
+}
+
+async function streamPartPayload(
+  payload: "json" | "text" | "binary",
+  body: unknown,
+  index: number,
+): Promise<Uint8Array> {
+  if (payload === "binary") {
+    if (body instanceof Uint8Array) {
+      return body;
+    }
+    if (body instanceof ArrayBuffer) {
+      return new Uint8Array(body);
+    }
+    if (body instanceof Blob) {
+      return new Uint8Array(await body.arrayBuffer());
+    }
+    throw new TypeError(`multipart stream part ${index} must be bytes`);
+  }
+  if (payload === "text") {
+    if (typeof body !== "string" && typeof body !== "bigint") {
+      throw new TypeError(`multipart stream part ${index} must be a string`);
+    }
+    return MULTIPART_ENCODER.encode(String(body));
+  }
+  return MULTIPART_ENCODER.encode(
+    jsonText(body, `multipart stream part ${index} is not JSON-serializable`),
+  );
+}
+
+// Only the declared names are read, as own members, and in declaration order, so nothing the resolver's object carries beyond them reaches the wire.
+function streamPartHeaders(
+  part: MultipartStreamPartDescriptor,
+  supplied: unknown,
+  index: number,
+): readonly (readonly [string, string])[] {
+  const declared = part.headers ?? [];
+  if (declared.length === 0) {
+    return [];
+  }
+  if (supplied !== undefined && !isObject(supplied)) {
+    throw new TypeError(`multipart stream part ${index} headers must be an object`);
+  }
+  const lines: (readonly [string, string])[] = [];
+  for (const header of declared) {
+    const value =
+      supplied !== undefined && Object.hasOwn(supplied, header.name)
+        ? supplied[header.name]
+        : undefined;
+    if (value === undefined) {
+      if (header.required) {
+        throw new TypeError(
+          `multipart stream part ${index} is missing required header ${header.name}`,
+        );
+      }
+      continue;
+    }
+    if (
+      typeof value !== "string" &&
+      typeof value !== "number" &&
+      typeof value !== "boolean" &&
+      typeof value !== "bigint"
+    ) {
+      throw new TypeError(
+        `multipart stream part ${index} header ${header.name} must be a string, number, boolean or bigint`,
+      );
+    }
+    lines.push([header.name, String(value)]);
+  }
+  return lines;
+}
+
 /** A media type's type and subtype, lowercased, and its parameters, sorted by name, with a `charset` value lowercased; RFC 9110 §8.3.1. */
 export type ParsedMediaType = {
   readonly type: string;
@@ -275,6 +746,7 @@ export type ParsedMediaType = {
 };
 
 const MEDIA_TCHAR = "!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+const MEDIA_TOKEN_PATTERN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/u;
 const MEDIA_QUOTED_PAIR_PATTERN = /^[\t\x20-\x7e\x80-\xff]$/u;
 const MEDIA_QDTEXT_PATTERN = /^[\t\x20-!#-[\]-~\x80-\xff]$/u;
 const MEDIA_SAFE_PARAMETER_VALUE_PATTERN = /^[\t\x20-\x7e]*$/u;
@@ -388,6 +860,18 @@ function compareMediaAscii(left: string, right: string): number {
     }
   }
   return left.length - right.length;
+}
+
+// The `; `-spaced form the client writes onto the wire, quoting a value that is not a token.
+function serializeWireMediaType(parsed: ParsedMediaType): string {
+  let serialized = `${parsed.type}/${parsed.subtype}`;
+  for (const [name, value] of parsed.parameters) {
+    const emitted = MEDIA_TOKEN_PATTERN.test(value)
+      ? value
+      : `"${value.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
+    serialized += `; ${name}=${emitted}`;
+  }
+  return serialized;
 }
 
 /**
