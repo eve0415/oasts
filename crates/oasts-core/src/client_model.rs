@@ -2251,13 +2251,18 @@ fn field_plan(
             .iter()
             .all(|payload| *payload == PayloadKind::Text)
     });
-    let value_type = match projector.project(schema) {
-        _ if framing != FieldFraming::PerMedia => PartValueType::Schema,
-        Projection::Known(Domain::FULL) if text_only => PartValueType::Text,
-        Projection::Known(domain) if domain.contains(Domain::NULL) && domain != Domain::FULL => {
-            PartValueType::WithoutNull
+    let value_type = if framing == FieldFraming::PerMedia {
+        match projector.project(schema) {
+            Projection::Known(Domain::FULL) if text_only => PartValueType::Text,
+            Projection::Known(domain)
+                if domain.contains(Domain::NULL) && domain != Domain::FULL =>
+            {
+                PartValueType::WithoutNull
+            }
+            _ => PartValueType::Schema,
         }
-        _ => PartValueType::Schema,
+    } else {
+        PartValueType::Schema
     };
     FormFieldPlan {
         name: property.name.to_owned(),
