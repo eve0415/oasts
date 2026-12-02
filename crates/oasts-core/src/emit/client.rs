@@ -3239,13 +3239,12 @@ fn mixed_wrapper_members(
     )
 }
 
-/// The `contentType` a caller names under a byte media range of a mixed part, such as `image/*`: a template literal admitting any concrete type within the range, `image/${string}`, so a type from another top-level type fails to compile; a value that does not parse is any string.
+/// The `contentType` a caller names under a byte media range of a mixed part, such as `image/*`: a template literal admitting any concrete type within the range, `image/${string}`, so a type from another top-level type fails to compile.
 fn byte_range_content_type(value: &str) -> String {
-    let Ok(parsed) = crate::media::canonical_encoding_content_type(value) else {
-        return "string".to_owned();
-    };
-    let essence = media_essence(&parsed.full);
-    let top_level = essence.split_once('/').map_or(essence, |(ty, _)| ty);
+    let essence = media_essence(value).trim().to_ascii_lowercase();
+    let top_level = essence
+        .split_once('/')
+        .map_or(essence.as_str(), |(ty, _)| ty);
     let mut literal = String::from("`");
     for character in top_level.chars() {
         if matches!(character, '`' | '\\' | '$') {
