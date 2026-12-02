@@ -3602,7 +3602,7 @@ fn positional_decoding_note(
         .iter()
         .any(|part| part.shape.payload == MultipartResponsePayload::Selected)
     {
-        note.push_str(" A part whose media mix text and bytes decodes under the declared media its Content-Type matches, a text media to a string and a byte media to Uint8Array, and one matching none of them fails the decode.");
+        note.push_str(" A part whose media mix text and bytes decodes under the declared media its Content-Type matches, a text media to a string and a byte media to Uint8Array, and one matching none of them to its raw bytes as Uint8Array.");
     }
     if parts.iter().any(|part| !part.headers.is_empty()) {
         note.push_str(" A part whose Encoding Object declares headers decodes to an object of its body and those headers, as the raw strings received; a missing required header fails the decode.");
@@ -12914,7 +12914,7 @@ mod tests {
             "{content}"
         );
         assert!(
-            content.contains(" A part whose media mix text and bytes decodes under the declared media its Content-Type matches, a text media to a string and a byte media to Uint8Array, and one matching none of them fails the decode.\n"),
+            content.contains(" A part whose media mix text and bytes decodes under the declared media its Content-Type matches, a text media to a string and a byte media to Uint8Array, and one matching none of them to its raw bytes as Uint8Array.\n"),
             "{content}"
         );
     }

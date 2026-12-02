@@ -188,6 +188,68 @@ describe("MSW request bodies ordered by position", () => {
     );
   });
 
+  test("decodes a part mixing text and bytes whose Content-Type none of its media admits as its raw bytes", async () => {
+    // §4.15.4.7's resources sent by another client: a script as `application/javascript`, a part with no Content-Type, which is `text/plain`, and a malformed Content-Type match none of the listed media, while a part named by the image range is its bytes too and a stylesheet still decodes as text.
+    const asset = {
+      naming: { kind: "unnamed" },
+      payload: "text",
+      contentType: { kind: "selected", admitted: ["text/css", "text/javascript", "image/*"] },
+      payloads: ["text", "text", "binary"],
+    } as const satisfies PositionalPartDescriptor;
+    const request = framedAs(
+      "multipart/related",
+      ["Content-Type: application/javascript; charset=utf-8\r\n\r\n", "f()"],
+      ["Content-Type: text/plain\r\n\r\n", "plain"],
+      ["\r\n", "bare"],
+      ["Content-Type: image/*\r\n\r\n", "star"],
+      ["Content-Type: imagery\r\n\r\n", PNG],
+      ["Content-Type: text/css\r\n\r\n", "p {}"],
+    );
+    assert.deepEqual(
+      await projectRequestBody(
+        request,
+        descriptor({ prefix: [], rest: asset, closed: false, required: 0 }, "multipart/related"),
+      ),
+      [
+        Uint8Array.of(0x66, 0x28, 0x29),
+        Uint8Array.of(0x70, 0x6c, 0x61, 0x69, 0x6e),
+        Uint8Array.of(0x62, 0x61, 0x72, 0x65),
+        Uint8Array.of(0x73, 0x74, 0x61, 0x72),
+        Uint8Array.from(PNG),
+        "p {}",
+      ],
+    );
+    // A part with no Content-Type is the `text/plain` a list naming it decodes as text.
+    const note = {
+      ...asset,
+      contentType: { kind: "selected", admitted: ["text/plain", "image/png"] },
+      payloads: ["text", "binary"],
+    } as const satisfies PositionalPartDescriptor;
+    assert.deepEqual(
+      await projectRequestBody(
+        framed(["\r\n", "bare"]),
+        descriptor({ prefix: [note], rest: null, closed: true, required: 1 }),
+      ),
+      ["bare"],
+    );
+  });
+
+  test("still refuses an unadmitted or missing Content-Type on a part whose media all take text", async () => {
+    const styles = {
+      naming: { kind: "unnamed" },
+      payload: "text",
+      contentType: { kind: "selected", admitted: ["text/css", "text/javascript"] },
+      payloads: ["text", "text"],
+    } as const satisfies PositionalPartDescriptor;
+    const body = descriptor({ prefix: [styles], rest: null, closed: true, required: 1 });
+    await refused(
+      framed(["Content-Type: application/javascript\r\n\r\n", "f()"]),
+      body,
+      /^multipart part Content-Type matches no declared media type$/u,
+    );
+    await refused(framed(["\r\n", "f()"]), body, /^multipart part 0 has no Content-Type$/u);
+  });
+
   test("matches a declared boundary key whatever boundary the client encoder sends", async () => {
     const declared = "multipart/mixed; boundary=xyz";
     const request = await encoded(positionalMultipartBody(DOCUMENT_PLAN, declared), [

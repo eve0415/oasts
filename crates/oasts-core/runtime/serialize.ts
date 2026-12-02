@@ -1090,7 +1090,7 @@ function decodePartContent(
   label: string,
 ): unknown {
   if (content.payload === "selected") {
-    return decodePart(selectedPartPayload(content.admitted, content.payloads, contentType, label), contentType, body, label);
+    return decodePart(selectedPartPayload(content.admitted, content.payloads, contentType), contentType, body, label);
   }
   if (content.payload !== "multipart") {
     return decodePart(content.payload, contentType, body, label);
@@ -1105,12 +1105,11 @@ function decodePartContent(
   }
 }
 
-// The payload of the admitted media type a part's Content-Type matches most narrowly: its own type and subtype, then a range of its type, then `*/*`. A part with no Content-Type is `text/plain` (RFC 2046 §5.1), and one that matches none of them cannot be decoded into the type its slot declares.
+// The payload of the admitted media type a part's Content-Type matches most narrowly: its own type and subtype, then a range of its type, then `*/*`. A part with no Content-Type is `text/plain` (RFC 2046 §5.1), and one that matches none of them is its raw bytes, which the type of a part mixing text and byte media always admits and which lose nothing it carried.
 function selectedPartPayload(
   admitted: readonly string[],
   payloads: readonly Exclude<MultipartResponsePayload, "wire">[],
   contentType: string | undefined,
-  label: string,
 ): Exclude<MultipartResponsePayload, "wire"> {
   const essence = partMediaEssence(contentType);
   const slash = essence.indexOf("/");
@@ -1125,10 +1124,7 @@ function selectedPartPayload(
       selected = payloads[index];
     }
   }
-  if (selected === undefined) {
-    throw new DecodeError(`multipart part ${label} has a Content-Type that none of its declared media types admits`);
-  }
-  return selected;
+  return selected ?? "binary";
 }
 
 // A nested part's boundary is in its own Content-Type (RFC 2046 §5.1.1), never in the enclosing one, and nothing in an OpenAPI description can declare it.

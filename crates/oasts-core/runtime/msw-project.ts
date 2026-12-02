@@ -1253,6 +1253,9 @@ function multipartPayload(
     }
     return content.payload;
   }
+  if (content.contentType.kind === "selected" && mixesTextAndBytes(content.payloads)) {
+    return mixedPartPayload(contentType, content.contentType.admitted, content.payloads);
+  }
   if (contentType === undefined) {
     throw new TypeError(`multipart part ${label} has no Content-Type`);
   }
@@ -1277,11 +1280,41 @@ function multipartPayload(
   return payload;
 }
 
+// Only an OpenAPI 3.2 part whose media mix text and bytes declares byte payloads beside others; a part by name takes one payload for every media it admits.
+function mixesTextAndBytes(
+  payloads: MultipartValueDescriptor["payloads"],
+): payloads is readonly ("json" | "text" | "binary")[] {
+  return (
+    payloads !== undefined &&
+    payloads.includes("binary") &&
+    payloads.some((payload) => payload !== "binary")
+  );
+}
+
+// A part whose media mix text and bytes takes the payload of the declared media its Content-Type matches, a part with no Content-Type being `text/plain` (RFC 2046 §5.1), and arrives as its raw bytes when it matches none, which the handler's union always admits and which lose nothing the part carried.
+function mixedPartPayload(
+  contentType: string | undefined,
+  admitted: readonly string[],
+  payloads: readonly ("json" | "text" | "binary")[],
+): "json" | "text" | "binary" {
+  const actual = parseBodyMediaType(contentType ?? "text/plain");
+  return (actual === null ? undefined : payloads[matchPartMedia(actual, admitted)]) ?? "binary";
+}
+
 function selectPartMedia(contentType: string, admitted: readonly string[]): number {
   const actual = parseBodyMediaType(contentType);
   if (actual === null || actual.type === "*" || actual.subtype === "*") {
     throw new TypeError("multipart part Content-Type is not concrete");
   }
+  const selected = matchPartMedia(actual, admitted);
+  if (selected < 0) {
+    throw new TypeError("multipart part Content-Type matches no declared media type");
+  }
+  return selected;
+}
+
+// The declared media that matches a part's Content-Type most specifically, or -1 when none does.
+function matchPartMedia(actual: ParsedBodyMediaType, admitted: readonly string[]): number {
   let selected = -1;
   let selectedScore = -1;
   for (const [index, value] of admitted.entries()) {
@@ -1294,9 +1327,6 @@ function selectPartMedia(contentType: string, admitted: readonly string[]): numb
       selected = index;
       selectedScore = score;
     }
-  }
-  if (selected < 0) {
-    throw new TypeError("multipart part Content-Type matches no declared media type");
   }
   return selected;
 }

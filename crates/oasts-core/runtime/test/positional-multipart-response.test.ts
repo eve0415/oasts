@@ -147,24 +147,29 @@ describe("positional multipart response", () => {
     ]);
   });
 
-  test("refuses a part whose Content-Type none of its media types admits", () => {
+  test("decodes a part whose Content-Type none of its media types admits as its raw bytes", () => {
+    // §4.15.4.7's resources: a script sent as `application/javascript`, a part with no Content-Type, which is `text/plain`, and a malformed Content-Type each match none of the listed media.
     const mixed: PositionalResponsePartPlan = {
       naming: UNNAMED,
       payload: "selected",
-      admitted: ["text/css", "image/*"],
-      payloads: ["text", "binary"],
+      admitted: ["text/css", "text/javascript", "image/*"],
+      payloads: ["text", "text", "binary"],
     };
+    const body = bytes(
+      "--b\r\nContent-Type: application/javascript; charset=utf-8\r\n\r\nf()\r\n",
+      "--b\r\nContent-Type: text/plain\r\n\r\nplain\r\n",
+      "--b\r\n\r\nbare\r\n",
+      "--b\r\nContent-Type: imagery\r\n\r\n",
+      PNG,
+      "\r\n--b--",
+    );
 
-    for (const head of ["Content-Type: application/json\r\n", "", "Content-Type: imagery\r\n"]) {
-      assert.equal(
-        decodeError(bytes(`--b\r\n${head}\r\n{}\r\n--b--`), {
-          prefix: [mixed],
-          rest: null,
-          required: 1,
-        }).message,
-        "multipart part 0 has a Content-Type that none of its declared media types admits",
-      );
-    }
+    assert.deepEqual(decode(body, { prefix: [], rest: mixed, required: 0 }), [
+      Uint8Array.of(0x66, 0x28, 0x29),
+      Uint8Array.of(0x70, 0x6c, 0x61, 0x69, 0x6e),
+      Uint8Array.of(0x62, 0x61, 0x72, 0x65),
+      Uint8Array.from(PNG),
+    ]);
   });
 
   test("decodes a response with no parts past an empty prefix to an empty array", () => {
