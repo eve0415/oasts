@@ -3200,9 +3200,9 @@ fn response_payload_literal(
     let Ok(Some(part)) = handler_stream_part_of(media, projector) else {
         return render_ts_string(response_payload_kind(media, projector));
     };
-    // The kernel chooses the boundary, so a declared one is dropped here.
+    // The kernel chooses the boundary, so a declared one is dropped here. Only a concrete `multipart/*` key streams by its `itemSchema`, which parses.
     let sent = crate::media::canonical_without_parameter(&media.full, "boundary")
-        .unwrap_or_else(|| media.full.clone());
+        .expect("a multipart stream media type is well formed");
     let mut output = String::from("{ kind: \"multipart-stream\", media: ");
     output.push_str(&render_ts_string(&sent));
     output.push_str(", part: ");
