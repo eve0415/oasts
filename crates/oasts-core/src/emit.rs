@@ -4353,12 +4353,12 @@ fn select_request_media(media_types: &[crate::ir::MediaType]) -> Option<&crate::
         .or_else(|| media_types.first())
 }
 
-/// Whether the types artifact renders this entry's payload as `unknown`. An OpenAPI 3.2 sequential entry renders its items whatever the essence, except a multipart stream request body, which is still the caller's bytes.
-fn media_is_unknown(media: &crate::ir::MediaType, request: bool) -> bool {
-    let renders_items = match media_stream_kind(media) {
-        Some(StreamKind::Sequence(SequenceKind::Multipart)) => !request,
-        stream => matches!(stream, Some(StreamKind::Sequence(_))),
-    };
+/// Whether the types artifact renders this entry's payload as `unknown`. An OpenAPI 3.2 sequential entry renders its items whatever the essence, except a multipart stream, whose request body is `unknown` and whose response parts are each `unknown`, as a buffered multipart body is.
+fn media_is_unknown(media: &crate::ir::MediaType) -> bool {
+    let renders_items = matches!(
+        media_stream_kind(media),
+        Some(StreamKind::Sequence(kind)) if kind != SequenceKind::Multipart
+    );
     !renders_items && !is_json(&media.essence) && !media.essence.starts_with("text/")
 }
 
@@ -4940,7 +4940,7 @@ fn write_operation_tsdoc(
         let mut media_notes = Vec::new();
         if let Some(body) = &operation.request_body
             && let Some(media_type) = select_request_media(&body.media_types)
-            && media_is_unknown(media_type, true)
+            && media_is_unknown(media_type)
         {
             media_notes.push(format!(
                 "- request body {}: represented as unknown in the types artifact.",
@@ -4949,7 +4949,7 @@ fn write_operation_tsdoc(
         }
         for response in &operation.responses {
             for media_type in &response.media_types {
-                if media_is_unknown(media_type, false) {
+                if media_is_unknown(media_type) {
                     media_notes.push(format!(
                         "- response {} {}: represented as unknown in the types artifact.",
                         response_status_label(&response.status),

@@ -13629,6 +13629,18 @@ mod tests {
             !content.contains("validators/operations/read.js"),
             "{content}"
         );
+        // The types artifact renders each part as `unknown`, as it renders a buffered multipart body, and says so.
+        let types = generated_file(&files, "types/operations/read.ts");
+        assert!(
+            types.contains("export type ReadResponse200 = AsyncIterable<unknown>;\n"),
+            "{types}"
+        );
+        assert!(
+            types.contains(
+                " * - response 200 multipart/mixed: represented as unknown in the types artifact.\n"
+            ),
+            "{types}"
+        );
         assert!(
             content.contains(" * - response 200 multipart/mixed: each part is yielded as soon as the delimiter after it arrives, decoded as a part of a body decoded by position is, with no Content-Disposition read. A part body longer than 67108864 bytes, a part header block longer than 16384 bytes, or a stream that ends before its close delimiter fails the stream after the parts before the failure were yielded. A binary part decodes to Uint8Array.\n"),
             "{content}"
