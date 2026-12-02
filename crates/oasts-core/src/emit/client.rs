@@ -2636,7 +2636,7 @@ fn collect_querystring_imports(
 ) {
     match &plan.encoding {
         QuerystringEncoding::FormUrlencoded { fields } => {
-            collect_form_field_imports(renderer, fields, axis, imports);
+            collect_form_field_imports(renderer, PartSender::Client, fields, axis, imports);
         }
         QuerystringEncoding::Json | QuerystringEncoding::Text => {
             renderer.collect_operation_imports(&plan.schema, TypePosition::Request, axis, imports);
@@ -2647,21 +2647,22 @@ fn collect_querystring_imports(
 
 fn collect_form_field_imports(
     renderer: &TypesEmitter<'_, '_>,
+    sender: PartSender,
     fields: &[FormFieldPlan],
     axis: TypeAxis,
     imports: &mut BTreeMap<String, BTreeSet<String>>,
 ) {
     for field in fields {
         if let Some(schema) = form_field_render_schema(renderer.model, field).schema {
-            renderer.collect_operation_imports(schema, TypePosition::Request, axis, imports);
+            renderer.collect_operation_imports(schema, sender.position(), axis, imports);
         }
         // A nested part renders its own parts, so only their values name components.
         match field.nested.as_ref() {
             Some(NestedPartsPlan::Named(fields)) => {
-                collect_form_field_imports(renderer, fields, axis, imports);
+                collect_form_field_imports(renderer, sender, fields, axis, imports);
             }
             Some(NestedPartsPlan::Positional(parts)) => {
-                collect_positional_part_imports(renderer, parts, axis, imports);
+                collect_positional_part_imports(renderer, sender, parts, axis, imports);
             }
             None => {}
         }
@@ -2670,26 +2671,34 @@ fn collect_form_field_imports(
 
 fn collect_positional_part_imports(
     renderer: &TypesEmitter<'_, '_>,
+    sender: PartSender,
     parts: &PositionalPartsPlan,
     axis: TypeAxis,
     imports: &mut BTreeMap<String, BTreeSet<String>>,
 ) {
     for part in parts.prefix.iter().chain(&parts.rest) {
-        collect_positional_part_import(renderer, part, axis, imports);
+        collect_positional_part_import(renderer, sender, part, axis, imports);
     }
 }
 
-fn collect_positional_part_import(
+pub(super) fn collect_positional_part_import(
     renderer: &TypesEmitter<'_, '_>,
+    sender: PartSender,
     part: &PositionalPartPlan,
     axis: TypeAxis,
     imports: &mut BTreeMap<String, BTreeSet<String>>,
 ) {
-    collect_form_field_imports(renderer, std::slice::from_ref(&part.value), axis, imports);
+    collect_form_field_imports(
+        renderer,
+        sender,
+        std::slice::from_ref(&part.value),
+        axis,
+        imports,
+    );
     for header in &part.headers {
         renderer.collect_operation_imports(
             &header.schema,
-            TypePosition::Request,
+            sender.position(),
             TypeAxis::Wire,
             imports,
         );
@@ -2704,7 +2713,7 @@ fn collect_body_imports(
 ) {
     match plan {
         BodyPlan::FormUrlencoded { fields, .. } | BodyPlan::Multipart { fields, .. } => {
-            collect_form_field_imports(renderer, fields, axis, imports);
+            collect_form_field_imports(renderer, PartSender::Client, fields, axis, imports);
         }
         BodyPlan::ContentTypeDiscriminated { arms, .. } => {
             let inline_json = json_body_count(plan) > 1;
@@ -2725,10 +2734,10 @@ fn collect_body_imports(
             );
         }
         BodyPlan::PositionalMultipart { parts, .. } => {
-            collect_positional_part_imports(renderer, parts, axis, imports);
+            collect_positional_part_imports(renderer, PartSender::Client, parts, axis, imports);
         }
         BodyPlan::MultipartSequence { part, .. } => {
-            collect_positional_part_import(renderer, part, axis, imports);
+            collect_positional_part_import(renderer, PartSender::Client, part, axis, imports);
         }
         BodyPlan::Json { .. }
         | BodyPlan::TopLevelText { .. }
@@ -2926,7 +2935,13 @@ fn write_querystring_input(
     };
     match &plan.encoding {
         QuerystringEncoding::FormUrlencoded { fields } => {
-            output.push_str(&render_form_input(renderer, fields, 2, axis));
+            output.push_str(&render_form_input(
+                renderer,
+                PartSender::Client,
+                fields,
+                2,
+                axis,
+            ));
         }
         QuerystringEncoding::Json | QuerystringEncoding::Text => {
             output.push_str(&renderer.render_querystring_value(parameter, value_axis, 2));
@@ -3004,11 +3019,12 @@ fn render_body_input(
         BodyPlan::TopLevelText { .. } => "string".to_owned(),
         BodyPlan::TopLevelBinary { .. } => "Uint8Array".to_owned(),
         BodyPlan::PositionalMultipart { parts, .. } => {
-            render_positional_input(renderer, parts, indent, axis)
+            render_positional_input(renderer, PartSender::Client, parts, indent, axis)
         }
         // Each item is what the rest element of a body encoded by position takes; a part is read only once the stream is, so a source still producing parts is taken as it is.
         BodyPlan::MultipartSequence { part, .. } => {
-            let item = render_positional_part_input(renderer, part, indent, axis);
+            let item =
+                render_positional_part_input(renderer, PartSender::Client, part, indent, axis);
             format!("AsyncIterable<{item}> | Iterable<{item}>")
         }
         BodyPlan::TopLevelStream { items: None, .. } => "ReadableStream<Uint8Array>".to_owned(),
@@ -3025,7 +3041,7 @@ fn render_body_input(
             indent,
         ),
         BodyPlan::FormUrlencoded { fields, .. } | BodyPlan::Multipart { fields, .. } => {
-            render_form_input(renderer, fields, indent, axis)
+            render_form_input(renderer, PartSender::Client, fields, indent, axis)
         }
         BodyPlan::ContentTypeDiscriminated { arms, all_concrete } => {
             let inline_json = json_body_count(plan) > 1;
@@ -3075,9 +3091,35 @@ fn render_discriminated_body_input(
     render_body_input(renderer, plan, stem, indent, axis, body_twin)
 }
 
+/// The side that sends a multipart part, which decides the types its value takes: the client sends a request's parts, and an MSW handler a streamed response's.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum PartSender {
+    Client,
+    Handler,
+}
+
+impl PartSender {
+    /// Where the part's schema is rendered, which decides whether its `readOnly` or its `writeOnly` properties are left out.
+    fn position(self) -> TypePosition {
+        match self {
+            Self::Client => TypePosition::Request,
+            Self::Handler => TypePosition::Response,
+        }
+    }
+
+    /// The value a byte part takes: an upload handle from the client, and the bytes themselves from a handler, as its buffered byte bodies are.
+    fn upload(self) -> &'static str {
+        match self {
+            Self::Client => "Blob | File",
+            Self::Handler => "Uint8Array",
+        }
+    }
+}
+
 /// The object a form body or a nested multipart part by name takes.
 fn render_form_input(
     renderer: &TypesEmitter<'_, '_>,
+    sender: PartSender,
     fields: &[FormFieldPlan],
     indent: usize,
     axis: TypeAxis,
@@ -3090,7 +3132,13 @@ fn render_form_input(
             output.push('?');
         }
         output.push_str(": ");
-        output.push_str(&render_form_field_input(renderer, field, indent + 2, axis));
+        output.push_str(&render_form_field_input(
+            renderer,
+            sender,
+            field,
+            indent + 2,
+            axis,
+        ));
         output.push_str(";\n");
     }
     push_indent(&mut output, indent);
@@ -3133,6 +3181,7 @@ pub(super) fn form_field_render_schema<'a>(
 
 fn render_form_field_input(
     renderer: &TypesEmitter<'_, '_>,
+    sender: PartSender,
     field: &FormFieldPlan,
     indent: usize,
     axis: TypeAxis,
@@ -3146,7 +3195,7 @@ fn render_form_field_input(
     // The runtime iterates a repeated field before it applies the wrapper, so a wrapped field's
     // body is one array element. An unwrapped non-binary field still renders its array schema
     // directly because its serializer receives each element after the runtime performs the split.
-    let body = field_value_input(renderer, field, rendered.schema, field_axis, indent);
+    let body = field_value_input(renderer, sender, field, rendered.schema, field_axis, indent);
     let repeat = |body: String| {
         if rendered.repeated && (rendered.schema.is_none() || field.wrapper.wrapped) {
             format!("({body})[]")
@@ -3158,7 +3207,7 @@ fn render_form_field_input(
         return repeat(body);
     }
     if let Some(members) =
-        mixed_wrapper_members(renderer, field, rendered.schema, field_axis, indent)
+        mixed_wrapper_members(renderer, sender, field, rendered.schema, field_axis, indent)
     {
         let members = members
             .into_iter()
@@ -3198,6 +3247,7 @@ struct MixedWrapperMember {
 /// A member's `contentType` is the literal union of its media when every one is concrete, and any string when one is a range, as a wrapper renders a range.
 fn mixed_wrapper_members(
     renderer: &TypesEmitter<'_, '_>,
+    sender: PartSender,
     field: &FormFieldPlan,
     schema: Option<&SchemaNode>,
     axis: TypeAxis,
@@ -3241,9 +3291,11 @@ fn mixed_wrapper_members(
                     "string".to_owned()
                 };
                 let body = match payload {
-                    PayloadKind::Binary => "Blob | File".to_owned(),
+                    PayloadKind::Binary => sender.upload().to_owned(),
                     PayloadKind::Text => "string".to_owned(),
-                    PayloadKind::Json => field_value_input(renderer, field, schema, axis, indent),
+                    PayloadKind::Json => {
+                        field_value_input(renderer, sender, field, schema, axis, indent)
+                    }
                 };
                 MixedWrapperMember {
                     body,
@@ -3324,6 +3376,7 @@ fn body_excludes_null(plan: &BodyPlan) -> bool {
 /// A part taking a payload per media can take a string or its schema's type without `null` instead (`PartValueType`).
 fn field_value_input(
     renderer: &TypesEmitter<'_, '_>,
+    sender: PartSender,
     field: &FormFieldPlan,
     schema: Option<&SchemaNode>,
     axis: TypeAxis,
@@ -3331,20 +3384,20 @@ fn field_value_input(
 ) -> String {
     match (field.nested.as_ref(), schema) {
         (Some(NestedPartsPlan::Positional(parts)), _) => {
-            render_positional_input(renderer, parts, indent, axis)
+            render_positional_input(renderer, sender, parts, indent, axis)
         }
         (Some(NestedPartsPlan::Named(fields)), _) => {
-            render_form_input(renderer, fields, indent, axis)
+            render_form_input(renderer, sender, fields, indent, axis)
         }
         (None, Some(schema)) => {
-            let rendered = || renderer.render_type(schema, TypePosition::Request, axis, indent);
+            let rendered = || renderer.render_type(schema, sender.position(), axis, indent);
             match field.value_type {
                 PartValueType::Text => "string".to_owned(),
                 PartValueType::WithoutNull => format!("{NULL_EXCLUDING_GENERIC}<{}>", rendered()),
                 PartValueType::Schema => rendered(),
             }
         }
-        (None, None) => "Blob | File".to_owned(),
+        (None, None) => sender.upload().to_owned(),
     }
 }
 
@@ -3373,6 +3426,7 @@ fn wrapper_content_type(field: &FormFieldPlan) -> String {
 /// The schema's `minItems` requires that many leading slots too, the optional prefix slots first and then rest elements ahead of the repeated rest, up to `MAX_FOLDED_REST_ELEMENTS` of them so the tuple stays readable; the request validators check the rest.
 fn render_positional_input(
     renderer: &TypesEmitter<'_, '_>,
+    sender: PartSender,
     parts: &PositionalPartsPlan,
     indent: usize,
     axis: TypeAxis,
@@ -3383,7 +3437,7 @@ fn render_positional_input(
         .iter()
         .enumerate()
         .map(|(index, part)| {
-            let rendered = render_positional_part_input(renderer, part, indent, axis);
+            let rendered = render_positional_part_input(renderer, sender, part, indent, axis);
             if part.value.required || (requires_none && index == 0) || index < parts.min_parts {
                 rendered
             } else {
@@ -3392,7 +3446,7 @@ fn render_positional_input(
         })
         .collect::<Vec<_>>();
     if let Some(rest) = &parts.rest {
-        let rendered = render_positional_part_input(renderer, rest, indent, axis);
+        let rendered = render_positional_part_input(renderer, sender, rest, indent, axis);
         let repeated = format!("...{}[]", parenthesize_slot(rendered.clone()));
         let folded = parts
             .min_parts
@@ -3444,8 +3498,9 @@ fn renders_top_level_intersection(rendered: &str) -> bool {
 
 /// One element of a body encoded by position: the part's value, or a `{ body }` wrapper that adds the selected `contentType` where the caller chooses the media and `headers` where the part declares headers.
 /// A part of array-modelled form data is a one-member object instead, `{ name: value }` or `{ [name: string]: value }` for a caller-named part, whose value renders as a form field's does (OAS 3.2 §4.14.5.3); its member is required, because a part needs a value.
-fn render_positional_part_input(
+pub(super) fn render_positional_part_input(
     renderer: &TypesEmitter<'_, '_>,
+    sender: PartSender,
     part: &PositionalPartPlan,
     indent: usize,
     axis: TypeAxis,
@@ -3459,7 +3514,7 @@ fn render_positional_part_input(
     if let Some(key) = key {
         return format!(
             "{{ {key}: {} }}",
-            render_form_field_input(renderer, field, indent, axis)
+            render_form_field_input(renderer, sender, field, indent, axis)
         );
     }
     let field_axis = if axis == TypeAxis::Wire && !form_field_transforms(renderer.model, field) {
@@ -3469,6 +3524,7 @@ fn render_positional_part_input(
     };
     let body = field_value_input(
         renderer,
+        sender,
         field,
         form_field_render_schema(renderer.model, field).schema,
         field_axis,
@@ -3477,9 +3533,10 @@ fn render_positional_part_input(
     if !field.wrapper.wrapped && part.headers.is_empty() {
         return body;
     }
-    let headers = render_part_headers_member(renderer, part, indent);
+    let headers = render_part_headers_member(renderer, sender, part, indent);
     if let Some(members) = mixed_wrapper_members(
         renderer,
+        sender,
         field,
         form_field_render_schema(renderer.model, field).schema,
         field_axis,
@@ -3509,6 +3566,7 @@ fn render_positional_part_input(
 /// The `; headers: { … }` member of an unnamed part's wrapper, or nothing when the part declares no header.
 fn render_part_headers_member(
     renderer: &TypesEmitter<'_, '_>,
+    sender: PartSender,
     part: &PositionalPartPlan,
     indent: usize,
 ) -> String {
@@ -3523,12 +3581,7 @@ fn render_part_headers_member(
                     "{}{}: {}",
                     render_property_key(&header.name),
                     if header.required { "" } else { "?" },
-                    renderer.render_type(
-                        &header.schema,
-                        TypePosition::Request,
-                        TypeAxis::Wire,
-                        indent
-                    )
+                    renderer.render_type(&header.schema, sender.position(), TypeAxis::Wire, indent)
                 )
             })
             .collect::<Vec<_>>()
@@ -5107,7 +5160,7 @@ fn write_nested_parts(output: &mut String, model: &EmissionModel<'_>, field: &Fo
 }
 
 /// One part descriptor of a body encoded by position, on one line.
-fn write_positional_part(
+pub(super) fn write_positional_part(
     output: &mut String,
     model: &EmissionModel<'_>,
     part: &PositionalPartPlan,
@@ -5146,7 +5199,7 @@ fn write_part_naming(output: &mut String, naming: &PartNaming) {
 }
 
 /// A positional part descriptor's `headers` member, written only when the part declares any.
-fn write_part_headers(output: &mut String, headers: &[PartHeaderPlan]) {
+pub(super) fn write_part_headers(output: &mut String, headers: &[PartHeaderPlan]) {
     if headers.is_empty() {
         return;
     }
@@ -5225,7 +5278,7 @@ pub(super) fn schema_array_items<'a>(
     }
 }
 
-fn field_payload(field: &FormFieldPlan) -> &'static str {
+pub(super) fn field_payload(field: &FormFieldPlan) -> &'static str {
     if field.nested.is_some() {
         return "multipart";
     }

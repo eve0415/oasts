@@ -231,6 +231,8 @@ pub enum BodyPlan {
         media: String,
         /// Boxed: a part plan is much larger than any other body plan's fields.
         part: Box<PositionalPartPlan>,
+        /// The bytes one part body may hold, by `stream_part_limit`'s rule, which a handler decoding the stream bounds each part by.
+        limit: u64,
         source: SourceRef,
     },
     ContentTypeDiscriminated {
@@ -1206,6 +1208,7 @@ pub(crate) fn body_plan_for_media(
                 {
                     Some(part) => BodyPlan::MultipartSequence {
                         media: media.full.clone(),
+                        limit: stream_request_part_limit(&part, projector),
                         part: Box::new(part),
                         source: media.source.clone(),
                     },
@@ -1469,6 +1472,14 @@ fn stream_slot(media: &MediaType) -> Option<PositionalSlot<'_>> {
         required: false,
         from_rest: true,
     })
+}
+
+/// The part an MSW handler frames each item of an OpenAPI 3.2 multipart stream response as, planned as a streamed request's part is, since the handler is the side that sends it; `None` for a media type that is no such stream, or for a form-data stream whose item names no part (OASTS5202).
+pub(crate) fn handler_stream_part(
+    media: &MediaType,
+    projector: &PrimitiveDomainProjector<'_>,
+) -> Option<PositionalPartPlan> {
+    stream_slot(media).and_then(|slot| positional_request_part(media, &slot, projector))
 }
 
 /// The label a diagnostic about the part of a multipart stream names it by, where a part decoded by position is named by its index.
@@ -3196,9 +3207,23 @@ fn stream_part_limit(
     if shape.payload != MultipartResponsePayload::Binary {
         return MULTIPART_STREAM_PART_LIMIT;
     }
-    let resolved = projector
-        .resolve_schema(&shape.schema)
-        .unwrap_or(&shape.schema);
+    byte_part_limit(&shape.schema, projector)
+}
+
+/// The bytes one part body of a streamed request may hold, by `stream_part_limit`'s rule: the `maxLength` of a part every admitted media carries as bytes, and otherwise `MULTIPART_STREAM_PART_LIMIT`.
+fn stream_request_part_limit(
+    part: &PositionalPartPlan,
+    projector: &PrimitiveDomainProjector<'_>,
+) -> u64 {
+    if !part.value.is_binary_upload() {
+        return MULTIPART_STREAM_PART_LIMIT;
+    }
+    byte_part_limit(&part.value.schema, projector)
+}
+
+/// The `maxLength` of a part carried as bytes, which counts octets there (§4.14.3.2), or `MULTIPART_STREAM_PART_LIMIT` when it declares none.
+fn byte_part_limit(schema: &SchemaNode, projector: &PrimitiveDomainProjector<'_>) -> u64 {
+    let resolved = projector.resolve_schema(schema).unwrap_or(schema);
     SchemaNode::meta(resolved)
         .string_constraints()
         .max_length
