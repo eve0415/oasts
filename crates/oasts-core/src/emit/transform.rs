@@ -682,8 +682,13 @@ fn unconvertible_transform_diagnostics(
                     StreamKind::Sequence(SequenceKind::JsonLines | SequenceKind::JsonSeq) => {
                         "the JSON sequence item schema applies an int64 transform, but the sequence decoder"
                     }
+                    // A multipart part stream parses no JSON at the stream level, so it never reaches here, as a raw stream does not.
                     StreamKind::Sse
-                    | StreamKind::Sequence(SequenceKind::SseJson | SequenceKind::SseText { .. })
+                    | StreamKind::Sequence(
+                        SequenceKind::SseJson
+                        | SequenceKind::SseText { .. }
+                        | SequenceKind::Multipart,
+                    )
                     | StreamKind::Raw => {
                         "the SSE event schema applies an int64 transform, but the SSE frame parser"
                     }
@@ -700,6 +705,7 @@ fn unconvertible_transform_diagnostics(
             if let Some((transforms, advice)) = multipart_response_transform_terms(model, entry) {
                 let decoded = match entry.multipart {
                     Some(MultipartResponsePlan::Positional(_)) => "array",
+                    Some(MultipartResponsePlan::Stream { .. }) => "stream of items",
                     _ => "object",
                 };
                 diagnostics.push(source_diagnostic(
@@ -739,6 +745,7 @@ fn multipart_response_transform_terms(
             .chain(&plan.rest)
             .map(|part| &part.shape)
             .collect(),
+        MultipartResponsePlan::Stream { slot, .. } => vec![&slot.shape],
     };
     let shapes = shapes
         .into_iter()
@@ -861,7 +868,8 @@ fn body_transform_refusals(
             .reaches_kind(&items.schema, TransformKind::IntegerBigInt) =>
         {
             let framing = match items.kind {
-                SequenceKind::JsonLines | SequenceKind::JsonSeq => {
+                // A multipart stream request body is planned as the caller's bytes, never as items, so it never reaches here.
+                SequenceKind::JsonLines | SequenceKind::JsonSeq | SequenceKind::Multipart => {
                     "each item is framed with JSON.stringify, which cannot write a bigint"
                 }
                 SequenceKind::SseJson => {
@@ -7386,6 +7394,54 @@ mod operation_pair_tests {
             refused(&diagnostics),
             [
                 "response '200' entry 'multipart/mixed' applies a date/time transform, but its payload is the array its parts decode to rather than the shape its schema renders, and no emitted codec converts that array; set the representation back to string"
+            ],
+            "{diagnostics:#?}"
+        );
+    }
+
+    #[test]
+    fn a_converting_item_schema_of_a_streamed_multipart_response_is_refused() {
+        // OAS 3.2 §4.14.3.1.1: each part is one item, decoded by the part stream decoder, which no codec converts.
+        let streamed = |item: Value, content_type: &str| {
+            json!({
+                "openapi": "3.2.0",
+                "info": { "title": "t", "version": "1" },
+                "paths": { "/parts": { "get": {
+                    "operationId": "readParts",
+                    "responses": { "200": { "description": "ok", "content": { "multipart/mixed": {
+                        "itemSchema": item,
+                        "itemEncoding": { "contentType": content_type }
+                    } } } }
+                } } }
+            })
+        };
+        let (_files, diagnostics, has_errors) = compile_document(
+            streamed(
+                json!({ "type": "string", "format": "date-time" }),
+                "text/plain",
+            ),
+            date_mode,
+        );
+        assert!(has_errors, "{diagnostics:#?}");
+        assert_eq!(
+            refused(&diagnostics),
+            [
+                "response '200' entry 'multipart/mixed' applies a date/time transform, but its payload is the stream of items its parts decode to rather than the shape its schema renders, and no emitted codec converts that stream of items; set the representation back to string"
+            ],
+            "{diagnostics:#?}"
+        );
+        let (_files, diagnostics, has_errors) = compile_document(
+            streamed(
+                json!({ "type": "integer", "format": "int64" }),
+                "application/json",
+            ),
+            bigint_mode,
+        );
+        assert!(has_errors, "{diagnostics:#?}");
+        assert_eq!(
+            refused(&diagnostics),
+            [
+                "response '200' entry 'multipart/mixed' applies an int64 transform, but its payload is the stream of items its parts decode to rather than the shape its schema renders, and no emitted codec converts that stream of items; set the integer representation back to number"
             ],
             "{diagnostics:#?}"
         );

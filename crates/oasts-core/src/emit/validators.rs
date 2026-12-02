@@ -108,12 +108,13 @@ fn response_body_validators<'ir>(
     response: &'ir crate::ir::ResponseEntry,
     stem: &str,
     suffix: &str,
+    projector: &PrimitiveDomainProjector<'_>,
     sink: &mut crate::diag::DiagnosticSink,
 ) -> Vec<(String, &'ir SchemaNode)> {
     let json: Vec<&crate::ir::MediaType> = response
         .media_types
         .iter()
-        .filter(|media| media_has_validatable_schema(media))
+        .filter(|media| media_has_validatable_schema(media, projector))
         .collect();
     if json.is_empty() {
         return Vec::new();
@@ -4025,6 +4026,7 @@ fn emit_operation_file(
                 response,
                 &stem,
                 &suffix,
+                projector,
                 &mut emission.diagnostics,
             ));
         }

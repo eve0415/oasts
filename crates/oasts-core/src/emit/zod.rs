@@ -1892,6 +1892,7 @@ fn emit_operation_file(
                 response,
                 &stem,
                 &suffix,
+                projector,
                 &mut emission.diagnostics,
             ));
         }
@@ -2111,12 +2112,13 @@ fn response_body_schemas<'ir>(
     response: &'ir ResponseEntry,
     stem: &str,
     suffix: &str,
+    projector: &PrimitiveDomainProjector<'_>,
     sink: &mut crate::diag::DiagnosticSink,
 ) -> Vec<(String, &'ir SchemaNode)> {
     let json = response
         .media_types
         .iter()
-        .filter(|media| media_has_validatable_schema(media))
+        .filter(|media| media_has_validatable_schema(media, projector))
         .collect::<Vec<_>>();
     if json.is_empty() {
         return Vec::new();

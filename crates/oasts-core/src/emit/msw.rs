@@ -2814,9 +2814,10 @@ fn response_body_type(
     if matches!(response_payload_kind(media, projector), "stream") {
         return "ReadableStream<Uint8Array>".to_owned();
     }
-    // An OpenAPI 3.2 sequential body is either the items, which the kernel frames, or bytes the resolver already framed.
+    // An OpenAPI 3.2 sequential body is either the items, which the kernel frames, or bytes the resolver already framed; a multipart stream is still the bytes alone.
     if let ResponseMediaKind::Streaming(StreamKind::Sequence(kind)) =
         classify_response_media(media, projector)
+        && kind != SequenceKind::Multipart
     {
         let item = renderer.sequence_item_type(
             kind,
@@ -2851,6 +2852,8 @@ fn handler_stream_globals(operation: &Operation) -> BTreeSet<&'static str> {
         .filter_map(media_stream_kind)
     {
         globals.extend(match kind {
+            // A multipart stream's resolver returns bytes, which name no global.
+            StreamKind::Sequence(SequenceKind::Multipart) => [].as_slice(),
             StreamKind::Sequence(_) => ["AsyncIterable", "Iterable", "ReadableStream"].as_slice(),
             StreamKind::Sse | StreamKind::Raw => ["ReadableStream"].as_slice(),
         });
@@ -2888,7 +2891,10 @@ fn response_body_axis(
             StreamKind::Sse
             | StreamKind::Raw
             | StreamKind::Sequence(
-                SequenceKind::JsonLines | SequenceKind::JsonSeq | SequenceKind::SseJson,
+                SequenceKind::JsonLines
+                | SequenceKind::JsonSeq
+                | SequenceKind::SseJson
+                | SequenceKind::Multipart,
             ),
         )
         | ResponseMediaKind::Json
@@ -2956,6 +2962,8 @@ fn response_payload_kind(
             SequenceKind::JsonSeq => "json-seq",
             SequenceKind::SseJson => "sse-json",
             SequenceKind::SseText { .. } => "sse-text",
+            // Not yet framed by the handler: the resolver returns a multipart stream's bytes already framed, as it does a buffered multipart body's.
+            SequenceKind::Multipart => "binary",
         },
         ResponseMediaKind::Xml
         | ResponseMediaKind::Multipart
@@ -4855,6 +4863,44 @@ paths:
             ),
             "{handler}"
         );
+    }
+
+    #[test]
+    fn a_multipart_response_streamed_by_item_schema_is_answered_with_bytes() {
+        // OAS 3.2 §4.15.4.9: the client yields each range as it arrives; a handler answers with the whole multipart body it frames itself, as for a buffered one.
+        let document = r#"
+openapi: 3.2.0
+info: { title: Byte ranges, version: 1.0.0 }
+paths:
+  /video:
+    get:
+      operationId: readVideo
+      responses:
+        "206":
+          description: ok
+          content:
+            multipart/byteranges:
+              itemSchema: { $comment: A single range of bytes from a video }
+              itemEncoding:
+                contentType: video/mp4
+                headers:
+                  Content-Range: { required: true, schema: { type: string } }
+"#;
+        let files = generate(document, MSW_CONFIG);
+        let handler = generated(&files, "msw/handlers/readvideo.ts");
+        assert!(
+            handler.contains(
+                "| { match: 206; status: 206; contentType: \"multipart/byteranges\"; body: Uint8Array };"
+            ),
+            "{handler}"
+        );
+        assert!(
+            handler.contains(
+                "const responsePayloads = { [\"multipart/byteranges\"]: \"binary\" } as const;"
+            ),
+            "{handler}"
+        );
+        assert!(!handler.contains("AsyncIterable"), "{handler}");
     }
 
     #[test]

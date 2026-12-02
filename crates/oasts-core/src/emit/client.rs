@@ -82,6 +82,11 @@ pub(crate) fn emit_client_from_model(
             helper_ids.insert(SEQUENCE_DECODE_REGION.to_owned());
             helper_ids.insert(RAW_STREAM_REGION.to_owned());
         }
+        // The part decoder reads each part with the buffered multipart decoder's functions, which `response_decodes_multipart` already selects, and counts parts with `stream-raw`'s.
+        if plan_decodes_multipart_stream(plan) {
+            helper_ids.insert(MULTIPART_STREAM_REGION.to_owned());
+            helper_ids.insert(RAW_STREAM_REGION.to_owned());
+        }
         if plan_reads_raw_stream(plan) {
             helper_ids.insert(RAW_STREAM_REGION.to_owned());
         }
@@ -726,6 +731,9 @@ fn emit_operation(
                 Some(MultipartResponsePlan::Positional(_)) => {
                     helper_names.insert(POSITIONAL_RESPONSE_DECODER);
                 }
+                Some(MultipartResponsePlan::Stream { .. }) => {
+                    helper_names.insert(MULTIPART_STREAM_DECODER);
+                }
                 None => {}
             }
         }
@@ -1136,8 +1144,10 @@ pub(super) fn response_conversions(
             // a branch that carries no `contentType` discriminant, where `Whole` would otherwise
             // apply. Streaming-marked entries of the JSON family are excluded by the decoder for
             // the same reason they are above: their payload is bytes, not events.
+            // A multipart stream's parts are no schema's rendering, so no pair converts them, and a converting item schema is refused instead (OASTS4302).
             let converts_events = |entry: &ResponseMediaPlan| {
-                entry.decoder.stream().is_some_and(StreamKind::checks_items)
+                entry.multipart.is_none()
+                    && entry.decoder.stream().is_some_and(StreamKind::checks_items)
                     && model.transform_facts().reaches(&entry.schema)
             };
             if !response.content_type_discriminated && !response.media.iter().any(&converts_events)
@@ -1842,10 +1852,7 @@ fn response_validator_names<'plan>(
         .media
         .iter()
         .enumerate()
-        .filter(|(_, media)| {
-            media.decoder == DecoderClass::Json
-                || media.decoder.stream().is_some_and(StreamKind::checks_items)
-        })
+        .filter(|(_, media)| media.decoder == DecoderClass::Json || checks_stream_items(media))
         .collect::<Vec<_>>();
     if validated.is_empty() {
         return Vec::new();
@@ -1861,6 +1868,15 @@ fn response_validator_names<'plan>(
         .zip(names)
         .map(|((index, media), name)| (index, media, name.name))
         .collect()
+}
+
+/// Whether a streaming entry checks each of its items, as `media_has_validatable_schema` decides for the validators and Zod artifacts: every stream of items does, except a multipart stream whose parts are not checked (`multipart_item_checked`).
+fn checks_stream_items(media: &ResponseMediaPlan) -> bool {
+    media.decoder.stream().is_some_and(StreamKind::checks_items)
+        && !matches!(
+            media.multipart,
+            Some(MultipartResponsePlan::Stream { checked: false, .. })
+        )
 }
 
 /// The post-execute checks: the buffered entries only. An event stream is checked once per event
@@ -1941,7 +1957,7 @@ fn event_pipelines(
                 .enumerate()
                 .filter_map(|(media_index, media)| {
                     let stream = media.decoder.stream()?;
-                    stream.checks_items().then_some((media_index, stream))
+                    checks_stream_items(media).then_some((media_index, stream))
                 })
                 .filter_map(move |(media_index, stream)| {
                     let validator = validators
@@ -3683,6 +3699,10 @@ fn multipart_decoding_notes(plan: &OperationPlan) -> Vec<String> {
                     notes.push(positional_decoding_note(response, entry, plan));
                     continue;
                 }
+                Some(MultipartResponsePlan::Stream { slot, limit, .. }) => {
+                    notes.push(stream_decoding_note(response, entry, slot, *limit));
+                    continue;
+                }
                 Some(MultipartResponsePlan::Named(plan)) => plan,
             };
             notes.push(format!(
@@ -3727,6 +3747,35 @@ fn positional_decoding_note(
             plan.prefix.len()
         )),
     }
+    push_part_payload_notes(&mut note, &parts, "decode");
+    note
+}
+
+/// The TSDoc note of a multipart response branch streamed part by part: when each part is yielded, what it decodes to and what fails the stream.
+fn stream_decoding_note(
+    response: &ResponsePlan,
+    entry: &ResponseMediaPlan,
+    slot: &PositionalResponsePart,
+    limit: u64,
+) -> String {
+    let mut note = format!(
+        "- response {} {}: each part is yielded as soon as the delimiter after it arrives, decoded as a part of a body decoded by position is",
+        response.match_key, entry.media
+    );
+    if slot.naming == PartNaming::Unnamed {
+        note.push_str(", with no Content-Disposition read");
+    } else {
+        note.push_str(", to a one-member object keyed by its Content-Disposition name, which must be the property name wherever its item schema declares one");
+    }
+    note.push_str(&format!(
+        ". A part body longer than {limit} bytes, a part header block longer than 16384 bytes, or a stream that ends before its close delimiter fails the stream after the parts before the failure were yielded."
+    ));
+    push_part_payload_notes(&mut note, &[slot], "stream");
+    note
+}
+
+/// The sentences a multipart response note carries about what its parts decode to: a part typed unknown, a binary part, a part decoded by the media it arrives under, and a part wrapped with its declared headers, whose missing required header fails the `failure` named.
+fn push_part_payload_notes(note: &mut String, parts: &[&PositionalResponsePart], failure: &str) {
     if parts
         .iter()
         .any(|part| part.shape.payload == MultipartResponsePayload::Wire)
@@ -3746,9 +3795,8 @@ fn positional_decoding_note(
         note.push_str(" A part whose media mix text and bytes decodes under the declared media its Content-Type matches, a text media to a string and a byte media to Uint8Array, and one matching none of them to its raw bytes as Uint8Array.");
     }
     if parts.iter().any(|part| !part.headers.is_empty()) {
-        note.push_str(" A part whose Encoding Object declares headers decodes to an object of its body and those headers, as the raw strings received; a missing required header fails the decode.");
+        note.push_str(&format!(" A part whose Encoding Object declares headers decodes to an object of its body and those headers, as the raw strings received; a missing required header fails the {failure}."));
     }
-    note
 }
 
 /// The payload type one declared media entry renders to. A multipart entry is the decoded object;
@@ -3767,12 +3815,7 @@ fn response_entry_payload_type(
     indent: usize,
 ) -> String {
     match &entry.multipart {
-        Some(MultipartResponsePlan::Named(multipart)) => {
-            render_multipart_response_type(renderer, multipart, axis, indent)
-        }
-        Some(MultipartResponsePlan::Positional(plan)) => {
-            render_positional_response_type(renderer, plan, axis, indent)
-        }
+        Some(plan) => render_response_plan_type(renderer, plan, axis, indent),
         None => renderer.media_payload_type(
             media_essence(&entry.media),
             &entry.schema,
@@ -3855,6 +3898,7 @@ fn response_plan_shapes(plan: &MultipartResponsePlan) -> Vec<&MultipartResponseS
             .chain(&plan.rest)
             .map(|part| &part.shape)
             .collect(),
+        MultipartResponsePlan::Stream { slot, .. } => vec![&slot.shape],
     }
 }
 
@@ -3924,29 +3968,8 @@ fn render_positional_response_type(
     axis: TypeAxis,
     indent: usize,
 ) -> String {
-    let part_type = |part: &PositionalResponsePart| {
-        let value = render_multipart_part_type(renderer, &part.shape, axis, indent);
-        match &part.naming {
-            PartNaming::Named(name) => format!("{{ {}: {value} }}", render_property_key(name)),
-            PartNaming::Caller => format!("{{ [name: string]: {value} }}"),
-            PartNaming::Unnamed if part.headers.is_empty() => value,
-            PartNaming::Unnamed => {
-                let headers = part
-                    .headers
-                    .iter()
-                    .map(|header| {
-                        format!(
-                            "{}{}: string",
-                            render_property_key(&header.name),
-                            if header.required { "" } else { "?" }
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("; ");
-                format!("{{ body: {value}; headers: {{ {headers} }} }}")
-            }
-        }
-    };
+    let part_type =
+        |part: &PositionalResponsePart| render_positional_part_type(renderer, part, axis, indent);
     let mut slots = plan
         .prefix
         .iter()
@@ -3970,6 +3993,58 @@ fn render_positional_response_type(
     format!("[{}]", slots.join(", "))
 }
 
+/// The type one part decoded by position or streamed inhabits: its value, a one-member object for `multipart/form-data`, or `{ body; headers }` where the part surfaces declared headers, each a raw `string`.
+fn render_positional_part_type(
+    renderer: &TypesEmitter<'_, '_>,
+    part: &PositionalResponsePart,
+    axis: TypeAxis,
+    indent: usize,
+) -> String {
+    let value = render_multipart_part_type(renderer, &part.shape, axis, indent);
+    match &part.naming {
+        PartNaming::Named(name) => format!("{{ {}: {value} }}", render_property_key(name)),
+        PartNaming::Caller => format!("{{ [name: string]: {value} }}"),
+        PartNaming::Unnamed if part.headers.is_empty() => value,
+        PartNaming::Unnamed => {
+            let headers = part
+                .headers
+                .iter()
+                .map(|header| {
+                    format!(
+                        "{}{}: string",
+                        render_property_key(&header.name),
+                        if header.required { "" } else { "?" }
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            format!("{{ body: {value}; headers: {{ {headers} }} }}")
+        }
+    }
+}
+
+/// The type a multipart response plan decodes to: an object of named parts, a tuple of parts by position, or a stream of parts.
+fn render_response_plan_type(
+    renderer: &TypesEmitter<'_, '_>,
+    plan: &MultipartResponsePlan,
+    axis: TypeAxis,
+    indent: usize,
+) -> String {
+    match plan {
+        MultipartResponsePlan::Named(plan) => {
+            render_multipart_response_type(renderer, plan, axis, indent)
+        }
+        MultipartResponsePlan::Positional(plan) => {
+            render_positional_response_type(renderer, plan, axis, indent)
+        }
+        // Always the application surface, as every stream's items are.
+        MultipartResponsePlan::Stream { slot, .. } => format!(
+            "AsyncIterable<{}>",
+            render_positional_part_type(renderer, slot, TypeAxis::Application, indent)
+        ),
+    }
+}
+
 /// One decoded part's type. Binary is the only kind whose runtime value leaves the JSON data model,
 /// so it is the only kind that overrides the schema's own rendering — matching the request side,
 /// where a binary upload field renders as `Blob | File` instead of its `type: string` schema.
@@ -3980,14 +4055,7 @@ fn render_multipart_part_type(
     indent: usize,
 ) -> String {
     if let Some(plan) = &shape.nested {
-        let nested = match plan {
-            MultipartResponsePlan::Named(plan) => {
-                render_multipart_response_type(renderer, plan, axis, indent)
-            }
-            MultipartResponsePlan::Positional(plan) => {
-                render_positional_response_type(renderer, plan, axis, indent)
-            }
-        };
+        let nested = render_response_plan_type(renderer, plan, axis, indent);
         return if shape.repeated {
             format!("({nested})[]")
         } else {
@@ -5318,6 +5386,15 @@ fn render_response_decoder(
                     render_ts_string(kind.json_framing().unwrap_or_default())
                 )
             }
+            // A multipart stream always carries its stream plan: one whose item names no part is refused before emission.
+            StreamKind::Sequence(SequenceKind::Multipart) => format!(
+                "{{ multipartStream: {MULTIPART_STREAM_DECODER}, plan: {}, onItem: {on_event} }}",
+                media
+                    .multipart
+                    .as_ref()
+                    .map(render_response_plan)
+                    .unwrap_or_default()
+            ),
             StreamKind::Raw => format!("{{ raw: {RAW_STREAM_READER} }}"),
         };
     }
@@ -5325,7 +5402,10 @@ fn render_response_decoder(
         return format!("{{ json: \"int64\", revive: {reviver} }}");
     }
     match &media.multipart {
-        None => render_ts_string(decoder_name(media.decoder)),
+        // A multipart stream is a streaming entry, whose reader is returned above.
+        None | Some(MultipartResponsePlan::Stream { .. }) => {
+            render_ts_string(decoder_name(media.decoder))
+        }
         Some(plan @ MultipartResponsePlan::Positional(_)) => format!(
             "{{ decodeParts: {POSITIONAL_RESPONSE_DECODER}, plan: {} }}",
             render_response_plan(plan)
@@ -5358,24 +5438,34 @@ fn render_response_plan(plan: &MultipartResponsePlan) -> String {
                 render_multipart_shape(&plan.additional)
             )
         }
-        MultipartResponsePlan::Positional(plan) => {
-            let slot = |part: &PositionalResponsePart| {
-                let mut output = String::new();
-                write_part_naming(&mut output, &part.naming);
-                output.push_str(", payload: ");
-                output.push_str(&render_response_content(&part.shape));
-                write_part_headers(&mut output, &part.headers);
-                output.push_str(" }");
-                output
-            };
-            format!(
-                "{{ prefix: [{}], rest: {}, required: {} }}",
-                plan.prefix.iter().map(slot).collect::<Vec<_>>().join(", "),
-                plan.rest.as_ref().map_or_else(|| "null".to_owned(), slot),
-                plan.required
-            )
-        }
+        MultipartResponsePlan::Positional(plan) => format!(
+            "{{ prefix: [{}], rest: {}, required: {} }}",
+            plan.prefix
+                .iter()
+                .map(render_positional_part_plan)
+                .collect::<Vec<_>>()
+                .join(", "),
+            plan.rest
+                .as_ref()
+                .map_or_else(|| "null".to_owned(), render_positional_part_plan),
+            plan.required
+        ),
+        MultipartResponsePlan::Stream { slot, limit, .. } => format!(
+            "{{ slot: {}, limit: {limit} }}",
+            render_positional_part_plan(slot)
+        ),
     }
+}
+
+/// The `PositionalResponsePartPlan` literal one part decoded by position or streamed is decoded under.
+fn render_positional_part_plan(part: &PositionalResponsePart) -> String {
+    let mut output = String::new();
+    write_part_naming(&mut output, &part.naming);
+    output.push_str(", payload: ");
+    output.push_str(&render_response_content(&part.shape));
+    write_part_headers(&mut output, &part.headers);
+    output.push_str(" }");
+    output
 }
 
 fn render_multipart_shape(shape: &MultipartResponseShape) -> String {
@@ -5432,6 +5522,9 @@ fn decoder_name(decoder: DecoderClass) -> &'static str {
 const MULTIPART_RESPONSE_REGION: &str = "multipart-response";
 const MULTIPART_RESPONSE_DECODER: &str = "decodeMultipartResponse";
 const POSITIONAL_RESPONSE_DECODER: &str = "decodePositionalMultipartResponse";
+/// The OpenAPI 3.2 multipart stream decoder, which builds on `multipart-response` and `stream-raw`.
+const MULTIPART_STREAM_REGION: &str = "multipart-stream";
+const MULTIPART_STREAM_DECODER: &str = "decodeMultipartStream";
 
 /// The two streaming regions and their exports. `sse-decode` builds on `stream-raw`'s saturating
 /// progress counter, so selecting the first always selects the second; a raw-only client selects
@@ -5469,6 +5562,7 @@ fn response_streams(response: &ResponsePlan, family: fn(StreamKind) -> bool) -> 
 enum StreamReader {
     Sse,
     Sequence,
+    MultipartStream,
     Raw,
 }
 
@@ -5481,6 +5575,7 @@ fn stream_reader(kind: StreamKind) -> StreamReader {
         StreamKind::Sequence(SequenceKind::JsonLines | SequenceKind::JsonSeq) => {
             StreamReader::Sequence
         }
+        StreamKind::Sequence(SequenceKind::Multipart) => StreamReader::MultipartStream,
         StreamKind::Raw => StreamReader::Raw,
     }
 }
@@ -5509,7 +5604,10 @@ fn body_sends_event_stream(plan: &BodyPlan) -> bool {
 /// The `serialize.ts` region and export that frame one OpenAPI 3.2 sequential request body's items. Unlike the caller-composed encoder above, the operation module imports this one, because `iterableBody` calls it.
 fn sequence_encoder(kind: SequenceKind) -> (&'static str, &'static str) {
     match kind {
-        SequenceKind::JsonLines => (SEQUENCE_ENCODE_REGION, "encodeJsonLines"),
+        // A multipart stream request body is planned as the caller's bytes, never as items, so it never reaches here.
+        SequenceKind::JsonLines | SequenceKind::Multipart => {
+            (SEQUENCE_ENCODE_REGION, "encodeJsonLines")
+        }
         SequenceKind::JsonSeq => (SEQUENCE_ENCODE_REGION, "encodeJsonSeq"),
         SequenceKind::SseJson => (SSE_ENCODE_REGION, "encodeSseEvents"),
         SequenceKind::SseText { .. } => (SSE_ENCODE_REGION, "encodeSseTextEvents"),
@@ -5520,6 +5618,14 @@ fn plan_decodes_sse(plan: &OperationPlan) -> bool {
     plan.response_table
         .iter()
         .any(|response| response_streams(response, |kind| stream_reader(kind) == StreamReader::Sse))
+}
+
+fn plan_decodes_multipart_stream(plan: &OperationPlan) -> bool {
+    plan.response_table.iter().any(|response| {
+        response_streams(response, |kind| {
+            stream_reader(kind) == StreamReader::MultipartStream
+        })
+    })
 }
 
 fn plan_decodes_sequence(plan: &OperationPlan) -> bool {
@@ -13491,6 +13597,289 @@ mod tests {
             content.contains(" * - response 200 multipart/mixed: the parts decode in order into the array, part i as item i, with no Content-Disposition read. A response with fewer parts than the 2 its schema requires fails to decode. A part typed unknown decodes by its own Content-Type and is never split further, so a nested multipart part decodes to its raw bytes. A binary part decodes to Uint8Array.\n"),
             "{content}"
         );
+    }
+
+    #[test]
+    fn a_streamed_multipart_response_of_images_decodes_each_part_to_bytes() {
+        // OAS 3.2 §4.15.4.8: a device streams its pictures one `image/jpg` part at a time, so each part is yielded as it arrives.
+        let document = positional_response_document(
+            json!({ "multipart/mixed": {
+                "itemSchema": { "$comment": "A single data image from the device" },
+                "itemEncoding": { "contentType": "image/jpg" }
+            } }),
+            json!({}),
+        );
+        let (files, diagnostics) = emit_validated_files(&document, true, true);
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let content = operation_file(&files, "read");
+        assert_eq!(read_data_type(&content), "AsyncIterable<Uint8Array>");
+        assert!(
+            content.contains(
+                r#"media: [["multipart/mixed", { multipartStream: decodeMultipartStream, plan: { slot: { naming: { kind: "unnamed" }, payload: "binary" }, limit: 67108864 }, onItem: null }]]"#
+            ),
+            "{content}"
+        );
+        assert!(
+            content
+                .contains("import { decodeMultipartStream } from \"../../runtime/serialize.js\";"),
+            "{content}"
+        );
+        // A byte part has nothing a schema checks, so response validation binds no per-part check.
+        assert!(
+            !content.contains("validators/operations/read.js"),
+            "{content}"
+        );
+        assert!(
+            content.contains(" * - response 200 multipart/mixed: each part is yielded as soon as the delimiter after it arrives, decoded as a part of a body decoded by position is, with no Content-Disposition read. A part body longer than 67108864 bytes, a part header block longer than 16384 bytes, or a stream that ends before its close delimiter fails the stream after the parts before the failure were yielded. A binary part decodes to Uint8Array.\n"),
+            "{content}"
+        );
+        // The stream decoder reads each part with the buffered multipart decoder's functions and counts bytes with the raw stream reader's.
+        let serialize = runtime_file(&files, "serialize.ts");
+        for export in [
+            "export function decodeMultipartStream(",
+            "export function decodeMultipartResponse(",
+            "export function saturatingAdd(",
+        ] {
+            assert!(serialize.contains(export), "{export}");
+        }
+    }
+
+    #[test]
+    fn only_a_client_that_streams_multipart_parts_ships_the_part_stream_decoder() {
+        let buffered = positional_response_document(
+            json!({ "multipart/mixed": { "schema": { "type": "array", "items": {} } } }),
+            json!({}),
+        );
+        let (files, diagnostics) = emit_validated_files(&buffered, true, false);
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let serialize = runtime_file(&files, "serialize.ts");
+        assert!(serialize.contains("export function decodePositionalMultipartResponse("));
+        assert!(!serialize.contains("decodeMultipartStream"));
+        assert!(!serialize.contains("export function saturatingAdd("));
+    }
+
+    #[test]
+    fn a_streamed_byte_range_response_decodes_each_range_with_its_content_range() {
+        // OAS 3.2 §4.15.4.9: every `video/mp4` range of a `multipart/byteranges` stream carries a required Content-Range (RFC 9110 §14.6).
+        let document = positional_response_document(
+            json!({ "multipart/byteranges": {
+                "itemSchema": { "$comment": "A single range of bytes from a video" },
+                "itemEncoding": {
+                    "contentType": "video/mp4",
+                    "headers": { "Content-Range": { "required": true, "schema": { "type": "string" } } }
+                }
+            } }),
+            json!({}),
+        );
+        let content = emit_validated_operation(document, "read", true, true);
+        assert_eq!(
+            read_data_type(&content),
+            r#"AsyncIterable<{ body: Uint8Array; headers: { "Content-Range": string } }>"#
+        );
+        assert!(
+            content.contains(
+                r#"media: [["multipart/byteranges", { multipartStream: decodeMultipartStream, plan: { slot: { naming: { kind: "unnamed" }, payload: "binary", headers: [{ name: "Content-Range", required: true }] }, limit: 67108864 }, onItem: null }]]"#
+            ),
+            "{content}"
+        );
+        assert!(
+            content.contains("A binary part decodes to Uint8Array. A part whose Encoding Object declares headers decodes to an object of its body and those headers, as the raw strings received; a missing required header fails the stream.\n"),
+            "{content}"
+        );
+    }
+
+    #[test]
+    fn a_streamed_form_data_response_checks_each_part_only_where_its_value_is_text() {
+        // OAS 3.2 §4.14.5.3: each item is an object whose one property names its part; a text part is checked against the item schema, a byte part is not.
+        let text = positional_response_document(
+            json!({ "multipart/form-data": {
+                "itemSchema": { "type": "object", "properties": { "note": { "type": "string" } } }
+            } }),
+            json!({}),
+        );
+        let (files, diagnostics) = emit_validated_files(&text, true, true);
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let content = operation_file(&files, "read");
+        assert_eq!(read_data_type(&content), "AsyncIterable<{ note: string }>");
+        assert!(
+            content.contains(
+                r#"media: [["multipart/form-data", { multipartStream: decodeMultipartStream, plan: { slot: { naming: { kind: "named", name: "note" }, payload: "text" }, limit: 67108864 }, onItem: checkReadResponse200Part }]]"#
+            ),
+            "{content}"
+        );
+        assert!(
+            content.contains(
+                "import { validateReadResponse200 } from \"../../validators/operations/read.js\";"
+            ),
+            "{content}"
+        );
+        assert!(
+            generated_file(&files, "validators/operations/read.ts")
+                .contains("export function validateReadResponse200("),
+        );
+        let (files, diagnostics) = emit_validation_files(&text, true, true, "zod");
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        assert!(
+            generated_file(&files, "zod/operations/read.ts")
+                .contains("export function validateReadResponse200("),
+        );
+        let bytes = positional_response_document(
+            json!({ "multipart/form-data": {
+                "itemSchema": { "type": "object", "properties": { "file": {} } },
+                "itemEncoding": { "contentType": "image/png" }
+            } }),
+            json!({}),
+        );
+        for engine in ["generated", "zod"] {
+            let (files, diagnostics) = emit_validation_files(&bytes, true, true, engine);
+            assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+            let content = operation_file(&files, "read");
+            assert_eq!(
+                read_data_type(&content),
+                "AsyncIterable<{ file: Uint8Array }>"
+            );
+            assert!(
+                content.contains(
+                    r#"{ multipartStream: decodeMultipartStream, plan: { slot: { naming: { kind: "named", name: "file" }, payload: "binary" }, limit: 67108864 }, onItem: null }"#
+                ),
+                "{content}"
+            );
+            assert!(!content.contains("validateReadResponse200"), "{content}");
+            assert!(
+                files
+                    .iter()
+                    .all(|file| !file.content.contains("validateReadResponse200")),
+                "{engine}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_multipart_request_body_streamed_by_item_schema_is_sent_as_the_callers_bytes() {
+        // OAS 3.2 §4.15.4.8 as a request body: until parts are encoded one by one, the caller supplies the whole multipart body.
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": { "/images": { "post": {
+                "operationId": "send",
+                "requestBody": { "required": true, "content": { "multipart/mixed": {
+                    "itemSchema": { "$comment": "A single data image from the device" },
+                    "itemEncoding": { "contentType": "image/jpg" }
+                } } },
+                "responses": { "204": { "description": "ok" } }
+            } } }
+        });
+        let (files, diagnostics) = emit_validated_files(&document, true, true);
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let content = operation_file(&files, "send");
+        assert!(
+            content.contains("export type SendInput = {\n  body: Uint8Array;\n};"),
+            "{content}"
+        );
+        assert!(
+            content.contains("  body: binaryBody(\"multipart/mixed\"),\n"),
+            "{content}"
+        );
+        let types = generated_file(&files, "types/operations/send.ts");
+        assert!(
+            types.contains(
+                " * - request body multipart/mixed: represented as unknown in the types artifact.\n"
+            ),
+            "{types}"
+        );
+        assert!(
+            types.contains("export type SendRequest = {\n  body: unknown;\n};"),
+            "{types}"
+        );
+    }
+
+    #[test]
+    fn a_checked_multipart_stream_beside_a_json_data_event_stream_names_its_envelope_per_media() {
+        // The types artifact names an event stream's envelope over the response's checked media, as the validators name its check, so a multipart stream counts there only where its parts are checked.
+        let response = |part: Value| {
+            json!({ "200": { "description": "ok", "content": {
+                "text/event-stream": { "itemSchema": { "type": "object", "properties": {
+                    "data": { "type": "string", "contentMediaType": "application/json", "contentSchema": { "type": "integer" } }
+                } } },
+                "multipart/mixed": part
+            } } })
+        };
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": {
+                "/bytes": { "get": {
+                    "operationId": "bytes",
+                    "responses": response(json!({
+                        "itemSchema": { "$comment": "an image" },
+                        "itemEncoding": { "contentType": "image/png" }
+                    }))
+                } },
+                "/text": { "get": {
+                    "operationId": "text",
+                    "responses": response(json!({ "itemSchema": { "type": "string" } }))
+                } }
+            }
+        });
+        let (files, diagnostics) = emit_validated_files(&document, true, true);
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        for (operation, envelope) in [
+            ("bytes", "BytesResponse200Envelope"),
+            ("text", "TextResponse200TextEventStreamEnvelope"),
+        ] {
+            let types = generated_file(&files, &format!("types/operations/{operation}.ts"));
+            assert!(
+                types.contains(&format!("export type {envelope} = {{")),
+                "{types}"
+            );
+            let validators =
+                generated_file(&files, &format!("validators/operations/{operation}.ts"));
+            assert!(
+                validators.contains(&format!("export function validate{envelope}(")),
+                "{validators}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_item_schema_on_a_3_1_multipart_response_is_ignored_and_the_body_decodes_whole() {
+        // `itemSchema` is OpenAPI 3.2 (§4.14.3.1.1); a 3.1 document keeps decoding the body by its `schema`.
+        let mut document = positional_response_document(
+            json!({ "multipart/form-data": {
+                "schema": { "type": "object", "properties": { "note": { "type": "string" } } },
+                "itemSchema": { "type": "object", "properties": { "note": { "type": "string" } } }
+            } }),
+            json!({}),
+        );
+        document["openapi"] = json!("3.1.0");
+        let (files, diagnostics) = emit_validated_files(&document, true, false);
+        let reported = diagnostics
+            .iter()
+            .map(|diagnostic| {
+                (
+                    diagnostic.code,
+                    diagnostic.severity,
+                    diagnostic.json_pointer.as_deref().unwrap_or_default(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            reported,
+            [(
+                "OASTS2201",
+                Severity::Warning,
+                "/paths/~1read/get/responses/200/content/multipart~1form-data/itemSchema"
+            )]
+        );
+        let content = operation_file(&files, "read");
+        assert!(
+            content.contains(
+                r#"media: [["multipart/form-data", { decode: decodeMultipartResponse, plan: { parts: [{ name: "note", payload: "text", repeated: false }], additional: { payload: "wire", repeated: false } } }]]"#
+            ),
+            "{content}"
+        );
+        assert!(!content.contains("AsyncIterable"), "{content}");
+        assert!(!runtime_file(&files, "serialize.ts").contains("decodeMultipartStream"));
     }
 
     #[test]
