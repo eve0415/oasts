@@ -18,6 +18,7 @@ import type { ReadTailResult } from "../generated/client/operations/readtail.js"
 import type { SendBundleInput } from "../generated/client/operations/sendbundle.js";
 import type { SendNotesInput } from "../generated/client/operations/sendnotes.js";
 import type { SendRemarksInput } from "../generated/client/operations/sendremarks.js";
+import type { SendTripleInput } from "../generated/client/operations/sendtriple.js";
 import type { SubmitAttachmentsInput } from "../generated/client/operations/submitattachments.js";
 import type { SubmitFormInput } from "../generated/client/operations/submitform.js";
 import type { UploadAssetsInput } from "../generated/client/operations/uploadassets.js";
@@ -61,6 +62,8 @@ type AssertSendNotesInput = Expect<Equal<SendNotesInput["body"], [string, ...str
 type AssertSendRemarksInput = Expect<Equal<SendRemarksInput["body"], [string]>>;
 // @ts-expect-error A part cannot be null.
 export const nullRemark: SendRemarksInput["body"] = [null];
+// `minItems: 3` requires three parts ahead of the open rest, whose upper bound request validation checks.
+type AssertSendTripleInput = Expect<Equal<SendTripleInput["body"], [string, string, string, ...string[]]>>;
 // `items: false` closes the tuple.
 type AssertClosedPartsInput = Expect<Equal<ClosedPartsInput["body"], [string, Metadata]>>;
 // A nested multipart/mixed part is the tuple of its own parts.

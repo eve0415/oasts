@@ -5963,6 +5963,25 @@ pub(super) enum RequestBodyAccess {
         wrapped: bool,
         key: Option<String>,
     },
+    /// The values of every part an OpenAPI 3.2 body ordered by position sends, read from its elements as `prefix` and then `rest` say, for the body schema's array keywords.
+    Parts {
+        prefix: Vec<PartRead>,
+        rest: Option<PartRead>,
+    },
+}
+
+/// How one element of a body ordered by position holds its part's value.
+pub(super) struct PartRead {
+    /// The member a named part of array-modelled form data keys, the one member a caller-named part has, or none.
+    pub naming: PartReadNaming,
+    /// Whether the element, or the member, is a wrapper whose `body` is the value.
+    pub wrapped: bool,
+}
+
+pub(super) enum PartReadNaming {
+    Unnamed,
+    Named(String),
+    Caller,
 }
 
 /// One request-body position: a validator the validators/zod artifacts declare, and — when the
@@ -6091,7 +6110,7 @@ pub(super) fn form_field_positions<'a>(
     positions
 }
 
-/// One position per slot of a body ordered by position whose value its schema describes: `{base}Item{index}` for a prefix slot and `{base}Items` for the rest.
+/// One position per slot of a body ordered by position whose value its schema describes: `{base}Item{index}` for a prefix slot and `{base}Items` for the rest, plus `{base}Parts` for the body schema's array keywords over the values of every part sent.
 /// A binary upload renders `Blob | File` and a nested part the tuple or object of its own parts, wrappers and uploads included, so neither is checked; nor is a caller-named part of array-modelled form data, whose member key is the caller's.
 /// A part whose media mix text and bytes is checked for its text media alone, the client skipping the call when the caller sends an upload under a byte media.
 pub(super) fn positional_part_positions<'a>(
@@ -6141,6 +6160,27 @@ pub(super) fn positional_part_positions<'a>(
             // The client walks the elements that are present, through an absent body as through none.
             guarded: false,
             uploads: rest.value.upload_media(),
+        });
+    }
+    // The array keywords are checked after every slot's own schema, as a tuple's are.
+    if let Some(checks) = &parts.checks {
+        let read = |part: &PositionalPartPlan| PartRead {
+            naming: match &part.naming {
+                PartNaming::Unnamed => PartReadNaming::Unnamed,
+                PartNaming::Named(name) => PartReadNaming::Named(name.clone()),
+                PartNaming::Caller => PartReadNaming::Caller,
+            },
+            wrapped: part.value.wrapper.wrapped || !part.headers.is_empty(),
+        };
+        positions.push(RequestBodyPosition {
+            name: format!("{base}Parts"),
+            schema: checks,
+            access: RequestBodyAccess::Parts {
+                prefix: parts.prefix.iter().map(read).collect(),
+                rest: parts.rest.as_ref().map(read),
+            },
+            guarded: !body_required,
+            uploads: None,
         });
     }
     positions

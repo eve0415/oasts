@@ -13,7 +13,7 @@ use crate::ir::{
     AdditionalProperties, EncodingHeader, EncodingObject, Ir, MediaType, NamedSecurityScheme,
     OAuthFlow, OasVersion, Operation, ParamLocation, ParamStyle, PrimitiveType, QuerystringParam,
     ResponseStatus, SchemaMeta, SchemaNode, SecKind, SecurityRequirement, ServerEntry, SourceRef,
-    TupleRest,
+    TupleRest, ValidationApplicators,
 };
 use crate::loader::append_pointer;
 use crate::media::{MediaRangeKind, is_json, media_essence};
@@ -266,6 +266,10 @@ pub struct PositionalPartsPlan {
     pub rest: Option<PositionalPartPlan>,
     /// How many leading slots the caller must supply: the `prefixItems` count.
     pub required: usize,
+    /// How many parts the body schema's `minItems` asks for, which the caller's tuple type requires as far as it stays readable, and `0` without one.
+    pub min_parts: usize,
+    /// The body schema's array keywords, `minItems`, `maxItems`, `uniqueItems` and `contains` with `minContains` and `maxContains`, as an array schema over the values of the parts sent, or `None` when it declares none; the slots' own schemas check each value.
+    pub checks: Option<SchemaNode>,
 }
 
 /// How a positional part gets its Content-Disposition name.
@@ -1654,6 +1658,7 @@ fn positional_parts_from(
         })
     };
     let required = slots.prefix.iter().filter(|slot| slot.required).count();
+    let (min_parts, checks) = positional_array_checks(media, projector);
     Some(PositionalPartsPlan {
         prefix: slots.prefix.iter().map(part).collect::<Option<_>>()?,
         rest: match &slots.rest {
@@ -1661,7 +1666,57 @@ fn positional_parts_from(
             None => None,
         },
         required,
+        min_parts,
+        checks,
     })
+}
+
+/// The `minItems` of a body encoded by position and its array keywords as an array schema over the values of its parts (`PositionalPartsPlan::checks`): `minItems`, `maxItems` and `uniqueItems` (OAS 3.2 §4.14.5.2 sends one part per item, so they count and compare parts), and `contains` with its bounds.
+fn positional_array_checks(
+    media: &MediaType,
+    projector: &PrimitiveDomainProjector<'_>,
+) -> (usize, Option<SchemaNode>) {
+    let meta = projector
+        .resolve_schema(&media.schema)
+        .unwrap_or(&media.schema)
+        .meta();
+    let constraints = meta.array_constraints.as_deref().filter(|constraints| {
+        constraints.min_items.is_some()
+            || constraints.max_items.is_some()
+            || constraints.unique_items
+    });
+    let contains = meta
+        .validation_applicators
+        .as_deref()
+        .and_then(|applicators| applicators.contains.clone());
+    let min_parts = constraints
+        .and_then(|constraints| constraints.min_items)
+        .map_or(0, |min| usize::try_from(min).unwrap_or(usize::MAX));
+    if constraints.is_none() && contains.is_none() {
+        return (min_parts, None);
+    }
+    let source = meta.source.clone();
+    let checks = SchemaNode::Array {
+        items: Box::new(SchemaNode::Any {
+            meta: SchemaMeta {
+                source: source.clone(),
+                ..SchemaMeta::default()
+            },
+        }),
+        finite: None,
+        meta: SchemaMeta {
+            array_constraints: constraints.cloned().map(Box::new),
+            validation_applicators: contains.map(|contains| {
+                Box::new(ValidationApplicators {
+                    contains: Some(contains),
+                    ..ValidationApplicators::default()
+                })
+            }),
+            source,
+            ..SchemaMeta::default()
+        },
+    };
+    (min_parts, Some(checks))
 }
 
 /// Why a declared part header of a positional part is never sent.

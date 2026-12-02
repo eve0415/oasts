@@ -7,6 +7,7 @@ import {
   discriminatedBody,
   execute,
   positionalMultipartBody,
+  positionalPartValues,
   selectsUploadMedia,
   type ExecutionResult,
   type OperationDescriptor,
@@ -745,4 +746,51 @@ describe("selectsUploadMedia", () => {
       assert.equal(selectsUploadMedia(selected, admitted, payloads), expected);
     });
   }
+});
+
+describe("positionalPartValues", () => {
+  const blob = new Blob(["png"]);
+  // A wrapped unnamed slot, a named slot, a named slot whose value is wrapped, then caller-named rest slots: the values are what each part carries, read through a non-object as `undefined`.
+  const prefix = [
+    { wrapped: true },
+    { key: "meta", wrapped: false },
+    { key: "file", wrapped: true },
+  ] as const;
+  const rest = { caller: true, wrapped: false } as const;
+
+  test("reads each element's part value and leaves out the trailing holes the encoder does not send", () => {
+    const meta = { author: "Ada" };
+    assert.deepEqual(
+      positionalPartValues(
+        [
+          { body: "a", contentType: "text/plain" },
+          { meta },
+          { file: { body: blob, contentType: "image/png" } },
+          { note: "first" },
+          { other: "second" },
+          undefined,
+          undefined,
+        ],
+        prefix,
+        rest,
+      ),
+      ["a", meta, blob, "first", "second"],
+    );
+  });
+
+  test("keeps a hole before a present element, and reads a malformed element as undefined", () => {
+    assert.deepEqual(
+      positionalPartValues(
+        [undefined, "not an object", { file: "no wrapper" }, { a: 1, b: 2 }, null, { c: 3 }],
+        prefix,
+        rest,
+      ),
+      [undefined, undefined, undefined, undefined, undefined, 3],
+    );
+  });
+
+  test("reads an element past a closed prefix as itself", () => {
+    assert.deepEqual(positionalPartValues(["a", "b"], [{ wrapped: false }], null), ["a", "b"]);
+    assert.deepEqual(positionalPartValues([undefined], [{ wrapped: false }], null), []);
+  });
 });

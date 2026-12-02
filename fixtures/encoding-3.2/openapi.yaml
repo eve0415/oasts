@@ -209,6 +209,25 @@ paths:
       responses:
         '204':
           description: Stored
+  /triples:
+    # `minItems` and `maxItems` count the parts: the tuple type requires three, and request validation refuses fewer or more.
+    post:
+      operationId: sendTriple
+      requestBody:
+        required: true
+        content:
+          multipart/mixed:
+            schema:
+              type: array
+              items:
+                type: string
+              minItems: 3
+              maxItems: 3
+            itemEncoding:
+              contentType: text/plain
+      responses:
+        '204':
+          description: Stored
   /bundles:
     # A JSON array followed by a nested multipart/mixed of XML, plain text and a PNG image (§4.15.4.10), sent and received.
     # §4.15.4.10 types the XML part `type: object`; it is typed here as the string of its serialized text, since oasts serializes no XML.

@@ -1325,6 +1325,39 @@ export function selectsUploadMedia(
   }
 }
 
+/** How one element of a body encoded by position holds its part's value: under the member a named part of array-modelled form data keys, under the one member a caller names, or as the element itself, then in a wrapper's `body` when `wrapped`. */
+export type PositionalPartRead = {
+  readonly key?: string;
+  readonly caller?: true;
+  readonly wrapped: boolean;
+};
+
+/** The value of every part a body encoded by position sends, for a check of its schema's array keywords: each element read as `prefix`, then `rest`, says, with the trailing `undefined` elements the encoder does not send left out. A read through an element that is no object yields `undefined`, which the check reports. */
+export function positionalPartValues(
+  elements: readonly unknown[],
+  prefix: readonly PositionalPartRead[],
+  rest: PositionalPartRead | null,
+): unknown[] {
+  let sent = elements.length;
+  while (sent > 0 && elements[sent - 1] === undefined) {
+    sent -= 1;
+  }
+  return elements.slice(0, sent).map((element, index) => {
+    const read = prefix[index] ?? rest ?? { wrapped: false };
+    let value: unknown = element;
+    if (read.key !== undefined) {
+      value = isRecord(value) ? value[read.key] : undefined;
+    } else if (read.caller === true) {
+      const members = isRecord(value) ? Object.values(value) : [];
+      value = members.length === 1 ? members[0] : undefined;
+    }
+    if (read.wrapped) {
+      value = isRecord(value) ? value.body : undefined;
+    }
+    return value;
+  });
+}
+
 /** A `application/x-www-form-urlencoded` request body over the declared fields. */
 export function urlencodedBody(
   contentType: string,

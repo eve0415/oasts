@@ -42,6 +42,7 @@ type Client = {
 const OPERATIONS = [
   "attachRecords",
   "publishPage",
+  "sendTriple",
   "submitForm",
   "submitAttachments",
   "uploadAssets",
@@ -164,7 +165,44 @@ const REFUSED: readonly {
   },
 ];
 
+// `minItems: 3` and `maxItems: 3` count the parts sent, whatever each part's own schema says, so too few or too many strings are refused at the body itself.
+const COUNTED: readonly {
+  readonly name: string;
+  readonly body: readonly string[];
+  readonly message: string;
+}[] = [
+  {
+    name: "one part where three are required",
+    body: ["a"],
+    message: "fewer items than minItems 3",
+  },
+  {
+    name: "four parts where three are allowed",
+    body: ["a", "b", "c", "d"],
+    message: "more items than maxItems 3",
+  },
+];
+
 for (const engine of ["generated", "zod"] as const) {
+  for (const counted of COUNTED) {
+    test(`${engine}: ${counted.name} resolves with request-validation at the body`, async () => {
+      const result = await call(engine, "sendTriple", counted.body);
+      assert.equal(result["outcome"], "request-validation", JSON.stringify(result));
+      if (engine === "generated") {
+        assert.deepEqual(result["issues"], [{ message: counted.message, path: ["body"] }]);
+      } else {
+        assert.deepEqual(issuePaths(result), [["body"]]);
+      }
+      assert.deepEqual(sent, []);
+    });
+  }
+
+  test(`${engine}: three parts satisfy the part count`, async () => {
+    const result = await call(engine, "sendTriple", ["a", "b", "c"]);
+    assert.equal(result["outcome"], 204, JSON.stringify(result));
+    assert.deepEqual(sent, ["https://encoding.example.test/triples"]);
+  });
+
   for (const refused of REFUSED) {
     test(`${engine}: ${refused.name} resolves with request-validation at its path`, async () => {
       const result = await call(engine, refused.operation, refused.body);

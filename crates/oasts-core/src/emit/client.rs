@@ -33,11 +33,11 @@ use super::validators::{
 };
 use super::{
     ClientDocKind, Emitter as TypesEmitter, GeneratedFile, NULL_EXCLUDING_GENERIC, ParameterGroup,
-    RequestBodyAccess, StreamedUnits, TypeAxis, TypePosition, assign_import_aliases,
-    encode_comment_text, import_clause, import_extension, push_indent, render_property_key,
-    render_ts_string, renders_top_level_union, request_body_validator_positions,
-    response_media_names, sse_envelope_name, uppercase_first, write_client_operation_tsdoc,
-    write_source_metadata,
+    PartRead, PartReadNaming, RequestBodyAccess, StreamedUnits, TypeAxis, TypePosition,
+    assign_import_aliases, encode_comment_text, import_clause, import_extension, push_indent,
+    render_property_key, render_ts_string, renders_top_level_union,
+    request_body_validator_positions, response_media_names, sse_envelope_name, uppercase_first,
+    write_client_operation_tsdoc, write_source_metadata,
 };
 
 pub(crate) fn emit_client_from_model(
@@ -785,6 +785,12 @@ fn emit_operation(
     if request_checks.iter().any(|check| check.upload.is_some()) {
         transport_values[transport_import_index("selectsUploadMedia")] = true;
     }
+    if request_checks
+        .iter()
+        .any(|check| check.access.starts_with("positionalPartValues("))
+    {
+        transport_values[transport_import_index("positionalPartValues")] = true;
+    }
     output.push_str("import {");
     for (index, name) in TRANSPORT_VALUE_IMPORTS.iter().enumerate() {
         if transport_values[index] {
@@ -992,6 +998,8 @@ struct RequestCheck {
     /// Skip the call when the value is `undefined`, mirroring the transport's serialization
     /// presence test (`input[name] === undefined` is never serialized, so it is never validated).
     guarded: bool,
+    /// The value a guarded check tests for `undefined` instead of `access`: the optional body the parts of a body ordered by position are read from.
+    presence: Option<String>,
     /// For a content-type-discriminated body arm: the `contentType` accessor and the media value
     /// that selects this check. The test doubles as the presence guard, so such a check is never
     /// additionally `guarded`.
@@ -1431,6 +1439,7 @@ fn request_validation_checks(
                 render_ts_string(&parameter.name)
             ),
             guarded: true,
+            presence: None,
             content_type: None,
             each: None,
             upload: None,
@@ -1461,6 +1470,7 @@ fn request_validation_checks(
                         base_path: body_member_path(&position.access, group, repeated_wrapper),
                         validator: format!("validate{}", position.name),
                         guarded: position.guarded,
+                        presence: None,
                         content_type: None,
                         each: None,
                         upload: None,
@@ -1472,6 +1482,7 @@ fn request_validation_checks(
                 validator: format!("validate{type_name}"),
                 base_path: format!("[{}]", render_ts_string(group)),
                 guarded: true,
+                presence: None,
                 content_type: None,
                 each: None,
                 upload: None,
@@ -1503,7 +1514,8 @@ fn request_validation_checks(
                 RequestBodyAccess::Whole
                 | RequestBodyAccess::Field { .. }
                 | RequestBodyAccess::Item { .. }
-                | RequestBodyAccess::Items { .. } => None,
+                | RequestBodyAccess::Items { .. }
+                | RequestBodyAccess::Parts { .. } => None,
             };
             let each = match &access {
                 RequestBodyAccess::Items { from, .. } => {
@@ -1532,7 +1544,8 @@ fn request_validation_checks(
                 RequestBodyAccess::Whole
                 | RequestBodyAccess::Field { .. }
                 | RequestBodyAccess::Arm { .. }
-                | RequestBodyAccess::Item { .. } => None,
+                | RequestBodyAccess::Item { .. }
+                | RequestBodyAccess::Parts { .. } => None,
             };
             // The `contentType` a slot's wrapper names, read through the same hops as its `body`.
             let selected_media = match &access {
@@ -1552,8 +1565,13 @@ fn request_validation_checks(
                 )),
                 RequestBodyAccess::Whole
                 | RequestBodyAccess::Field { .. }
-                | RequestBodyAccess::Arm { .. } => None,
+                | RequestBodyAccess::Arm { .. }
+                | RequestBodyAccess::Parts { .. } => None,
             };
+            // The parts read from an optional body are checked only when it is present, the body being what the encoder skips.
+            let presence = matches!(access, RequestBodyAccess::Parts { .. })
+                .then(|| input_member(InputMember::Body, root))
+                .filter(|_| !body.required);
             checks.push(RequestCheck {
                 access: body_member_access(
                     &access,
@@ -1566,6 +1584,7 @@ fn request_validation_checks(
                 base_path: body_member_path(&access, "body", repeated_wrapper),
                 validator: format!("validate{}", position.name),
                 guarded: position.guarded,
+                presence,
                 content_type,
                 each,
                 upload: position
@@ -1629,7 +1648,27 @@ fn body_member_access(
         RequestBodyAccess::Items { wrapped, key, .. } => {
             slot_member_access("item".to_owned(), key.as_deref(), wrapped.then_some("body"))
         }
+        RequestBodyAccess::Parts { prefix, rest } => {
+            let prefix = prefix.iter().map(render_part_read).collect::<Vec<_>>();
+            let rest = rest
+                .as_ref()
+                .map_or_else(|| "null".to_owned(), render_part_read);
+            format!(
+                "positionalPartValues({base}, [{}], {rest})",
+                prefix.join(", ")
+            )
+        }
     }
+}
+
+/// The `PositionalPartRead` literal `positionalPartValues` reads one element's part value by.
+fn render_part_read(read: &PartRead) -> String {
+    let naming = match &read.naming {
+        PartReadNaming::Unnamed => String::new(),
+        PartReadNaming::Named(name) => format!("key: {}, ", render_ts_string(name)),
+        PartReadNaming::Caller => "caller: true, ".to_owned(),
+    };
+    format!("{{ {naming}wrapped: {} }}", read.wrapped)
 }
 
 /// The element of a prefix slot, read from the body `base`, optional-chained when the body is optional.
@@ -1725,6 +1764,7 @@ fn body_member_path(access: &RequestBodyAccess, group: &str, repeated_wrapper: b
             };
             slot_member_path(&group, &index, key.as_deref(), *wrapped)
         }
+        RequestBodyAccess::Parts { .. } => format!("[{group}]"),
     }
 }
 
@@ -2096,10 +2136,14 @@ fn result_function_body(
                 (Some((discriminant, media)), _, _) => {
                     Some(format!("{discriminant} === {}", render_ts_string(media)))
                 }
-                (None, true, Some(upload)) => {
-                    Some(format!("{} !== undefined && !{upload}", check.access))
-                }
-                (None, true, None) => Some(format!("{} !== undefined", check.access)),
+                (None, true, Some(upload)) => Some(format!(
+                    "{} !== undefined && !{upload}",
+                    check.presence.as_deref().unwrap_or(&check.access)
+                )),
+                (None, true, None) => Some(format!(
+                    "{} !== undefined",
+                    check.presence.as_deref().unwrap_or(&check.access)
+                )),
                 (None, false, Some(upload)) => Some(format!("!{upload}")),
                 (None, false, None) => None,
             };
@@ -2405,6 +2449,7 @@ const CLIENT_MODULE_BINDINGS: &[&str] = &[
     "multipartBody",
     "mutualTlsCredential",
     "positionalMultipartBody",
+    "positionalPartValues",
     "queryKeyCredential",
     "selectsUploadMedia",
     "serializedQuerystring",
@@ -3306,6 +3351,7 @@ fn wrapper_content_type(field: &FormFieldPlan) -> String {
 
 /// The caller's array for a body encoded by position: a tuple of its prefix slots, the ones past the required count optional, then the rest slot repeated.
 /// A multipart body carries at least one part (RFC 2046 §5.1.1), so where its schema requires none the first slot is required: the first prefix slot, or one rest element ahead of the repeated rest when there is no prefix.
+/// The schema's `minItems` requires that many leading slots too, the optional prefix slots first and then rest elements ahead of the repeated rest, up to `MAX_FOLDED_REST_ELEMENTS` of them so the tuple stays readable; the request validators check the rest.
 fn render_positional_input(
     renderer: &TypesEmitter<'_, '_>,
     parts: &PositionalPartsPlan,
@@ -3319,7 +3365,7 @@ fn render_positional_input(
         .enumerate()
         .map(|(index, part)| {
             let rendered = render_positional_part_input(renderer, part, indent, axis);
-            if part.value.required || (requires_none && index == 0) {
+            if part.value.required || (requires_none && index == 0) || index < parts.min_parts {
                 rendered
             } else {
                 format!("{}?", parenthesize_slot(rendered))
@@ -3329,13 +3375,23 @@ fn render_positional_input(
     if let Some(rest) = &parts.rest {
         let rendered = render_positional_part_input(renderer, rest, indent, axis);
         let repeated = format!("...{}[]", parenthesize_slot(rendered.clone()));
-        if parts.prefix.is_empty() {
-            slots.push(rendered);
-        }
+        let folded = parts
+            .min_parts
+            .saturating_sub(parts.prefix.len())
+            .min(MAX_FOLDED_REST_ELEMENTS);
+        let leading = if parts.prefix.is_empty() {
+            folded.max(1)
+        } else {
+            folded
+        };
+        slots.extend(std::iter::repeat_n(rendered, leading));
         slots.push(repeated);
     }
     format!("[{}]", slots.join(", "))
 }
+
+/// The most rest elements a body's `minItems` adds to its tuple type ahead of the repeated rest; the request validators check any count beyond them.
+const MAX_FOLDED_REST_ELEMENTS: usize = 8;
 
 /// A tuple slot type ready for a `?` or `[]` suffix, which binds tighter than `|` and `&`: a slot rendering a top-level union or intersection (a nullable or composed schema included) is parenthesized.
 pub(super) fn parenthesize_slot(rendered: String) -> String {
@@ -4639,7 +4695,7 @@ fn auth_kind_param(kind: &AuthKind) -> Option<&str> {
 /// clause; keeping it a fixed sorted table rather than a collected set is what makes the clause
 /// byte-stable across runs without allocating a set per module. `transport_value_imports_are_sorted`
 /// pins the ordering.
-const TRANSPORT_VALUE_IMPORTS: [&str; 24] = [
+const TRANSPORT_VALUE_IMPORTS: [&str; 25] = [
     "authAlternatives",
     "basicCredential",
     "bearerCredential",
@@ -4656,6 +4712,7 @@ const TRANSPORT_VALUE_IMPORTS: [&str; 24] = [
     "multipartBody",
     "mutualTlsCredential",
     "positionalMultipartBody",
+    "positionalPartValues",
     "queryKeyCredential",
     "selectsUploadMedia",
     "serializedQuerystring",
@@ -9696,6 +9753,39 @@ mod tests {
     }
 
     #[test]
+    fn a_positional_body_declares_one_check_over_its_parts() {
+        let document = positional_document(
+            json!({ "multipart/mixed": {
+                "schema": { "type": "array", "items": { "type": "string" }, "minItems": 3, "maxItems": 3, "uniqueItems": true },
+                "itemEncoding": { "contentType": "text/plain" }
+            } }),
+            json!({}),
+        );
+        // The whole-body check carries only the array keywords: each part's own schema is checked slot by slot.
+        for (engine, directory, expected) in [
+            (
+                "generated",
+                "validators",
+                "  if (isArray(value)) {\n    if (value.length < 3) {\n      issues.push(issue(path, \"fewer items than minItems 3\"));\n    }\n    if (value.length > 3) {\n      issues.push(issue(path, \"more items than maxItems 3\"));\n    }\n    let unique0 = true;\n",
+            ),
+            (
+                "zod",
+                "zod",
+                "export const uploadRequestBodyPartsSchema = z.array(z.unknown()).check(z.minLength(3)).check(z.maxLength(3)).check(uniqueItems());\n",
+            ),
+        ] {
+            let (files, diagnostics) = emit_validation_files(&document, true, false, engine);
+            assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+            let declarations = generated_file(&files, &format!("{directory}/operations/upload.ts"));
+            assert!(
+                declarations.contains("export function validateUploadRequestBodyParts("),
+                "{engine}\n{declarations}"
+            );
+            assert!(declarations.contains(expected), "{engine}\n{declarations}");
+        }
+    }
+
+    #[test]
     fn request_validation_guards_parameters_across_locations_and_omits_the_response_block() {
         let content =
             emit_validated_operation(parameter_operation_document(), "readthing", true, false);
@@ -12835,6 +12925,119 @@ mod tests {
         let content = emit_validated_operation(document, "upload", true, false);
         assert!(content.contains("note?: string | null;"), "{content}");
         assert!(!content.contains("NonNullable"), "{content}");
+    }
+
+    #[test]
+    fn a_positional_body_checks_its_array_keywords_over_the_parts_sent() {
+        let document = positional_document(
+            json!({ "multipart/mixed": {
+                "schema": { "type": "array", "items": { "type": "string" }, "minItems": 3, "maxItems": 3 },
+                "itemEncoding": { "contentType": "text/plain" }
+            } }),
+            json!({}),
+        );
+        let content = emit_validated_operation(document, "upload", true, false);
+        // `minItems` requires three parts in the tuple, and the count is checked after each part's own schema.
+        assert!(
+            content.contains("body: [string, string, string, ...string[]];"),
+            "{content}"
+        );
+        assert!(
+            content.contains(
+                "  for (const [index, item] of input.body.entries()) {\n    validateUploadRequestBodyItems(item, [\"body\", index], requestIssues);\n  }\n  validateUploadRequestBodyParts(positionalPartValues(input.body, [], { wrapped: false }), [\"body\"], requestIssues);\n"
+            ),
+            "{content}"
+        );
+        assert!(
+            content.contains(
+                "import { execute, positionalMultipartBody, positionalPartValues, type CallOptions"
+            ),
+            "{content}"
+        );
+        // Array-modelled form data reads each part's value through its name, a wrapper or the one member a caller names; `minItems` makes an optional slot past `prefixItems` required, and the parts of an optional body are checked only when it is present.
+        let mut document = positional_document(
+            json!({ "multipart/form-data": {
+                "schema": { "type": "array",
+                    "prefixItems": [{ "type": "object", "properties": { "doc": {} } }],
+                    "items": {},
+                    "minItems": 2,
+                    "uniqueItems": true,
+                    "contains": { "type": "string" },
+                    "minContains": 1 },
+                "prefixEncoding": [{ "contentType": "text/plain, image/png" }, {}]
+            } }),
+            json!({}),
+        );
+        document["paths"]["/upload"]["post"]["requestBody"]["required"] = json!(false);
+        let (files, diagnostics) = emit_validated_files(&document, true, false);
+        let codes: Vec<_> = diagnostics
+            .iter()
+            .map(|d| (d.code, d.json_pointer.as_deref()))
+            .collect();
+        assert_eq!(
+            codes,
+            [
+                (
+                    "OASTS2201",
+                    Some(
+                        "/paths/~1upload/post/requestBody/content/multipart~1form-data/schema/contains"
+                    )
+                ),
+                (
+                    "OASTS2201",
+                    Some(
+                        "/paths/~1upload/post/requestBody/content/multipart~1form-data/schema/minContains"
+                    )
+                ),
+            ]
+        );
+        let content = operation_file(&files, "upload");
+        assert!(
+            content.contains(
+                "  if (input.body !== undefined) {\n    validateUploadRequestBodyParts(positionalPartValues(input.body, [{ key: \"doc\", wrapped: true }, { caller: true, wrapped: false }], { caller: true, wrapped: false }), [\"body\"], requestIssues);\n  }\n"
+            ),
+            "{content}"
+        );
+        assert!(
+            content.contains("body?: [{ doc: { body: string; contentType: \"text/plain\" } | { body: Blob | File; contentType: \"image/png\"; filename?: string } }, { [name: string]: Blob | File }, ...{ [name: string]: Blob | File }[]];"),
+            "{content}"
+        );
+        // A large `minItems` adds at most eight rest elements to the tuple, and a schema without array keywords is not checked as a whole.
+        let document = positional_document(
+            json!({ "multipart/mixed": {
+                "schema": { "type": "array", "items": { "type": "string" }, "minItems": 20 },
+                "itemEncoding": { "contentType": "text/plain" }
+            } }),
+            json!({}),
+        );
+        let content = emit_validated_operation(document, "upload", true, false);
+        assert!(
+            content.contains(&format!("body: [{}...string[]];", "string, ".repeat(8))),
+            "{content}"
+        );
+        let document = positional_document(
+            json!({ "multipart/mixed": {
+                "schema": { "type": "array", "items": { "type": "string" } },
+                "itemEncoding": { "contentType": "text/plain" }
+            } }),
+            json!({}),
+        );
+        let content = emit_validated_operation(document, "upload", true, false);
+        assert!(!content.contains("positionalPartValues"), "{content}");
+        // `contains` on its own is still a whole-body check.
+        let document = positional_document(
+            json!({ "multipart/mixed": {
+                "schema": { "type": "array", "items": { "type": "string" }, "contains": { "const": "x" } },
+                "itemEncoding": { "contentType": "text/plain" }
+            } }),
+            json!({}),
+        );
+        let (files, _) = emit_validated_files(&document, true, false);
+        let content = operation_file(&files, "upload");
+        assert!(
+            content.contains("  validateUploadRequestBodyParts(positionalPartValues(input.body, [], { wrapped: false }), [\"body\"], requestIssues);\n"),
+            "{content}"
+        );
     }
 
     #[test]
