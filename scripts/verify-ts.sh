@@ -9,7 +9,7 @@ bin=target/debug/oasts
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 pnpm exec tsc -p crates/oasts-core/runtime
-for f in petstore-3.0 tictactoe-3.1 petstore-3.2 rules-3.2 methods-3.2 params-3.2 security-3.2 streaming-3.2 document-3.2; do
+for f in petstore-3.0 tictactoe-3.1 petstore-3.2 rules-3.2 methods-3.2 params-3.2 security-3.2 streaming-3.2 document-3.2 encoding-3.2; do
   cp -r "fixtures/$f" "$work/$f"
   (cd "$work/$f" && "$OLDPWD/$bin" generate)
   pnpm exec tsc --strict --noEmit --skipLibCheck false --target es2022 --module esnext --moduleResolution bundler "$work/$f"/generated/types/**/*.ts
@@ -90,6 +90,9 @@ strict_null_checks_off() {
 #                         represents a multipart response as `unknown` and says so in the emitted
 #                         remark, so the part's schema is unnamed there by design; the client
 #                         artifact models the parts and does name it. Not a wiring gap.
+#   encoding-3.2          RevisionTag — the schema of a multipart part header.
+#                         Part header values are sent and received as the raw strings on the wire, so the header is typed `string` and the component is never named.
+#                         Not a wiring gap.
 #   transform-composition-3.1  Left/Right/Required/Audited — NOT a form body; this fixture has none.
 #                         A composing schema's codec inlines its `allOf` branches' conversions
 #                         instead of calling the branch codecs, which orphans the branch codec
@@ -112,6 +115,7 @@ orphan_debt=(
   "transform-composition-3.1/right.ts"
   "strict-flags-3.1/manifest.ts"
   "multipart-response-3.0/snippetfiles.ts"
+  "encoding-3.2/revisiontag.ts"
 )
 
 # Args: work-dir config fixture.
@@ -394,7 +398,7 @@ for identity in composition-identity-3.1 composition-identity-3.0; do
   echo "compile-assert matrix ok: $identity"
 done
 
-for f in client-showcase-3.1 petstore-3.0 petstore-3.2 rules-3.2 methods-3.2 params-3.2 security-3.2 streaming-3.2 document-3.2 tictactoe-3.1 auth-showcase-3.1 server-variables-enum-3.1 relative-server-3.1 wire-fidelity-3.1 media-classification-3.1 form-composition-3.1 multipart-response-3.0 streaming-3.1; do
+for f in client-showcase-3.1 petstore-3.0 petstore-3.2 rules-3.2 methods-3.2 params-3.2 security-3.2 streaming-3.2 document-3.2 encoding-3.2 tictactoe-3.1 auth-showcase-3.1 server-variables-enum-3.1 relative-server-3.1 wire-fidelity-3.1 media-classification-3.1 form-composition-3.1 multipart-response-3.0 streaming-3.1; do
   # A fixture whose client config lives in a separate file says so on disk.
   fixture_config=oasts.yaml
   if [[ -f "fixtures/$f/oasts-client.yaml" ]]; then
@@ -572,6 +576,8 @@ generate_and_verify params-3.2 oasts-msw.yaml "$work/params-msw" msw "params-3.2
 generate_and_verify streaming-3.2 oasts-msw.yaml "$work/streaming-3.2-msw" msw "streaming-3.2" link
 # The same document under a date/time representation: a text-data event's resolver supplies the component's wire twin, which only a converting representation declares.
 generate_and_verify streaming-3.2 oasts-msw-date.yaml "$work/streaming-3.2-msw-date" msw "streaming-3.2 (date)" link
+# OpenAPI 3.2 multipart bodies ordered by position: a resolver receives the parts as a tuple, nested and array-modelled form data included, which no row above exercises.
+generate_and_verify encoding-3.2 oasts-msw.yaml "$work/encoding-3.2-msw" msw "encoding-3.2" link
 
 # The tanstack artifact. Descriptors import no TanStack package, so unlike the msw and zod rows this
 # one needs no node_modules link — if it ever does, something started depending on a peer.
@@ -615,6 +621,14 @@ generate_and_verify streaming-3.2 oasts-tanstack.yaml "$work/streaming-3.2-tanst
 pnpm exec tsc --strict --noEmit --skipLibCheck false --target es2022 --module esnext \
   --moduleResolution bundler "$work/streaming-3.2-msw/compile-assert/cases.ts"
 echo "compile-assert matrix ok: streaming-3.2"
+# Multipart responses ordered by position reach their query descriptors through the client, which decodes them.
+generate_and_verify encoding-3.2 oasts-tanstack.yaml "$work/encoding-3.2-tanstack" tanstack "encoding-3.2"
+# The encoding compile-assert reads the client, msw and tanstack trees together, so the client and tanstack trees are generated beside it in the msw row's directory, which already carries the node_modules link.
+(cd "$work/encoding-3.2-msw" && "$OLDPWD/$bin" generate --config oasts.yaml \
+  && "$OLDPWD/$bin" generate --config oasts-tanstack.yaml)
+pnpm exec tsc --strict --noEmit --skipLibCheck false --target es2022 --module esnext \
+  --moduleResolution bundler "$work/encoding-3.2-msw/compile-assert/cases.ts"
+echo "compile-assert matrix ok: encoding-3.2"
 
 # Colliding path segments generate, end to end. The unit tests pin the allocated names; these pin
 # that the whole tree still compiles with them, and that the compile-assert matrix agrees on which

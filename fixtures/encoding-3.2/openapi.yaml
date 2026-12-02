@@ -1,0 +1,479 @@
+openapi: 3.2.1
+info:
+  title: Multipart encoding by position
+  version: 1.0.0
+servers:
+  - url: https://encoding.example.test
+components:
+  schemas:
+    # The metadata document of the ordered, unnamed multipart example (§4.15.4.6), named as a component so the request and the response share it.
+    Metadata:
+      type: object
+      properties:
+        author:
+          type: string
+        created:
+          type: string
+          format: datetime
+        copyright:
+          type: string
+        license:
+          type: string
+    # Reached only from the schema of a part header, which renders as a string.
+    RevisionTag:
+      type: string
+      pattern: '^r[0-9]+$'
+  headers:
+    # The two part headers of the ordered multipart example with a required header (§4.15.4.7).
+    RFC2557NoContentId:
+      description: Use Content-Location instead of Content-ID
+      schema: false
+    RFC2557ContentLocation:
+      required: true
+      schema:
+        $comment: Use a full URI (not a relative reference)
+        type: string
+        format: uri
+    Revision:
+      schema:
+        $ref: '#/components/schemas/RevisionTag'
+  requestBodies:
+    RFC2557:
+      required: true
+      content:
+        # §4.15.4.7 writes the parameter as `type=text/html`; RFC 9110 parameter values are tokens or quoted strings, and `/` is not a token character, so the value is quoted here.
+        'multipart/related; type="text/html"':
+          schema:
+            prefixItems:
+              - type: string
+            items:
+              anyOf:
+                - type: string
+                - $comment: To allow binary, this must always pass
+          prefixEncoding:
+            - contentType: text/html
+              headers:
+                Content-ID:
+                  $ref: '#/components/headers/RFC2557NoContentId'
+                Content-Location:
+                  $ref: '#/components/headers/RFC2557ContentLocation'
+          itemEncoding:
+            contentType: text/css,text/javascript,image/*
+            headers:
+              Content-ID:
+                $ref: '#/components/headers/RFC2557NoContentId'
+              Content-Location:
+                $ref: '#/components/headers/RFC2557ContentLocation'
+paths:
+  /documents:
+    # A JSON metadata document followed by the image it describes (§4.15.4.6), sent and received.
+    post:
+      operationId: uploadDocument
+      requestBody:
+        required: true
+        content:
+          multipart/mixed:
+            schema:
+              type: array
+              prefixItems:
+                - $ref: '#/components/schemas/Metadata'
+                - {}
+            prefixEncoding:
+              - {}
+              - contentType: image/*
+      responses:
+        '204':
+          description: Stored
+    get:
+      operationId: readDocument
+      responses:
+        '200':
+          description: The document
+          content:
+            multipart/mixed:
+              schema:
+                type: array
+                prefixItems:
+                  - $ref: '#/components/schemas/Metadata'
+                  - {}
+              prefixEncoding:
+                - {}
+                - contentType: image/*
+  /pages:
+    # The ordered multipart example with a required header (§4.15.4.7): the root HTML part, then parts whose media the caller picks per part, CSS and JavaScript as text and an image as bytes, sent and received.
+    post:
+      operationId: publishPage
+      requestBody:
+        $ref: '#/components/requestBodies/RFC2557'
+      responses:
+        '204':
+          description: Published
+    get:
+      operationId: readPage
+      responses:
+        '200':
+          description: The page
+          content:
+            'multipart/related; type="text/html"':
+              schema:
+                prefixItems:
+                  - type: string
+                items:
+                  anyOf:
+                    - type: string
+                    - $comment: To allow binary, this must always pass
+              prefixEncoding:
+                - contentType: text/html
+                  headers:
+                    Content-Location:
+                      $ref: '#/components/headers/RFC2557ContentLocation'
+              itemEncoding:
+                contentType: text/css,text/javascript,image/*
+                headers:
+                  Content-Location:
+                    $ref: '#/components/headers/RFC2557ContentLocation'
+  /pages/assets:
+    # Every part is optional, so the caller sends at least one; each is a stylesheet as text or a PNG image as bytes.
+    # `minProperties` narrows no primitive type, so a stylesheet passes it and a PNG image, which it does not describe, is not checked against it.
+    post:
+      operationId: uploadAssets
+      requestBody:
+        required: true
+        content:
+          multipart/mixed:
+            schema:
+              type: array
+              items:
+                minProperties: 1
+            itemEncoding:
+              contentType: text/css,image/png
+      responses:
+        '204':
+          description: Stored
+  /pages/records:
+    # The first part is text or a PNG image and the second JSON or a PNG image; neither schema narrows a primitive type, so each part takes the payload of the media its caller names, and its check runs unless that media is the image.
+    post:
+      operationId: attachRecords
+      requestBody:
+        required: true
+        content:
+          multipart/mixed:
+            schema:
+              type: array
+              prefixItems:
+                - maxProperties: 0
+                - minProperties: 1
+              items:
+                maxProperties: 0
+            prefixEncoding:
+              - contentType: text/plain, image/png
+              - contentType: application/json, image/png
+      responses:
+        '204':
+          description: Stored
+  /notes:
+    # A part `prefixEncoding` describes past the empty `prefixItems` is optional, so the first one is the part the caller must send.
+    post:
+      operationId: sendNotes
+      requestBody:
+        required: true
+        content:
+          multipart/mixed:
+            schema:
+              type: array
+              items:
+                type: string
+            prefixEncoding:
+              - contentType: text/markdown
+            itemEncoding:
+              contentType: text/plain
+      responses:
+        '204':
+          description: Stored
+  /remarks:
+    # The encoder refuses a null part, so a nullable slot is typed without `null`.
+    post:
+      operationId: sendRemarks
+      requestBody:
+        required: true
+        content:
+          multipart/mixed:
+            schema:
+              type: array
+              prefixItems:
+                - type:
+                    - string
+                    - 'null'
+            prefixEncoding:
+              - contentType: text/plain
+      responses:
+        '204':
+          description: Stored
+  /triples:
+    # `minItems` and `maxItems` count the parts: the tuple type requires three, and request validation refuses fewer or more.
+    post:
+      operationId: sendTriple
+      requestBody:
+        required: true
+        content:
+          multipart/mixed:
+            schema:
+              type: array
+              items:
+                type: string
+              minItems: 3
+              maxItems: 3
+            itemEncoding:
+              contentType: text/plain
+      responses:
+        '204':
+          description: Stored
+  /bundles:
+    # A JSON array followed by a nested multipart/mixed of XML, plain text and a PNG image (§4.15.4.10), sent and received.
+    # §4.15.4.10 types the XML part `type: object`; it is typed here as the string of its serialized text, since oasts serializes no XML.
+    post:
+      operationId: sendBundle
+      requestBody:
+        required: true
+        content:
+          multipart/mixed:
+            schema:
+              type: array
+              prefixItems:
+                - type: array
+                - type: array
+                  prefixItems:
+                    - type: string
+                    - type: string
+                    - {}
+            prefixEncoding:
+              - {}
+              - contentType: multipart/mixed
+                prefixEncoding:
+                  - contentType: application/xml
+                  - {}
+                  - contentType: image/png
+      responses:
+        '204':
+          description: Stored
+    get:
+      operationId: readBundle
+      responses:
+        '200':
+          description: The bundle
+          content:
+            multipart/mixed:
+              schema:
+                type: array
+                prefixItems:
+                  - type: array
+                  - type: array
+                    prefixItems:
+                      - type: string
+                      - type: string
+                      - {}
+              prefixEncoding:
+                - {}
+                - contentType: multipart/mixed
+                  prefixEncoding:
+                    - contentType: application/xml
+                    - {}
+                    - contentType: image/png
+  /closed:
+    # `items: false` closes the tuple even though `itemEncoding` describes further parts.
+    post:
+      operationId: closedParts
+      requestBody:
+        required: true
+        content:
+          multipart/mixed:
+            schema:
+              type: array
+              prefixItems:
+                - type: string
+                - $ref: '#/components/schemas/Metadata'
+              items: false
+            prefixEncoding:
+              - contentType: text/plain
+              - contentType: application/json
+            itemEncoding:
+              contentType: text/plain
+      responses:
+        '204':
+          description: Stored
+  /mixed:
+    # Parts whose schema says nothing about them decode by their own Content-Type.
+    get:
+      operationId: readMixed
+      responses:
+        '200':
+          description: No schema
+          content:
+            multipart/mixed: {}
+        '203':
+          description: An unconstrained schema
+          content:
+            multipart/mixed:
+              schema: {}
+  /tail:
+    # A root part with declared headers, followed by any number of metadata parts.
+    get:
+      operationId: readTail
+      responses:
+        '200':
+          description: The page
+          content:
+            multipart/related:
+              schema:
+                type: array
+                prefixItems:
+                  - type: string
+                items:
+                  $ref: '#/components/schemas/Metadata'
+              prefixEncoding:
+                - contentType: text/html
+                  headers:
+                    Content-Location:
+                      required: true
+                      schema:
+                        type: string
+                    X-Revision:
+                      $ref: '#/components/headers/Revision'
+  /forms:
+    # multipart/form-data modelled as an array of single-property objects: each property name is its part's name, and the parts keep their order.
+    post:
+      operationId: submitForm
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: array
+              prefixItems:
+                - type: object
+                  properties:
+                    meta:
+                      $ref: '#/components/schemas/Metadata'
+                - type: object
+                  properties:
+                    file: {}
+              items:
+                type: object
+                properties:
+                  note:
+                    type: string
+            prefixEncoding:
+              - contentType: application/json
+              - contentType: image/png
+      responses:
+        '204':
+          description: Stored
+    get:
+      operationId: readForm
+      responses:
+        '200':
+          description: The form
+          content:
+            multipart/form-data:
+              schema:
+                type: array
+                prefixItems:
+                  - type: object
+                    properties:
+                      meta:
+                        $ref: '#/components/schemas/Metadata'
+                  - type: object
+                    properties:
+                      file: {}
+                items:
+                  type: object
+                  properties:
+                    note:
+                      type: string
+              prefixEncoding:
+                - contentType: application/json
+                - contentType: image/png
+  /forms/attachments:
+    # Past the first part, the caller names each part, since `items: {}` names none.
+    post:
+      operationId: submitAttachments
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: array
+              prefixItems:
+                - type: object
+                  properties:
+                    meta:
+                      $ref: '#/components/schemas/Metadata'
+              items: {}
+            prefixEncoding:
+              - contentType: application/json
+            itemEncoding:
+              contentType: image/png
+      responses:
+        '204':
+          description: Stored
+  /avatar:
+    # A property with no schema constraint and a byte-only Content-Type is an upload.
+    post:
+      operationId: uploadAvatar
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required:
+                - avatar
+              properties:
+                avatar: {}
+            encoding:
+              avatar:
+                contentType: image/png
+      responses:
+        '204':
+          description: Stored
+  /digests:
+    # A multipart/* contentType with no nested encoding, prefixEncoding or itemEncoding gives oasts no parts to frame, so the part carries a multipart body the caller has framed, and the caller names its boundary.
+    post:
+      operationId: sendDigest
+      requestBody:
+        required: true
+        content:
+          multipart/mixed:
+            schema:
+              type: array
+              prefixItems:
+                - {}
+                - {}
+                - type: object
+            prefixEncoding:
+              - contentType: multipart/mixed
+              - contentType: text/plain, multipart/mixed
+              - contentType: multipart/related; type="text/html"
+      responses:
+        '204':
+          description: Stored
+  /archives:
+    # The same holds for a part named by its property.
+    post:
+      operationId: submitArchive
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required:
+                - archive
+              properties:
+                archive: {}
+            encoding:
+              archive:
+                contentType: multipart/mixed
+      responses:
+        '204':
+          description: Stored

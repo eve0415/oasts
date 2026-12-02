@@ -208,9 +208,10 @@ function urlencodedDescriptor(
   };
 }
 
-function multipartField(
-  overrides: Partial<MultipartFieldDescriptor> = {},
-): MultipartFieldDescriptor {
+// A field whose part carries a single value; a nested part is built in full where a test needs one.
+type MultipartValueField = Exclude<MultipartFieldDescriptor, { readonly payload: "multipart" }>;
+
+function multipartField(overrides: Partial<MultipartValueField> = {}): MultipartValueField {
   return {
     name: "value",
     required: true,
@@ -1125,6 +1126,45 @@ describe("MSW malformed request bodies", () => {
         projectRequestBody(encoded.request, encoded.descriptor),
       );
     }
+  });
+
+  test("multipart matches a part declared as a multipart media type whatever boundary it carries", async () => {
+    // A nested multipart part arrives with the boundary its sender chose, which no declared media type names.
+    const nested = multipartField({
+      payload: "binary",
+      contentType: { kind: "fixed", value: "multipart/mixed" },
+    });
+    const accepted = await multipartRequest(
+      [nested],
+      [
+        {
+          name: "value",
+          contentType: "multipart/mixed; boundary=inner",
+          payload: new Uint8Array([0x2d]),
+        },
+      ],
+    );
+    assert.deepEqual(await projectRequestBody(accepted.request, accepted.descriptor), {
+      value: new Uint8Array([0x2d]),
+    });
+    // Its other parameters still have to match.
+    const related = multipartField({
+      payload: "binary",
+      contentType: { kind: "fixed", value: "multipart/related; type=page" },
+    });
+    const refused = await multipartRequest(
+      [related],
+      [
+        {
+          name: "value",
+          contentType: "multipart/related; boundary=inner",
+          payload: new Uint8Array([0x2d]),
+        },
+      ],
+    );
+    await expectBlocked("multipart-decode", () =>
+      projectRequestBody(refused.request, refused.descriptor),
+    );
   });
 
   test("multipart validates selected per-part media and payload plans", async () => {

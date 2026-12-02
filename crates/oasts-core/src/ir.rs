@@ -377,8 +377,14 @@ pub struct MediaType {
     pub schema_present: bool,
     /// Media-type examples paired with a stable source label.
     pub examples: Vec<(String, ExampleValue)>,
-    /// Applicable request-body Encoding Objects, in source insertion order.
+    /// Applicable Encoding Objects by name (request bodies, querystrings and, from OpenAPI 3.2, responses), in source insertion order.
     pub encodings: Vec<(String, EncodingObject)>,
+    /// OpenAPI 3.2 `prefixEncoding`: the Encoding Objects of the leading parts of a multipart media type encoded by position, in order. Empty before 3.2 and wherever the field does not apply.
+    pub prefix_encodings: Vec<EncodingObject>,
+    /// OpenAPI 3.2 `itemEncoding`: the Encoding Object of every part after `prefix_encodings`. `None` before 3.2 and wherever the field does not apply.
+    pub item_encoding: Option<Box<EncodingObject>>,
+    /// Whether an OpenAPI 3.2 request-body or response `multipart/*` Media Type Object declared `itemSchema`, which is ignored (OASTS2110). Recorded so that such a media type keeps the encoding it has without `itemSchema`, its positional encodings included.
+    pub item_schema_ignored: bool,
     /// Whether the Media Type Object explicitly opts into streaming semantics.
     pub streaming_marked: bool,
     /// How an OpenAPI 3.2 request body or response sequential media type frames its items, decided by the canonical essence. Always `None` before OpenAPI 3.2, where `text/event-stream` is still recognised by its essence, and in parameter, header and querystring content, which is read as one value.
@@ -386,6 +392,86 @@ pub struct MediaType {
     /// Source document line, retained for version-indexed Encoding Object rules.
     pub oas_version: OasVersion,
     pub source: SourceRef,
+}
+
+impl MediaType {
+    /// Every Encoding Object of this media type, nested ones included, depth first in source order: an object comes before the objects nested in it, and the objects of one level are visited by name, then by position, then the item encoding.
+    #[must_use]
+    pub fn encoding_objects(&self) -> EncodingObjects<'_> {
+        let mut pending = Vec::new();
+        push_encoding_children(
+            &mut pending,
+            &self.encodings,
+            &self.prefix_encodings,
+            self.item_encoding.as_deref(),
+        );
+        EncodingObjects { pending }
+    }
+
+    /// Calls `visit` on every Encoding Object of this media type, in the order `encoding_objects` yields them.
+    pub fn for_each_encoding_object_mut(&mut self, mut visit: impl FnMut(&mut EncodingObject)) {
+        visit_encoding_children_mut(
+            &mut self.encodings,
+            &mut self.prefix_encodings,
+            self.item_encoding.as_deref_mut(),
+            &mut visit,
+        );
+    }
+}
+
+/// The iterator `MediaType::encoding_objects` returns.
+pub struct EncodingObjects<'a> {
+    /// Objects still to visit, the next one last.
+    pending: Vec<&'a EncodingObject>,
+}
+
+impl<'a> Iterator for EncodingObjects<'a> {
+    type Item = &'a EncodingObject;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let next = self.pending.pop()?;
+        push_encoding_children(
+            &mut self.pending,
+            &next.encodings,
+            &next.prefix_encodings,
+            next.item_encoding.as_deref(),
+        );
+        Some(next)
+    }
+}
+
+/// Pushes one level of Encoding Objects so that popping yields them by name, then by position, then the item encoding.
+fn push_encoding_children<'a>(
+    pending: &mut Vec<&'a EncodingObject>,
+    by_name: &'a [(String, EncodingObject)],
+    by_position: &'a [EncodingObject],
+    item: Option<&'a EncodingObject>,
+) {
+    pending.extend(item);
+    pending.extend(by_position.iter().rev());
+    pending.extend(by_name.iter().rev().map(|(_, encoding)| encoding));
+}
+
+fn visit_encoding_children_mut(
+    by_name: &mut [(String, EncodingObject)],
+    by_position: &mut [EncodingObject],
+    item: Option<&mut EncodingObject>,
+    visit: &mut impl FnMut(&mut EncodingObject),
+) {
+    let ordered = by_name
+        .iter_mut()
+        .map(|(_, encoding)| encoding)
+        .chain(by_position.iter_mut())
+        .chain(item);
+    for encoding in ordered {
+        visit(encoding);
+        visit_encoding_children_mut(
+            &mut encoding.encodings,
+            &mut encoding.prefix_encodings,
+            encoding.item_encoding.as_deref_mut(),
+            visit,
+        );
+    }
 }
 
 /// The framing of an OpenAPI 3.2 sequential media type (§4.14.3.1), each item of which `MediaType.schema` describes.
@@ -434,6 +520,12 @@ pub struct EncodingObject {
     pub allow_reserved: bool,
     /// Whether a boolean `allowReserved` was explicitly declared, including `false`.
     pub allow_reserved_explicit: bool,
+    /// OpenAPI 3.2 nested `encoding`, applied to this part's own multipart content by name, in source insertion order.
+    pub encodings: Vec<(String, EncodingObject)>,
+    /// OpenAPI 3.2 nested `prefixEncoding`, applied to this part's own multipart content by position.
+    pub prefix_encodings: Vec<EncodingObject>,
+    /// OpenAPI 3.2 nested `itemEncoding`, applied to every part of this part's own multipart content after `prefix_encodings`.
+    pub item_encoding: Option<Box<EncodingObject>>,
     /// Source identity of this Encoding Object.
     pub source: SourceRef,
 }
@@ -1156,6 +1248,120 @@ mod tests {
     use std::mem::size_of;
 
     use super::*;
+
+    fn encoding(
+        pointer: &str,
+        by_name: Vec<(&str, EncodingObject)>,
+        by_position: Vec<EncodingObject>,
+        item: Option<EncodingObject>,
+    ) -> EncodingObject {
+        EncodingObject {
+            content_type: None,
+            headers: Vec::new(),
+            style: None,
+            explode: None,
+            allow_reserved: false,
+            allow_reserved_explicit: false,
+            encodings: by_name
+                .into_iter()
+                .map(|(name, encoding)| (name.to_owned(), encoding))
+                .collect(),
+            prefix_encodings: by_position,
+            item_encoding: item.map(Box::new),
+            source: SourceRef::new("openapi.json", pointer),
+        }
+    }
+
+    fn leaf(pointer: &str) -> EncodingObject {
+        encoding(pointer, Vec::new(), Vec::new(), None)
+    }
+
+    /// A multipart media type whose Encoding Objects nest on every field, at two levels.
+    fn nested_encoding_media() -> MediaType {
+        MediaType {
+            essence: "multipart/mixed".to_owned(),
+            full: "multipart/mixed".to_owned(),
+            range_kind: crate::media::MediaRangeKind::Concrete,
+            raw_name: "multipart/mixed".to_owned(),
+            schema: SchemaNode::Any {
+                meta: SchemaMeta::default(),
+            },
+            schema_present: false,
+            examples: Vec::new(),
+            encodings: vec![
+                (
+                    "a".to_owned(),
+                    encoding(
+                        "/a",
+                        vec![("a1", leaf("/a/a1"))],
+                        vec![leaf("/a/0")],
+                        Some(leaf("/a/item")),
+                    ),
+                ),
+                ("b".to_owned(), leaf("/b")),
+            ],
+            prefix_encodings: vec![
+                encoding("/0", Vec::new(), Vec::new(), Some(leaf("/0/item"))),
+                leaf("/1"),
+            ],
+            item_encoding: Some(Box::new(encoding(
+                "/item",
+                vec![(
+                    "i1",
+                    encoding("/item/i1", Vec::new(), vec![leaf("/item/i1/0")], None),
+                )],
+                Vec::new(),
+                None,
+            ))),
+            item_schema_ignored: false,
+            streaming_marked: false,
+            sequence: None,
+            oas_version: OasVersion::V3_2,
+            source: SourceRef::new("openapi.json", "/media"),
+        }
+    }
+
+    const NESTED_ENCODING_ORDER: [&str; 11] = [
+        "/a",
+        "/a/a1",
+        "/a/0",
+        "/a/item",
+        "/b",
+        "/0",
+        "/0/item",
+        "/1",
+        "/item",
+        "/item/i1",
+        "/item/i1/0",
+    ];
+
+    #[test]
+    fn encoding_objects_walks_nested_encodings_depth_first_in_source_order() {
+        let media = nested_encoding_media();
+        let visited = media
+            .encoding_objects()
+            .map(|encoding| encoding.source.json_pointer.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(visited, NESTED_ENCODING_ORDER);
+    }
+
+    #[test]
+    fn for_each_encoding_object_mut_visits_what_encoding_objects_yields() {
+        let mut media = nested_encoding_media();
+        let mut visited = Vec::new();
+        media.for_each_encoding_object_mut(|encoding| {
+            visited.push(encoding.source.json_pointer.clone());
+            encoding.allow_reserved = true;
+        });
+        assert_eq!(visited, NESTED_ENCODING_ORDER);
+        assert_eq!(
+            media
+                .encoding_objects()
+                .filter(|encoding| !encoding.allow_reserved)
+                .count(),
+            0
+        );
+    }
 
     #[test]
     fn versions_order_oldest_first_and_label_their_minor_line() {

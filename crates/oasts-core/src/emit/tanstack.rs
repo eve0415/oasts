@@ -23,7 +23,8 @@ use super::{
     source_diagnostic, uppercase_first, warning_diagnostic, write_source_metadata,
 };
 use crate::client_model::{
-    BodyPlan, ClientModel, FormFieldPlan, OperationPlan, PayloadDisposition,
+    BodyPlan, ClientModel, FormFieldPlan, NestedPartsPlan, OperationPlan, PayloadDisposition,
+    PositionalPartsPlan,
 };
 use crate::ir::{
     MethodKind, Operation, ParamLocation, QUERY_METHOD, Segment, SegmentPart, SourceRef,
@@ -1043,6 +1044,7 @@ fn is_query_method(operation: &Operation) -> bool {
 
 /// Whether every arm of a request body tells two bodies apart once hashed into a key. TanStack hashes a key with `JSON.stringify`, which writes the `Blob | File` the client takes for a multipart upload field as `{}`, so two bodies differing only in an upload would share one cache entry.
 /// A binary body is typed `Uint8Array`, which `JSON.stringify` writes byte by byte, and every other field the client takes is a plain value, so those stay keyable.
+/// An OpenAPI 3.2 body ordered by position is an array of the same plain values and wrappers, and a nested part the tuple or object of its own parts, so they are keyable exactly when no part at any depth is an upload.
 fn body_is_keyable(plan: &BodyPlan) -> bool {
     match plan {
         BodyPlan::ContentTypeDiscriminated { arms, .. } => {
@@ -1052,10 +1054,30 @@ fn body_is_keyable(plan: &BodyPlan) -> bool {
             true
         }
         BodyPlan::FormUrlencoded { fields, .. } | BodyPlan::Multipart { fields, .. } => {
-            !fields.iter().any(FormFieldPlan::is_binary_upload)
+            !fields.iter().any(part_uploads)
         }
+        BodyPlan::PositionalMultipart { parts, .. } => !positional_parts_upload(parts),
         BodyPlan::TopLevelStream { .. } | BodyPlan::Sequence { .. } => false,
     }
+}
+
+/// Whether a multipart part takes a `Blob | File`, itself or through any part it nests.
+fn part_uploads(field: &FormFieldPlan) -> bool {
+    field.is_binary_upload()
+        || field.admits_upload()
+        || match &field.nested {
+            Some(NestedPartsPlan::Positional(parts)) => positional_parts_upload(parts),
+            Some(NestedPartsPlan::Named(fields)) => fields.iter().any(part_uploads),
+            None => false,
+        }
+}
+
+fn positional_parts_upload(parts: &PositionalPartsPlan) -> bool {
+    parts
+        .prefix
+        .iter()
+        .chain(&parts.rest)
+        .any(|part| part_uploads(&part.value))
 }
 
 /// Whether any arm of this body can be a stream. A discriminated body is checked arm by arm: the
@@ -1072,7 +1094,8 @@ fn body_can_stream(plan: &BodyPlan) -> bool {
         | BodyPlan::TopLevelText { .. }
         | BodyPlan::TopLevelBinary { .. }
         | BodyPlan::FormUrlencoded { .. }
-        | BodyPlan::Multipart { .. } => false,
+        | BodyPlan::Multipart { .. }
+        | BodyPlan::PositionalMultipart { .. } => false,
     }
 }
 
@@ -4304,5 +4327,177 @@ paths:
             .map(|file| file.relative_path.as_str())
             .collect::<Vec<_>>();
         assert_eq!(descriptors, ["tanstack/operations/searchbynote.ts"]);
+    }
+
+    #[test]
+    fn a_query_body_ordered_by_position_is_keyed_unless_a_part_uploads() {
+        // Parts by position, array-modelled form data and nested parts hash as the plain values and wrappers the client takes; a `Blob | File` at any depth hashes as `{}`, including the byte media of a part whose media mix text and bytes, by position or nested in a body by name, while a part named directly in form data sends every media as text.
+        let document = r#"
+openapi: 3.2.0
+info: { title: t, version: '1' }
+paths:
+  /text:
+    query:
+      operationId: searchText
+      requestBody:
+        required: true
+        content:
+          multipart/mixed:
+            schema: { type: array, prefixItems: [{ type: string }, { type: object }] }
+            prefixEncoding: [{ headers: { X-Tag: { schema: { type: string } } } }]
+      responses: { "200": { description: ok, content: { application/json: { schema: { type: string } } } } }
+  /bundles:
+    query:
+      operationId: searchBundles
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties: { bundle: { type: array, prefixItems: [{ type: string }] } }
+            encoding:
+              bundle: { contentType: multipart/mixed, prefixEncoding: [{}] }
+      responses: { "200": { description: ok, content: { application/json: { schema: { type: string } } } } }
+  /image:
+    query:
+      operationId: searchByImage
+      requestBody:
+        required: true
+        content:
+          multipart/mixed:
+            schema: { type: array, prefixItems: [{ type: string }, {}] }
+            prefixEncoding: [{}, { contentType: image/png }]
+      responses: { "200": { description: ok, content: { application/json: { schema: { type: string } } } } }
+  /form:
+    query:
+      operationId: searchByForm
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: array
+              prefixItems: [{ type: object, properties: { note: { type: string } } }]
+              items: { type: object, properties: { file: {} } }
+            itemEncoding: { contentType: image/png }
+      responses: { "200": { description: ok, content: { application/json: { schema: { type: string } } } } }
+  /nested:
+    query:
+      operationId: searchByNested
+      requestBody:
+        required: true
+        content:
+          multipart/mixed:
+            schema: { type: array, prefixItems: [{ type: array, prefixItems: [{ type: string }, {}] }] }
+            prefixEncoding:
+              - { contentType: multipart/mixed, prefixEncoding: [{}, { contentType: image/png }] }
+      responses: { "200": { description: ok, content: { application/json: { schema: { type: string } } } } }
+  /nested-form:
+    query:
+      operationId: searchByNestedForm
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties: { inner: { type: object, properties: { photo: {} } } }
+            encoding:
+              inner: { contentType: multipart/form-data, encoding: { photo: { contentType: image/png } } }
+      responses: { "200": { description: ok, content: { application/json: { schema: { type: string } } } } }
+  /nested-mixed:
+    query:
+      operationId: searchByNestedMixed
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties: { inner: { type: object, properties: { note: {} } } }
+            encoding:
+              inner: { contentType: multipart/form-data, encoding: { note: { contentType: 'text/plain,image/png' } } }
+      responses: { "200": { description: ok, content: { application/json: { schema: { type: string } } } } }
+  /mixed:
+    query:
+      operationId: searchByMixed
+      requestBody:
+        required: true
+        content:
+          multipart/mixed:
+            schema: { type: array, items: {} }
+            itemEncoding: { contentType: 'text/plain,image/png' }
+      responses: { "200": { description: ok, content: { application/json: { schema: { type: string } } } } }
+  /named-mixed:
+    query:
+      operationId: searchByNamedMixed
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema: { type: object, properties: { note: {} } }
+            encoding:
+              note: { contentType: 'text/plain,image/png' }
+      responses: { "200": { description: ok, content: { application/json: { schema: { type: string } } } } }
+  /document:
+    get:
+      operationId: readDocument
+      responses:
+        "200":
+          description: ok
+          content:
+            multipart/mixed:
+              schema: { type: array, prefixItems: [{ type: object }, {}] }
+              prefixEncoding: [{}, { contentType: image/png }]
+"#;
+        let (files, diagnostics) = emit(document, TANSTACK_CONFIG);
+        let mut skipped = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == CODE_INELIGIBLE_QUERY)
+            .map(|diagnostic| diagnostic.message.as_str())
+            .collect::<Vec<_>>();
+        skipped.sort_unstable();
+        let reason = "emits no query descriptor: its QUERY request body can carry a multipart upload, a Blob or File that a query key hashes as an empty object and so cannot tell apart";
+        assert_eq!(
+            skipped,
+            [
+                format!("operation 'searchByForm' {reason}"),
+                format!("operation 'searchByImage' {reason}"),
+                format!("operation 'searchByMixed' {reason}"),
+                format!("operation 'searchByNested' {reason}"),
+                format!("operation 'searchByNestedForm' {reason}"),
+                format!("operation 'searchByNestedMixed' {reason}"),
+            ],
+            "{diagnostics:#?}"
+        );
+        let mut descriptors = files
+            .iter()
+            .filter_map(|file| file.relative_path.strip_prefix("tanstack/operations/"))
+            .collect::<Vec<_>>();
+        descriptors.sort_unstable();
+        assert_eq!(
+            descriptors,
+            [
+                "readdocument.ts",
+                "searchbundles.ts",
+                "searchbynamedmixed.ts",
+                "searchtext.ts"
+            ]
+        );
+        for (file, path_key) in [
+            ("tanstack/operations/searchtext.ts", "apiTextAll"),
+            ("tanstack/operations/searchbundles.ts", "apiBundlesAll"),
+        ] {
+            let keyed = emitted(&files, file);
+            assert!(
+                keyed.contains(&format!(
+                    "    queryKey: withInput([...{path_key}, [\"QUERY\"]] as const, {{ body: input.body }}),\n"
+                )),
+                "{keyed}"
+            );
+        }
+        let read = emitted(&files, "tanstack/operations/readdocument.ts");
+        assert!(read.contains("    queryKey: apiDocumentAll,\n"), "{read}");
     }
 }

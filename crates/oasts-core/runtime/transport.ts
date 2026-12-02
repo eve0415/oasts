@@ -20,6 +20,8 @@ import {
   type ParamPrimitive,
   type ParamValue,
   type ParsedMediaType,
+  type PositionalPartNaming,
+  type PositionalResponsePlan,
   type UrlencodedField,
   type UrlencodedStyleField,
 } from './serialize.ts';
@@ -166,13 +168,15 @@ export type UrlencodedFieldPlan =
 export type MultipartContentTypePolicy =
   | { readonly kind: 'none' }
   | { readonly kind: 'fixed'; readonly value: string }
-  | { readonly kind: 'selected'; readonly admitted: readonly string[] };
+  | {
+      readonly kind: 'selected';
+      readonly admitted: readonly string[];
+      // Index-aligned with `admitted`: whether the caller's bytes under that media are a multipart body oasts does not frame, whose boundary the caller's `contentType` names.
+      readonly callerBoundary?: readonly boolean[];
+    };
 
-export type MultipartFieldPlan = {
-  readonly name: string;
-  readonly required: boolean;
-  readonly repeated: boolean;
-  readonly wrapper: boolean;
+// A part whose body is a single value, serialized by its payload kind.
+type MultipartValueContent = {
   readonly payload: 'json' | 'text' | 'binary';
   // Per-admitted-media payload kinds, index-for-index with contentType.admitted. Emitted for wrapped
   // fields whose caller may pick any admitted media: the selected index chooses the payload kind so
@@ -180,7 +184,40 @@ export type MultipartFieldPlan = {
   // which have exactly one payload kind (`payload`).
   readonly payloads?: readonly ('json' | 'text' | 'binary')[];
   readonly contentType: MultipartContentTypePolicy;
+};
+
+// An OpenAPI 3.2 part whose body is a multipart body of its own (§4.15.2), framed under its one declared `multipart/*` media type with a boundary of its own: by position for an array value, or by name for an object value under `multipart/form-data`.
+type MultipartNestedContent = {
+  readonly payload: 'multipart';
+  readonly contentType: { readonly kind: 'fixed'; readonly value: string };
+  readonly nested: NestedMultipartPlan;
+};
+
+export type NestedMultipartPlan = PositionalMultipartPlan | readonly MultipartFieldPlan[];
+
+export type MultipartFieldPlan = {
+  readonly name: string;
+  readonly required: boolean;
+  readonly repeated: boolean;
+  readonly wrapper: boolean;
   readonly filename: boolean;
+} & (MultipartValueContent | MultipartNestedContent);
+
+export type PositionalPartPlan = {
+  readonly naming: PositionalPartNaming;
+  // Whether the element is a `{ body, contentType?, headers? }` wrapper, independent of the content-type policy: a part whose media the caller selects, or that carries part headers. Under a fixed policy the wrapper's contentType is not read.
+  readonly wrapper: boolean;
+  // The part headers the caller supplies in the wrapper's `headers`, written in this order.
+  readonly headers?: readonly { readonly name: string; readonly required: boolean }[];
+  // Whether a named or caller-named binary part sends a filename, as a multipart field does.
+  readonly filename?: boolean;
+} & (MultipartValueContent | MultipartNestedContent);
+
+// One part per item of the caller's array, in order: `prefix[i]` for the leading items, then `rest` for every later one, or no later item when it is null.
+export type PositionalMultipartPlan = {
+  readonly prefix: readonly PositionalPartPlan[];
+  readonly rest: PositionalPartPlan | null;
+  readonly required: number;
 };
 
 // A request body ships its encoder rather than a `kind` tag, for the same reason a multipart
@@ -208,6 +245,16 @@ export type MultipartResponseDecoder = {
     plan: MultipartResponsePlan,
   ) => Readonly<Record<string, unknown>>;
   readonly plan: MultipartResponsePlan;
+};
+
+// An OpenAPI 3.2 multipart response decoded by position, shipped as its decoder for the reason a `multipart/form-data` one is, and told apart from it by the property it carries, so existing descriptors stay as they are. `decodeParts` is always `decodePositionalMultipartResponse`.
+export type PositionalMultipartResponseDecoder = {
+  readonly decodeParts: (
+    bytes: Uint8Array,
+    parameters: ParsedMediaType['parameters'],
+    plan: PositionalResponsePlan,
+  ) => readonly unknown[];
+  readonly plan: PositionalResponsePlan;
 };
 
 // A streaming response entry ships its reader for the same reason a multipart one ships its
@@ -284,6 +331,7 @@ export type ResponseMediaDecoder =
   | 'binary'
   | LosslessJsonResponseDecoder
   | MultipartResponseDecoder
+  | PositionalMultipartResponseDecoder
   | SseResponseDecoder
   | SequenceResponseDecoder
   | RawResponseDecoder;
@@ -295,7 +343,8 @@ type BufferedResponseDecoder =
   | 'text'
   | 'binary'
   | LosslessJsonResponseDecoder
-  | MultipartResponseDecoder;
+  | MultipartResponseDecoder
+  | PositionalMultipartResponseDecoder;
 
 function isStreamingResponseDecoder(
   decoder: ResponseMediaDecoder,
@@ -1223,16 +1272,19 @@ const mediaItself = (entry: string): string => entry;
 
 // Returns the matching entry alongside its index. Callers that key a parallel array by position
 // take the index; the content-discriminated body takes the entry, which is how it reaches its
-// encoder without indexing back into the array the index came from.
+// encoder without indexing back into the array the index came from. An entry `callerBoundary`
+// marks matches whatever `boundary` the caller names, which the selection carries as `boundary`.
 function selectedMediaType<T>(
   input: unknown,
   admitted: readonly T[],
   mediaOf: (entry: T) => string,
+  callerBoundary: readonly boolean[] = [],
 ): {
   readonly declared: string;
   readonly concrete: string;
   readonly index: number;
   readonly entry: T;
+  readonly boundary: string | undefined;
 } {
   if (typeof input !== 'string') {
     throw new TypeError('a concrete contentType selection is required');
@@ -1252,7 +1304,9 @@ function selectedMediaType<T>(
       const exact =
         parsed.type === actual.type &&
         parsed.subtype === actual.subtype &&
-        sameParameters(parsed, actual);
+        (callerBoundary[index]
+          ? sameParameters(withoutBoundary(parsed), withoutBoundary(actual))
+          : sameParameters(parsed, actual));
       const range =
         parsed.type === actual.type && parsed.subtype === '*' && parsed.parameters.length === 0;
       const any = parsed.type === '*' && parsed.subtype === '*' && parsed.parameters.length === 0;
@@ -1261,11 +1315,77 @@ function selectedMediaType<T>(
         (tier === 'range' && range) ||
         (tier === 'any' && any)
       ) {
-        return { declared, concrete: serializeMediaType(actual), index, entry };
+        const boundary = actual.parameters.find(([name]) => name === 'boundary')?.[1];
+        return { declared, concrete: serializeMediaType(actual), index, entry, boundary };
       }
     }
   }
   throw new TypeError('contentType does not match an admitted media type');
+}
+
+function withoutBoundary(parsed: ParsedMediaType): ParsedMediaType {
+  return { ...parsed, parameters: parsed.parameters.filter(([name]) => name !== 'boundary') };
+}
+
+// The selected media of a part whose caller selects it, refusing a multipart body oasts does not frame when the caller names no boundary for it, since its parts cannot be read without one.
+function selectedPartMedia(
+  selected: unknown,
+  policy: { readonly admitted: readonly string[]; readonly callerBoundary?: readonly boolean[] },
+): { readonly concrete: string; readonly index: number } {
+  const chosen = selectedMediaType(selected, policy.admitted, mediaItself, policy.callerBoundary);
+  if (policy.callerBoundary?.[chosen.index] === true && !chosen.boundary) {
+    throw new TypeError('contentType must name the boundary of the multipart body it carries');
+  }
+  return chosen;
+}
+
+/** Whether `selected` names a byte media of a part whose media mix text and bytes, matched as the encoder matches it, so a request check skips the upload its schema does not describe; a selection the encoder refuses names none, and the check still runs. */
+export function selectsUploadMedia(
+  selected: unknown,
+  admitted: readonly string[],
+  payloads: readonly MultipartValueContent['payload'][],
+  callerBoundary: readonly boolean[] = [],
+): boolean {
+  try {
+    return (
+      payloads[selectedMediaType(selected, admitted, mediaItself, callerBoundary).index] === 'binary'
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** How one element of a body encoded by position holds its part's value: under the member a named part of array-modelled form data keys, under the one member a caller names, or as the element itself, then in a wrapper's `body` when `wrapped`. */
+export type PositionalPartRead = {
+  readonly key?: string;
+  readonly caller?: true;
+  readonly wrapped: boolean;
+};
+
+/** The value of every part a body encoded by position sends, for a check of its schema's array keywords: each element read as `prefix`, then `rest`, says, with the trailing `undefined` elements the encoder does not send left out. A read through an element that is no object yields `undefined`, which the check reports. */
+export function positionalPartValues(
+  elements: readonly unknown[],
+  prefix: readonly PositionalPartRead[],
+  rest: PositionalPartRead | null,
+): unknown[] {
+  let sent = elements.length;
+  while (sent > 0 && elements[sent - 1] === undefined) {
+    sent -= 1;
+  }
+  return elements.slice(0, sent).map((element, index) => {
+    const read = prefix[index] ?? rest ?? { wrapped: false };
+    let value: unknown = element;
+    if (read.key !== undefined) {
+      value = isRecord(value) ? value[read.key] : undefined;
+    } else if (read.caller === true) {
+      const members = isRecord(value) ? Object.values(value) : [];
+      value = members.length === 1 ? members[0] : undefined;
+    }
+    if (read.wrapped) {
+      value = isRecord(value) ? value.body : undefined;
+    }
+    return value;
+  });
 }
 
 /** A `application/x-www-form-urlencoded` request body over the declared fields. */
@@ -1386,7 +1506,7 @@ function blobFilename(value: unknown): string | undefined {
   return undefined;
 }
 
-async function multipartPayload(kind: MultipartFieldPlan['payload'], value: unknown): Promise<Uint8Array> {
+async function multipartPayload(kind: MultipartValueContent['payload'], value: unknown): Promise<Uint8Array> {
   if (kind === 'binary') {
     if (value instanceof Uint8Array) {
       return value;
@@ -1409,14 +1529,30 @@ async function multipartPayload(kind: MultipartFieldPlan['payload'], value: unkn
   return UTF8_ENCODER.encode(json);
 }
 
+// A part whose payloads mix JSON and bytes takes an upload only under a byte media. JSON would write a `Blob` as `{}` and a `Uint8Array` as an object of its indices, so under a JSON media of such a part either is refused rather than sent as data it does not carry, whether the part is placed by name or by position. A part whose media all take one payload kind keeps serializing what it is given; the generated plan of a part by name of a top-level body is always such a part, while a plan built by hand that gives a part by name both payloads is refused the same way.
+function refuseUploadUnderMixedJson(
+  payloads: MultipartValueContent['payloads'],
+  payload: MultipartValueContent['payload'],
+  body: unknown,
+  label: string,
+): void {
+  if (
+    payload === 'json' &&
+    payloads?.includes('binary') === true &&
+    (body instanceof Blob || body instanceof Uint8Array)
+  ) {
+    throw new TypeError(`${label} takes an upload only under a byte media type, not under its JSON media type`);
+  }
+}
+
 // Resolves the part Content-Type and the body payload kind from one media selection so they can
 // never disagree. A wrapped part admits caller media selection; the payload kind must follow the
 // selected admitted index, not payloads[0] — otherwise a non-first selection stamps the selected
 // media on a body serialized with the first kind.
 function multipartMedia(
-  plan: MultipartFieldPlan,
+  plan: MultipartFieldPlan & MultipartValueContent,
   selected: unknown,
-): { readonly contentType: string | undefined; readonly payload: MultipartFieldPlan['payload'] } {
+): { readonly contentType: string | undefined; readonly payload: MultipartValueContent['payload'] } {
   if (plan.contentType.kind === 'none') {
     return { contentType: undefined, payload: plan.payload };
   }
@@ -1426,9 +1562,10 @@ function multipartMedia(
     }
     return { contentType: plan.contentType.value, payload: plan.payload };
   }
-  const admitted =
-    plan.contentType.kind === 'fixed' ? [plan.contentType.value] : plan.contentType.admitted;
-  const chosen = selectedMediaType(selected, admitted, mediaItself);
+  const chosen = selectedPartMedia(
+    selected,
+    plan.contentType.kind === 'fixed' ? { admitted: [plan.contentType.value] } : plan.contentType,
+  );
   // `payloads` is absent only for the fixed single-media wrapper case, which has one payload kind.
   const payload = plan.payloads === undefined ? plan.payload : plan.payloads[chosen.index];
   if (payload === undefined) {
@@ -1457,15 +1594,40 @@ async function multipartPart(plan: MultipartFieldPlan, value: unknown): Promise<
   // not available to every project this lands in. A `typeof` test is.
   const selectedFilename: string | undefined =
     typeof rawFilename === 'string' ? rawFilename : undefined;
-  const media = multipartMedia(plan, wrapper?.contentType);
-  const payload = await multipartPayload(media.payload, body);
+  const content =
+    plan.payload === 'multipart'
+      ? await nestedMultipartContent(plan, body)
+      : await valueMultipartContent(plan.payloads, multipartMedia(plan, wrapper?.contentType), body, `multipart field ${plan.name}`);
   const filename = plan.filename ? selectedFilename ?? blobFilename(body) : undefined;
   return {
     name: plan.name,
-    payload,
-    ...(media.contentType === undefined ? {} : { contentType: media.contentType }),
+    payload: content.payload,
+    ...(content.contentType === undefined ? {} : { contentType: content.contentType }),
     ...(filename === undefined ? {} : { filename }),
   };
+}
+
+async function valueMultipartContent(
+  payloads: MultipartValueContent['payloads'],
+  media: { readonly contentType: string | undefined; readonly payload: MultipartValueContent['payload'] },
+  body: unknown,
+  label: string,
+): Promise<{ readonly payload: Uint8Array; readonly contentType: string | undefined }> {
+  refuseUploadUnderMixedJson(payloads, media.payload, body, label);
+  return { payload: await multipartPayload(media.payload, body), contentType: media.contentType };
+}
+
+// The nested body is framed first, so its bytes are the outer part's payload and the outer boundary is chosen over them, its collision check included. A `boundary` the document declares on the nested media type is dropped, and the nested body's own is sent instead.
+async function nestedMultipartContent(
+  plan: MultipartNestedContent,
+  body: unknown,
+): Promise<{ readonly payload: Uint8Array; readonly contentType: string }> {
+  const parts =
+    'prefix' in plan.nested
+      ? await positionalMultipartParts(plan.nested, body)
+      : await namedMultipartParts(plan.nested, body);
+  const encoded = await encodeMultipart(parts, multipartMediaWithoutBoundary(plan.contentType.value));
+  return { payload: encoded.body, contentType: encoded.contentTypeHeader };
 }
 
 /** A `multipart/form-data` request body over the declared fields, sent under its declared media type unless a content-discriminated body selects one. */
@@ -1502,6 +1664,15 @@ async function serializeMultipart(
   mediaType: string | undefined,
 ): Promise<SerializedBody> {
   const media = multipartMediaWithoutBoundary(mediaType);
+  const encoded = await encodeMultipart(await namedMultipartParts(plan, input));
+  return { body: Uint8Array.from(encoded.body), contentType: `${media}; boundary=${encoded.boundary}` };
+}
+
+// One part per declared field the caller's object carries, and one per item of a repeated field.
+async function namedMultipartParts(
+  plan: readonly MultipartFieldPlan[],
+  input: unknown,
+): Promise<MultipartPart[]> {
   if (!isRecord(input)) {
     throw new TypeError('multipart body must be an object');
   }
@@ -1529,8 +1700,220 @@ async function serializeMultipart(
       parts.push(await multipartPart(field, value));
     }
   }
-  const encoded = await encodeMultipart(parts);
-  return { body: Uint8Array.from(encoded.body), contentType: `${media}; boundary=${encoded.boundary}` };
+  return parts;
+}
+
+/** An OpenAPI 3.2 multipart request body encoded by position, sent under its declared media type unless a content-discriminated body selects one. */
+export function positionalMultipartBody(
+  plan: PositionalMultipartPlan,
+  declared: string,
+): BodyEncoder {
+  return (input, mediaType) => serializePositionalMultipart(plan, input, mediaType ?? declared);
+}
+
+async function serializePositionalMultipart(
+  plan: PositionalMultipartPlan,
+  input: unknown,
+  mediaType: string,
+): Promise<SerializedBody> {
+  const media = multipartMediaWithoutBoundary(mediaType);
+  const encoded = await encodeMultipart(await positionalMultipartParts(plan, input), media);
+  return { body: Uint8Array.from(encoded.body), contentType: encoded.contentTypeHeader };
+}
+
+// One part per item of the caller's array, in order, after the count and hole checks.
+async function positionalMultipartParts(
+  plan: PositionalMultipartPlan,
+  input: unknown,
+): Promise<MultipartPart[]> {
+  if (!Array.isArray(input)) {
+    throw new TypeError('positional multipart body must be an array');
+  }
+  const items: readonly unknown[] = input;
+  // Trailing absent parts are not sent. A part's position is its only identity, so an absent part before a present one cannot be skipped.
+  let length = items.length;
+  while (length > 0 && items[length - 1] === undefined) {
+    length -= 1;
+  }
+  if (length < plan.required) {
+    throw new TypeError(
+      `positional multipart body has ${length} parts, fewer than the ${plan.required} it requires`,
+    );
+  }
+  // A multipart body carries one or more body parts (RFC 2046 §5.1.1), so a lone close delimiter is no body at all.
+  if (length === 0) {
+    throw new TypeError("positional multipart body has no parts to send, and a multipart body needs at least one");
+  }
+  const parts: MultipartPart[] = [];
+  for (const [index, slot] of plan.prefix.slice(0, length).entries()) {
+    parts.push(await positionalPart(slot, index, items[index], length - 1));
+  }
+  if (length > plan.prefix.length) {
+    if (plan.rest === null) {
+      throw new TypeError(
+        `positional multipart body takes at most ${plan.prefix.length} parts, got ${length}`,
+      );
+    }
+    for (let index = plan.prefix.length; index < length; index += 1) {
+      parts.push(await positionalPart(plan.rest, index, items[index], length - 1));
+    }
+  }
+  return parts;
+}
+
+async function positionalPart(
+  plan: PositionalPartPlan,
+  index: number,
+  element: unknown,
+  last: number,
+): Promise<MultipartPart> {
+  if (element === undefined) {
+    throw new TypeError(`positional multipart part ${index} is missing but part ${last} is present`);
+  }
+  if (element === null) {
+    throw new TypeError(`positional multipart part ${index} cannot be null`);
+  }
+  const { name, value } = positionalPartName(plan.naming, element, index);
+  let wrapper: Readonly<Record<string, unknown>> | undefined;
+  if (plan.wrapper) {
+    if (!isRecord(value)) {
+      throw new TypeError(`positional multipart part ${index} wrapper must be an object`);
+    }
+    wrapper = value;
+  }
+  const body = wrapper === undefined ? value : wrapper.body;
+  if (body === null || body === undefined) {
+    throw new TypeError(`positional multipart part ${index} has no body`);
+  }
+  const rawFilename = wrapper?.filename;
+  if (rawFilename !== undefined && typeof rawFilename !== 'string') {
+    throw new TypeError(`positional multipart part ${index} filename must be a string`);
+  }
+  const content =
+    plan.payload === 'multipart'
+      ? await nestedMultipartContent(plan, body)
+      : await valueMultipartContent(plan.payloads, positionalMedia(plan, wrapper?.contentType, index), body, `positional multipart part ${index}`);
+  const headers = positionalHeaders(plan, wrapper?.headers, index);
+  const filename =
+    plan.filename === true
+      ? typeof rawFilename === 'string'
+        ? rawFilename
+        : blobFilename(body)
+      : undefined;
+  return {
+    ...(name === undefined ? {} : { name }),
+    payload: content.payload,
+    ...(content.contentType === undefined ? {} : { contentType: content.contentType }),
+    ...(filename === undefined ? {} : { filename }),
+    ...(headers.length === 0 ? {} : { headers }),
+  };
+}
+
+// The C0 controls, DEL and the C1 controls (U+0080 to U+009F).
+function containsControlCharacter(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// A part of array-modelled form data is an object with exactly one own enumerable member: its key is the part name, which a named part declares, and its value is what the part carries.
+function positionalPartName(
+  naming: PositionalPartNaming,
+  element: unknown,
+  index: number,
+): { readonly name: string | undefined; readonly value: unknown } {
+  if (naming.kind === 'unnamed') {
+    return { name: undefined, value: element };
+  }
+  if (!isRecord(element)) {
+    throw new TypeError(`positional multipart part ${index} must be an object with one member, which names the part`);
+  }
+  const keys = Reflect.ownKeys(element).filter((key) => Object.prototype.propertyIsEnumerable.call(element, key));
+  const [key] = keys;
+  if (keys.length !== 1) {
+    throw new TypeError(
+      `positional multipart part ${index} must have exactly one member, which names the part; it has ${keys.length}`,
+    );
+  }
+  if (typeof key !== 'string') {
+    throw new TypeError(`positional multipart part ${index} is keyed by a symbol, which cannot name a part`);
+  }
+  if (naming.kind === 'named' && key !== naming.name) {
+    throw new TypeError(
+      `positional multipart part ${index} must be named ${JSON.stringify(naming.name)}, not ${JSON.stringify(key)}`,
+    );
+  }
+  // A caller's part name is written into Content-Disposition, so it may hold no control character at all, C1 controls included, which the field-name escaping would write as UTF-8.
+  if (naming.kind === 'caller' && containsControlCharacter(key)) {
+    // The name is left out of the message, which would otherwise carry the control character itself.
+    throw new TypeError(`positional multipart part ${index} has a name that contains a control character`);
+  }
+  return { name: key, value: element[key] };
+}
+
+function positionalMedia(
+  plan: PositionalPartPlan & MultipartValueContent,
+  selected: unknown,
+  index: number,
+): { readonly contentType: string | undefined; readonly payload: MultipartValueContent['payload'] } {
+  if (plan.contentType.kind === 'none') {
+    return { contentType: undefined, payload: plan.payload };
+  }
+  if (plan.contentType.kind === 'fixed') {
+    return { contentType: plan.contentType.value, payload: plan.payload };
+  }
+  const chosen = selectedPartMedia(selected, plan.contentType);
+  const payload = plan.payloads === undefined ? plan.payload : plan.payloads[chosen.index];
+  if (payload === undefined) {
+    throw new TypeError(
+      `positional multipart part ${index} has no payload kind for the selected media type`,
+    );
+  }
+  return { contentType: chosen.concrete, payload };
+}
+
+// Only the declared names are read, as own members, and in plan order, so nothing the caller's object carries beyond them reaches the wire.
+function positionalHeaders(
+  plan: PositionalPartPlan,
+  supplied: unknown,
+  index: number,
+): (readonly [string, string])[] {
+  const declared = plan.headers ?? [];
+  if (declared.length === 0) {
+    return [];
+  }
+  if (supplied !== undefined && !isRecord(supplied)) {
+    throw new TypeError(`positional multipart part ${index} headers must be an object`);
+  }
+  const lines: (readonly [string, string])[] = [];
+  for (const header of declared) {
+    const value =
+      isRecord(supplied) && Object.hasOwn(supplied, header.name) ? supplied[header.name] : undefined;
+    if (value === undefined) {
+      if (header.required) {
+        throw new TypeError(
+          `positional multipart part ${index} is missing required header ${header.name}`,
+        );
+      }
+      continue;
+    }
+    if (
+      typeof value !== 'string' &&
+      typeof value !== 'number' &&
+      typeof value !== 'boolean' &&
+      typeof value !== 'bigint'
+    ) {
+      throw new TypeError(
+        `positional multipart part ${index} header ${header.name} must be a string, number, boolean or bigint`,
+      );
+    }
+    lines.push([header.name, String(value)]);
+  }
+  return lines;
 }
 
 /** A JSON request body under the declared media type. */
@@ -2238,7 +2621,9 @@ async function assembleResponse(
     const decoder = buffered.decoder;
     const payload = typeof decoder === 'string' || 'json' in decoder
       ? await decodedBody(read, decoder)
-      : decoder.decode(new Uint8Array(read), buffered.parameters, decoder.plan);
+      : 'decodeParts' in decoder
+        ? decoder.decodeParts(new Uint8Array(read), buffered.parameters, decoder.plan)
+        : decoder.decode(new Uint8Array(read), buffered.parameters, decoder.plan);
     return matchedResponseResult(
       plan,
       response.status,

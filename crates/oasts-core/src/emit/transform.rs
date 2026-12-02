@@ -26,8 +26,9 @@ use foldhash::{HashMap, HashSet, HashSetExt};
 use serde_json::Value;
 
 use crate::client_model::{
-    BodyPlan, ClientModel, FormFieldPlan, MultipartResponsePayload, OperationPlan,
-    PayloadDisposition, PayloadKind, QuerystringEncoding, QuerystringPlan, ResponseMediaPlan,
+    BodyPlan, ClientModel, FormFieldPlan, MultipartResponsePayload, MultipartResponsePlan,
+    OperationPlan, PayloadDisposition, PayloadKind, QuerystringEncoding, QuerystringPlan,
+    ResponseMediaPlan,
 };
 use crate::diag::Diagnostic;
 use crate::ir::{
@@ -697,10 +698,14 @@ fn unconvertible_transform_diagnostics(
                 ));
             }
             if let Some((transforms, advice)) = multipart_response_transform_terms(model, entry) {
+                let decoded = match entry.multipart {
+                    Some(MultipartResponsePlan::Positional(_)) => "array",
+                    _ => "object",
+                };
                 diagnostics.push(source_diagnostic(
                     CODE_UNCONVERTIBLE_TRANSFORM,
                     format!(
-                        "response '{}' entry '{}' applies {transforms}, but its payload is the object its parts decode to rather than the shape its schema renders, and no emitted codec converts that object; {advice}",
+                        "response '{}' entry '{}' applies {transforms}, but its payload is the {decoded} its parts decode to rather than the shape its schema renders, and no emitted codec converts that {decoded}; {advice}",
                         response.match_key, entry.media
                     ),
                     &entry.source,
@@ -721,14 +726,22 @@ fn multipart_response_transform_terms(
     model: &EmissionModel<'_>,
     entry: &ResponseMediaPlan,
 ) -> Option<(String, String)> {
-    let Some(multipart) = &entry.multipart else {
-        return None;
+    let shapes = match entry.multipart.as_ref()? {
+        MultipartResponsePlan::Named(multipart) => multipart
+            .parts
+            .iter()
+            .map(|part| &part.shape)
+            .chain(multipart.open.then_some(&multipart.additional))
+            .collect::<Vec<_>>(),
+        MultipartResponsePlan::Positional(plan) => plan
+            .prefix
+            .iter()
+            .chain(&plan.rest)
+            .map(|part| &part.shape)
+            .collect(),
     };
-    let shapes = multipart
-        .parts
-        .iter()
-        .map(|part| &part.shape)
-        .chain(multipart.open.then_some(&multipart.additional))
+    let shapes = shapes
+        .into_iter()
         .filter(|shape| shape.payload != MultipartResponsePayload::Binary)
         .collect::<Vec<_>>();
     let date_time = shapes
@@ -760,6 +773,17 @@ fn body_transform_refusals(
     match plan {
         Some(BodyPlan::FormUrlencoded { fields, .. } | BodyPlan::Multipart { fields, .. }) => {
             for field in fields {
+                // A nested multipart part is framed from the caller's value as it is, so a date/time or bigint value it carries reaches its encoder unconverted.
+                if field.nested.is_some() && super::client::form_field_transforms(model, field) {
+                    diagnostics.push(source_diagnostic(
+                        CODE_UNCONVERTIBLE_TRANSFORM,
+                        format!(
+                            "multipart field '{}' is a nested multipart part that applies a date/time or bigint conversion its encoder does not carry through; set the representation back to string, or the integer representation back to number",
+                            field.name,
+                        ),
+                        &field.source,
+                    ));
+                }
                 let mixes_json_and_non_json =
                     field.serialization.content_media().is_some_and(|media| {
                         media.payloads.contains(&PayloadKind::Json)
@@ -780,6 +804,25 @@ fn body_transform_refusals(
                             field.name,
                         ),
                         &field.source,
+                    ));
+                }
+            }
+        }
+        // A part encoded by position is sent as the caller supplies it, so a date/time or bigint value it carries reaches its encoder unconverted.
+        Some(BodyPlan::PositionalMultipart { media, parts, .. }) => {
+            for (index, part) in parts.prefix.iter().chain(&parts.rest).enumerate() {
+                if super::client::form_field_transforms(model, &part.value) {
+                    let slot = if index < parts.prefix.len() {
+                        format!("part {index}")
+                    } else {
+                        "every part past the prefix".to_owned()
+                    };
+                    diagnostics.push(source_diagnostic(
+                        CODE_UNCONVERTIBLE_TRANSFORM,
+                        format!(
+                            "request body '{media}' is encoded by position, and {slot} applies a date/time or bigint conversion its encoder does not carry through; set the representation back to string, or the integer representation back to number"
+                        ),
+                        &part.value.source,
                     ));
                 }
             }
@@ -1857,6 +1900,7 @@ fn collect_non_json_body_roots(
         BodyPlan::Json { .. }
         | BodyPlan::TopLevelText { .. }
         | BodyPlan::TopLevelBinary { .. }
+        | BodyPlan::PositionalMultipart { .. }
         | BodyPlan::TopLevelStream { .. }
         | BodyPlan::Sequence { .. } => {}
     }
@@ -1886,6 +1930,7 @@ fn request_body_schema(
         BodyPlan::Json { .. }
         | BodyPlan::TopLevelText { .. }
         | BodyPlan::TopLevelBinary { .. }
+        | BodyPlan::PositionalMultipart { .. }
         | BodyPlan::TopLevelStream { .. }
         | BodyPlan::Sequence { .. } => SchemaNode::Any {
             meta: operation_schema_meta(source),
@@ -3354,6 +3399,7 @@ mod tests {
                         all_concrete: true,
                         binary_upload: true,
                         declared: false,
+                        caller_boundary: Vec::new(),
                     },
                     encoding_source: None,
                 },
@@ -3362,6 +3408,9 @@ mod tests {
                     content_type_literal: true,
                     filename: true,
                 },
+                position: crate::client_model::PartPosition::ByName,
+                nested: None,
+                value_type: crate::client_model::PartValueType::Schema,
                 source: source.clone(),
             },
             FormFieldRenderSchema {
@@ -7232,6 +7281,117 @@ mod operation_pair_tests {
     }
 
     #[test]
+    fn a_converting_part_of_a_response_decoded_by_position_is_refused() {
+        let response = |items: Value| {
+            json!({
+                "openapi": "3.2.0",
+                "info": { "title": "t", "version": "1" },
+                "paths": { "/parts": { "get": {
+                    "operationId": "readParts",
+                    "responses": { "200": { "description": "ok", "content": { "multipart/mixed": {
+                        "schema": { "type": "array", "prefixItems": [{ "type": "string" }], "items": items },
+                        "itemEncoding": { "contentType": "application/json" }
+                    } } } }
+                } } }
+            })
+        };
+        let (_files, diagnostics, has_errors) = compile_document(
+            response(json!({ "type": "object", "properties": {
+                "at": { "type": "string", "format": "date-time" },
+                "count": { "type": "integer", "format": "int64" }
+            } })),
+            |config| {
+                config.types.date_time = DateTimeRepresentation::Date;
+                config.types.integer = IntegerRepresentation::Bigint;
+            },
+        );
+        assert!(has_errors, "{diagnostics:#?}");
+        assert_eq!(
+            refused(&diagnostics),
+            [
+                "response '200' entry 'multipart/mixed' applies a date/time transform and an int64 transform, but its payload is the array its parts decode to rather than the shape its schema renders, and no emitted codec converts that array; set the representation back to string and set the integer representation back to number"
+            ],
+            "{diagnostics:#?}"
+        );
+        // A part decoded to bytes never reaches its schema, so it converts nothing.
+        let (_files, diagnostics, _) = compile_document(
+            json!({
+                "openapi": "3.2.0",
+                "info": { "title": "t", "version": "1" },
+                "paths": { "/parts": { "get": {
+                    "operationId": "readParts",
+                    "responses": { "200": { "description": "ok", "content": { "multipart/mixed": {
+                        "schema": { "type": "array", "prefixItems": [{ "anyOf": [{ "type": "string", "format": "date-time" }, {}] }] },
+                        "prefixEncoding": [{ "contentType": "image/png" }]
+                    } } } }
+                } } }
+            }),
+            date_mode,
+        );
+        assert_eq!(
+            refused(&diagnostics),
+            Vec::<String>::new(),
+            "{diagnostics:#?}"
+        );
+    }
+
+    #[test]
+    fn a_converting_slot_of_an_array_modelled_form_data_or_nested_response_is_refused() {
+        let response = |media: &str, schema: Value, encoding: Value| {
+            json!({
+                "openapi": "3.2.0",
+                "info": { "title": "t", "version": "1" },
+                "paths": { "/parts": { "get": {
+                    "operationId": "readParts",
+                    "responses": { "200": { "description": "ok", "content": { media: {
+                        "schema": schema,
+                        "prefixEncoding": encoding
+                    } } } }
+                } } }
+            })
+        };
+        let stamp = json!({ "type": "string", "format": "date-time" });
+        // Array-modelled form data decodes each part to a one-member object of the array, which no codec converts.
+        let (_files, diagnostics, has_errors) = compile_document(
+            response(
+                "multipart/form-data",
+                json!({ "type": "array", "prefixItems": [
+                    { "type": "object", "properties": { "at": stamp } }
+                ] }),
+                json!([{ "contentType": "text/plain" }]),
+            ),
+            date_mode,
+        );
+        assert!(has_errors, "{diagnostics:#?}");
+        assert_eq!(
+            refused(&diagnostics),
+            [
+                "response '200' entry 'multipart/form-data' applies a date/time transform, but its payload is the array its parts decode to rather than the shape its schema renders, and no emitted codec converts that array; set the representation back to string"
+            ],
+            "{diagnostics:#?}"
+        );
+        // A nested multipart part decodes to the tuple of its own parts, so a converting nested part is refused through its outer slot.
+        let (_files, diagnostics, has_errors) = compile_document(
+            response(
+                "multipart/mixed",
+                json!({ "type": "array", "prefixItems": [
+                    { "type": "array", "prefixItems": [stamp] }
+                ], "items": false }),
+                json!([{ "contentType": "multipart/mixed", "prefixEncoding": [{ "contentType": "text/plain" }] }]),
+            ),
+            date_mode,
+        );
+        assert!(has_errors, "{diagnostics:#?}");
+        assert_eq!(
+            refused(&diagnostics),
+            [
+                "response '200' entry 'multipart/mixed' applies a date/time transform, but its payload is the array its parts decode to rather than the shape its schema renders, and no emitted codec converts that array; set the representation back to string"
+            ],
+            "{diagnostics:#?}"
+        );
+    }
+
+    #[test]
     fn a_bigint_multipart_response_refusal_gives_integer_advice() {
         let (_files, diagnostics, has_errors) = compile_document(
             operation_document(
@@ -8271,6 +8431,174 @@ mod sequence_tests {
             bigint_mode,
         );
         assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    }
+
+    #[test]
+    fn a_converting_part_of_a_body_encoded_by_position_is_refused() {
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": { "/upload": { "post": {
+                "operationId": "upload",
+                "requestBody": { "required": true, "content": { "multipart/mixed": {
+                    "schema": {
+                        "type": "array",
+                        "prefixItems": [{ "type": "string", "format": "date-time" }, { "type": "string" }],
+                        "items": { "type": "string", "format": "date-time" }
+                    }
+                } } },
+                "responses": { "204": { "description": "accepted" } }
+            } } }
+        });
+        let (_files, diagnostics, has_errors) = compile_document(document, |config| {
+            config.types.date_time = DateTimeRepresentation::Date;
+        });
+        assert!(has_errors);
+        let refused = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == "OASTS4302")
+            .map(|diagnostic| {
+                (
+                    diagnostic
+                        .json_pointer
+                        .as_deref()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    diagnostic.message.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        // Diagnostics come sorted by pointer.
+        let reason = "applies a date/time or bigint conversion its encoder does not carry through; set the representation back to string, or the integer representation back to number";
+        assert_eq!(
+            refused,
+            vec![
+                (
+                    "/paths/~1upload/post/requestBody/content/multipart~1mixed/schema/items".to_owned(),
+                    format!("request body 'multipart/mixed' is encoded by position, and every part past the prefix {reason}"),
+                ),
+                (
+                    "/paths/~1upload/post/requestBody/content/multipart~1mixed/schema/prefixItems/0".to_owned(),
+                    format!("request body 'multipart/mixed' is encoded by position, and part 0 {reason}"),
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_converting_slot_of_array_modelled_form_data_or_a_nested_part_is_refused() {
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": {
+                "/form": { "post": {
+                    "operationId": "form",
+                    "requestBody": { "required": true, "content": { "multipart/form-data": {
+                        "schema": {
+                            "type": "array",
+                            "prefixItems": [
+                                { "type": "object", "properties": { "at": { "type": "string", "format": "date-time" } } },
+                                { "type": "object", "properties": { "note": { "type": "string" } } }
+                            ],
+                            "items": { "type": "object", "properties": { "when": { "type": "string", "format": "date-time" } } }
+                        }
+                    } } },
+                    "responses": { "204": { "description": "accepted" } }
+                } },
+                "/bundle": { "post": {
+                    "operationId": "bundle",
+                    "requestBody": { "required": true, "content": { "multipart/mixed": {
+                        "schema": { "type": "array", "prefixItems": [{ "type": "array", "prefixItems": [{ "type": "string" }, { "type": "string", "format": "date-time" }] }] },
+                        "prefixEncoding": [{ "contentType": "multipart/mixed", "prefixEncoding": [{}, {}] }]
+                    } } },
+                    "responses": { "204": { "description": "accepted" } }
+                } }
+            }
+        });
+        let (_files, diagnostics, has_errors) = compile_document(document, |config| {
+            config.types.date_time = DateTimeRepresentation::Date;
+        });
+        assert!(has_errors);
+        let mut refused = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == "OASTS4302")
+            .map(|diagnostic| {
+                (
+                    diagnostic
+                        .json_pointer
+                        .as_deref()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    diagnostic.message.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        refused.sort_unstable();
+        let reason = "applies a date/time or bigint conversion its encoder does not carry through; set the representation back to string, or the integer representation back to number";
+        assert_eq!(
+            refused,
+            vec![
+                (
+                    "/paths/~1bundle/post/requestBody/content/multipart~1mixed/schema/prefixItems/0".to_owned(),
+                    format!("request body 'multipart/mixed' is encoded by position, and part 0 {reason}"),
+                ),
+                (
+                    "/paths/~1form/post/requestBody/content/multipart~1form-data/schema/items/properties/when".to_owned(),
+                    format!("request body 'multipart/form-data' is encoded by position, and every part past the prefix {reason}"),
+                ),
+                (
+                    "/paths/~1form/post/requestBody/content/multipart~1form-data/schema/prefixItems/0/properties/at".to_owned(),
+                    format!("request body 'multipart/form-data' is encoded by position, and part 0 {reason}"),
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_converting_nested_part_of_a_body_encoded_by_name_is_refused() {
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": { "/upload": { "post": {
+                "operationId": "upload",
+                "requestBody": { "required": true, "content": { "multipart/form-data": {
+                    "schema": { "type": "object", "properties": {
+                        "stamps": { "type": "array", "prefixItems": [{ "type": "string", "format": "date-time" }] },
+                        "notes": { "type": "array", "prefixItems": [{ "type": "string" }] }
+                    } },
+                    "encoding": {
+                        "stamps": { "contentType": "multipart/mixed", "prefixEncoding": [{}] },
+                        "notes": { "contentType": "multipart/mixed", "prefixEncoding": [{}] }
+                    }
+                } } },
+                "responses": { "204": { "description": "accepted" } }
+            } } }
+        });
+        let (_files, diagnostics, has_errors) = compile_document(document, |config| {
+            config.types.date_time = DateTimeRepresentation::Date;
+        });
+        assert!(has_errors);
+        let refused = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == "OASTS4302")
+            .map(|diagnostic| {
+                (
+                    diagnostic
+                        .json_pointer
+                        .as_deref()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    diagnostic.message.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            refused,
+            vec![(
+                "/paths/~1upload/post/requestBody/content/multipart~1form-data/schema/properties/stamps".to_owned(),
+                "multipart field 'stamps' is a nested multipart part that applies a date/time or bigint conversion its encoder does not carry through; set the representation back to string, or the integer representation back to number".to_owned(),
+            )]
+        );
     }
 
     #[test]

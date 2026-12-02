@@ -414,24 +414,24 @@ keys:
         deallocs: 422
         allocBytes: 222983
       - stage: "filter"
-        allocs: 12
+        allocs: 15
         reallocs: 0
-        deallocs: 12
+        deallocs: 15
         allocBytes: 1718
       - stage: "analyze"
-        allocs: 114
+        allocs: 117
         reallocs: 23
-        deallocs: 68
+        deallocs: 71
         allocBytes: 8381
       - stage: "clientModel"
-        allocs: 715
+        allocs: 722
         reallocs: 34
-        deallocs: 175
+        deallocs: 182
         allocBytes: 89003
       - stage: "emit"
-        allocs: 4044
+        allocs: 4050
         reallocs: 1016
-        deallocs: 3972
+        deallocs: 3978
         allocBytes: 705709
     informational:
       peakBytes: 534305

@@ -33,7 +33,10 @@ use sha2::{Digest, Sha256};
 use unicode_general_category::{GeneralCategory, get_general_category};
 use unicode_normalization::UnicodeNormalization;
 
-use crate::client_model::{BodyPlan, BodyPlanArm, ClientModel, FormFieldPlan};
+use crate::client_model::{
+    BodyPlan, BodyPlanArm, ClientModel, FormFieldPlan, PartMediaPlan, PartNaming,
+    PositionalPartPlan, PositionalPartsPlan,
+};
 #[cfg(test)]
 use crate::composition::{CODE_COMPOSITION, CODE_CONFLICTING_PROPERTY};
 use crate::composition::{finite_values, json_equal};
@@ -855,7 +858,7 @@ impl<'model, 'input> Emitter<'model, 'input> {
             if let Some(body) = &operation.request_body {
                 for media_type in &body.media_types {
                     self.prewarm_all_of(&media_type.schema);
-                    for (_, encoding) in &media_type.encodings {
+                    for encoding in media_type.encoding_objects() {
                         for (_, header) in &encoding.headers {
                             self.prewarm_all_of(&header.schema);
                         }
@@ -1232,7 +1235,7 @@ impl<'model, 'input> Emitter<'model, 'input> {
             if let Some(body) = &operation.request_body {
                 for media_type in &body.media_types {
                     self.validate_schema(&media_type.schema, &mut conjoined, &mut diagnostics);
-                    for (_, encoding) in &media_type.encodings {
+                    for encoding in media_type.encoding_objects() {
                         for (_, header) in &encoding.headers {
                             self.validate_schema(&header.schema, &mut conjoined, &mut diagnostics);
                         }
@@ -3356,8 +3359,8 @@ impl<'model, 'input> Emitter<'model, 'input> {
     }
 }
 
-/// The global generic a module names when it types a querystring without `null` (`render_querystring_value`).
-const NULL_EXCLUDING_GENERIC: &str = "NonNullable";
+/// The global generic a module names when it types a querystring (`render_querystring_value`) or an OpenAPI 3.2 multipart part (`FormFieldPlan::non_null`) without `null`.
+pub(super) const NULL_EXCLUDING_GENERIC: &str = "NonNullable";
 
 /// The global generic an operation's module names for its querystring, which a component import of that name must not shadow. Only a null-excluding querystring names one, so every other module keeps its import bindings.
 pub(super) fn querystring_globals(
@@ -4700,7 +4703,7 @@ fn parenthesize_intersection_member(mut rendered: String, branch: &SchemaNode) -
 /// pair. A nested union such as `(string | number)[]` or `{ a: string | number }` binds tighter
 /// than `&` and needs no parentheses; only a top-level ` | ` does. The scan anchors on the leading
 /// space so a bare `|` inside a string literal (an `enum` value) is never mistaken for a union.
-fn renders_top_level_union(rendered: &str) -> bool {
+pub(super) fn renders_top_level_union(rendered: &str) -> bool {
     let bytes = rendered.as_bytes();
     let mut depth = 0usize;
     for (index, &byte) in bytes.iter().enumerate() {
@@ -5948,6 +5951,37 @@ pub(super) enum RequestBodyAccess {
     /// One content-type arm: `<root>.body.body`, selected by testing `<root>.body.contentType`
     /// against `media` rather than by a presence guard.
     Arm { media: String },
+    /// One prefix slot of an OpenAPI 3.2 body ordered by position: `<root>.body[index]`, then `[key]` for a named part of array-modelled form data, then `.body` when the element is a wrapper, because the slot schema describes the part's value.
+    Item {
+        index: usize,
+        wrapped: bool,
+        key: Option<String>,
+    },
+    /// Every slot past the prefix, each element from `from` on read as an `Item` is.
+    Items {
+        from: usize,
+        wrapped: bool,
+        key: Option<String>,
+    },
+    /// The values of every part an OpenAPI 3.2 body ordered by position sends, read from its elements as `prefix` and then `rest` say, for the body schema's array keywords.
+    Parts {
+        prefix: Vec<PartRead>,
+        rest: Option<PartRead>,
+    },
+}
+
+/// How one element of a body ordered by position holds its part's value.
+pub(super) struct PartRead {
+    /// The member a named part of array-modelled form data keys, the one member a caller-named part has, or none.
+    pub naming: PartReadNaming,
+    /// Whether the element, or the member, is a wrapper whose `body` is the value.
+    pub wrapped: bool,
+}
+
+pub(super) enum PartReadNaming {
+    Unnamed,
+    Named(String),
+    Caller,
 }
 
 /// One request-body position: a validator the validators/zod artifacts declare, and — when the
@@ -5961,6 +5995,8 @@ pub(super) struct RequestBodyPosition<'a> {
     pub access: RequestBodyAccess,
     /// Whether the client must test the value for presence before calling.
     pub guarded: bool,
+    /// The admitted media of a part whose media mix text and bytes: the client skips the call when the caller's `contentType` selects a byte media, whose upload the schema does not describe.
+    pub uploads: Option<&'a PartMediaPlan>,
 }
 
 /// Every request-body validator position for one operation, derived once for all three emitters.
@@ -6008,6 +6044,7 @@ pub(super) fn request_body_validator_positions<'a>(
                     schema: &entry.schema,
                     access: RequestBodyAccess::Whole,
                     guarded: !body.required,
+                    uploads: None,
                 }]
             })
             .unwrap_or_default(),
@@ -6018,6 +6055,10 @@ pub(super) fn request_body_validator_positions<'a>(
         | BodyPlan::TopLevelBinary { .. }
         | BodyPlan::TopLevelStream { .. }
         | BodyPlan::Sequence { .. } => Vec::new(),
+        // Checked part by part, because a check of the whole value would see the caller's part wrappers and files rather than the items its schema describes.
+        BodyPlan::PositionalMultipart { parts, .. } => {
+            positional_part_positions(parts, &base, body.required)
+        }
         BodyPlan::FormUrlencoded { fields, .. } | BodyPlan::Multipart { fields, .. } => {
             form_field_positions(fields, &base, body.required)
         }
@@ -6040,7 +6081,8 @@ pub(super) fn form_field_positions<'a>(
     used.insert(base.to_owned());
     let mut positions = Vec::new();
     for (index, field) in fields.iter().enumerate() {
-        if field.is_binary_upload() {
+        // A nested multipart part's value carries its own parts' uploads and wrappers, which its schema does not describe, so it is not checked yet.
+        if field.is_binary_upload() || field.nested.is_some() {
             continue;
         }
         let fragment = normalize_identifier(&field.name, TargetCase::Pascal)
@@ -6062,6 +6104,83 @@ pub(super) fn form_field_positions<'a>(
             // An absent body makes every field access absent too, so a required field still needs
             // the guard when the body itself is optional.
             guarded: !field.required || !body_required,
+            uploads: None,
+        });
+    }
+    positions
+}
+
+/// One position per slot of a body ordered by position whose value its schema describes: `{base}Item{index}` for a prefix slot and `{base}Items` for the rest, plus `{base}Parts` for the body schema's array keywords over the values of every part sent.
+/// A binary upload renders `Blob | File` and a nested part the tuple or object of its own parts, wrappers and uploads included, so neither is checked; nor is a caller-named part of array-modelled form data, whose member key is the caller's.
+/// A part whose media mix text and bytes is checked for its text media alone, the client skipping the call when the caller sends an upload under a byte media.
+pub(super) fn positional_part_positions<'a>(
+    parts: &'a PositionalPartsPlan,
+    base: &str,
+    body_required: bool,
+) -> Vec<RequestBodyPosition<'a>> {
+    let checked = |part: &PositionalPartPlan| {
+        let key = match &part.naming {
+            PartNaming::Unnamed => None,
+            PartNaming::Named(name) => Some(name.clone()),
+            PartNaming::Caller => return None,
+        };
+        (!part.value.is_binary_upload() && part.value.nested.is_none()).then(|| {
+            // An unnamed element is a wrapper when the caller selects its media or supplies part headers; a named part's value wraps only to select its media.
+            let wrapped = part.value.wrapper.wrapped || !part.headers.is_empty();
+            (key, wrapped)
+        })
+    };
+    let mut positions = Vec::new();
+    for (index, part) in parts.prefix.iter().enumerate() {
+        if let Some((key, wrapped)) = checked(part) {
+            positions.push(RequestBodyPosition {
+                name: format!("{base}Item{index}"),
+                schema: &part.value.schema,
+                access: RequestBodyAccess::Item {
+                    index,
+                    wrapped,
+                    key,
+                },
+                guarded: !part.value.required || !body_required,
+                uploads: part.value.upload_media(),
+            });
+        }
+    }
+    if let Some(rest) = &parts.rest
+        && let Some((key, wrapped)) = checked(rest)
+    {
+        positions.push(RequestBodyPosition {
+            name: format!("{base}Items"),
+            schema: &rest.value.schema,
+            access: RequestBodyAccess::Items {
+                from: parts.prefix.len(),
+                wrapped,
+                key,
+            },
+            // The client walks the elements that are present, through an absent body as through none.
+            guarded: false,
+            uploads: rest.value.upload_media(),
+        });
+    }
+    // The array keywords are checked after every slot's own schema, as a tuple's are.
+    if let Some(checks) = &parts.checks {
+        let read = |part: &PositionalPartPlan| PartRead {
+            naming: match &part.naming {
+                PartNaming::Unnamed => PartReadNaming::Unnamed,
+                PartNaming::Named(name) => PartReadNaming::Named(name.clone()),
+                PartNaming::Caller => PartReadNaming::Caller,
+            },
+            wrapped: part.value.wrapper.wrapped || !part.headers.is_empty(),
+        };
+        positions.push(RequestBodyPosition {
+            name: format!("{base}Parts"),
+            schema: checks,
+            access: RequestBodyAccess::Parts {
+                prefix: parts.prefix.iter().map(read).collect(),
+                rest: parts.rest.as_ref().map(read),
+            },
+            guarded: !body_required,
+            uploads: None,
         });
     }
     positions
@@ -6102,6 +6221,7 @@ fn discriminated_arm_positions<'a>(
                 media: arm.media.clone(),
             },
             guarded: false,
+            uploads: None,
         })
         .collect()
 }
@@ -8138,6 +8258,9 @@ mod tests {
                         ExampleValue::Data(json!({ "bytes": 2 })),
                     )],
                     encodings: Vec::new(),
+                    prefix_encodings: Vec::new(),
+                    item_encoding: None,
+                    item_schema_ignored: false,
                     streaming_marked: false,
                     sequence: None,
                     oas_version: crate::ir::OasVersion::V3_1,
@@ -8162,6 +8285,9 @@ mod tests {
                             ExampleValue::Data(json!({ "bytes": 3 })),
                         )],
                         encodings: Vec::new(),
+                        prefix_encodings: Vec::new(),
+                        item_encoding: None,
+                        item_schema_ignored: false,
                         streaming_marked: false,
                         sequence: None,
                         oas_version: crate::ir::OasVersion::V3_1,

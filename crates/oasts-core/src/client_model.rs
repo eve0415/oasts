@@ -10,9 +10,10 @@ use crate::config::{DeepObjectEncoding, ResolvedBaseUrl, ResolvedConfig, Uncheck
 use crate::diag::{Diagnostic, DiagnosticSink, Severity};
 use crate::headers::forbidden_request_header_name;
 use crate::ir::{
-    AdditionalProperties, EncodingObject, Ir, MediaType, NamedSecurityScheme, OAuthFlow,
-    OasVersion, Operation, ParamLocation, ParamStyle, PrimitiveType, QuerystringParam,
-    ResponseStatus, SchemaMeta, SchemaNode, SecKind, SecurityRequirement, ServerEntry, SourceRef,
+    AdditionalProperties, ArrayConstraints, EncodingHeader, EncodingObject, Ir, MediaType,
+    NamedSecurityScheme, OAuthFlow, OasVersion, Operation, ParamLocation, ParamStyle,
+    PrimitiveType, QuerystringParam, ResponseStatus, SchemaMeta, SchemaNode, SecKind,
+    SecurityRequirement, ServerEntry, SourceRef, TupleRest, ValidationApplicators,
 };
 use crate::loader::append_pointer;
 use crate::media::{MediaRangeKind, is_json, media_essence};
@@ -24,7 +25,7 @@ pub use crate::response_media::ResponseMediaKind as DecoderClass;
 #[cfg(test)]
 use crate::response_media::response_status_name;
 use crate::response_media::{
-    ResponseMediaProjector, ResponseSchemaProjection, classify_response_media,
+    MultipartLayout, ResponseMediaProjector, ResponseSchemaProjection, classify_response_media,
     diagnose_operation_response_media, diagnose_unchecked_raw_streams, media_stream_kind,
     xml_requires_structural_mapping,
 };
@@ -46,8 +47,18 @@ const CODE_MULTIPART_STYLE_UNDEFINED: &str = "OASTS5112";
 const CODE_FORM_SCHEMA_UNCONSTRAINED: &str = "OASTS5113";
 /// A multipart response part whose Encoding Object declares a `text/*` contentType although its schema admits no string, so the part keeps the decoding its schema implies.
 const CODE_RESPONSE_PART_CONTENT_TYPE_IGNORED: &str = "OASTS5114";
-/// A `multipart/form-data` request body key that declares a `boundary` parameter. The multipart encoder chooses the boundary its bytes use, so the declared one is never sent.
+/// A part header of an OpenAPI 3.2 multipart body encoded by position that is never sent, because its name, its schema or the way it is declared cannot give a header value.
+const CODE_PART_HEADER_NEVER_EMITTED: &str = "OASTS5115";
+/// OpenAPI 3.2 `prefixEncoding` or `itemEncoding` on a multipart request body or response that is not encoded or decoded by position, or nested Encoding Object fields on a multipart part that does not nest, so they describe no part.
+const CODE_POSITIONAL_ENCODING_IGNORED: &str = "OASTS5116";
+/// A request body key that declares a `boundary` parameter although oasts frames its bytes: a `multipart/form-data` key, or an OpenAPI 3.2 multipart key encoded by position. The multipart encoder chooses the boundary its bytes use, so the declared one is never sent.
 const CODE_MULTIPART_BOUNDARY_IGNORED: &str = "OASTS5117";
+/// By-name `encoding`, and RFC 6570 fields on an array or object value, on OpenAPI 3.2 array-modelled `multipart/form-data`, which encoding by position ignores.
+const CODE_ARRAY_FORM_DATA_ENCODING_IGNORED: &str = "OASTS5118";
+/// An OpenAPI 3.2 request body encoded by position whose schema admits no part, so no call can send it.
+const CODE_POSITIONAL_BODY_ADMITS_NO_PART: &str = "OASTS5119";
+/// A multipart part declaring a concrete `multipart/*` media type without the nested fields that frame its parts, which is carried as bytes instead.
+const CODE_MULTIPART_PART_UNFRAMED: &str = "OASTS5120";
 const CODE_OAUTH2_EMPTY_FLOWS: &str = "OASTS5403";
 const CODE_OAUTH2_FLOW_REQUIRED_URL: &str = "OASTS5404";
 const CODE_OAUTH2_FLOW_URL: &str = "OASTS5405";
@@ -208,6 +219,13 @@ pub enum BodyPlan {
         fields: Vec<FormFieldPlan>,
         source: SourceRef,
     },
+    /// An OpenAPI 3.2 multipart request body whose array schema orders its parts (§4.14.5.2), `multipart/form-data` included (§4.14.5.3): the caller's array, one part per item, in order.
+    PositionalMultipart {
+        media: String,
+        /// Boxed: a part plan is much larger than any other body plan's fields.
+        parts: Box<PositionalPartsPlan>,
+        source: SourceRef,
+    },
     ContentTypeDiscriminated {
         arms: Vec<BodyPlanArm>,
         all_concrete: bool,
@@ -241,6 +259,72 @@ pub struct StreamItems {
     pub schema: SchemaNode,
 }
 
+/// The parts of a multipart body encoded by position (OAS 3.2 §4.14.5.2): one part per item of the body array, in order.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PositionalPartsPlan {
+    /// One slot per leading item: the `prefixItems` entries, extended by `prefixEncoding` entries past them when later items are admitted.
+    pub prefix: Vec<PositionalPartPlan>,
+    /// The slot of every item after the prefix, or `None` when no item may follow it.
+    pub rest: Option<PositionalPartPlan>,
+    /// How many leading slots the caller must supply: the `prefixItems` count.
+    pub required: usize,
+    /// How many parts the body schema's `minItems` asks for, which the caller's tuple type requires as far as it stays readable, and `0` without one.
+    pub min_parts: usize,
+    /// The body schema's array keywords, `minItems`, `maxItems`, `uniqueItems` and `contains` with `minContains` and `maxContains`, as an array schema over the values of the parts sent, or `None` when it declares none; the slots' own schemas check each value.
+    pub checks: Option<SchemaNode>,
+}
+
+/// How a positional part gets its Content-Disposition name.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PartNaming {
+    /// A part of a multipart body other than `multipart/form-data`, which has no name and is sent with no Content-Disposition.
+    Unnamed,
+    /// A part of array-modelled `multipart/form-data` whose item schema is an object with exactly one property: the caller's item is `{ [name]: value }`, and the part is named after that property.
+    Named(String),
+    /// A part of array-modelled `multipart/form-data` whose item schema names no part: the caller's item is an object with exactly one member, whose key names the part.
+    Caller,
+}
+
+/// One slot of a body encoded by position.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PositionalPartPlan {
+    pub naming: PartNaming,
+    /// The part's value, planned as a form field's is under `PartPosition::ByPosition`. Its `name` is the property name of a `Named` part and empty otherwise, its `required` says whether the slot is in the required prefix, and an unnamed part never takes a filename, which only a Content-Disposition carries.
+    pub value: FormFieldPlan,
+    /// The part headers the caller supplies, in declaration order. A part of array-modelled `multipart/form-data` has none: its declared headers are form-data part headers, which the encoder never sends (RFC 7578 §4.8).
+    pub headers: Vec<PartHeaderPlan>,
+}
+
+/// A part header the caller supplies for a positional part, from its Encoding Object's `headers`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PartHeaderPlan {
+    /// The header name as declared, an RFC 9110 token.
+    pub name: String,
+    pub required: bool,
+    /// The value's schema, which admits no object and no array: the value is sent as its string form.
+    pub schema: SchemaNode,
+}
+
+/// How a multipart part relates to the value it carries (OAS 3.2 §4.14.5).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PartPosition {
+    /// Encoding by name (§4.14.5.1): an array-valued property is sent as one part per item, so a part carries one item of it.
+    ByName,
+    /// Encoding by position (§4.14.5.2): a part carries one whole item of the body array, an array value included, so nothing repeats.
+    ByPosition,
+}
+
+/// How a form field is framed on the wire, which decides the payloads its admitted media take.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FieldFraming {
+    /// A field of a urlencoded body or querystring, which is text.
+    Urlencoded,
+    /// A part of a `multipart/form-data` body encoded by name, in every OpenAPI version: one payload serves every media type its `contentType` admits.
+    ByName,
+    /// An OpenAPI 3.2 part that only a multipart body ordered by position, array-modelled `multipart/form-data` or a nested multipart part carries: each admitted media type takes its own payload, so an unconstrained part whose list mixes text and byte media takes a string or an upload by the media the caller picks.
+    PerMedia,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FormFieldPlan {
     pub name: String,
@@ -248,7 +332,33 @@ pub struct FormFieldPlan {
     pub schema: SchemaNode,
     pub serialization: FieldSerializationPlan,
     pub wrapper: FieldWrapperPlan,
+    /// Whether an array value is repeated as one part per item (`ByName`) or sent as one part (`ByPosition`).
+    pub position: PartPosition,
+    /// The parts of an OpenAPI 3.2 nested multipart part (§4.15.2), whose body is a multipart body of its own framed under the one `multipart/*` media type its Encoding Object declares; each part of a repeated field nests one item.
+    pub nested: Option<NestedPartsPlan>,
+    /// How the value's type departs from its schema's, which only an OpenAPI 3.2 part taking a payload per media (`FieldFraming::PerMedia`) does; a part by name keeps the schema's type.
+    pub value_type: PartValueType,
     pub source: SourceRef,
+}
+
+/// The type a part's value takes beside its schema's (`FormFieldPlan::value_type`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PartValueType {
+    /// The schema's own type.
+    Schema,
+    /// The schema's type without `null`: the schema admits null and constrains something, and the encoder refuses a null part.
+    WithoutNull,
+    /// A string: the schema constrains nothing and every media the part admits sends text, such as `*/*` or `application/*`, whose payload is a string.
+    Text,
+}
+
+/// How a nested multipart part's value is split into the parts of its own body.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum NestedPartsPlan {
+    /// An array value, one part per item, in order (§4.14.5.2), array-modelled `multipart/form-data` included.
+    Positional(Box<PositionalPartsPlan>),
+    /// An object value under `multipart/form-data`, one part per property its schema declares, named after it (§4.14.5.1).
+    Named(Vec<FormFieldPlan>),
 }
 
 impl FormFieldPlan {
@@ -262,6 +372,25 @@ impl FormFieldPlan {
             &self.serialization,
             FieldSerializationPlan::Content { media, .. } if media.binary_upload
         )
+    }
+
+    /// Whether some media this field admits sends an upload handle: every one for a binary upload, and the byte media alone of a part whose admitted media mix text and bytes (`FieldFraming::PerMedia`).
+    #[must_use]
+    pub fn admits_upload(&self) -> bool {
+        self.upload_media().is_some()
+    }
+
+    /// The admitted media and their payloads when some media this field admits sends an upload handle, as `admits_upload` says, so a caller can tell which media do.
+    #[must_use]
+    pub fn upload_media(&self) -> Option<&PartMediaPlan> {
+        match &self.serialization {
+            FieldSerializationPlan::Content { media, .. }
+                if media.payloads.contains(&PayloadKind::Binary) =>
+            {
+                Some(media)
+            }
+            _ => None,
+        }
     }
 }
 
@@ -301,6 +430,8 @@ pub struct PartMediaPlan {
     pub all_concrete: bool,
     pub binary_upload: bool,
     pub declared: bool,
+    /// Which admitted media types are OpenAPI 3.2 `multipart/*` types oasts does not frame (`unframed_multipart_media`), index-aligned with `values`, or empty when none is: the caller's bytes are already a multipart body, so the caller names its boundary in the part's `contentType`.
+    pub caller_boundary: Vec<bool>,
 }
 
 /// How a content-based form field is serialized onto the wire for one admitted media type.
@@ -347,9 +478,11 @@ fn enter_array_items(items: &SchemaNode, visited: &mut HashSet<(String, String)>
 /// concrete or wildcard media falls back to the schema shape (object/tuple → JSON, arrays by their
 /// ref-resolved items — mirroring `default_part_media` — else text). The caller seeds `visited`; a
 /// ref-cyclic array bottoms out at the text fallback.
+/// A positional part (`PartPosition::ByPosition`) carries a whole array, so an array is JSON there rather than classified by its items.
 fn content_payload_kind(
     resolved: &SchemaNode,
     media_value: &str,
+    position: PartPosition,
     projector: &PrimitiveDomainProjector<'_>,
     visited: &mut HashSet<(String, String)>,
 ) -> PayloadKind {
@@ -362,9 +495,11 @@ fn content_payload_kind(
     }
     match resolved {
         SchemaNode::Object { .. } | SchemaNode::Tuple { .. } => PayloadKind::Json,
+        // A positional part carries the whole array, which the default table sends as JSON.
+        SchemaNode::Array { .. } if position == PartPosition::ByPosition => PayloadKind::Json,
         SchemaNode::Array { items, .. } if enter_array_items(items, visited) => {
             let items = projector.resolve_schema(items).unwrap_or(items);
-            content_payload_kind(items, media_value, projector, visited)
+            content_payload_kind(items, media_value, position, projector, visited)
         }
         _ => PayloadKind::Text,
     }
@@ -410,7 +545,7 @@ pub struct ResponseMediaPlan {
     /// unconstrained default here rather than erasing it, so the client renders the same payload
     /// type the types artifact does for that entry.
     pub schema: SchemaNode,
-    /// Per-part decoding plan, present exactly when `decoder` is `Multipart`. Both the emitted
+    /// Per-part decoding plan, present exactly when `decoder` is `Multipart` (decoded by name) or `MultipartPositional` (decoded by position). Both the emitted
     /// descriptor and the emitted payload type read it, so the bytes the runtime produces and the
     /// type the caller sees are derived from one classification.
     pub multipart: Option<MultipartResponsePlan>,
@@ -433,6 +568,8 @@ pub enum MultipartResponsePayload {
     /// classify from. The part's own `Content-Type` decides at runtime, defaulting to `text/plain`
     /// (RFC 7578 §4.4). This is the one place the wire, not the description, picks the decoding.
     Wire,
+    /// An OpenAPI 3.2 part that constrains nothing, decoded by position or nested, whose Encoding Object admits both text and byte media (`FieldFraming::PerMedia`): each part decodes under the declared media its own Content-Type matches, as `MultipartResponseShape::selected` lists them.
+    Selected,
 }
 
 impl MultipartResponsePayload {
@@ -443,6 +580,7 @@ impl MultipartResponsePayload {
             Self::Text => "text",
             Self::Binary => "binary",
             Self::Wire => "wire",
+            Self::Selected => "selected",
         }
     }
 }
@@ -457,6 +595,10 @@ pub struct MultipartResponseShape {
     /// The schema the property's TypeScript type renders from — the array itself when `repeated`,
     /// since the array type is already what the caller receives.
     pub schema: SchemaNode,
+    /// How an OpenAPI 3.2 nested multipart part (§4.15.2) splits into the parts of its own body, where its Encoding Object declares nesting; `payload` is then not read. A repeated property nests each part.
+    pub nested: Option<MultipartResponsePlan>,
+    /// Each media type the part's Encoding Object admits with the payload a part received under it decodes to, when `payload` is `Selected`, and empty otherwise.
+    pub selected: Vec<(String, PayloadKind)>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -466,8 +608,41 @@ pub struct MultipartResponsePartPlan {
     pub shape: MultipartResponseShape,
 }
 
+/// How the parts of a multipart response decode, by the classification its media type took.
+/// Both plans are boxed, because either is much larger than the rest of a media plan, which every other media type carries too.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct MultipartResponsePlan {
+pub enum MultipartResponsePlan {
+    /// `multipart/form-data` decoded into an object, each part under the property its Content-Disposition name selects.
+    Named(Box<NamedMultipartResponsePlan>),
+    /// An OpenAPI 3.2 multipart response decoded by position into an array (§4.14.5.2), array-modelled `multipart/form-data` included (§4.14.5.3).
+    Positional(Box<PositionalResponsePlan>),
+}
+
+/// The slots of an OpenAPI 3.2 multipart response decoded by position: part `i` decodes under `prefix[i]` and every later part under `rest`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PositionalResponsePlan {
+    /// One slot per leading part: the `prefixItems` entries, extended by `prefixEncoding` entries past them when later parts are admitted.
+    pub prefix: Vec<PositionalResponsePart>,
+    /// The slot of every part after the prefix, `None` exactly when `closed`.
+    pub rest: Option<PositionalResponsePart>,
+    /// How many leading parts a response must carry: the `prefixItems` count. Fewer is a decode failure.
+    pub required: usize,
+    /// Whether no part may follow the prefix (`items: false`), so one that does is a decode failure.
+    pub closed: bool,
+}
+
+/// One slot of a multipart response decoded by position.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PositionalResponsePart {
+    pub naming: PartNaming,
+    /// How the part's body decodes, under `PartPosition::ByPosition`, so an array value is one part. For a part of array-modelled `multipart/form-data` the shape is that of its item's single property.
+    pub shape: MultipartResponseShape,
+    /// The part headers the decoded value surfaces, as raw strings in a `{ body, headers }` wrapper, when its Encoding Object declares any it can carry. A part of array-modelled `multipart/form-data` has none.
+    pub headers: Vec<PartHeaderPlan>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NamedMultipartResponsePlan {
     /// Declared properties in schema order; a part's `Content-Disposition` name selects one.
     pub parts: Vec<MultipartResponsePartPlan>,
     /// The shape a part naming no declared property decodes under. Present whatever the schema says
@@ -602,12 +777,19 @@ pub fn build_client_model(
                 diagnose_request_media(&body.media_types, &projector, sink);
                 for media in &body.media_types {
                     diagnose_form_media(media, &projector, deep_object, sink);
+                    diagnose_positional_media(media, &projector, sink);
                 }
             }
             let body_plan = operation
                 .request_body
                 .as_ref()
                 .and_then(|body| build_body_plan(&body.media_types, &projector));
+            for response in &operation.responses {
+                for media in &response.media_types {
+                    diagnose_positional_response_media(media, &projector, sink);
+                    diagnose_array_form_data_response(media, &projector, sink);
+                }
+            }
             let response_table = response_table(operation, oas_version, &projector, sink);
             let accept = build_accept(operation.responses.iter().flat_map(|response| {
                 response
@@ -904,7 +1086,7 @@ fn plan_querystring(
         QuerystringMediaClass::FormUrlencoded => {
             diagnose_form_media(media, projector, deep_object, sink);
             QuerystringEncoding::FormUrlencoded {
-                fields: form_fields(media, false, projector),
+                fields: form_fields(media, FieldFraming::Urlencoded, projector),
             }
         }
         QuerystringMediaClass::Json => QuerystringEncoding::Json,
@@ -1011,13 +1193,19 @@ pub(crate) fn body_plan_for_media(
     } else if media.essence == "application/x-www-form-urlencoded" {
         BodyPlan::FormUrlencoded {
             media: media.full.clone(),
-            fields: form_fields(media, false, projector),
+            fields: form_fields(media, FieldFraming::Urlencoded, projector),
+            source: media.source.clone(),
+        }
+    } else if let Some(parts) = positional_parts_plan(media, projector) {
+        BodyPlan::PositionalMultipart {
+            media: media.full.clone(),
+            parts: Box::new(parts),
             source: media.source.clone(),
         }
     } else if media.essence == "multipart/form-data" {
         BodyPlan::Multipart {
             media: media.full.clone(),
-            fields: form_fields(media, true, projector),
+            fields: form_fields(media, FieldFraming::ByName, projector),
             source: media.source.clone(),
         }
     } else if media.essence.starts_with("text/") {
@@ -1037,7 +1225,7 @@ pub(crate) fn body_plan_for_media(
 
 pub(crate) fn form_fields(
     media: &MediaType,
-    multipart: bool,
+    framing: FieldFraming,
     projector: &PrimitiveDomainProjector<'_>,
 ) -> Vec<FormFieldPlan> {
     let Ok(properties) = collect_form_properties(&media.schema, projector) else {
@@ -1052,16 +1240,617 @@ pub(crate) fn form_fields(
                 .find(|(field, _)| field == property.name)
                 .map(|(_, encoding)| encoding);
             field_plan(
-                property.name,
-                property.schema.as_ref(),
-                property.required,
+                &property,
                 encoding,
                 media,
-                multipart,
+                framing,
+                PartPosition::ByName,
                 projector,
             )
         })
         .collect()
+}
+
+/// The shape of a multipart body schema, which decides whether the body is encoded by position (OAS 3.2 §4.14.5.2).
+enum PositionalShape<'a> {
+    /// An array schema: its `prefixItems` and what may follow them.
+    Slots {
+        prefix: &'a [SchemaNode],
+        rest: PositionalRest<'a>,
+    },
+    /// No schema, or one that constrains nothing.
+    Unconstrained,
+    /// A constrained schema that is not an array schema.
+    NotArray,
+    /// A composition that admits an array, which is not resolved into slots.
+    Composed,
+}
+
+/// What may follow the `prefixItems` of a positional body.
+enum PositionalRest<'a> {
+    Schema(&'a SchemaNode),
+    /// `items` absent or `true`: later items are admitted and constrained by nothing.
+    Allowed,
+    /// `items: false`: no item may follow the prefix.
+    Forbidden,
+}
+
+fn positional_shape<'a>(
+    schema: &'a SchemaNode,
+    projector: &'a PrimitiveDomainProjector<'_>,
+) -> PositionalShape<'a> {
+    let resolved = projector.resolve_schema(schema).unwrap_or(schema);
+    match resolved {
+        SchemaNode::Array { items, .. } => PositionalShape::Slots {
+            prefix: &[],
+            rest: positional_rest(items, projector),
+        },
+        SchemaNode::Tuple {
+            prefix_items, rest, ..
+        } => PositionalShape::Slots {
+            prefix: prefix_items,
+            rest: match rest {
+                TupleRest::Allowed => PositionalRest::Allowed,
+                TupleRest::Forbidden => PositionalRest::Forbidden,
+                TupleRest::Schema(items) => positional_rest(items, projector),
+            },
+        },
+        SchemaNode::Any { .. } => PositionalShape::Unconstrained,
+        SchemaNode::AllOf { .. } | SchemaNode::OneOf { .. } | SchemaNode::AnyOf { .. } if matches!(projector.project(resolved), Projection::Known(domain) if domain.contains(Domain::ARRAY)) => {
+            PositionalShape::Composed
+        }
+        SchemaNode::Ref { .. }
+        | SchemaNode::Primitive { .. }
+        | SchemaNode::Finite { .. }
+        | SchemaNode::Object { .. }
+        | SchemaNode::AllOf { .. }
+        | SchemaNode::OneOf { .. }
+        | SchemaNode::AnyOf { .. }
+        | SchemaNode::Never { .. }
+        | SchemaNode::Unknown { .. } => PositionalShape::NotArray,
+    }
+}
+
+fn positional_rest<'a>(
+    items: &'a SchemaNode,
+    projector: &'a PrimitiveDomainProjector<'_>,
+) -> PositionalRest<'a> {
+    if matches!(
+        projector.resolve_schema(items).unwrap_or(items),
+        SchemaNode::Never { .. }
+    ) {
+        PositionalRest::Forbidden
+    } else {
+        PositionalRest::Schema(items)
+    }
+}
+
+/// One slot of a body encoded by position: the schema of its item, its Encoding Object and whether the caller must supply it.
+struct PositionalSlot<'a> {
+    schema: Cow<'a, SchemaNode>,
+    encoding: Option<&'a EncodingObject>,
+    required: bool,
+    /// Whether the slot takes the schema of the items after `prefixItems`, as a `prefixEncoding` entry past them and the rest slot do.
+    from_rest: bool,
+}
+
+struct PositionalSlots<'a> {
+    prefix: Vec<PositionalSlot<'a>>,
+    rest: Option<PositionalSlot<'a>>,
+}
+
+impl<'a> PositionalSlots<'a> {
+    /// Every slot with its position, the rest slot at the first position past the prefix.
+    fn indexed(&self) -> impl Iterator<Item = (usize, &PositionalSlot<'a>)> {
+        self.prefix.iter().chain(&self.rest).enumerate()
+    }
+}
+
+/// Which side of an exchange a multipart media type ordered by position is on: a request body the client encodes, or a response it decodes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PositionalDirection {
+    Request,
+    Response,
+}
+
+/// Why a multipart media type is not ordered by position.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NotPositional {
+    ItemSchema,
+    Range,
+    Streamed,
+    FormDataUnconstrained,
+    Unconstrained,
+    NotArray,
+    Composed,
+}
+
+impl NotPositional {
+    fn reason(self, direction: PositionalDirection) -> &'static str {
+        match direction {
+            PositionalDirection::Request => match self {
+                Self::ItemSchema => {
+                    "itemSchema is not supported on a multipart media type, which is then sent as it would be without one, not encoded by position"
+                }
+                Self::Range => {
+                    "the media type is a range, so the body is sent as the caller's raw bytes, not encoded by position"
+                }
+                Self::Streamed => {
+                    "the body is marked x-oasts-streaming, so it is sent as the caller's byte stream, not encoded by position"
+                }
+                Self::FormDataUnconstrained => {
+                    "the body has no array schema, so it is encoded by name, not by position"
+                }
+                Self::Unconstrained => {
+                    "the body has no array schema, so it is sent as the caller's raw bytes"
+                }
+                Self::NotArray => {
+                    "the body schema is not an array schema, so the body is not encoded by position"
+                }
+                Self::Composed => {
+                    "the body schema is an array only through allOf, oneOf or anyOf, which encoding by position does not resolve"
+                }
+            },
+            PositionalDirection::Response => match self {
+                Self::ItemSchema => {
+                    "itemSchema is not supported on a multipart media type, so the response is not decoded by position"
+                }
+                Self::Range => {
+                    "the media type is a range, so the response is not decoded by position"
+                }
+                Self::Streamed => {
+                    "the response is marked x-oasts-streaming, so it is read as a byte stream, not decoded by position"
+                }
+                Self::FormDataUnconstrained | Self::Unconstrained => {
+                    "the response has no array schema, so it is decoded by name, not by position"
+                }
+                Self::NotArray => {
+                    "the response schema is not an array schema, so the response is not decoded by position"
+                }
+                Self::Composed => {
+                    "the response schema is an array only through allOf, oneOf or anyOf, which decoding by position does not resolve"
+                }
+            },
+        }
+    }
+}
+
+/// The slots of a multipart media type ordered by position, or why it is not: the one decision the body plan, the response plan, their diagnostics and the boundary warning all take.
+/// Only an OpenAPI 3.2 multipart media type that is one concrete media type with no `itemSchema` (which keeps it as it is without one) and an array schema is ordered by position; `multipart/form-data` then is array-modelled (§4.14.5.3).
+/// A request body must also be sent buffered; a response marked `x-oasts-streaming` is classified first and then read as a byte stream, so the mark is not decided here.
+/// A response other than `multipart/form-data` with no schema, or an unconstrained one, is ordered by position too, as items constrained by nothing (§4.14.5.2).
+/// Slot `i` takes `prefixItems[i]`, or past them the rest schema, and `prefixEncoding[i]`, or past it `itemEncoding` (§4.14.5.2); `prefixEncoding` entries past `prefixItems` add optional slots when later items are admitted.
+/// An unconstrained rest (`items` absent or `true`) is a slot of a request body only when `itemEncoding` describes it, and always a slot of a response, whose later parts are decoded by their own Content-Type.
+/// The reasons are tried in order, so the first that applies is the one reported; `None` is a media type that is not an OpenAPI 3.2 multipart media type at all, which never carries positional Encoding Objects either.
+fn positional_decision<'a>(
+    media: &'a MediaType,
+    projector: &'a PrimitiveDomainProjector<'_>,
+    direction: PositionalDirection,
+) -> Option<Result<PositionalSlots<'a>, NotPositional>> {
+    (media.oas_version >= OasVersion::V3_2
+        && media.essence.starts_with("multipart/")
+        && media.sequence.is_none())
+    .then(|| positional_slots_of(media, projector, direction, false))
+}
+
+/// `nested` says the media type is that of a nested multipart part (§4.15.2), whose parts are ordered by position even with no array schema, constrained by nothing, as a response's are: it has no raw bytes of its own to send instead.
+fn positional_slots_of<'a>(
+    media: &'a MediaType,
+    projector: &'a PrimitiveDomainProjector<'_>,
+    direction: PositionalDirection,
+    nested: bool,
+) -> Result<PositionalSlots<'a>, NotPositional> {
+    if media.item_schema_ignored {
+        return Err(NotPositional::ItemSchema);
+    }
+    if media.range_kind != MediaRangeKind::Concrete {
+        return Err(NotPositional::Range);
+    }
+    let request = direction == PositionalDirection::Request;
+    if request && media_stream_kind(media).is_some() {
+        return Err(NotPositional::Streamed);
+    }
+    let form_data = media.essence == "multipart/form-data";
+    let (prefix, rest) = match positional_shape(&media.schema, projector) {
+        PositionalShape::Slots { prefix, rest } => (prefix, rest),
+        PositionalShape::Unconstrained if form_data => {
+            return Err(NotPositional::FormDataUnconstrained);
+        }
+        PositionalShape::Unconstrained if request && !nested => {
+            return Err(NotPositional::Unconstrained);
+        }
+        PositionalShape::Unconstrained => (&[][..], PositionalRest::Allowed),
+        PositionalShape::NotArray => return Err(NotPositional::NotArray),
+        PositionalShape::Composed => return Err(NotPositional::Composed),
+    };
+    let item_encoding = media.item_encoding.as_deref();
+    let (rest_schema, opens_rest) = match rest {
+        PositionalRest::Schema(schema) => (Some(Cow::Borrowed(schema)), true),
+        PositionalRest::Allowed => (
+            Some(Cow::Owned(SchemaNode::Any {
+                meta: SchemaMeta {
+                    source: media.source.clone(),
+                    ..SchemaMeta::default()
+                },
+            })),
+            !request || item_encoding.is_some(),
+        ),
+        PositionalRest::Forbidden => (None, false),
+    };
+    let extension = media.prefix_encodings.len().saturating_sub(prefix.len());
+    let prefix_slots = prefix
+        .iter()
+        .map(|schema| (Cow::Borrowed(schema), false))
+        .chain(
+            rest_schema
+                .iter()
+                .flat_map(|schema| std::iter::repeat_n((schema.clone(), true), extension)),
+        )
+        .enumerate()
+        .map(|(index, (schema, from_rest))| PositionalSlot {
+            schema,
+            encoding: media.prefix_encodings.get(index).or(item_encoding),
+            required: index < prefix.len(),
+            from_rest,
+        })
+        .collect();
+    Ok(PositionalSlots {
+        prefix: prefix_slots,
+        rest: rest_schema
+            .filter(|_| opens_rest)
+            .map(|schema| PositionalSlot {
+                schema,
+                encoding: item_encoding,
+                required: false,
+                from_rest: true,
+            }),
+    })
+}
+
+/// The slots of a request body encoded by position, or `None` when the body is not.
+fn positional_slots<'a>(
+    media: &'a MediaType,
+    projector: &'a PrimitiveDomainProjector<'_>,
+) -> Option<PositionalSlots<'a>> {
+    positional_decision(media, projector, PositionalDirection::Request)?.ok()
+}
+
+/// Whether a request body media type is planned as a body encoded by position, array-modelled `multipart/form-data` included, so no by-name property correlation applies to it.
+pub(crate) fn encodes_by_position(
+    media: &MediaType,
+    projector: &PrimitiveDomainProjector<'_>,
+) -> bool {
+    positional_parts_plan(media, projector).is_some()
+}
+
+/// How a slot of array-modelled `multipart/form-data` names its part, and the schema of the value the part carries.
+struct FormDataSlot<'a> {
+    naming: FormDataSlotNaming<'a>,
+    value: Cow<'a, SchemaNode>,
+}
+
+enum FormDataSlotNaming<'a> {
+    Named(&'a str),
+    Caller,
+}
+
+/// The part a slot of array-modelled `multipart/form-data` describes (§4.14.5.2, §4.14.5.3), or `None` when its item schema names no part in a way oasts can send.
+/// An object with exactly one property names the part after it, and the part carries the property's value; a caller-named slot is the rest when it constrains nothing (`items: {}`, or `items` absent or `true` where `itemEncoding` opens it), or an object with no properties, an `additionalProperties` schema and `maxProperties: 1`, the generic name/value pair, whose value the `additionalProperties` schema describes.
+fn form_data_slot<'a>(
+    slot: &PositionalSlot<'a>,
+    projector: &'a PrimitiveDomainProjector<'_>,
+) -> Option<FormDataSlot<'a>> {
+    let borrowed = match &slot.schema {
+        Cow::Borrowed(schema) => *schema,
+        // Only an unconstrained rest is built here rather than borrowed from the document.
+        Cow::Owned(schema) => {
+            return Some(FormDataSlot {
+                naming: FormDataSlotNaming::Caller,
+                value: Cow::Owned(schema.clone()),
+            });
+        }
+    };
+    match projector.resolve_schema(borrowed).unwrap_or(borrowed) {
+        SchemaNode::Object { properties, .. } if properties.len() == 1 => {
+            let (name, value, _) = &properties[0];
+            Some(FormDataSlot {
+                naming: FormDataSlotNaming::Named(name),
+                value: Cow::Borrowed(value),
+            })
+        }
+        SchemaNode::Object {
+            properties,
+            additional_properties: AdditionalProperties::Schema(value),
+            meta,
+            ..
+        } if properties.is_empty() && meta.object_constraints().max_properties == Some(1) => {
+            Some(FormDataSlot {
+                naming: FormDataSlotNaming::Caller,
+                value: Cow::Borrowed(value),
+            })
+        }
+        SchemaNode::Any { .. } if slot.from_rest => Some(FormDataSlot {
+            naming: FormDataSlotNaming::Caller,
+            value: Cow::Borrowed(borrowed),
+        }),
+        _ => None,
+    }
+}
+
+/// The Encoding Object a slot of array-modelled `multipart/form-data` is planned with, and the source of the Encoding Object whose RFC 6570 fields were dropped, if they were.
+/// RFC 6570 fields apply to form data (§4.15.1.2), but a styled array or object would be one text part, which a part by position cannot carry: such a value ignores them, and its `contentType`, which they make ignored, so it is sent by the default table, as JSON.
+fn form_data_slot_encoding<'a>(
+    encoding: Option<&'a EncodingObject>,
+    value: &SchemaNode,
+    version: OasVersion,
+    projector: &PrimitiveDomainProjector<'_>,
+) -> (Option<Cow<'a, EncodingObject>>, Option<&'a SourceRef>) {
+    let Some(encoding) = encoding else {
+        return (None, None);
+    };
+    if encoding.has_rfc6570_fields()
+        && default_part_media(
+            value,
+            version,
+            PartPosition::ByPosition,
+            projector,
+            &mut HashSet::new(),
+        )
+        .0 == JSON_PART_MEDIA
+    {
+        let mut unstyled = encoding.clone();
+        unstyled.style = None;
+        unstyled.explode = None;
+        unstyled.allow_reserved = false;
+        unstyled.allow_reserved_explicit = false;
+        unstyled.content_type = None;
+        (Some(Cow::Owned(unstyled)), Some(&encoding.source))
+    } else {
+        (Some(Cow::Borrowed(encoding)), None)
+    }
+}
+
+/// The parts of a request body encoded by position, or `None` when it is not, or when it is array-modelled `multipart/form-data` with an item schema that names no part (OASTS5106).
+fn positional_parts_plan(
+    media: &MediaType,
+    projector: &PrimitiveDomainProjector<'_>,
+) -> Option<PositionalPartsPlan> {
+    positional_parts_from(media, &positional_slots(media, projector)?, projector)
+}
+
+fn positional_parts_from(
+    media: &MediaType,
+    slots: &PositionalSlots<'_>,
+    projector: &PrimitiveDomainProjector<'_>,
+) -> Option<PositionalPartsPlan> {
+    let form_data = media.essence == "multipart/form-data";
+    let part = |slot: &PositionalSlot<'_>| -> Option<PositionalPartPlan> {
+        if !form_data {
+            let property = FormProperty {
+                name: "",
+                schema: slot.schema.clone(),
+                required: slot.required,
+            };
+            let mut value = field_plan(
+                &property,
+                slot.encoding,
+                media,
+                FieldFraming::PerMedia,
+                PartPosition::ByPosition,
+                projector,
+            );
+            // An unnamed part has no Content-Disposition to carry a filename in.
+            value.wrapper.filename = false;
+            return Some(PositionalPartPlan {
+                naming: PartNaming::Unnamed,
+                value,
+                headers: part_headers(slot.encoding, projector).sent,
+            });
+        }
+        let named = form_data_slot(slot, projector)?;
+        let (encoding, _) =
+            form_data_slot_encoding(slot.encoding, &named.value, media.oas_version, projector);
+        let (name, naming) = match named.naming {
+            FormDataSlotNaming::Named(name) => (name, PartNaming::Named(name.to_owned())),
+            FormDataSlotNaming::Caller => ("", PartNaming::Caller),
+        };
+        let property = FormProperty {
+            name,
+            schema: named.value,
+            required: slot.required,
+        };
+        Some(PositionalPartPlan {
+            naming,
+            value: field_plan(
+                &property,
+                encoding.as_deref(),
+                media,
+                FieldFraming::PerMedia,
+                PartPosition::ByPosition,
+                projector,
+            ),
+            headers: Vec::new(),
+        })
+    };
+    let required = slots.prefix.iter().filter(|slot| slot.required).count();
+    let prefix: Vec<PositionalPartPlan> = slots.prefix.iter().map(part).collect::<Option<_>>()?;
+    let rest = match &slots.rest {
+        Some(slot) => Some(part(slot)?),
+        None => None,
+    };
+    // An upload is never checked against a schema, and a nested part's value carries uploads of its own, so where a part can carry either, the parts are counted but not compared.
+    let compares_values = prefix
+        .iter()
+        .chain(&rest)
+        .all(|part| !part.value.admits_upload() && part.value.nested.is_none());
+    let (min_parts, checks) = positional_array_checks(media, compares_values, projector);
+    Some(PositionalPartsPlan {
+        prefix,
+        rest,
+        required,
+        min_parts,
+        checks,
+    })
+}
+
+/// The `minItems` of a body encoded by position and its array keywords as an array schema over the values of its parts (`PositionalPartsPlan::checks`): `minItems`, `maxItems` and `uniqueItems` (OAS 3.2 §4.14.5.2 sends one part per item, so they count and compare parts), and `contains` with its bounds.
+/// `uniqueItems` and `contains` compare part values, so they are left out unless `compares_values` says no part can carry an upload, which is binary data no schema keyword evaluates (OAS 3.2 §4.24.4.3.1).
+fn positional_array_checks(
+    media: &MediaType,
+    compares_values: bool,
+    projector: &PrimitiveDomainProjector<'_>,
+) -> (usize, Option<SchemaNode>) {
+    let meta = projector
+        .resolve_schema(&media.schema)
+        .unwrap_or(&media.schema)
+        .meta();
+    let constraints = meta
+        .array_constraints
+        .as_deref()
+        .map(|constraints| ArrayConstraints {
+            unique_items: constraints.unique_items && compares_values,
+            ..constraints.clone()
+        })
+        .filter(|constraints| {
+            constraints.min_items.is_some()
+                || constraints.max_items.is_some()
+                || constraints.unique_items
+        });
+    let contains = meta
+        .validation_applicators
+        .as_deref()
+        .and_then(|applicators| applicators.contains.clone())
+        .filter(|_| compares_values);
+    let min_parts = constraints
+        .as_ref()
+        .and_then(|constraints| constraints.min_items)
+        .map_or(0, |min| usize::try_from(min).unwrap_or(usize::MAX));
+    if constraints.is_none() && contains.is_none() {
+        return (min_parts, None);
+    }
+    let source = meta.source.clone();
+    let checks = SchemaNode::Array {
+        items: Box::new(SchemaNode::Any {
+            meta: SchemaMeta {
+                source: source.clone(),
+                ..SchemaMeta::default()
+            },
+        }),
+        finite: None,
+        meta: SchemaMeta {
+            array_constraints: constraints.map(Box::new),
+            validation_applicators: contains.map(|contains| {
+                Box::new(ValidationApplicators {
+                    contains: Some(contains),
+                    ..ValidationApplicators::default()
+                })
+            }),
+            source,
+            ..SchemaMeta::default()
+        },
+    };
+    (min_parts, Some(checks))
+}
+
+/// Why a declared part header of a positional part is never sent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SkippedPartHeader {
+    NotToken,
+    Content,
+    Duplicate,
+    Structured,
+    TransferEncoding,
+}
+
+impl SkippedPartHeader {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::NotToken => "its name is not an HTTP field name token (RFC 9110 §5.6.2)",
+            Self::Content => {
+                "it is declared with content, and a part header is sent only from a schema"
+            }
+            Self::Duplicate => "an earlier header of this part has the same name ignoring case",
+            Self::Structured => {
+                "its schema admits an object or an array, which a header value cannot carry"
+            }
+            Self::TransferEncoding => {
+                "it admits a Content-Transfer-Encoding other than 7bit, 8bit or binary"
+            }
+        }
+    }
+}
+
+struct PartHeaders<'a> {
+    sent: Vec<PartHeaderPlan>,
+    skipped: Vec<SkippedHeader<'a>>,
+}
+
+struct SkippedHeader<'a> {
+    name: &'a str,
+    header: &'a EncodingHeader,
+    skip: SkippedPartHeader,
+}
+
+/// The part headers an Encoding Object declares for a positional part, as the ones the caller supplies and the ones never sent.
+/// Content-Type is the part's media type, not a header the Encoding Object sets (§4.15.1.1), and a header whose schema is `false` must never be present, so both are left out silently.
+fn part_headers<'a>(
+    encoding: Option<&'a EncodingObject>,
+    projector: &PrimitiveDomainProjector<'_>,
+) -> PartHeaders<'a> {
+    let mut plans = Vec::new();
+    let mut skipped = Vec::new();
+    let Some(encoding) = encoding else {
+        return PartHeaders {
+            sent: plans,
+            skipped,
+        };
+    };
+    let mut seen = HashSet::new();
+    for (name, header) in &encoding.headers {
+        if name.eq_ignore_ascii_case("content-type")
+            || matches!(
+                projector
+                    .resolve_schema(&header.schema)
+                    .unwrap_or(&header.schema),
+                SchemaNode::Never { .. }
+            )
+        {
+            continue;
+        }
+        let first = seen.insert(name.to_ascii_lowercase());
+        let skip = if name.is_empty() || !name.bytes().all(crate::media::is_tchar) {
+            Some(SkippedPartHeader::NotToken)
+        } else if header.content_media_type.is_some() {
+            Some(SkippedPartHeader::Content)
+        } else if !first {
+            Some(SkippedPartHeader::Duplicate)
+        } else if matches!(
+            projector.project(&header.schema),
+            Projection::Known(domain) if domain.contains(Domain::OBJECT) || domain.contains(Domain::ARRAY)
+        ) {
+            Some(SkippedPartHeader::Structured)
+        } else if name.eq_ignore_ascii_case("content-transfer-encoding")
+            && finite_string_values(&header.schema, projector).is_some_and(|values| {
+                values.is_empty() || values.iter().any(|value| !admitted_cte(value))
+            })
+        {
+            Some(SkippedPartHeader::TransferEncoding)
+        } else {
+            None
+        };
+        match skip {
+            Some(skip) => skipped.push(SkippedHeader { name, header, skip }),
+            None => plans.push(PartHeaderPlan {
+                name: name.clone(),
+                required: header.required,
+                schema: header.schema.clone(),
+            }),
+        }
+    }
+    PartHeaders {
+        sent: plans,
+        skipped,
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1393,14 +2182,15 @@ fn clear_schema_provenance(schema: &mut SchemaNode) {
 }
 
 fn field_plan(
-    name: &str,
-    schema: &SchemaNode,
-    required: bool,
+    property: &FormProperty<'_>,
     encoding: Option<&EncodingObject>,
     media: &MediaType,
-    multipart: bool,
+    framing: FieldFraming,
+    position: PartPosition,
     projector: &PrimitiveDomainProjector<'_>,
 ) -> FormFieldPlan {
+    let multipart = framing != FieldFraming::Urlencoded;
+    let schema = property.schema.as_ref();
     let style_applicable = encoding.is_some_and(|encoding| {
         (!multipart || media.oas_version >= OasVersion::V3_1) && encoding.has_rfc6570_fields()
     });
@@ -1422,10 +2212,20 @@ fn field_plan(
             },
         )
     } else {
-        let (part_media, encoding_source) =
-            content_field_parts(schema, encoding, media.oas_version, multipart, projector);
-        let wrapped = part_media.values.len() > 1 || !part_media.all_concrete;
-        let filename = part_media.binary_upload;
+        let (part_media, encoding_source) = content_field_parts(
+            schema,
+            encoding,
+            media.oas_version,
+            framing,
+            position,
+            projector,
+        );
+        // A part whose caller names the boundary of its bytes is wrapped even under one media type, since the `contentType` carries that boundary.
+        let wrapped = part_media.values.len() > 1
+            || !part_media.all_concrete
+            || part_media.caller_boundary.contains(&true);
+        // A filename travels with an upload, so a part that admits one under some media can carry it.
+        let filename = part_media.payloads.contains(&PayloadKind::Binary);
         let all_concrete = part_media.all_concrete;
         (
             FieldSerializationPlan::Content {
@@ -1439,59 +2239,336 @@ fn field_plan(
             },
         )
     };
+    // A binary upload stays the caller's bytes under a multipart media type: its schema is a string, which never nests.
+    let nested = match &serialization {
+        FieldSerializationPlan::Content { .. } if multipart => nested_request_parts(
+            part_schema(schema, position, projector),
+            encoding,
+            media.oas_version,
+            projector,
+        ),
+        FieldSerializationPlan::Content { .. } | FieldSerializationPlan::Style { .. } => None,
+    };
+    // A schema that constrains nothing is never typed without `null`: it is a string where every media sends text, and `unknown` otherwise.
+    let text_only = serialization.content_media().is_some_and(|media| {
+        media
+            .payloads
+            .iter()
+            .all(|payload| *payload == PayloadKind::Text)
+    });
+    let value_type = if framing == FieldFraming::PerMedia {
+        match projector.project(schema) {
+            Projection::Known(Domain::FULL) if text_only => PartValueType::Text,
+            Projection::Known(domain)
+                if domain.contains(Domain::NULL) && domain != Domain::FULL =>
+            {
+                PartValueType::WithoutNull
+            }
+            _ => PartValueType::Schema,
+        }
+    } else {
+        PartValueType::Schema
+    };
     FormFieldPlan {
-        name: name.to_owned(),
-        required,
+        name: property.name.to_owned(),
+        required: property.required,
         schema: schema.clone(),
         serialization,
         wrapper,
+        position,
+        nested,
+        value_type,
         source: meta_source(schema).clone(),
     }
+}
+
+/// The media type an OpenAPI 3.2 nested multipart part (§4.15.2) is framed under, as a media type of its own carrying the part's schema and its Encoding Object's nested fields, or why the part does not nest.
+/// A part nests when its Encoding Object declares nested `encoding`, `prefixEncoding` or `itemEncoding` and its `contentType` is one concrete `multipart/*` media type; a list or a range leaves the nested media to the caller's choice at call time, which no one nested plan fits.
+/// The nested media type is planned exactly as a request body or response media type would be, so its parts take every rule the outer ones do.
+fn nested_media<'a>(
+    schema: &SchemaNode,
+    encoding: Option<&'a EncodingObject>,
+    version: OasVersion,
+) -> NestedMedia<'a> {
+    let Some(encoding) =
+        encoding.filter(|encoding| version >= OasVersion::V3_2 && declares_nesting(encoding))
+    else {
+        return NestedMedia::Plain;
+    };
+    let single = match encoding.content_type.as_deref() {
+        Some([value]) => crate::media::canonical_encoding_content_type(value).ok(),
+        _ => None,
+    };
+    let Some(parsed) = single.filter(|parsed| {
+        parsed.range_kind == MediaRangeKind::Concrete
+            && media_essence(&parsed.full).starts_with("multipart/")
+    }) else {
+        return NestedMedia::Ignored(encoding, NotNested::MediaChoice);
+    };
+    NestedMedia::Nests(
+        encoding,
+        Box::new(MediaType {
+            essence: media_essence(&parsed.full).to_owned(),
+            raw_name: parsed.full.clone(),
+            full: parsed.full,
+            range_kind: MediaRangeKind::Concrete,
+            schema: schema.clone(),
+            schema_present: true,
+            examples: Vec::new(),
+            encodings: encoding.encodings.clone(),
+            prefix_encodings: encoding.prefix_encodings.clone(),
+            item_encoding: encoding.item_encoding.clone(),
+            item_schema_ignored: false,
+            streaming_marked: false,
+            sequence: None,
+            oas_version: version,
+            source: encoding.source.clone(),
+        }),
+    )
+}
+
+/// Whether an Encoding Object declares nested `encoding`, `prefixEncoding` or `itemEncoding` (OAS 3.2 §4.15.2), the only fields through which oasts frames a part's own multipart body.
+fn declares_nesting(encoding: &EncodingObject) -> bool {
+    !encoding.encodings.is_empty()
+        || !encoding.prefix_encodings.is_empty()
+        || encoding.item_encoding.is_some()
+}
+
+/// Whether a declared media value is one concrete `multipart/*` media type.
+fn concrete_multipart(value: &str) -> bool {
+    crate::media::canonical_encoding_content_type(value).is_ok_and(|parsed| {
+        parsed.range_kind == MediaRangeKind::Concrete
+            && media_essence(&parsed.full).starts_with("multipart/")
+    })
+}
+
+/// Which of an OpenAPI 3.2 multipart part's declared `contentType` values are concrete `multipart/*` media types that oasts does not frame, index-aligned with the declared list, so the part carries their bodies as bytes in both directions.
+/// oasts frames a part's own multipart body only through nested fields under one concrete `multipart/*` media type (`nested_media`), so the one value of an Encoding Object declaring no nested `encoding`, `prefixEncoding` or `itemEncoding` is such a media type; so is each one in the list of a part taking a payload per media type (`FieldFraming::PerMedia`) whose schema constrains nothing, since a list never nests.
+/// Empty before OpenAPI 3.2, for a part with no declared `contentType`, and for any other list.
+fn unframed_multipart_media(
+    schema: &SchemaNode,
+    encoding: Option<&EncodingObject>,
+    version: OasVersion,
+    framing: FieldFraming,
+    projector: &PrimitiveDomainProjector<'_>,
+) -> Vec<bool> {
+    let Some((encoding, declared)) = encoding
+        .filter(|_| version >= OasVersion::V3_2 && framing != FieldFraming::Urlencoded)
+        .and_then(|encoding| Some((encoding, encoding.content_type.as_deref()?)))
+    else {
+        return Vec::new();
+    };
+    match declared {
+        [value] if !declares_nesting(encoding) => vec![concrete_multipart(value)],
+        [_, _, ..]
+            if framing == FieldFraming::PerMedia && unconstrained_part(schema, projector) =>
+        {
+            declared
+                .iter()
+                .map(|value| concrete_multipart(value))
+                .collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Whether every declared media of a part is carried as bytes, with at least one an unframed `multipart/*` media type (`unframed_multipart_media`): the part is then bytes as a whole, as a part declared with byte media only is.
+fn unframed_multipart_bytes(
+    schema: &SchemaNode,
+    declared: &[String],
+    unframed: &[bool],
+    projector: &PrimitiveDomainProjector<'_>,
+) -> bool {
+    unframed.contains(&true)
+        && unframed.iter().zip(declared).all(|(unframed, value)| {
+            *unframed
+                || (unconstrained_part(schema, projector)
+                    && binary_only_media(std::slice::from_ref(value)))
+        })
+}
+
+enum NestedMedia<'a> {
+    /// The part declares no nesting, so it keeps its value's payload.
+    Plain,
+    /// The part declares nesting that cannot apply, for the reason given.
+    Ignored(&'a EncodingObject, NotNested),
+    /// The part nests through this Encoding Object, framed under this media type.
+    Nests(&'a EncodingObject, Box<MediaType>),
+}
+
+/// Why a part whose Encoding Object declares nesting is not nested.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NotNested {
+    MediaChoice,
+    BinaryUpload,
+    Shape(NotPositional),
+    /// Nested array-modelled `multipart/form-data` whose item at this position names no part.
+    UnnamedItem(usize),
+}
+
+impl NotNested {
+    fn reason(self) -> Cow<'static, str> {
+        match self {
+            Self::MediaChoice => Cow::Borrowed(
+                "its contentType is not one concrete multipart media type, so the part is not nested",
+            ),
+            Self::BinaryUpload => Cow::Borrowed(
+                "the part is a binary upload, so it is sent as the caller's bytes, not nested",
+            ),
+            Self::Shape(NotPositional::Composed) => Cow::Borrowed(
+                "the value it carries is an array only through allOf, oneOf or anyOf, which nesting by position does not resolve",
+            ),
+            Self::Shape(_) => Cow::Borrowed(
+                "the value it carries is not an array schema, so its nested parts are not ordered by position",
+            ),
+            Self::UnnamedItem(index) => Cow::Owned(format!(
+                "item {index} of its array-modelled multipart/form-data value is not an object with exactly one property, which names the part, so the part is not nested"
+            )),
+        }
+    }
+}
+
+/// The first slot of nested array-modelled `multipart/form-data` whose item names no part, which leaves the part not nested.
+fn unnamed_form_data_item(
+    slots: &PositionalSlots<'_>,
+    projector: &PrimitiveDomainProjector<'_>,
+) -> Option<usize> {
+    slots
+        .indexed()
+        .find(|(_, slot)| form_data_slot(slot, projector).is_none())
+        .map(|(index, _)| index)
+}
+
+/// How a request part whose Encoding Object declares nesting is split, or why it is not: by position for an array value (§4.14.5.2), and by name for an object value under `multipart/form-data` (§4.14.5.1).
+/// Unlike a request body, a nested part with no array schema nests too, its parts constrained by nothing, because it has no raw bytes of its own to fall back to.
+/// A nested `multipart/form-data` value whose item names no part is not nested.
+fn nested_request_decision<'a>(
+    schema: &SchemaNode,
+    encoding: Option<&'a EncodingObject>,
+    version: OasVersion,
+    projector: &PrimitiveDomainProjector<'_>,
+) -> Result<Option<NestedPartsPlan>, (&'a EncodingObject, NotNested)> {
+    let (source, nested) = match nested_media(schema, encoding, version) {
+        NestedMedia::Plain => return Ok(None),
+        NestedMedia::Ignored(encoding, reason) => return Err((encoding, reason)),
+        NestedMedia::Nests(encoding, nested) => (encoding, nested),
+    };
+    match positional_slots_of(&nested, projector, PositionalDirection::Request, true) {
+        Ok(slots) => Ok(positional_parts_from(&nested, &slots, projector)
+            .map(|parts| NestedPartsPlan::Positional(Box::new(parts)))),
+        Err(_)
+            if nested.essence == "multipart/form-data"
+                && collect_form_properties(&nested.schema, projector).is_ok() =>
+        {
+            Ok(Some(NestedPartsPlan::Named(form_fields(
+                &nested,
+                FieldFraming::PerMedia,
+                projector,
+            ))))
+        }
+        Err(reason) => Err((source, NotNested::Shape(reason))),
+    }
+}
+
+fn nested_request_parts(
+    schema: &SchemaNode,
+    encoding: Option<&EncodingObject>,
+    version: OasVersion,
+    projector: &PrimitiveDomainProjector<'_>,
+) -> Option<NestedPartsPlan> {
+    nested_request_decision(schema, encoding, version, projector)
+        .ok()
+        .flatten()
 }
 
 /// Plans a content-serialized form field's admitted media and payload kinds.
 ///
 /// A field is a binary upload when its schema says so (`format: binary`, or the version's binary default), or, in a multipart body only, when its schema constrains nothing and its Encoding Object's `contentType` admits only byte media (`binary_only_part`): in every OpenAPI version that media type is then the one thing the document says about the payload.
 /// Urlencoded body and querystring fields never take the second rule, because those formats are text.
+/// Under `FieldFraming::PerMedia` the rule applies per admitted media type instead: a part whose schema constrains nothing and whose list mixes text and byte media takes bytes for each byte-only media type and keeps the payload of the others, so it is not a binary upload as a whole.
 fn content_field_parts(
     schema: &SchemaNode,
     encoding: Option<&EncodingObject>,
     version: OasVersion,
-    multipart: bool,
+    framing: FieldFraming,
+    position: PartPosition,
     projector: &PrimitiveDomainProjector<'_>,
 ) -> (PartMediaPlan, Option<SourceRef>) {
+    let multipart = framing != FieldFraming::Urlencoded;
     let resolved = projector.resolve_schema(schema).unwrap_or(schema);
     // Parse each declared media once, taking both facets from that single parse: the canonical
     // string and whether it is a concrete media (not a range). The default-media branch is always a
     // concrete literal, so it needs no parse.
-    let (values, all_concrete, binary_upload, declared) =
-        match encoding.and_then(|encoding| encoding.content_type.as_ref()) {
-            None => {
-                let (media, binary) =
-                    default_part_media(schema, version, projector, &mut HashSet::new());
-                (vec![media.to_owned()], true, binary, false)
-            }
-            Some(values) => {
-                let mut canonicals = Vec::with_capacity(values.len());
-                let mut all_concrete = true;
-                for value in values {
-                    match crate::media::canonical_encoding_content_type(value) {
-                        Ok(parsed) => {
-                            all_concrete &= parsed.range_kind == MediaRangeKind::Concrete;
-                            canonicals.push(parsed.full);
-                        }
-                        Err(()) => {
-                            all_concrete = false;
-                            canonicals.push(value.clone());
-                        }
+    let (values, all_concrete, binary_upload, declared, byte_arms, caller_boundary) = match encoding
+        .and_then(|encoding| encoding.content_type.as_ref())
+    {
+        None => {
+            let (media, binary) =
+                default_part_media(schema, version, position, projector, &mut HashSet::new());
+            (
+                vec![media.to_owned()],
+                true,
+                binary,
+                false,
+                Vec::new(),
+                Vec::new(),
+            )
+        }
+        Some(values) => {
+            let mut canonicals = Vec::with_capacity(values.len());
+            let mut all_concrete = true;
+            for value in values {
+                match crate::media::canonical_encoding_content_type(value) {
+                    Ok(parsed) => {
+                        all_concrete &= parsed.range_kind == MediaRangeKind::Concrete;
+                        canonicals.push(parsed.full);
+                    }
+                    Err(()) => {
+                        all_concrete = false;
+                        canonicals.push(value.clone());
                     }
                 }
-                let binary_upload = explicit_binary_upload(schema, projector, &mut HashSet::new())
-                    || (multipart
-                        && binary_only_part(part_schema(schema, projector), values, projector));
-                (canonicals, all_concrete, binary_upload, true)
             }
-        };
+            let part = part_schema(schema, position, projector);
+            let unframed = unframed_multipart_media(part, encoding, version, framing, projector);
+            let binary_upload = explicit_binary_upload(
+                schema,
+                position,
+                projector,
+                &mut HashSet::new(),
+                &mut HashSet::new(),
+            ) || (multipart && binary_only_part(part, values, projector))
+                || unframed_multipart_bytes(part, values, &unframed, projector);
+            let byte_arms = if framing == FieldFraming::PerMedia
+                && !binary_upload
+                && unconstrained_part(part, projector)
+            {
+                values
+                    .iter()
+                    .enumerate()
+                    .map(|(index, value)| {
+                        unframed.get(index).copied().unwrap_or(false)
+                            || binary_only_media(std::slice::from_ref(value))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let caller_boundary = if unframed.contains(&true) {
+                unframed
+            } else {
+                Vec::new()
+            };
+            (
+                canonicals,
+                all_concrete,
+                binary_upload,
+                true,
+                byte_arms,
+                caller_boundary,
+            )
+        }
+    };
     // A binary upload is binary for every admitted media, independent of the media string, so it
     // short-circuits the per-value classification (which is only ever reached with `binary_upload`
     // false). Each value gets a fresh cycle-guard set — a cycle is per-traversal.
@@ -1500,7 +2577,14 @@ fn content_field_parts(
     } else {
         values
             .iter()
-            .map(|value| content_payload_kind(resolved, value, projector, &mut HashSet::new()))
+            .enumerate()
+            .map(|(index, value)| {
+                if byte_arms.get(index).copied().unwrap_or(false) {
+                    PayloadKind::Binary
+                } else {
+                    content_payload_kind(resolved, value, position, projector, &mut HashSet::new())
+                }
+            })
             .collect()
     };
     (
@@ -1510,29 +2594,54 @@ fn content_field_parts(
             all_concrete,
             binary_upload,
             declared,
+            caller_boundary,
         },
         encoding.map(|encoding| encoding.source.clone()),
     )
 }
 
+/// Whether a part schema declares `format: binary`, through `$ref` chains, a lowered conjunction's branches and, by name, an array's `items`.
+/// The caller seeds `visited` and `path`; a ref-cyclic array, or a branch referring back to a schema the walk is inside (`PrimitiveDomainProjector::walk_resolved`), is not an upload.
 fn explicit_binary_upload(
     schema: &SchemaNode,
+    position: PartPosition,
     projector: &PrimitiveDomainProjector<'_>,
     visited: &mut HashSet<(String, String)>,
+    path: &mut HashSet<usize>,
 ) -> bool {
-    let resolved = projector.resolve_schema(schema).unwrap_or(schema);
+    projector.walk_resolved(schema, path, std::convert::identity, |resolved, path| {
+        explicit_binary_upload_of(
+            resolved.unwrap_or(schema),
+            position,
+            projector,
+            visited,
+            path,
+        )
+    })
+}
+
+fn explicit_binary_upload_of(
+    resolved: &SchemaNode,
+    position: PartPosition,
+    projector: &PrimitiveDomainProjector<'_>,
+    visited: &mut HashSet<(String, String)>,
+    path: &mut HashSet<usize>,
+) -> bool {
     match resolved {
         SchemaNode::Primitive {
             ty: PrimitiveType::String,
             format: Some(format),
             ..
         } => format == "binary",
-        SchemaNode::Array { items, .. } if enter_array_items(items, visited) => {
-            explicit_binary_upload(items, projector, visited)
+        // By name an array of uploads is one upload per part; by position the array is one part's whole value.
+        SchemaNode::Array { items, .. }
+            if position == PartPosition::ByName && enter_array_items(items, visited) =>
+        {
+            explicit_binary_upload(items, position, projector, visited, path)
         }
         SchemaNode::AllOf { branches, .. } => branches
             .iter()
-            .any(|branch| explicit_binary_upload(branch, projector, visited)),
+            .any(|branch| explicit_binary_upload(branch, position, projector, visited, path)),
         SchemaNode::Ref { .. }
         | SchemaNode::Primitive { .. }
         | SchemaNode::Finite { .. }
@@ -1547,13 +2656,14 @@ fn explicit_binary_upload(
     }
 }
 
-/// The schema one part of a by-name multipart field carries: an array property is sent as one part per item (OAS 3.2 §4.14.5.1), so its `items`, one level deep, and otherwise the schema itself.
+/// The schema one part of a multipart field carries: by name an array property is sent as one part per item (OAS 3.2 §4.14.5.1), so its `items`, one level deep, and otherwise, and always by position, the schema itself.
 fn part_schema<'a>(
     schema: &'a SchemaNode,
+    position: PartPosition,
     projector: &'a PrimitiveDomainProjector<'_>,
 ) -> &'a SchemaNode {
     match projector.resolve_schema(schema).unwrap_or(schema) {
-        SchemaNode::Array { items, .. } => items,
+        SchemaNode::Array { items, .. } if position == PartPosition::ByName => items,
         _ => schema,
     }
 }
@@ -1565,11 +2675,15 @@ fn binary_only_part(
     declared: &[String],
     projector: &PrimitiveDomainProjector<'_>,
 ) -> bool {
+    unconstrained_part(schema, projector) && binary_only_media(declared)
+}
+
+/// The schema half of `binary_only_part`: the part schema is known to admit every JSON type and has no `contentEncoding` or typeless `format: byte`, so its declared media alone say what the part carries.
+fn unconstrained_part(schema: &SchemaNode, projector: &PrimitiveDomainProjector<'_>) -> bool {
     let resolved = projector.resolve_schema(schema).unwrap_or(schema);
     projector.project(resolved) == Projection::Known(Domain::FULL)
-        && resolved_content_encoding(schema, projector).is_none()
-        && !resolved_byte_format(schema, projector)
-        && binary_only_media(declared)
+        && resolved_content_encoding(schema, projector, &mut HashSet::new()).is_none()
+        && !resolved_byte_format(schema, projector, &mut HashSet::new())
 }
 
 /// Whether every media type in an Encoding Object's `contentType` list carries bytes rather than a string: none is JSON, a JSON text sequence (`application/jsonl`, `application/x-ndjson`, `application/json-seq`, `+json-seq`), `text/*`, XML, YAML (`application/yaml`, `application/x-yaml`, `+yaml`), another textual application type (`application/javascript`, `application/ecmascript`, `application/sql`, `application/graphql`, `application/toml`, `application/xml-dtd`), `application/x-www-form-urlencoded`, `message/*` or `multipart/*`.
@@ -1610,30 +2724,41 @@ fn binary_only_media(declared: &[String]) -> bool {
 }
 
 /// Whether a part schema declares the typeless `format: byte`, resolved through `$ref` chains and a lowered conjunction's branches as `resolved_content_encoding` resolves its annotation.
-fn resolved_byte_format(schema: &SchemaNode, projector: &PrimitiveDomainProjector<'_>) -> bool {
-    let resolved = projector.resolve_schema(schema).unwrap_or(schema);
-    resolved.meta().byte_format
-        || matches!(resolved, SchemaNode::AllOf { branches, .. } if branches.iter().any(|branch| resolved_byte_format(branch, projector)))
+/// The caller seeds `path` (`PrimitiveDomainProjector::walk_resolved`); a branch referring back to a schema the walk is inside counts as an unresolvable ref.
+fn resolved_byte_format(
+    schema: &SchemaNode,
+    projector: &PrimitiveDomainProjector<'_>,
+    path: &mut HashSet<usize>,
+) -> bool {
+    projector.walk_resolved(schema, path, std::convert::identity, |resolved, path| {
+        let resolved = resolved.unwrap_or(schema);
+        resolved.meta().byte_format
+            || matches!(resolved, SchemaNode::AllOf { branches, .. } if branches.iter().any(|branch| resolved_byte_format(branch, projector, path)))
+    })
 }
 
 /// The `contentEncoding` in effect for a part schema, resolved through `$ref` chains and the
 /// branches of a lowered conjunction. `SchemaMeta::split_for_conjunction` moves the annotation onto
 /// the synthetic typed branch, so a `{$ref, contentEncoding}` part carries it on a sibling of the
 /// shape branch; this reunites them the way the classifier folds a conjunction's shape.
+/// The caller seeds `path` (`PrimitiveDomainProjector::walk_resolved`); a branch referring back to a schema the walk is inside counts as an unresolvable ref.
 fn resolved_content_encoding<'a>(
     schema: &'a SchemaNode,
     projector: &'a PrimitiveDomainProjector<'_>,
+    path: &mut HashSet<usize>,
 ) -> Option<&'a str> {
-    let resolved = projector.resolve_schema(schema).unwrap_or(schema);
-    if let Some(encoding) = resolved.meta().content_encoding.as_deref() {
-        return Some(encoding);
-    }
-    match resolved {
-        SchemaNode::AllOf { branches, .. } => branches
-            .iter()
-            .find_map(|branch| resolved_content_encoding(branch, projector)),
-        _ => None,
-    }
+    projector.walk_resolved(schema, path, std::convert::identity, |resolved, path| {
+        let resolved = resolved.unwrap_or(schema);
+        if let Some(encoding) = resolved.meta().content_encoding.as_deref() {
+            return Some(encoding);
+        }
+        match resolved {
+            SchemaNode::AllOf { branches, .. } => branches
+                .iter()
+                .find_map(|branch| resolved_content_encoding(branch, projector, path)),
+            _ => None,
+        }
+    })
 }
 
 // The media component is always a static literal, so it is returned borrowed: `diagnose_form_media`
@@ -1643,24 +2768,74 @@ fn resolved_content_encoding<'a>(
 fn default_part_media(
     schema: &SchemaNode,
     version: OasVersion,
+    position: PartPosition,
     projector: &PrimitiveDomainProjector<'_>,
     visited: &mut HashSet<(String, String)>,
 ) -> (&'static str, bool) {
-    let encoding = resolved_content_encoding(schema, projector);
-    default_part_media_impl(schema, version, encoding, false, projector, visited)
+    let encoding = resolved_content_encoding(schema, projector, &mut HashSet::new());
+    // A positional part's value is already one item of the body array, as an item of a by-name array property is.
+    let nested = position == PartPosition::ByPosition;
+    default_part_media_impl(
+        schema,
+        version,
+        encoding,
+        nested,
+        projector,
+        visited,
+        &mut HashSet::new(),
+    )
 }
 
 // `encoding` is the part's effective `contentEncoding`, resolved once through `$ref`/conjunction branches so it reaches the shape branch even when `split_for_conjunction` moved it to a sibling.
 // `nested` says the schema is already an array's item: the value one part carries.
-fn default_part_media_impl(
-    schema: &SchemaNode,
+// `path` holds the ref targets the conjunction walk is inside, each with the `nested` and `encoding` it was entered under (`PrimitiveDomainProjector::walk_resolved`); a branch referring back to one of them under the same two counts as an unresolvable ref.
+fn default_part_media_impl<'e>(
+    schema: &'e SchemaNode,
     version: OasVersion,
-    encoding: Option<&str>,
+    encoding: Option<&'e str>,
     nested: bool,
-    projector: &PrimitiveDomainProjector<'_>,
+    projector: &'e PrimitiveDomainProjector<'_>,
     visited: &mut HashSet<(String, String)>,
+    path: &mut HashSet<PartMediaWalk<'e>>,
 ) -> (&'static str, bool) {
-    let resolved = projector.resolve_schema(schema).unwrap_or(schema);
+    projector.walk_resolved(
+        schema,
+        path,
+        |index| (index, nested, encoding),
+        |resolved, path| {
+            let resolved = resolved.unwrap_or(schema);
+            default_part_media_of(
+                resolved, version, encoding, nested, projector, visited, path,
+            )
+        },
+    )
+}
+
+/// A ref target the default part media walk is inside, with the `nested` and `encoding` it was entered under: re-entering it under both again repeats the walk exactly, while re-entering it under either changed can still end, as an array inside a part does at the OAS 3.2 `array` row.
+type PartMediaWalk<'e> = (usize, bool, Option<&'e str>);
+
+/// The `path` a walk takes below an array's `items` that `enter_array_items` admitted: a `$ref` item is now in `visited`, which bounds every cycle through it, so the walk below it starts afresh in `fresh` and may re-enter the ref targets above it, until `visited` refuses the item again; an inline item keeps `path`, so a cycle that returns through a conjunction branch rather than a `$ref` item is still cut.
+fn below_items<'p, K>(
+    items: &SchemaNode,
+    path: &'p mut HashSet<K>,
+    fresh: &'p mut HashSet<K>,
+) -> &'p mut HashSet<K> {
+    if matches!(items, SchemaNode::Ref { .. }) {
+        fresh
+    } else {
+        path
+    }
+}
+
+fn default_part_media_of<'e>(
+    resolved: &'e SchemaNode,
+    version: OasVersion,
+    encoding: Option<&'e str>,
+    nested: bool,
+    projector: &'e PrimitiveDomainProjector<'_>,
+    visited: &mut HashSet<(String, String)>,
+    path: &mut HashSet<PartMediaWalk<'e>>,
+) -> (&'static str, bool) {
     match resolved {
         SchemaNode::Ref { .. } => ("application/octet-stream", false),
         SchemaNode::Primitive {
@@ -1688,8 +2863,16 @@ fn default_part_media_impl(
         }
         SchemaNode::Array { items, .. } if enter_array_items(items, visited) => {
             // An array's items carry their own encoding, not the array-level one.
-            let items_encoding = resolved_content_encoding(items, projector);
-            default_part_media_impl(items, version, items_encoding, true, projector, visited)
+            let items_encoding = resolved_content_encoding(items, projector, &mut HashSet::new());
+            default_part_media_impl(
+                items,
+                version,
+                items_encoding,
+                true,
+                projector,
+                visited,
+                below_items(items, path, &mut HashSet::new()),
+            )
         }
         SchemaNode::Array { .. } => ("text/plain", false),
         SchemaNode::Any { .. } | SchemaNode::Finite { .. } if version >= OasVersion::V3_1 => {
@@ -1707,7 +2890,9 @@ fn default_part_media_impl(
             branches
                 .iter()
                 .map(|branch| {
-                    default_part_media_impl(branch, version, encoding, nested, projector, visited)
+                    default_part_media_impl(
+                        branch, version, encoding, nested, projector, visited, path,
+                    )
                 })
                 .find(|(media, _)| *media != "text/plain")
                 .unwrap_or(("text/plain", false))
@@ -1731,9 +2916,10 @@ fn multipart_response_plan(
     schema: &SchemaNode,
     encodings: &[(String, EncodingObject)],
     version: OasVersion,
+    framing: FieldFraming,
     projector: &PrimitiveDomainProjector<'_>,
     sink: &mut DiagnosticSink,
-) -> MultipartResponsePlan {
+) -> NamedMultipartResponsePlan {
     // Nothing constrains the part, so the property renders as `unknown` and the wire classifies it.
     // The node is synthesized rather than borrowed from the object: the object's own schema would
     // render as the whole decoded type, which is not what an undeclared part carries.
@@ -1743,6 +2929,8 @@ fn multipart_response_plan(
         schema: SchemaNode::Any {
             meta: SchemaNode::meta(schema).clone(),
         },
+        nested: None,
+        selected: Vec::new(),
     };
     let Some(SchemaNode::Object {
         properties,
@@ -1750,7 +2938,7 @@ fn multipart_response_plan(
         ..
     }) = projector.resolve_schema(schema)
     else {
-        return MultipartResponsePlan {
+        return NamedMultipartResponsePlan {
             parts: Vec::new(),
             additional: open_fallback(schema),
             open: true,
@@ -1768,8 +2956,15 @@ fn multipart_response_plan(
                 .get(name.as_str())
                 .copied()
                 .filter(|encoding| !encoding.has_rfc6570_fields());
-            let declared = encoding.and_then(|encoding| encoding.content_type.as_deref());
-            let (shape, refused) = multipart_response_shape(property, declared, version, projector);
+            let (shape, refused) = multipart_response_shape(
+                property,
+                encoding,
+                version,
+                (PartPosition::ByName, framing),
+                projector,
+                &format!("'{name}'"),
+                sink,
+            );
             if let (Some(encoding), Some(refused)) = (encoding, refused) {
                 sink.push(source_diagnostic(
                     CODE_RESPONSE_PART_CONTENT_TYPE_IGNORED,
@@ -1791,7 +2986,16 @@ fn multipart_response_plan(
     let (additional, open) = match additional_properties {
         AdditionalProperties::Schema(additional)
         | AdditionalProperties::Allowed(Some(additional)) => (
-            multipart_response_shape(additional, None, version, projector).0,
+            multipart_response_shape(
+                additional,
+                None,
+                version,
+                (PartPosition::ByName, framing),
+                projector,
+                "",
+                sink,
+            )
+            .0,
             true,
         ),
         AdditionalProperties::Allowed(None) => (open_fallback(schema), true),
@@ -1800,32 +3004,320 @@ fn multipart_response_plan(
         // emitted index signature goes away.
         AdditionalProperties::Forbidden => (open_fallback(schema), false),
     };
-    MultipartResponsePlan {
+    NamedMultipartResponsePlan {
         parts,
         additional,
         open,
     }
 }
 
+/// Plans the slots of an OpenAPI 3.2 multipart response decoded by position, or `None` when it is not.
+///
+/// A slot's declared `contentType` comes from its Encoding Object, `prefixEncoding[i]` or `itemEncoding`, and replaces the schema-derived decoding where `declared_response_payload` lets it, with OASTS5114 for a refused `text/*` value, reported once per Encoding Object.
+/// A slot of array-modelled `multipart/form-data` decodes its item's single property, ignoring the `contentType` of an Encoding Object whose RFC 6570 fields make it ignored, and surfaces no part header (RFC 7578 §4.8).
+/// A slot of any other multipart media type surfaces the part headers its Encoding Object declares and a request part could send (`part_headers`).
+fn positional_response_plan(
+    media: &MediaType,
+    projector: &PrimitiveDomainProjector<'_>,
+    sink: &mut DiagnosticSink,
+) -> Option<PositionalResponsePlan> {
+    let slots = positional_decision(media, projector, PositionalDirection::Response)?.ok()?;
+    positional_response_from(media, &slots, projector, sink)
+}
+
+fn positional_response_from(
+    media: &MediaType,
+    slots: &PositionalSlots<'_>,
+    projector: &PrimitiveDomainProjector<'_>,
+    sink: &mut DiagnosticSink,
+) -> Option<PositionalResponsePlan> {
+    let form_data = media.essence == "multipart/form-data";
+    let mut reported: Vec<SourceRef> = Vec::new();
+    let mut part = |index: usize, slot: &PositionalSlot<'_>| -> Option<PositionalResponsePart> {
+        let (naming, value, encoding, headers) = if form_data {
+            let named = form_data_slot(slot, projector)?;
+            let naming = match named.naming {
+                FormDataSlotNaming::Named(name) => PartNaming::Named(name.to_owned()),
+                FormDataSlotNaming::Caller => PartNaming::Caller,
+            };
+            let encoding = slot
+                .encoding
+                .filter(|encoding| !encoding.has_rfc6570_fields());
+            (naming, named.value, encoding, Vec::new())
+        } else {
+            let headers = part_headers(slot.encoding, projector).sent;
+            (
+                PartNaming::Unnamed,
+                slot.schema.clone(),
+                slot.encoding,
+                headers,
+            )
+        };
+        let (shape, refused) = multipart_response_shape(
+            &value,
+            encoding,
+            media.oas_version,
+            (PartPosition::ByPosition, FieldFraming::PerMedia),
+            projector,
+            &index.to_string(),
+            sink,
+        );
+        if let (Some(encoding), Some(refused)) = (encoding, refused)
+            && !reported.contains(&encoding.source)
+        {
+            reported.push(encoding.source.clone());
+            sink.push(source_diagnostic(
+                CODE_RESPONSE_PART_CONTENT_TYPE_IGNORED,
+                format!(
+                    "multipart response part {index} declares contentType {refused:?}, but its schema admits no string, so the part decodes as {} instead",
+                    shape.payload.as_str()
+                ),
+                &encoding.source,
+                Severity::Warning,
+            ));
+        }
+        Some(PositionalResponsePart {
+            naming,
+            shape,
+            headers,
+        })
+    };
+    let required = slots.prefix.iter().filter(|slot| slot.required).count();
+    let opens_rest = slots.rest.is_some();
+    // The rest slot comes last, at the first position past the prefix.
+    slots
+        .indexed()
+        .map(|(index, slot)| part(index, slot))
+        .collect::<Option<Vec<_>>>()
+        .map(|mut prefix| {
+            let rest = if opens_rest { prefix.pop() } else { None };
+            PositionalResponsePlan {
+                prefix,
+                closed: rest.is_none(),
+                rest,
+                required,
+            }
+        })
+}
+
+/// `label` names the part in a diagnostic about its nesting: its quoted name, or its index for a part decoded by position.
+/// `part` says how the part relates to its value and how it is framed: under `FieldFraming::PerMedia`, a part that constrains nothing and whose declared media mix text and byte media decodes by the media it arrives under (`per_media_response_payloads`).
 fn multipart_response_shape(
     schema: &SchemaNode,
-    declared: Option<&[String]>,
+    encoding: Option<&EncodingObject>,
     version: OasVersion,
+    part: (PartPosition, FieldFraming),
     projector: &PrimitiveDomainProjector<'_>,
+    label: &str,
+    sink: &mut DiagnosticSink,
 ) -> (MultipartResponseShape, Option<String>) {
+    let (position, framing) = part;
+    let declared = encoding.and_then(|encoding| encoding.content_type.as_deref());
     let mut visited = HashSet::new();
     let resolved = projector.resolve_schema(schema).unwrap_or(schema);
-    let repeated = matches!(resolved, SchemaNode::Array { .. });
-    let derived = multipart_response_payload(schema, version, false, projector, &mut visited);
-    let (payload, refused) = declared.map_or((derived, None), |declared| {
-        declared_response_payload(resolved, declared, derived, projector)
-    });
+    let by_name = position == PartPosition::ByName;
+    let repeated = by_name && matches!(resolved, SchemaNode::Array { .. });
+    let derived = multipart_response_payload(schema, version, !by_name, projector, &mut visited);
+    let part = part_schema(schema, position, projector);
+    let unframed = unframed_multipart_media(part, encoding, version, framing, projector);
+    report_unframed_multipart(encoding, &unframed, label, sink);
+    let whole_bytes = declared
+        .is_some_and(|declared| unframed_multipart_bytes(part, declared, &unframed, projector));
+    let selected = match declared {
+        Some(declared) if framing == FieldFraming::PerMedia && !whole_bytes => {
+            per_media_response_payloads(part, declared, &unframed, projector)
+        }
+        _ => Vec::new(),
+    };
+    let (payload, refused) = if whole_bytes {
+        (MultipartResponsePayload::Binary, None)
+    } else if selected.is_empty() {
+        declared.map_or((derived, None), |declared| {
+            declared_response_payload(resolved, declared, derived, position, projector)
+        })
+    } else {
+        (MultipartResponsePayload::Selected, None)
+    };
+    let nested = nested_response_parts(
+        part_schema(schema, position, projector),
+        encoding,
+        version,
+        projector,
+        label,
+        sink,
+    );
     let shape = MultipartResponseShape {
         payload,
         repeated,
         schema: schema.clone(),
+        nested,
+        selected,
     };
     (shape, refused)
+}
+
+/// The payload each declared media type of a part decodes to, when the part constrains nothing and its media mix text and byte media, and nothing otherwise: bytes for a byte-only media type (`binary_only_media`) or an unframed `multipart/*` one (`unframed`, from `unframed_multipart_media`), JSON for a JSON one and text for any other, as the request side sends them, unless one of them leaves the payload undecided.
+fn per_media_response_payloads(
+    schema: &SchemaNode,
+    declared: &[String],
+    unframed: &[bool],
+    projector: &PrimitiveDomainProjector<'_>,
+) -> Vec<(String, PayloadKind)> {
+    if !unconstrained_part(schema, projector) {
+        return Vec::new();
+    }
+    // A media type that can match bytes and text alike (`*/*`, `application/*`, `message/*`), or a `multipart/*` range whose bytes a string would corrupt, leaves the part decoding by its own Content-Type.
+    let arms = declared
+        .iter()
+        .enumerate()
+        .map(|(index, value)| {
+            let Ok(parsed) = crate::media::canonical_encoding_content_type(value) else {
+                return Some((value.clone(), PayloadKind::Text));
+            };
+            let essence = media_essence(&parsed.full);
+            let payload = if unframed.get(index).copied().unwrap_or(false)
+                || binary_only_media(std::slice::from_ref(value))
+            {
+                PayloadKind::Binary
+            } else if is_json(essence) {
+                PayloadKind::Json
+            } else if essence.starts_with("multipart/")
+                || matches!(essence, "*/*" | "application/*" | "message/*")
+            {
+                return None;
+            } else {
+                PayloadKind::Text
+            };
+            Some((parsed.full, payload))
+        })
+        .collect::<Option<Vec<_>>>();
+    let Some(arms) = arms else {
+        return Vec::new();
+    };
+    let bytes = arms
+        .iter()
+        .filter(|(_, payload)| *payload == PayloadKind::Binary)
+        .count();
+    if bytes == 0 || bytes == arms.len() {
+        return Vec::new();
+    }
+    arms
+}
+
+/// How a response part whose Encoding Object declares nesting decodes its own body (§4.15.2), as the request side splits it, or `None` when the part does not nest; nesting that cannot apply is reported (OASTS5116) where it declares `prefixEncoding` or `itemEncoding`.
+/// A nested part's value with no array schema nests, its parts decoded by their own Content-Type, as an unconstrained response's are.
+fn nested_response_parts(
+    schema: &SchemaNode,
+    encoding: Option<&EncodingObject>,
+    version: OasVersion,
+    projector: &PrimitiveDomainProjector<'_>,
+    label: &str,
+    sink: &mut DiagnosticSink,
+) -> Option<MultipartResponsePlan> {
+    let (source, nested) = match nested_media(schema, encoding, version) {
+        NestedMedia::Plain => return None,
+        NestedMedia::Ignored(encoding, reason) => {
+            report_ignored_nesting(encoding, reason, label, sink);
+            return None;
+        }
+        NestedMedia::Nests(encoding, nested) => (encoding, nested),
+    };
+    match positional_slots_of(&nested, projector, PositionalDirection::Response, true) {
+        Ok(slots) => {
+            let plan = positional_response_from(&nested, &slots, projector, sink);
+            if let Some(index) =
+                unnamed_form_data_item(&slots, projector).filter(|_| plan.is_none())
+            {
+                report_ignored_nesting(source, NotNested::UnnamedItem(index), label, sink);
+            }
+            plan.map(|plan| MultipartResponsePlan::Positional(Box::new(plan)))
+        }
+        Err(_)
+            if nested.essence == "multipart/form-data"
+                && collect_form_properties(&nested.schema, projector).is_ok() =>
+        {
+            Some(MultipartResponsePlan::Named(Box::new(
+                multipart_response_plan(
+                    &nested.schema,
+                    &nested.encodings,
+                    version,
+                    FieldFraming::PerMedia,
+                    projector,
+                    sink,
+                ),
+            )))
+        }
+        Err(reason) => {
+            report_ignored_nesting(source, NotNested::Shape(reason), label, sink);
+            None
+        }
+    }
+}
+
+/// Reports a part's `prefixEncoding` and `itemEncoding` that describe no part, because the part does not nest (OASTS5116), once however many slots share the Encoding Object.
+fn report_ignored_nesting(
+    encoding: &EncodingObject,
+    reason: NotNested,
+    label: &str,
+    sink: &mut DiagnosticSink,
+) {
+    // Only a part declaring at least one nested field gets here.
+    let declared = [
+        (!encoding.encodings.is_empty(), "encoding"),
+        (!encoding.prefix_encodings.is_empty(), "prefixEncoding"),
+        (encoding.item_encoding.is_some(), "itemEncoding"),
+    ]
+    .into_iter()
+    .filter_map(|(present, field)| present.then_some(field))
+    .collect::<Vec<_>>();
+    let joined = declared.join(", ");
+    let fields = match joined.rsplit_once(", ") {
+        Some((head, last)) => format!("{head} and {last}"),
+        None => joined,
+    };
+    let verb = if declared.len() == 1 { "is" } else { "are" };
+    push_once(
+        sink,
+        source_diagnostic(
+            CODE_POSITIONAL_ENCODING_IGNORED,
+            format!(
+                "nested {fields} on multipart part {label} {verb} ignored: {}",
+                reason.reason()
+            ),
+            &encoding.source,
+            Severity::Warning,
+        ),
+    );
+}
+
+/// Reports each declared `multipart/*` media type of a part carried as bytes because it is not framed (`unframed_multipart_media`), when its Encoding Object declares no nested fields; a part declaring nesting that cannot apply is reported as `OASTS5116` instead.
+fn report_unframed_multipart(
+    encoding: Option<&EncodingObject>,
+    unframed: &[bool],
+    label: &str,
+    sink: &mut DiagnosticSink,
+) {
+    let Some(encoding) = encoding.filter(|encoding| !declares_nesting(encoding)) else {
+        return;
+    };
+    let declared = encoding.content_type.as_deref().unwrap_or_default();
+    for (value, _) in declared
+        .iter()
+        .zip(unframed)
+        .filter(|(_, unframed)| **unframed)
+    {
+        push_once(
+            sink,
+            source_diagnostic(
+                CODE_MULTIPART_PART_UNFRAMED,
+                format!(
+                    "multipart part {label} declares the multipart media type '{value}' but no nested encoding, prefixEncoding or itemEncoding, which oasts needs to frame its parts, so under that media type the part is sent and decoded as bytes"
+                ),
+                &encoding.source,
+                Severity::Warning,
+            ),
+        );
+    }
 }
 
 /// The payload a part decodes to under its declared `contentType`, and the first declared value that had to be refused.
@@ -1843,11 +3335,12 @@ fn declared_response_payload(
     resolved: &SchemaNode,
     declared: &[String],
     derived: MultipartResponsePayload,
+    position: PartPosition,
     projector: &PrimitiveDomainProjector<'_>,
 ) -> (MultipartResponsePayload, Option<String>) {
-    // A part carries one element of a repeated property, so the element is what has to admit the text.
+    // A by-name part carries one element of a repeated property, so the element is what has to admit the text; a positional part carries the whole value.
     let item = match resolved {
-        SchemaNode::Array { items, .. } => items.as_ref(),
+        SchemaNode::Array { items, .. } if position == PartPosition::ByName => items.as_ref(),
         _ => resolved,
     };
     // The request rule, mirrored: an unconstrained part declared with byte media only is bytes.
@@ -1925,8 +3418,9 @@ fn multipart_response_payload(
             MultipartResponsePayload::Binary
         }
         _ => {
-            let (media, _) = default_part_media(resolved, version, projector, visited);
-            match content_payload_kind(resolved, media, projector, visited) {
+            let (media, _) =
+                default_part_media(resolved, version, PartPosition::ByName, projector, visited);
+            match content_payload_kind(resolved, media, PartPosition::ByName, projector, visited) {
                 PayloadKind::Json => MultipartResponsePayload::Json,
                 PayloadKind::Text | PayloadKind::Binary => MultipartResponsePayload::Text,
             }
@@ -1961,18 +3455,32 @@ fn response_table(
                     // distinct arm. Decoding uses the essence plus the schema projection for the
                     // XML-family opaque-vs-structural distinction.
                     let decoder = classify_response_media(media, projector);
-                    ResponseMediaPlan {
-                        media: media.full.clone(),
-                        decoder,
-                        multipart: (decoder == DecoderClass::Multipart).then(|| {
+                    let multipart = match decoder {
+                        DecoderClass::Multipart => Some(MultipartResponsePlan::Named(Box::new(
                             multipart_response_plan(
                                 &media.schema,
                                 &media.encodings,
                                 oas_version,
+                                FieldFraming::ByName,
                                 projector,
                                 sink,
-                            )
-                        }),
+                            ),
+                        ))),
+                        DecoderClass::MultipartPositional => {
+                            positional_response_plan(media, projector, sink)
+                                .map(|plan| MultipartResponsePlan::Positional(Box::new(plan)))
+                        }
+                        DecoderClass::Streaming(_)
+                        | DecoderClass::Json
+                        | DecoderClass::Xml
+                        | DecoderClass::MultipartUnnamed
+                        | DecoderClass::Text
+                        | DecoderClass::Binary => None,
+                    };
+                    ResponseMediaPlan {
+                        media: media.full.clone(),
+                        decoder,
+                        multipart,
                         schema: media.schema.clone(),
                         streaming_marked: media.streaming_marked,
                         source: media.source.clone(),
@@ -2737,7 +4245,14 @@ fn multipart_style_admission_rejected(
             array_item_media(schema, version, projector) == Some(JSON_PART_MEDIA);
         items_are_object || style != ParamStyle::Form || !explode
     } else {
-        default_part_media(schema, version, projector, &mut HashSet::new()).0 == JSON_PART_MEDIA
+        default_part_media(
+            schema,
+            version,
+            PartPosition::ByName,
+            projector,
+            &mut HashSet::new(),
+        )
+        .0 == JSON_PART_MEDIA
     }
 }
 
@@ -2756,9 +4271,10 @@ fn array_item_media(
             default_part_media_impl(
                 items,
                 version,
-                resolved_content_encoding(items, projector),
+                resolved_content_encoding(items, projector, &mut HashSet::new()),
                 true,
                 projector,
+                &mut HashSet::new(),
                 &mut HashSet::new(),
             )
             .0,
@@ -2777,6 +4293,24 @@ fn diagnose_form_media(
     if !multipart && media.essence != "application/x-www-form-urlencoded" {
         return;
     }
+    // A body encoded by position has no properties to name its parts by: array-modelled form data is diagnosed slot by slot, and the parts of any other multipart body by `diagnose_positional_media`.
+    if let Some(slots) = positional_slots(media, projector) {
+        if slots.prefix.is_empty() && slots.rest.is_none() {
+            sink.push(source_diagnostic(
+                CODE_POSITIONAL_BODY_ADMITS_NO_PART,
+                format!(
+                    "request body media '{}' is encoded by position but its schema admits no part, and a multipart body carries at least one part (RFC 2046 §5.1.1), so every call with this body fails with outcome \"request-encode\"",
+                    media.full
+                ),
+                &media.source,
+                Severity::Warning,
+            ));
+        }
+        if media.essence == "multipart/form-data" {
+            diagnose_array_form_data(media, &slots, projector, deep_object, sink);
+        }
+        return;
+    }
     let properties = match collect_form_properties(&media.schema, projector) {
         Ok(properties) => properties,
         Err(error) => {
@@ -2785,166 +4319,594 @@ fn diagnose_form_media(
         }
     };
     for property in properties.into_iter() {
-        let name = property.name;
-        let schema = property.schema.as_ref();
-        if multipart && contains_control(name) {
-            sink.push(source_diagnostic(
-                "OASTS5101",
-                format!(
-                    "multipart field name {name:?} contains a control byte and cannot be represented"
-                ),
-                &schema.meta().source,
-                Severity::Error,
-            ));
-        }
         let encoding = media
             .encodings
             .iter()
-            .find(|(field, _)| field == name)
+            .find(|(field, _)| field == property.name)
             .map(|(_, encoding)| encoding);
-        if multipart
-            && media.oas_version == OasVersion::V3_0
-            && encoding.is_some_and(EncodingObject::has_rfc6570_fields)
-        {
-            // The enclosing condition reached this block through `encoding.is_some_and`.
-            let encoding = encoding.expect("multipart style keywords require an Encoding Object");
+        diagnose_form_field(
+            &FormFieldDiagnosis {
+                name: property.name,
+                schema: property.schema.as_ref(),
+                encoding,
+                named: true,
+                position: PartPosition::ByName,
+            },
+            media,
+            multipart,
+            projector,
+            deep_object,
+            sink,
+        );
+    }
+}
+
+/// A form field to diagnose: the name its messages use, its value schema, its Encoding Object, and whether `name` is the part name the encoder writes, which a caller-named part of array-modelled form data only gets at call time.
+struct FormFieldDiagnosis<'a> {
+    name: &'a str,
+    schema: &'a SchemaNode,
+    encoding: Option<&'a EncodingObject>,
+    named: bool,
+    /// How the field's value maps onto parts, which decides the value a nested part carries.
+    position: PartPosition,
+}
+
+fn diagnose_form_field(
+    field: &FormFieldDiagnosis<'_>,
+    media: &MediaType,
+    multipart: bool,
+    projector: &PrimitiveDomainProjector<'_>,
+    deep_object: DeepObjectEncoding,
+    sink: &mut DiagnosticSink,
+) {
+    let name = field.name;
+    let schema = field.schema;
+    let encoding = field.encoding;
+    if multipart && field.named && contains_control(name) {
+        sink.push(source_diagnostic(
+            "OASTS5101",
+            format!(
+                "multipart field name {name:?} contains a control byte and cannot be represented"
+            ),
+            &schema.meta().source,
+            Severity::Error,
+        ));
+    }
+    if multipart
+        && media.oas_version == OasVersion::V3_0
+        && encoding.is_some_and(EncodingObject::has_rfc6570_fields)
+    {
+        // The enclosing condition reached this block through `encoding.is_some_and`.
+        let encoding = encoding.expect("multipart style keywords require an Encoding Object");
+        sink.push(source_diagnostic(
+            CODE_MULTIPART_30_STYLE_IGNORED,
+            "multipart encoding style keywords apply only to urlencoded bodies in OpenAPI 3.0 and are ignored",
+            &encoding.source,
+            Severity::Warning,
+        ));
+    }
+    let style_applicable = encoding.is_some_and(|encoding| {
+        (!multipart || media.oas_version >= OasVersion::V3_1) && encoding.has_rfc6570_fields()
+    });
+    if style_applicable {
+        // `style_applicable` can be true only through `Option::is_some_and` above.
+        let encoding = encoding.expect("style applicability requires an Encoding Object");
+        if encoding.content_type.is_some() {
             sink.push(source_diagnostic(
-                CODE_MULTIPART_30_STYLE_IGNORED,
-                "multipart encoding style keywords apply only to urlencoded bodies in OpenAPI 3.0 and are ignored",
+                CODE_URLENCODED_CONTENT_TYPE_IGNORED,
+                format!(
+                    "urlencoded field '{name}' declares explicit serialization so encoding.contentType is ignored"
+                ),
                 &encoding.source,
                 Severity::Warning,
             ));
         }
-        let style_applicable = encoding.is_some_and(|encoding| {
-            (!multipart || media.oas_version >= OasVersion::V3_1) && encoding.has_rfc6570_fields()
-        });
-        if style_applicable {
-            // `style_applicable` can be true only through `Option::is_some_and` above.
-            let encoding = encoding.expect("style applicability requires an Encoding Object");
-            if encoding.content_type.is_some() {
-                sink.push(source_diagnostic(
-                    CODE_URLENCODED_CONTENT_TYPE_IGNORED,
-                    format!(
-                        "urlencoded field '{name}' declares explicit serialization so encoding.contentType is ignored"
-                    ),
-                    &encoding.source,
-                    Severity::Warning,
-                ));
-            }
-            let style = encoding.style.unwrap_or(ParamStyle::Form);
-            let explode = encoding.explode.unwrap_or(style == ParamStyle::Form);
-            let projection = projector.project(schema);
-            if invalid_style_combination(
+        let style = encoding.style.unwrap_or(ParamStyle::Form);
+        let explode = encoding.explode.unwrap_or(style == ParamStyle::Form);
+        let projection = projector.project(schema);
+        if invalid_style_combination(
+            ParamLocation::Query,
+            style,
+            explode,
+            projection,
+            deep_object,
+        ) {
+            let remedy = extended_remedy(
                 ParamLocation::Query,
                 style,
                 explode,
                 projection,
                 deep_object,
-            ) {
-                let remedy = extended_remedy(
-                    ParamLocation::Query,
-                    style,
-                    explode,
-                    projection,
-                    deep_object,
-                );
-                sink.push(source_diagnostic(
-                    "OASTS5004",
-                    format!(
-                        "encoding for field '{name}' has an unsupported {style:?} serialization combination{remedy}"
-                    ),
-                    &encoding.source,
-                    Severity::Error,
-                ));
-            }
-            // Multipart-only: 3.0 multipart style keywords never reach this branch (`style_applicable` requires `multipart => >= V3_1`), so `multipart` alone is the correct 3.1-or-later gate. Independent of the query-legality check above — both can fire on the same field, since they test different things: whether the style/explode combination is legal at all, and whether multipart defines any per-part wire mapping for it.
-            if multipart
-                && multipart_style_admission_rejected(
-                    style,
-                    explode,
-                    schema,
-                    media.oas_version,
-                    projector,
-                )
-            {
-                sink.push(source_diagnostic(
-                    CODE_MULTIPART_STYLE_UNDEFINED,
-                    format!(
-                        "multipart field '{name}' has no defined per-part serialization for {style:?}/explode={explode} with this schema shape; use encoding.contentType instead"
-                    ),
-                    &encoding.source,
-                    Severity::Error,
-                ));
-            }
-        } else {
-            if let Some(encoding) = encoding
-                && let Some(values) = &encoding.content_type
-            {
-                for value in values {
-                    if crate::media::canonical_encoding_content_type(value).is_err() {
-                        sink.push(source_diagnostic(
-                            "OASTS5105",
-                            format!(
-                                "encoding contentType value {value:?} is malformed or has a control/non-ASCII parameter value"
-                            ),
-                            &encoding.source,
-                            Severity::Error,
-                        ));
-                    }
-                }
-            }
-            // A urlencoded body is a text format (OAS 3.1.1), so a field whose default part media is
-            // binary has no representation; require multipart or base64url instead of silently
-            // corrupting the wire. Independent of the content-type check above: an explicit
-            // `encoding.contentType` overrides the *declared* media but cannot make a binary schema
-            // representable in a text format, so the shape check runs on both content paths.
-            if !multipart
-                && default_part_media(schema, media.oas_version, projector, &mut HashSet::new()).1
-            {
-                sink.push(source_diagnostic(
-                    "OASTS5107",
-                    format!(
-                        "form field '{name}' has a binary payload that application/x-www-form-urlencoded cannot represent; use multipart/form-data for binary uploads or base64-encode the value (type: string, contentEncoding: base64url)"
-                    ),
-                    &schema.meta().source,
-                    Severity::Error,
-                ));
-            }
-            // A structured urlencoded field (object, or an array bottoming out at objects) under a
-            // text media type has no wire representation: the form-explode serializer drops an
-            // object's field name (`meta: {a:1}` → `a=1`) and throws on an array of objects — both
-            // silent corruption on a type-correct call. `default_part_media == application/json`
-            // (itself ref-cycle guarded) identifies the structured shapes, whose default media is
-            // already JSON, so only an explicitly declared text media can misroute them. For such a
-            // schema `content_payload_kind` returns Text exactly when the media essence is `text/*`,
-            // so match the essence case-insensitively (media types are case-insensitive) without
-            // re-parsing the value or re-walking the schema. Scope: urlencoded only — the multipart
-            // analog is pre-existing.
-            if !multipart
-                && default_part_media(schema, media.oas_version, projector, &mut HashSet::new()).0
-                    == "application/json"
-                && let Some(values) = encoding.and_then(|encoding| encoding.content_type.as_ref())
-            {
-                let declares_text = values.iter().any(|value| {
-                    media_essence(value)
-                        .to_ascii_lowercase()
-                        .starts_with("text/")
-                });
-                if declares_text {
+            );
+            sink.push(source_diagnostic(
+                "OASTS5004",
+                format!(
+                    "encoding for field '{name}' has an unsupported {style:?} serialization combination{remedy}"
+                ),
+                &encoding.source,
+                Severity::Error,
+            ));
+        }
+        // Multipart-only: 3.0 multipart style keywords never reach this branch (`style_applicable` requires `multipart => >= V3_1`), so `multipart` alone is the correct 3.1-or-later gate. Independent of the query-legality check above — both can fire on the same field, since they test different things: whether the style/explode combination is legal at all, and whether multipart defines any per-part wire mapping for it.
+        if multipart
+            && multipart_style_admission_rejected(
+                style,
+                explode,
+                schema,
+                media.oas_version,
+                projector,
+            )
+        {
+            sink.push(source_diagnostic(
+                CODE_MULTIPART_STYLE_UNDEFINED,
+                format!(
+                    "multipart field '{name}' has no defined per-part serialization for {style:?}/explode={explode} with this schema shape; use encoding.contentType instead"
+                ),
+                &encoding.source,
+                Severity::Error,
+            ));
+        }
+    } else {
+        if let Some(encoding) = encoding
+            && let Some(values) = &encoding.content_type
+        {
+            for value in values {
+                if crate::media::canonical_encoding_content_type(value).is_err() {
                     sink.push(source_diagnostic(
-                        "OASTS5108",
+                        "OASTS5105",
                         format!(
-                            "form field '{name}' declares a text media type but its schema is an object; use application/json (or a *+json media type) for structured urlencoded values"
+                            "encoding contentType value {value:?} is malformed or has a control/non-ASCII parameter value"
                         ),
-                        &schema.meta().source,
+                        &encoding.source,
                         Severity::Error,
                     ));
                 }
             }
         }
-        if multipart {
-            diagnose_multipart_headers(name, encoding, projector, sink);
+        // A urlencoded body is a text format (OAS 3.1.1), so a field whose default part media is
+        // binary has no representation; require multipart or base64url instead of silently
+        // corrupting the wire. Independent of the content-type check above: an explicit
+        // `encoding.contentType` overrides the *declared* media but cannot make a binary schema
+        // representable in a text format, so the shape check runs on both content paths.
+        if !multipart
+            && default_part_media(
+                schema,
+                media.oas_version,
+                PartPosition::ByName,
+                projector,
+                &mut HashSet::new(),
+            )
+            .1
+        {
+            sink.push(source_diagnostic(
+                "OASTS5107",
+                format!(
+                    "form field '{name}' has a binary payload that application/x-www-form-urlencoded cannot represent; use multipart/form-data for binary uploads or base64-encode the value (type: string, contentEncoding: base64url)"
+                ),
+                &schema.meta().source,
+                Severity::Error,
+            ));
         }
+        // A structured urlencoded field (object, or an array bottoming out at objects) under a
+        // text media type has no wire representation: the form-explode serializer drops an
+        // object's field name (`meta: {a:1}` → `a=1`) and throws on an array of objects — both
+        // silent corruption on a type-correct call. `default_part_media == application/json`
+        // (itself ref-cycle guarded) identifies the structured shapes, whose default media is
+        // already JSON, so only an explicitly declared text media can misroute them. For such a
+        // schema `content_payload_kind` returns Text exactly when the media essence is `text/*`,
+        // so match the essence case-insensitively (media types are case-insensitive) without
+        // re-parsing the value or re-walking the schema. Scope: urlencoded only — the multipart
+        // analog is pre-existing.
+        if !multipart
+            && default_part_media(
+                schema,
+                media.oas_version,
+                PartPosition::ByName,
+                projector,
+                &mut HashSet::new(),
+            )
+            .0 == "application/json"
+            && let Some(values) = encoding.and_then(|encoding| encoding.content_type.as_ref())
+        {
+            let declares_text = values.iter().any(|value| {
+                media_essence(value)
+                    .to_ascii_lowercase()
+                    .starts_with("text/")
+            });
+            if declares_text {
+                sink.push(source_diagnostic(
+                    "OASTS5108",
+                    format!(
+                        "form field '{name}' declares a text media type but its schema is an object; use application/json (or a *+json media type) for structured urlencoded values"
+                    ),
+                    &schema.meta().source,
+                    Severity::Error,
+                ));
+            }
+        }
+    }
+    if multipart {
+        diagnose_multipart_headers(name, field.named.then_some(name), encoding, projector, sink);
+        // A top-level part by name takes one payload for every media it admits; a part of array-modelled form data takes one per media.
+        let framing = match field.position {
+            PartPosition::ByName => FieldFraming::ByName,
+            PartPosition::ByPosition => FieldFraming::PerMedia,
+        };
+        diagnose_nested_part(
+            part_schema(schema, field.position, projector),
+            encoding,
+            (media.oas_version, framing),
+            &format!("'{name}'"),
+            projector,
+            sink,
+        );
+    }
+}
+
+/// Diagnoses the nesting a request part's Encoding Object declares (§4.15.2): `prefixEncoding` and `itemEncoding` that describe no part because the part does not nest (OASTS5116), a declared `boundary` on the nested media type, which the encoder replaces with its own (OASTS5117), and, at every nested level, the part headers a nested part never sends (OASTS5115) and the nesting of its own parts.
+/// It follows the decisions `field_plan` takes for the part, so a part is diagnosed exactly as it is planned.
+fn diagnose_nested_part(
+    schema: &SchemaNode,
+    encoding: Option<&EncodingObject>,
+    part: (OasVersion, FieldFraming),
+    label: &str,
+    projector: &PrimitiveDomainProjector<'_>,
+    sink: &mut DiagnosticSink,
+) {
+    let (version, framing) = part;
+    let (source, nested) = match nested_media(schema, encoding, version) {
+        NestedMedia::Plain => {
+            // A part declaring `style`, `explode` or `allowReserved` is styled text whose `contentType` is ignored, and a binary upload is the caller's bytes under every media type anyway.
+            if !encoding.is_some_and(EncodingObject::has_rfc6570_fields)
+                && !explicit_binary_upload(
+                    schema,
+                    PartPosition::ByPosition,
+                    projector,
+                    &mut HashSet::new(),
+                    &mut HashSet::new(),
+                )
+            {
+                let unframed =
+                    unframed_multipart_media(schema, encoding, version, framing, projector);
+                report_unframed_multipart(encoding, &unframed, label, sink);
+            }
+            return;
+        }
+        NestedMedia::Ignored(encoding, reason) => (encoding, Err(reason)),
+        NestedMedia::Nests(encoding, nested) => (encoding, Ok(nested)),
+    };
+    if explicit_binary_upload(
+        schema,
+        PartPosition::ByPosition,
+        projector,
+        &mut HashSet::new(),
+        &mut HashSet::new(),
+    ) {
+        report_ignored_nesting(source, NotNested::BinaryUpload, label, sink);
+        return;
+    }
+    let nested = match nested {
+        Ok(nested) => nested,
+        Err(reason) => {
+            report_ignored_nesting(source, reason, label, sink);
+            return;
+        }
+    };
+    if crate::media::declares_parameter(&nested.full, "boundary") {
+        push_once(
+            sink,
+            source_diagnostic(
+                CODE_MULTIPART_BOUNDARY_IGNORED,
+                format!(
+                    "multipart part {label} declares a boundary parameter on its nested media type '{}', which is ignored: the multipart encoder sends the boundary its own bytes use",
+                    nested.full
+                ),
+                &source.source,
+                Severity::Warning,
+            ),
+        );
+    }
+    let form_data = nested.essence == "multipart/form-data";
+    match positional_slots_of(&nested, projector, PositionalDirection::Request, true) {
+        Ok(slots) => {
+            if let Some(index) = unnamed_form_data_item(&slots, projector).filter(|_| form_data) {
+                report_ignored_nesting(source, NotNested::UnnamedItem(index), label, sink);
+                return;
+            }
+            for (index, slot) in slots.indexed() {
+                if !form_data {
+                    for skipped in part_headers(slot.encoding, projector).skipped {
+                        push_once(
+                            sink,
+                            source_diagnostic(
+                                CODE_PART_HEADER_NEVER_EMITTED,
+                                format!(
+                                    "multipart part header '{}' is never emitted: {}",
+                                    skipped.name,
+                                    skipped.skip.reason()
+                                ),
+                                &skipped.header.source,
+                                Severity::Warning,
+                            ),
+                        );
+                    }
+                    diagnose_nested_part(
+                        &slot.schema,
+                        slot.encoding,
+                        (version, FieldFraming::PerMedia),
+                        &index.to_string(),
+                        projector,
+                        sink,
+                    );
+                } else {
+                    let named = form_data_slot(slot, projector)
+                        .expect("every slot of nested form data names a part, checked above");
+                    let (encoding, _) =
+                        form_data_slot_encoding(slot.encoding, &named.value, version, projector);
+                    let label = match named.naming {
+                        FormDataSlotNaming::Named(name) => format!("'{name}'"),
+                        FormDataSlotNaming::Caller => index.to_string(),
+                    };
+                    diagnose_nested_part(
+                        &named.value,
+                        encoding.as_deref(),
+                        (version, FieldFraming::PerMedia),
+                        &label,
+                        projector,
+                        sink,
+                    );
+                }
+            }
+        }
+        Err(reason) => match collect_form_properties(&nested.schema, projector) {
+            Ok(properties) if form_data => {
+                for property in properties {
+                    let encoding = nested
+                        .encodings
+                        .iter()
+                        .find(|(field, _)| field == property.name)
+                        .map(|(_, encoding)| encoding);
+                    diagnose_nested_part(
+                        part_schema(&property.schema, PartPosition::ByName, projector),
+                        encoding,
+                        (version, FieldFraming::PerMedia),
+                        &format!("'{}'", property.name),
+                        projector,
+                        sink,
+                    );
+                }
+            }
+            Ok(_) | Err(_) => {
+                report_ignored_nesting(source, NotNested::Shape(reason), label, sink);
+            }
+        },
+    }
+}
+
+/// Pushes a diagnostic unless the sink already holds it: a nested Encoding Object can describe several slots, and the rest schema several positions.
+fn push_once(sink: &mut DiagnosticSink, diagnostic: Diagnostic) {
+    if !sink.as_slice().contains(&diagnostic) {
+        sink.push(diagnostic);
+    }
+}
+
+/// Diagnoses array-modelled `multipart/form-data` (§4.14.5.3) slot by slot: an item schema that names no part (OASTS5106), by-name `encoding` and RFC 6570 fields on an array or object value, which are ignored (OASTS5118), and each named or caller-named part as a form field is diagnosed by name.
+fn diagnose_array_form_data(
+    media: &MediaType,
+    slots: &PositionalSlots<'_>,
+    projector: &PrimitiveDomainProjector<'_>,
+    deep_object: DeepObjectEncoding,
+    sink: &mut DiagnosticSink,
+) {
+    for (name, encoding) in &media.encodings {
+        sink.push(source_diagnostic(
+            CODE_ARRAY_FORM_DATA_ENCODING_IGNORED,
+            format!(
+                "encoding '{name}' on request body media '{}' is ignored: array-modelled multipart/form-data is encoded by position, so only prefixEncoding and itemEncoding apply",
+                media.full
+            ),
+            &encoding.source,
+            Severity::Warning,
+        ));
+    }
+    // Every slot past `prefixItems` takes the rest schema, so the rest schema is refused once, and a diagnostic of its value that several of those slots repeat is reported once.
+    let mut slot_sink = DiagnosticSink::new();
+    let mut rest_reported = false;
+    for (index, slot) in slots.indexed() {
+        let Some(named) = form_data_slot(slot, projector) else {
+            if !(slot.from_rest && rest_reported) {
+                rest_reported |= slot.from_rest;
+                slot_sink.push(source_diagnostic(
+                    CODE_FORM_SCHEMA_PROPERTIES,
+                    format!(
+                        "OpenAPI 3.2 array-modelled multipart/form-data needs each item schema to be an object with exactly one property, which names the part; item {index} is not"
+                    ),
+                    &media.source,
+                    Severity::Error,
+                ));
+            }
+            continue;
+        };
+        let (encoding, unstyled) =
+            form_data_slot_encoding(slot.encoding, &named.value, media.oas_version, projector);
+        let label = match named.naming {
+            FormDataSlotNaming::Named(name) => name.to_owned(),
+            FormDataSlotNaming::Caller => format!("item {index}"),
+        };
+        if let Some(source) = unstyled {
+            let content_type = if slot
+                .encoding
+                .is_some_and(|encoding| encoding.content_type.is_some())
+            {
+                ", and so is its contentType"
+            } else {
+                ""
+            };
+            slot_sink.push(source_diagnostic(
+                CODE_ARRAY_FORM_DATA_ENCODING_IGNORED,
+                format!(
+                    "style, explode and allowReserved on the multipart/form-data part '{label}' are ignored{content_type}: its value is an array or an object, which a part encoded by position sends as JSON"
+                ),
+                source,
+                Severity::Warning,
+            ));
+        }
+        diagnose_form_field(
+            &FormFieldDiagnosis {
+                name: &label,
+                schema: &named.value,
+                encoding: encoding.as_deref(),
+                named: matches!(named.naming, FormDataSlotNaming::Named(_)),
+                position: PartPosition::ByPosition,
+            },
+            media,
+            true,
+            projector,
+            deep_object,
+            &mut slot_sink,
+        );
+    }
+    let mut reported: Vec<Diagnostic> = Vec::new();
+    for diagnostic in slot_sink.as_slice() {
+        if !reported.contains(diagnostic) {
+            reported.push(diagnostic.clone());
+        }
+    }
+    sink.extend(reported);
+}
+
+/// Diagnoses the positional Encoding Objects of a request body media type: the part headers of a body encoded by position that are never sent (OASTS5115), or, on a body that is not encoded by position, the positional Encoding Objects themselves (OASTS5116).
+/// Array-modelled `multipart/form-data` parts are form-data parts, whose headers `diagnose_form_media` checks.
+fn diagnose_positional_media(
+    media: &MediaType,
+    projector: &PrimitiveDomainProjector<'_>,
+    sink: &mut DiagnosticSink,
+) {
+    let (Some((fields, verb)), Some(decision)) = (
+        positional_fields(media),
+        positional_decision(media, projector, PositionalDirection::Request),
+    ) else {
+        return;
+    };
+    let slots = match decision {
+        Ok(slots) => slots,
+        Err(reason) => {
+            let reason = reason.reason(PositionalDirection::Request);
+            sink.push(source_diagnostic(
+                CODE_POSITIONAL_ENCODING_IGNORED,
+                format!(
+                    "{fields} on request body media '{}' {verb} ignored: {reason}",
+                    media.full
+                ),
+                &media.source,
+                Severity::Warning,
+            ));
+            return;
+        }
+    };
+    if media.essence == "multipart/form-data" {
+        return;
+    }
+    // `itemEncoding` can describe several slots, so each Encoding Object is diagnosed once.
+    let mut diagnosed = Vec::new();
+    for slot in slots.prefix.iter().chain(&slots.rest) {
+        let Some(encoding) = slot.encoding else {
+            continue;
+        };
+        if diagnosed.iter().any(|seen| std::ptr::eq(*seen, encoding)) {
+            continue;
+        }
+        diagnosed.push(encoding);
+        for skipped in part_headers(Some(encoding), projector).skipped {
+            sink.push(source_diagnostic(
+                CODE_PART_HEADER_NEVER_EMITTED,
+                format!(
+                    "multipart part header '{}' is never emitted: {}",
+                    skipped.name,
+                    skipped.skip.reason()
+                ),
+                &skipped.header.source,
+                Severity::Warning,
+            ));
+        }
+    }
+    for (index, slot) in slots.indexed() {
+        diagnose_nested_part(
+            &slot.schema,
+            slot.encoding,
+            (media.oas_version, FieldFraming::PerMedia),
+            &index.to_string(),
+            projector,
+            sink,
+        );
+    }
+}
+
+/// The positional Encoding Object fields a media type declares, as a diagnostic names them, and the verb that agrees with them, or `None` when it declares none.
+fn positional_fields(media: &MediaType) -> Option<(&'static str, &'static str)> {
+    match (
+        media.prefix_encodings.is_empty(),
+        media.item_encoding.is_none(),
+    ) {
+        (false, false) => Some(("prefixEncoding and itemEncoding", "are")),
+        (false, true) => Some(("prefixEncoding", "is")),
+        (true, false) => Some(("itemEncoding", "is")),
+        (true, true) => None,
+    }
+}
+
+/// Reports `prefixEncoding` and `itemEncoding` on an OpenAPI 3.2 multipart response that is not decoded by position (OASTS5116), with the first reason that applies: the reasons a request body shares, or the `x-oasts-streaming` mark, which makes a response a byte stream after it is classified.
+/// Array-modelled `multipart/form-data` whose item names no part is left to OASTS5207, which already says it is decoded by name instead.
+fn diagnose_positional_response_media(
+    media: &MediaType,
+    projector: &PrimitiveDomainProjector<'_>,
+    sink: &mut DiagnosticSink,
+) {
+    let (Some((fields, verb)), Some(decision)) = (
+        positional_fields(media),
+        positional_decision(media, projector, PositionalDirection::Response),
+    ) else {
+        return;
+    };
+    let reason = match decision {
+        Err(reason) => reason,
+        Ok(_) if media_stream_kind(media).is_some() => NotPositional::Streamed,
+        Ok(_) => return,
+    };
+    sink.push(source_diagnostic(
+        CODE_POSITIONAL_ENCODING_IGNORED,
+        format!(
+            "{fields} on response media '{}' {verb} ignored: {}",
+            media.full,
+            reason.reason(PositionalDirection::Response)
+        ),
+        &media.source,
+        Severity::Warning,
+    ));
+}
+
+/// Reports each by-name `encoding` entry on an OpenAPI 3.2 array-modelled `multipart/form-data` response decoded by position (OASTS5118): its parts are described by `prefixEncoding` and `itemEncoding`, so a by-name entry describes none.
+/// A response decoded by name instead (OASTS5207) or read as a byte stream is left alone, since by name the entries still apply and a stream decodes no part.
+fn diagnose_array_form_data_response(
+    media: &MediaType,
+    projector: &PrimitiveDomainProjector<'_>,
+    sink: &mut DiagnosticSink,
+) {
+    if media_stream_kind(media).is_some()
+        || projector.multipart_layout(media) != MultipartLayout::Positional
+    {
+        return;
+    }
+    for (name, encoding) in &media.encodings {
+        sink.push(source_diagnostic(
+            CODE_ARRAY_FORM_DATA_ENCODING_IGNORED,
+            format!(
+                "encoding '{name}' on response media '{}' is ignored: array-modelled multipart/form-data is decoded by position, so only prefixEncoding and itemEncoding apply",
+                media.full
+            ),
+            &encoding.source,
+            Severity::Warning,
+        ));
     }
 }
 
@@ -2981,8 +4943,10 @@ fn contains_control(value: &str) -> bool {
         .any(|character| character <= '\u{1f}' || character == '\u{7f}')
 }
 
+/// Diagnoses the part headers a form-data field declares. `disposition_name` is the part name the encoder writes into Content-Disposition, which a declared Content-Disposition must admit; a caller-named part has none until call time, so its declared Content-Disposition is not checked.
 fn diagnose_multipart_headers(
     field_name: &str,
+    disposition_name: Option<&str>,
     encoding: Option<&EncodingObject>,
     projector: &PrimitiveDomainProjector<'_>,
     sink: &mut DiagnosticSink,
@@ -2995,8 +4959,13 @@ fn diagnose_multipart_headers(
         match lower.as_str() {
             "content-type" => {}
             "content-disposition" => {
-                let canonical = canonical_content_disposition(field_name);
-                if schema_admits_string(&header.schema, &canonical, projector) != Some(true) {
+                let Some(disposition_name) = disposition_name else {
+                    continue;
+                };
+                let canonical = canonical_content_disposition(disposition_name);
+                if schema_admits_string(&header.schema, &canonical, projector, &mut HashSet::new())
+                    != Some(true)
+                {
                     sink.push(source_diagnostic(
                         "OASTS5103",
                         format!(
@@ -3044,12 +5013,25 @@ fn canonical_content_disposition(field_name: &str) -> String {
     format!("form-data; name=\"{escaped}\"")
 }
 
+/// Whether a header schema admits the string `value`, or `None` when that cannot be told, as for a `$ref` that does not resolve.
+/// The caller seeds `path`; a branch referring back to a schema the walk is inside counts as an unresolvable ref (`PrimitiveDomainProjector::walk_resolved`).
 fn schema_admits_string(
     schema: &SchemaNode,
     value: &str,
     projector: &PrimitiveDomainProjector<'_>,
+    path: &mut HashSet<usize>,
 ) -> Option<bool> {
-    let schema = projector.resolve_schema(schema)?;
+    projector.walk_resolved(schema, path, std::convert::identity, |resolved, path| {
+        resolved_admits_string(resolved?, value, projector, path)
+    })
+}
+
+fn resolved_admits_string(
+    schema: &SchemaNode,
+    value: &str,
+    projector: &PrimitiveDomainProjector<'_>,
+    path: &mut HashSet<usize>,
+) -> Option<bool> {
     match schema {
         SchemaNode::Primitive {
             ty: PrimitiveType::String,
@@ -3078,13 +5060,13 @@ fn schema_admits_string(
         | SchemaNode::Tuple { .. } => Some(false),
         SchemaNode::AnyOf { branches, .. } | SchemaNode::OneOf { branches, .. } => branches
             .iter()
-            .map(|branch| schema_admits_string(branch, value, projector))
+            .map(|branch| schema_admits_string(branch, value, projector, path))
             .try_fold(false, |admitted, branch| {
                 branch.map(|branch| admitted || branch)
             }),
         SchemaNode::AllOf { branches, .. } => branches
             .iter()
-            .map(|branch| schema_admits_string(branch, value, projector))
+            .map(|branch| schema_admits_string(branch, value, projector, path))
             .try_fold(true, |admitted, branch| {
                 branch.map(|branch| admitted && branch)
             }),
@@ -3167,8 +5149,9 @@ fn diagnose_request_media(
             // rule below is about converting a typed value to text, and a stream has no value to
             // convert. Reaching that rule would refuse a perfectly sendable byte stream over the
             // shape of a schema nothing ever reads.
-        } else if media.essence == "multipart/form-data"
-            && crate::media::declares_parameter(&media.full, "boundary")
+        } else if crate::media::declares_parameter(&media.full, "boundary")
+            && (media.essence == "multipart/form-data"
+                || positional_slots(media, projector).is_some())
         {
             sink.push(source_diagnostic(
                 CODE_MULTIPART_BOUNDARY_IGNORED,
@@ -3332,6 +5315,36 @@ pub(crate) struct PrimitiveDomainProjector<'ir> {
 }
 
 impl ResponseMediaProjector for PrimitiveDomainProjector<'_> {
+    fn multipart_layout(&self, media: &MediaType) -> MultipartLayout {
+        let Some(decision) = positional_decision(media, self, PositionalDirection::Response) else {
+            return MultipartLayout::NotPositional;
+        };
+        match decision {
+            Ok(slots) => {
+                let unnamed = (media.essence == "multipart/form-data")
+                    .then(|| {
+                        slots
+                            .indexed()
+                            .find(|(_, slot)| form_data_slot(slot, self).is_none())
+                    })
+                    .flatten();
+                match unnamed {
+                    Some((index, _)) => MultipartLayout::UnnamedFormDataItem { index },
+                    None => MultipartLayout::Positional,
+                }
+            }
+            Err(
+                NotPositional::FormDataUnconstrained
+                | NotPositional::Unconstrained
+                | NotPositional::NotArray
+                | NotPositional::Composed,
+            ) => MultipartLayout::NotArray,
+            Err(NotPositional::ItemSchema | NotPositional::Range | NotPositional::Streamed) => {
+                MultipartLayout::NotPositional
+            }
+        }
+    }
+
     fn response_schema_projection(&self, schema: &SchemaNode) -> ResponseSchemaProjection {
         match self.project(schema) {
             Projection::Known(domain)
@@ -3466,6 +5479,56 @@ impl<'ir> PrimitiveDomainProjector<'ir> {
             current = &self.schemas.get(index)?.schema;
         }
         Some(current)
+    }
+
+    /// Runs `walk` on what `resolve_schema` gives for `schema`, for a walk that recurses into the resolved schema's composition branches.
+    /// `path` holds the ref targets the walk is inside, each as `key` makes it from the target's schema index together with whatever else the walk's result depends on: a branch that refers back to one of them, as in `S: {allOf: [{$ref: S}]}`, starts a fresh ref chain whose cycle `resolve_schema`'s per-call seen-set cannot see, so without `path` the walk recurses until the stack overflows and aborts the host process (an uncatchable SIGABRT through napi).
+    /// A chain that reaches a key already on `path` gives `walk` `None`, as an unresolvable ref does, so the walk ends in its `Ref` arm; the keys the chain entered leave `path` once `walk` returns, so a schema reached twice without a cycle, such as both branches of `allOf: [{$ref: A}, {$ref: A}]`, is walked both times.
+    fn walk_resolved<'schema, K: Eq + std::hash::Hash, R>(
+        &'schema self,
+        schema: &'schema SchemaNode,
+        path: &mut HashSet<K>,
+        key: impl Fn(usize) -> K,
+        walk: impl FnOnce(Option<&'schema SchemaNode>, &mut HashSet<K>) -> R,
+    ) -> R
+    where
+        'ir: 'schema,
+    {
+        let mut entered = 0;
+        let mut cyclic = false;
+        for index in self.ref_chain(schema) {
+            if !path.insert(key(index)) {
+                cyclic = true;
+                break;
+            }
+            entered += 1;
+        }
+        let resolved = if cyclic {
+            None
+        } else {
+            self.resolve_schema(schema)
+        };
+        let walked = walk(resolved, path);
+        for index in self.ref_chain(schema).take(entered) {
+            path.remove(&key(index));
+        }
+        walked
+    }
+
+    /// The schema indices a chain of `$ref`s starting at `schema` passes through, in order, ending before a target that does not resolve; a chain that cycles repeats forever, so the caller bounds it.
+    fn ref_chain<'schema>(&'schema self, schema: &'schema SchemaNode) -> impl Iterator<Item = usize>
+    where
+        'ir: 'schema,
+    {
+        let mut current = Some(schema);
+        std::iter::from_fn(move || {
+            let SchemaNode::Ref { target, .. } = current? else {
+                return None;
+            };
+            let index = schema_index(&self.indices, &target.source_id, &target.json_pointer)?;
+            current = self.schemas.get(index).map(|named| &named.schema);
+            Some(index)
+        })
     }
 }
 
@@ -3649,6 +5712,32 @@ mod tests {
     use crate::parse::parse;
     use crate::semantic::{Analyzed, analyze};
 
+    impl MultipartResponsePlan {
+        fn into_named(self) -> Option<NamedMultipartResponsePlan> {
+            if let Self::Named(plan) = self {
+                Some(*plan)
+            } else {
+                None
+            }
+        }
+
+        fn as_named(&self) -> Option<&NamedMultipartResponsePlan> {
+            if let Self::Named(plan) = self {
+                Some(plan)
+            } else {
+                None
+            }
+        }
+
+        fn as_positional(&self) -> Option<&PositionalResponsePlan> {
+            if let Self::Positional(plan) = self {
+                Some(plan)
+            } else {
+                None
+            }
+        }
+    }
+
     fn analyzed(document: &Value, client: Value) -> (TempDir, Analyzed, ResolvedConfig) {
         let (temp, analyzed, config, sink) = analyzed_with_diagnostics(document, client);
         assert!(!sink.has_errors(), "{:#?}", sink.as_slice());
@@ -3743,6 +5832,7 @@ mod tests {
             json!({ "type": "object", "properties": { "field": property } }),
         ))
         .multipart
+        .and_then(MultipartResponsePlan::into_named)
         .expect("multipart plan");
         plan.parts[0].shape.payload
     }
@@ -3797,6 +5887,7 @@ mod tests {
         let plan = model.operations[0].response_table[0].media[0]
             .multipart
             .clone()
+            .and_then(MultipartResponsePlan::into_named)
             .expect("multipart plan");
         let payloads = plan
             .parts
@@ -3971,6 +6062,7 @@ mod tests {
         let response = operation.response_table[0].media[0]
             .multipart
             .as_ref()
+            .and_then(MultipartResponsePlan::as_named)
             .expect("multipart response plan")
             .parts
             .iter()
@@ -4098,6 +6190,7 @@ mod tests {
             }),
         ))
         .multipart
+        .and_then(MultipartResponsePlan::into_named)
         .expect("multipart plan");
         assert_eq!(
             arrays.parts[0].shape.payload,
@@ -4133,6 +6226,7 @@ mod tests {
         });
         let plan = response_media_plan(&document)
             .multipart
+            .and_then(MultipartResponsePlan::into_named)
             .expect("multipart plan");
 
         assert_eq!(
@@ -4156,6 +6250,7 @@ mod tests {
             }),
         ))
         .multipart
+        .and_then(MultipartResponsePlan::into_named)
         .expect("multipart plan");
         assert!(cloudflare.parts.is_empty());
         assert!(cloudflare.open);
@@ -4171,6 +6266,7 @@ mod tests {
             json!({ "type": "object", "additionalProperties": false }),
         ))
         .multipart
+        .and_then(MultipartResponsePlan::into_named)
         .expect("multipart plan");
         assert!(!closed.open);
         assert_eq!(closed.additional.payload, MultipartResponsePayload::Wire);
@@ -4183,6 +6279,7 @@ mod tests {
             }
             let plan = response_media_plan(&multipart_document("3.0.3", schema))
                 .multipart
+                .and_then(MultipartResponsePlan::into_named)
                 .expect("multipart plan");
             assert!(plan.open);
             assert_eq!(plan.additional.payload, MultipartResponsePayload::Wire);
@@ -4191,6 +6288,7 @@ mod tests {
         // A response schema that is not object-shaped declares no property to map onto.
         let opaque = response_media_plan(&multipart_document("3.0.3", json!({ "type": "string" })))
             .multipart
+            .and_then(MultipartResponsePlan::into_named)
             .expect("multipart plan");
         assert!(opaque.parts.is_empty());
         assert!(opaque.open);
@@ -5028,6 +7126,9 @@ mod tests {
             schema_present: false,
             examples: Vec::new(),
             encodings: Vec::new(),
+            prefix_encodings: Vec::new(),
+            item_encoding: None,
+            item_schema_ignored: false,
             streaming_marked,
             sequence: None,
             oas_version: OasVersion::V3_1,
@@ -6238,6 +8339,477 @@ mod tests {
         assert!(model.operations[0].body_plan.is_some());
     }
 
+    /// Set in the child process `in_child_process` starts, so the child runs the test body instead of spawning another child.
+    const CHILD_PROCESS_ENV: &str = "OASTS_CLIENT_MODEL_CHILD_TEST";
+
+    /// Runs `body` in a child process running only the test `name`, so a stack overflow, which aborts the whole process rather than panicking, fails this one test instead of ending the suite.
+    fn in_child_process(name: &str, body: impl FnOnce()) {
+        if std::env::var_os(CHILD_PROCESS_ENV).is_some() {
+            body();
+            return;
+        }
+        let test = format!("client_model::tests::{name}");
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([test.as_str(), "--exact", "--test-threads=1"])
+            .env(CHILD_PROCESS_ENV, "1")
+            .output()
+            .expect("child test process");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed"),
+            "child test {test} failed with {}\nstdout:\n{stdout}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// The client model of a document whose components declare `S`, a schema that is only an `allOf` of a reference to itself, `A`, the same through `anyOf`, `E`, the same beside a `contentEncoding` branch, `T`, an array of itself, `U` and `V`, arrays of each other, `WE`, an array whose items are an encoded `allOf` of `WE`, and `X` and `Y`, an encoded array of `Y` and an encoded `allOf` of `X` and an object, with every diagnostic loading and planning reported.
+    fn cyclic_composition_model(
+        version: &str,
+        operation: Value,
+    ) -> (ClientModel, Vec<(&'static str, Severity, String)>) {
+        let document = json!({
+            "openapi": version,
+            "info": { "title": "cycles", "version": "1" },
+            "components": {
+                "schemas": {
+                    "S": { "allOf": [{ "$ref": "#/components/schemas/S" }] },
+                    "A": { "anyOf": [{ "$ref": "#/components/schemas/A" }] },
+                    "E": {
+                        "allOf": [
+                            { "$ref": "#/components/schemas/E" },
+                            { "contentEncoding": "base64" }
+                        ]
+                    },
+                    "T": { "type": "array", "items": { "$ref": "#/components/schemas/T" } },
+                    "U": { "type": "array", "items": { "$ref": "#/components/schemas/V" } },
+                    "V": { "type": "array", "items": { "$ref": "#/components/schemas/U" } },
+                    "WE": {
+                        "type": "array",
+                        "items": {
+                            "allOf": [{ "$ref": "#/components/schemas/WE" }],
+                            "contentEncoding": "base64"
+                        }
+                    },
+                    "X": {
+                        "type": "array",
+                        "items": { "$ref": "#/components/schemas/Y" },
+                        "contentEncoding": "base64"
+                    },
+                    "Y": {
+                        "allOf": [{ "$ref": "#/components/schemas/X" }, { "type": "object" }],
+                        "contentEncoding": "base64"
+                    }
+                }
+            },
+            "paths": { "/d": { "post": operation } }
+        });
+        let (_temp, analyzed, config, mut sink) = analyzed_with_diagnostics(
+            &document,
+            json!({ "authEnforcement": "types", "baseUrl": { "source": "runtime" } }),
+        );
+        let model = build_client_model(&analyzed, &config, &mut sink);
+        let diagnostics = sink
+            .as_slice()
+            .iter()
+            .map(|diagnostic| {
+                (
+                    diagnostic.code,
+                    diagnostic.severity,
+                    diagnostic.message.clone(),
+                )
+            })
+            .collect();
+        (model, diagnostics)
+    }
+
+    fn form_data_operation(property: Value, encoding: Value) -> Value {
+        json!({
+            "operationId": "cycD",
+            "requestBody": {
+                "content": {
+                    "multipart/form-data": {
+                        "schema": { "type": "object", "properties": { "p": property } },
+                        "encoding": encoding
+                    }
+                }
+            },
+            "responses": { "204": { "description": "ok" } }
+        })
+    }
+
+    /// The `(values, payloads, binary_upload)` the plan of field `p` of a by-name multipart body takes.
+    fn field_p_media(model: &ClientModel) -> (Vec<String>, Vec<PayloadKind>, bool) {
+        let fields = model.operations[0]
+            .body_plan
+            .as_ref()
+            .and_then(BodyPlan::multipart_fields)
+            .expect("multipart body");
+        let field = fields
+            .iter()
+            .find(|field| field.name == "p")
+            .expect("field p");
+        let media = field.serialization.content_media().expect("content field");
+        (
+            media.values.clone(),
+            media.payloads.clone(),
+            media.binary_upload,
+        )
+    }
+
+    /// The `(values, payloads)` one slot of a positional body is planned with.
+    fn slot_media(slot: &PositionalPartPlan) -> (Vec<String>, Vec<PayloadKind>) {
+        let media = slot
+            .value
+            .serialization
+            .content_media()
+            .expect("content slot");
+        (media.values.clone(), media.payloads.clone())
+    }
+
+    fn positional_parts(model: &ClientModel) -> &PositionalPartsPlan {
+        model.operations[0]
+            .body_plan
+            .as_ref()
+            .and_then(BodyPlan::positional_parts)
+            .expect("a body encoded by position")
+            .1
+    }
+
+    #[test]
+    fn a_form_data_part_whose_schema_cycles_through_all_of_is_planned_in_3_0_and_3_1() {
+        // `S` resolves to an `allOf` whose only branch refers back to `S`: before the composition walks kept the targets they were inside, finding the part's `contentEncoding` recursed until the stack overflowed and aborted the process.
+        in_child_process(
+            "a_form_data_part_whose_schema_cycles_through_all_of_is_planned_in_3_0_and_3_1",
+            || {
+                for version in ["3.0.3", "3.1.1"] {
+                    let (model, diagnostics) = cyclic_composition_model(
+                        version,
+                        form_data_operation(json!({ "$ref": "#/components/schemas/S" }), json!({})),
+                    );
+                    assert_eq!(diagnostics, [], "{version}");
+                    // No type, no encoding and no object shape: the default table's text/plain.
+                    assert_eq!(
+                        field_p_media(&model),
+                        (
+                            vec!["text/plain".to_owned()],
+                            vec![PayloadKind::Text],
+                            false
+                        ),
+                        "{version}"
+                    );
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn a_positional_part_whose_schema_cycles_through_all_of_is_planned() {
+        in_child_process(
+            "a_positional_part_whose_schema_cycles_through_all_of_is_planned",
+            || {
+                let positional = |schema: Value| {
+                    cyclic_composition_model(
+                        "3.2.0",
+                        json!({
+                            "operationId": "cycD",
+                            "requestBody": {
+                                "content": { "multipart/mixed": { "schema": schema } }
+                            },
+                            "responses": { "204": { "description": "ok" } }
+                        }),
+                    )
+                };
+                let (model, diagnostics) = positional(json!({
+                    "type": "array",
+                    "prefixItems": [{ "$ref": "#/components/schemas/S" }]
+                }));
+                assert_eq!(diagnostics, []);
+                let parts = positional_parts(&model);
+                assert_eq!(parts.prefix.len(), 1);
+                assert_eq!(
+                    slot_media(&parts.prefix[0]),
+                    (vec!["text/plain".to_owned()], vec![PayloadKind::Text])
+                );
+                assert_eq!(parts.rest, None);
+                assert_eq!(parts.required, 1);
+
+                let (model, diagnostics) = positional(json!({
+                    "type": "array",
+                    "items": { "$ref": "#/components/schemas/S" }
+                }));
+                assert_eq!(diagnostics, []);
+                let parts = positional_parts(&model);
+                assert_eq!(parts.prefix, []);
+                assert_eq!(
+                    slot_media(parts.rest.as_ref().expect("rest slot")),
+                    (vec!["text/plain".to_owned()], vec![PayloadKind::Text])
+                );
+                assert_eq!(parts.required, 0);
+            },
+        );
+    }
+
+    #[test]
+    fn a_cyclic_part_declared_with_only_byte_media_is_an_upload() {
+        // Checking for `format: binary` through the conjunction, then for `format: byte` on the binary-only path, each walk the same cycle.
+        in_child_process(
+            "a_cyclic_part_declared_with_only_byte_media_is_an_upload",
+            || {
+                let (model, diagnostics) = cyclic_composition_model(
+                    "3.1.1",
+                    form_data_operation(
+                        json!({ "$ref": "#/components/schemas/S" }),
+                        json!({ "p": { "contentType": "image/png" } }),
+                    ),
+                );
+                assert_eq!(diagnostics, []);
+                assert_eq!(
+                    field_p_media(&model),
+                    (
+                        vec!["image/png".to_owned()],
+                        vec![PayloadKind::Binary],
+                        true
+                    )
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn a_cyclic_part_with_a_content_encoding_defaults_to_octet_stream() {
+        // With a `contentEncoding` found, the default media walks the conjunction's branches; the branch referring back to `E` is an unresolvable ref there, whose default is application/octet-stream.
+        in_child_process(
+            "a_cyclic_part_with_a_content_encoding_defaults_to_octet_stream",
+            || {
+                let (model, diagnostics) = cyclic_composition_model(
+                    "3.1.1",
+                    form_data_operation(json!({ "$ref": "#/components/schemas/E" }), json!({})),
+                );
+                assert_eq!(diagnostics, []);
+                assert_eq!(
+                    field_p_media(&model),
+                    (
+                        vec!["application/octet-stream".to_owned()],
+                        vec![PayloadKind::Text],
+                        false
+                    )
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn a_cyclic_content_disposition_schema_is_not_known_to_admit_the_part_name() {
+        in_child_process(
+            "a_cyclic_content_disposition_schema_is_not_known_to_admit_the_part_name",
+            || {
+                for (component, combinator) in [("S", "allOf"), ("A", "anyOf")] {
+                    let (_, diagnostics) = cyclic_composition_model(
+                        "3.1.1",
+                        form_data_operation(
+                            json!({ "type": "string" }),
+                            json!({
+                                "p": {
+                                    "headers": {
+                                        "Content-Disposition": {
+                                            "schema": { "$ref": format!("#/components/schemas/{component}") }
+                                        }
+                                    }
+                                }
+                            }),
+                        ),
+                    );
+                    assert_eq!(
+                        diagnostics,
+                        [(
+                            "OASTS5103",
+                            Severity::Error,
+                            "declared Content-Disposition for field 'p' does not admit the encoder-owned value".to_owned()
+                        )],
+                        "{combinator}"
+                    );
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn a_response_part_whose_schema_cycles_through_all_of_decodes_as_text() {
+        in_child_process(
+            "a_response_part_whose_schema_cycles_through_all_of_decodes_as_text",
+            || {
+                let (model, diagnostics) = cyclic_composition_model(
+                    "3.1.1",
+                    json!({
+                        "operationId": "cycD",
+                        "responses": {
+                            "200": {
+                                "description": "ok",
+                                "content": {
+                                    "multipart/form-data": {
+                                        "schema": {
+                                            "type": "object",
+                                            "properties": {
+                                                "p": { "$ref": "#/components/schemas/S" }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }),
+                );
+                assert_eq!(diagnostics, []);
+                let plan = model.operations[0].response_table[0].media[0]
+                    .multipart
+                    .as_ref()
+                    .and_then(MultipartResponsePlan::as_named)
+                    .expect("a by-name multipart response plan");
+                let parts = plan
+                    .parts
+                    .iter()
+                    .map(|part| (part.name.as_str(), part.shape.payload, part.shape.repeated))
+                    .collect::<Vec<_>>();
+                assert_eq!(parts, [("p", MultipartResponsePayload::Text, false)]);
+            },
+        );
+    }
+
+    #[test]
+    fn a_ref_cycle_through_array_items_ends_at_the_array_fallback_or_the_array_row() {
+        // A ref cycle through an array's items ends where `visited` refuses the item again, at an array's text/plain fallback, or at the OAS 3.2 `array` row for an array inside a part: below a `$ref` item the walk re-enters the schemas above it, and an inline item re-entered under a changed `nested` is followed too.
+        in_child_process(
+            "a_ref_cycle_through_array_items_ends_at_the_array_fallback_or_the_array_row",
+            || {
+                let text = (
+                    vec!["text/plain".to_owned()],
+                    vec![PayloadKind::Text],
+                    false,
+                );
+                let json = (
+                    vec!["application/json".to_owned()],
+                    vec![PayloadKind::Json],
+                    false,
+                );
+                let reference = |component: &str| json!({ "$ref": format!("#/components/schemas/{component}") });
+                for (version, property, expected) in [
+                    ("3.0.3", reference("T"), &text),
+                    ("3.1.1", reference("T"), &text),
+                    ("3.0.3", reference("U"), &text),
+                    ("3.1.1", reference("U"), &text),
+                    ("3.2.0", reference("T"), &json),
+                    ("3.2.0", reference("WE"), &json),
+                    // `Y`'s branch back to `X` is reached below the `$ref` item `Y` and under the same `nested` and `encoding` as `X` was entered, and is followed as before, to the text/plain of an array whose item ref was already visited, so the object branch decides.
+                    (
+                        "3.1.1",
+                        json!({ "type": "array", "items": reference("X") }),
+                        &json,
+                    ),
+                ] {
+                    let label = format!("{version} {property}");
+                    let (model, diagnostics) =
+                        cyclic_composition_model(version, form_data_operation(property, json!({})));
+                    assert_eq!(diagnostics, [], "{label}");
+                    assert_eq!(&field_p_media(&model), expected, "{label}");
+                }
+
+                let urlencoded = |encoding: Value| {
+                    cyclic_composition_model(
+                        "3.2.0",
+                        json!({
+                            "operationId": "cycE",
+                            "requestBody": {
+                                "content": {
+                                    "application/x-www-form-urlencoded": {
+                                        "schema": {
+                                            "type": "object",
+                                            "properties": { "t": { "$ref": "#/components/schemas/T" } }
+                                        },
+                                        "encoding": encoding
+                                    }
+                                }
+                            },
+                            "responses": { "204": { "description": "ok" } }
+                        }),
+                    )
+                };
+                let (model, diagnostics) = urlencoded(json!({}));
+                assert_eq!(diagnostics, []);
+                let fields = model.operations[0]
+                    .body_plan
+                    .as_ref()
+                    .and_then(urlencoded_fields)
+                    .expect("urlencoded body");
+                assert_eq!(
+                    fields[0]
+                        .serialization
+                        .content_media()
+                        .map(|media| media.payloads.clone()),
+                    Some(vec![PayloadKind::Json])
+                );
+                let (_, diagnostics) = urlencoded(json!({ "t": { "contentType": "text/plain" } }));
+                assert_eq!(
+                    diagnostics,
+                    [(
+                        "OASTS5108",
+                        Severity::Error,
+                        "form field 't' declares a text media type but its schema is an object; use application/json (or a *+json media type) for structured urlencoded values".to_owned()
+                    )]
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn a_schema_reached_twice_without_a_cycle_is_walked_both_times() {
+        // Both branches refer to `D`, whose enum admits the name the encoder writes; the second visit is no cycle, so the conjunction admits the value and nothing is reported.
+        let document = json!({
+            "openapi": "3.1.1",
+            "info": { "title": "diamond", "version": "1" },
+            "components": {
+                "schemas": {
+                    "D": { "type": "string", "enum": ["form-data; name=\"p\""] }
+                }
+            },
+            "paths": {
+                "/d": {
+                    "post": form_data_operation(
+                        json!({ "type": "string" }),
+                        json!({
+                            "p": {
+                                "headers": {
+                                    "Content-Disposition": {
+                                        "schema": {
+                                            "allOf": [
+                                                { "$ref": "#/components/schemas/D" },
+                                                { "$ref": "#/components/schemas/D" }
+                                            ]
+                                        }
+                                    }
+                                }
+                            }
+                        }),
+                    )
+                }
+            }
+        });
+        let (_temp, analyzed, config, mut sink) = analyzed_with_diagnostics(
+            &document,
+            json!({ "authEnforcement": "types", "baseUrl": { "source": "runtime" } }),
+        );
+        let model = build_client_model(&analyzed, &config, &mut sink);
+        assert_eq!(diagnostic_codes(&sink), []);
+        assert_eq!(
+            field_p_media(&model),
+            (
+                vec!["text/plain".to_owned()],
+                vec![PayloadKind::Text],
+                false
+            )
+        );
+    }
+
     #[test]
     fn credential_headers_follow_effective_reachable_security() {
         let document = json!({
@@ -6274,13 +8846,133 @@ mod tests {
         assert!(!sink.has_errors(), "{:#?}", sink.as_slice());
     }
 
+    /// A positional part carries one whole item of the body array (OAS 3.2 §4.14.5.2), so an array value is one part, where by name it is one part per element (§4.14.5.1).
+    #[test]
+    fn a_positional_part_carries_a_whole_array_value() {
+        let ir = Ir::default();
+        let projector = PrimitiveDomainProjector::new(&ir);
+        let array = |items: SchemaNode| SchemaNode::Array {
+            items: Box::new(items),
+            finite: None,
+            meta: test_meta("/array"),
+        };
+        let strings = array(test_primitive(PrimitiveType::String, "/array/items"));
+        let uploads = array(SchemaNode::Primitive {
+            ty: PrimitiveType::String,
+            format: Some("binary".to_owned()),
+            enum_values: None,
+            const_value: None,
+            meta: test_meta("/array/items"),
+        });
+        let anys = array(SchemaNode::Any {
+            meta: test_meta("/array/items"),
+        });
+        let by_both = |classify: &dyn Fn(PartPosition) -> String| {
+            (
+                classify(PartPosition::ByName),
+                classify(PartPosition::ByPosition),
+            )
+        };
+
+        assert_eq!(
+            by_both(&|position| format!(
+                "{:?}",
+                content_payload_kind(
+                    &strings,
+                    "application/octet-stream",
+                    position,
+                    &projector,
+                    &mut HashSet::new()
+                )
+            )),
+            ("Text".to_owned(), "Json".to_owned())
+        );
+        assert_eq!(
+            by_both(&|position| explicit_binary_upload(
+                &uploads,
+                position,
+                &projector,
+                &mut HashSet::new(),
+                &mut HashSet::new()
+            )
+            .to_string()),
+            ("true".to_owned(), "false".to_owned())
+        );
+        assert_eq!(
+            by_both(
+                &|position| meta_source(part_schema(&anys, position, &projector))
+                    .json_pointer
+                    .clone()
+            ),
+            ("/array/items".to_owned(), "/array".to_owned())
+        );
+        assert_eq!(
+            by_both(&|position| format!(
+                "{:?}",
+                default_part_media(
+                    &strings,
+                    OasVersion::V3_2,
+                    position,
+                    &projector,
+                    &mut HashSet::new()
+                )
+            )),
+            (
+                "(\"text/plain\", false)".to_owned(),
+                "(\"application/json\", false)".to_owned()
+            )
+        );
+        let shape = |schema: &SchemaNode, declared: Option<&[String]>, position| {
+            let encoding = declared.map(|declared| EncodingObject {
+                content_type: Some(declared.to_vec()),
+                headers: Vec::new(),
+                style: None,
+                explode: None,
+                allow_reserved: false,
+                allow_reserved_explicit: false,
+                encodings: Vec::new(),
+                prefix_encodings: Vec::new(),
+                item_encoding: None,
+                source: SourceRef::default(),
+            });
+            let (shape, refused) = multipart_response_shape(
+                schema,
+                encoding.as_ref(),
+                OasVersion::V3_2,
+                (position, FieldFraming::ByName),
+                &projector,
+                "",
+                &mut DiagnosticSink::new(),
+            );
+            format!(
+                "{:?} repeated={} refused={refused:?}",
+                shape.payload, shape.repeated
+            )
+        };
+        assert_eq!(
+            by_both(&|position| shape(&strings, None, position)),
+            (
+                "Text repeated=true refused=None".to_owned(),
+                "Json repeated=false refused=None".to_owned()
+            )
+        );
+        let png = ["image/png".to_owned()];
+        assert_eq!(
+            by_both(&|position| shape(&anys, Some(&png), position)),
+            (
+                "Binary repeated=true refused=None".to_owned(),
+                "Json repeated=false refused=None".to_owned()
+            )
+        );
+    }
+
     #[test]
     fn client_model_helper_edges_are_total() {
         let empty_ir = Ir::default();
         let projector = PrimitiveDomainProjector::new(&empty_ir);
         assert!(build_body_plan(&[], &projector).is_none());
         let any_media = classifier_media("multipart/form-data", false);
-        assert!(form_fields(&any_media, true, &projector).is_empty());
+        assert!(form_fields(&any_media, FieldFraming::ByName, &projector).is_empty());
         let mut diagnostic_sink = DiagnosticSink::new();
         diagnose_form_media(
             &any_media,
@@ -6329,6 +9021,7 @@ mod tests {
             default_part_media(
                 &unresolved,
                 OasVersion::V3_1,
+                PartPosition::ByName,
                 &projector,
                 &mut HashSet::new()
             ),
@@ -6354,6 +9047,7 @@ mod tests {
             default_part_media(
                 &object_composition,
                 OasVersion::V3_1,
+                PartPosition::ByName,
                 &projector,
                 &mut HashSet::new()
             ),
@@ -6385,7 +9079,10 @@ mod tests {
             finite: None,
             meta: test_meta("/tuple"),
         };
-        assert_eq!(schema_admits_string(&tuple, "x", &projector), Some(false));
+        assert_eq!(
+            schema_admits_string(&tuple, "x", &projector, &mut HashSet::new()),
+            Some(false)
+        );
         assert!(string_constraints_admit(None, None, "x"));
         assert!(string_constraints_admit(
             Some(&[json!("y"), json!("x")]),
@@ -6406,6 +9103,7 @@ mod tests {
                 },
                 "x",
                 &projector,
+                &mut HashSet::new(),
             ),
             None
         );
@@ -6463,8 +9161,14 @@ mod tests {
             ],
             meta: test_meta("/all-of"),
         };
-        assert_eq!(schema_admits_string(&any_of, "x", &projector), Some(true));
-        assert_eq!(schema_admits_string(&all_of, "x", &projector), Some(true));
+        assert_eq!(
+            schema_admits_string(&any_of, "x", &projector, &mut HashSet::new()),
+            Some(true)
+        );
+        assert_eq!(
+            schema_admits_string(&all_of, "x", &projector, &mut HashSet::new()),
+            Some(true)
+        );
 
         let all_json_types = SchemaNode::Finite {
             enum_values: Some(vec![
@@ -11150,5 +13854,3431 @@ mod tests {
             json!([{ "headerKey": [] }]),
         );
         assert!(sink.as_slice().is_empty(), "{:#?}", sink.as_slice());
+    }
+
+    type BodiesById = std::collections::BTreeMap<String, Option<BodyPlan>>;
+    /// A diagnostic as (code, severity, pointer, message).
+    type ReportedDiagnostic = (String, Severity, String, String);
+
+    /// The body plan of every operation of a document, by `operationId`, and the client model's diagnostics.
+    fn positional_bodies(document: &Value) -> (BodiesById, Vec<ReportedDiagnostic>) {
+        let (_temp, analyzed, config, parse) = analyzed_with_diagnostics(
+            document,
+            json!({ "authEnforcement": "types", "baseUrl": { "source": "runtime" } }),
+        );
+        assert!(!parse.has_errors(), "{:#?}", parse.as_slice());
+        let mut sink = DiagnosticSink::new();
+        let model = build_client_model(&analyzed, &config, &mut sink);
+        let bodies = model
+            .operations
+            .iter()
+            .map(|plan| {
+                (
+                    analyzed.ir.operations[plan.operation_index]
+                        .operation_id
+                        .clone()
+                        .unwrap_or_default(),
+                    plan.body_plan.clone(),
+                )
+            })
+            .collect();
+        let diagnostics = sink
+            .as_slice()
+            .iter()
+            .map(|diagnostic| {
+                (
+                    diagnostic.code.to_owned(),
+                    diagnostic.severity,
+                    diagnostic
+                        .json_pointer
+                        .as_deref()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    diagnostic.message.clone(),
+                )
+            })
+            .collect();
+        (bodies, diagnostics)
+    }
+
+    /// What a positional slot sends: whether it is required, its admitted media, their payload kinds, whether it is an upload, its wrapper, and its part headers.
+    type SlotSummary = (
+        bool,
+        Vec<String>,
+        Vec<PayloadKind>,
+        bool,
+        FieldWrapperPlan,
+        Vec<(String, bool)>,
+    );
+
+    fn slot_summary(part: &PositionalPartPlan) -> SlotSummary {
+        assert_eq!(part.naming, PartNaming::Unnamed);
+        assert_eq!(part.value.position, PartPosition::ByPosition);
+        let media = part
+            .value
+            .serialization
+            .content_media()
+            .expect("a positional part is content-serialized");
+        (
+            part.value.required,
+            media.values.clone(),
+            media.payloads.clone(),
+            media.binary_upload,
+            part.value.wrapper,
+            part.headers
+                .iter()
+                .map(|header| (header.name.clone(), header.required))
+                .collect(),
+        )
+    }
+
+    impl BodyPlan {
+        fn positional_parts(&self) -> Option<(&str, &PositionalPartsPlan)> {
+            if let Self::PositionalMultipart { media, parts, .. } = self {
+                Some((media, parts))
+            } else {
+                None
+            }
+        }
+    }
+
+    fn positional_summary(
+        plan: Option<&BodyPlan>,
+    ) -> (String, Vec<SlotSummary>, Option<SlotSummary>, usize) {
+        let (media, parts) = plan
+            .and_then(BodyPlan::positional_parts)
+            .expect("a body encoded by position");
+        (
+            media.to_owned(),
+            parts.prefix.iter().map(slot_summary).collect(),
+            parts.rest.as_ref().map(slot_summary),
+            parts.required,
+        )
+    }
+
+    fn wrapper(wrapped: bool, content_type_literal: bool) -> FieldWrapperPlan {
+        FieldWrapperPlan {
+            wrapped,
+            content_type_literal,
+            filename: false,
+        }
+    }
+
+    fn strings(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    fn operation_document(operations: &[(&str, Value)]) -> Value {
+        let paths = operations
+            .iter()
+            .map(|(id, content)| {
+                (
+                    format!("/{id}"),
+                    json!({ "post": {
+                        "operationId": id,
+                        "requestBody": { "required": true, "content": content },
+                        "responses": { "204": { "description": "ok" } }
+                    } }),
+                )
+            })
+            .collect::<serde_json::Map<_, _>>();
+        json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": paths
+        })
+    }
+
+    #[test]
+    fn an_ordered_unnamed_multipart_body_is_encoded_by_position() {
+        // OAS 3.2 §4.15.4.6: a JSON metadata part, then an image part whose empty schema `image/*` makes an upload.
+        let document = operation_document(&[(
+            "uploadDocument",
+            json!({ "multipart/mixed": {
+                "schema": {
+                    "type": "array",
+                    "prefixItems": [
+                        { "type": "object", "properties": {
+                            "author": { "type": "string" },
+                            "created": { "type": "string", "format": "datetime" },
+                            "copyright": { "type": "string" },
+                            "license": { "type": "string" }
+                        } },
+                        {}
+                    ]
+                },
+                "prefixEncoding": [{}, { "contentType": "image/*" }]
+            } }),
+        )]);
+        let (bodies, diagnostics) = positional_bodies(&document);
+        assert_eq!(
+            positional_summary(bodies["uploadDocument"].as_ref()),
+            (
+                "multipart/mixed".to_owned(),
+                vec![
+                    (
+                        true,
+                        strings(&["application/json"]),
+                        vec![PayloadKind::Json],
+                        false,
+                        wrapper(false, true),
+                        vec![],
+                    ),
+                    (
+                        true,
+                        strings(&["image/*"]),
+                        vec![PayloadKind::Binary],
+                        true,
+                        wrapper(true, false),
+                        vec![],
+                    ),
+                ],
+                None,
+                2,
+            )
+        );
+        // An array schema names no form fields, and a body encoded by position is not diagnosed as one.
+        assert_eq!(diagnostics, vec![]);
+    }
+
+    #[test]
+    fn an_ordered_multipart_body_sends_its_declared_part_headers() {
+        // OAS 3.2 §4.15.4.7: the root HTML part and every later resource carry a required Content-Location, and Content-ID is forbidden by `schema: false`. The key quotes its `type` value, which RFC 9110 requires for a value containing `/`.
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "components": {
+                "headers": {
+                    "RFC2557NoContentId": {
+                        "description": "Use Content-Location instead of Content-ID",
+                        "schema": false
+                    },
+                    "RFC2557ContentLocation": {
+                        "required": true,
+                        "schema": {
+                            "$comment": "Use a full URI (not a relative reference)",
+                            "type": "string",
+                            "format": "uri"
+                        }
+                    }
+                },
+                "requestBodies": {
+                    "RFC2557": { "content": { "multipart/related; type=\"text/html\"": {
+                        "schema": {
+                            "prefixItems": [{ "type": "string" }],
+                            "items": { "anyOf": [
+                                { "type": "string" },
+                                { "$comment": "To allow binary, this must always pass" }
+                            ] }
+                        },
+                        "prefixEncoding": [{
+                            "contentType": "text/html",
+                            "headers": {
+                                "Content-ID": { "$ref": "#/components/headers/RFC2557NoContentId" },
+                                "Content-Location": { "$ref": "#/components/headers/RFC2557ContentLocation" }
+                            }
+                        }],
+                        "itemEncoding": {
+                            "contentType": "text/css,text/javascript,image/*",
+                            "headers": {
+                                "Content-ID": { "$ref": "#/components/headers/RFC2557NoContentId" },
+                                "Content-Location": { "$ref": "#/components/headers/RFC2557ContentLocation" }
+                            }
+                        }
+                    } } }
+                }
+            },
+            "paths": { "/pages": { "post": {
+                "operationId": "publishPage",
+                "requestBody": { "$ref": "#/components/requestBodies/RFC2557" },
+                "responses": { "204": { "description": "ok" } }
+            } } }
+        });
+        let (bodies, diagnostics) = positional_bodies(&document);
+        let location = || vec![("Content-Location".to_owned(), true)];
+        assert_eq!(
+            positional_summary(bodies["publishPage"].as_ref()),
+            (
+                "multipart/related;type=\"text/html\"".to_owned(),
+                vec![(
+                    true,
+                    strings(&["text/html"]),
+                    vec![PayloadKind::Text],
+                    false,
+                    wrapper(false, true),
+                    location(),
+                )],
+                // The rest admits every value and its media list mixes text with images, so the image range alone takes bytes, and the part as a whole is not an upload.
+                Some((
+                    false,
+                    strings(&["text/css", "text/javascript", "image/*"]),
+                    vec![PayloadKind::Text, PayloadKind::Text, PayloadKind::Binary],
+                    false,
+                    wrapper(true, false),
+                    location(),
+                )),
+                1,
+            )
+        );
+        // A forbidden header is left out silently.
+        assert_eq!(diagnostics, vec![]);
+    }
+
+    /// The `(values, payloads, binary_upload, filename)` a part's value is planned with.
+    fn part_media_summary(field: &FormFieldPlan) -> (Vec<String>, Vec<PayloadKind>, bool, bool) {
+        let media = field
+            .serialization
+            .content_media()
+            .expect("a content-serialized part");
+        (
+            media.values.clone(),
+            media.payloads.clone(),
+            media.binary_upload,
+            field.wrapper.filename,
+        )
+    }
+
+    #[test]
+    fn a_part_mixing_text_and_byte_media_takes_a_payload_per_media_where_it_is_ordered_by_position()
+    {
+        let mixed = || json!({ "contentType": "text/plain, image/png" });
+        let document = operation_document(&[
+            (
+                "unnamed",
+                json!({ "multipart/mixed": {
+                    "schema": { "type": "array", "prefixItems": [
+                        {},
+                        { "type": "string" },
+                        { "contentEncoding": "base64" },
+                        { "format": "byte" },
+                        {}
+                    ] },
+                    "prefixEncoding": [
+                        mixed(),
+                        mixed(),
+                        mixed(),
+                        mixed(),
+                        { "contentType": "application/json, image/*, text/*" }
+                    ]
+                } }),
+            ),
+            (
+                "form",
+                json!({ "multipart/form-data": {
+                    "schema": { "type": "array", "prefixItems": [
+                        { "type": "object", "properties": { "file": {} } }
+                    ], "items": {} },
+                    "prefixEncoding": [mixed()],
+                    "itemEncoding": { "contentType": "image/png, text/plain" }
+                } }),
+            ),
+            (
+                "nested",
+                json!({ "multipart/mixed": {
+                    "schema": { "type": "array", "prefixItems": [
+                        { "type": "array", "prefixItems": [{}] },
+                        { "type": "object", "properties": { "inner": {} } }
+                    ] },
+                    "prefixEncoding": [
+                        { "contentType": "multipart/mixed", "prefixEncoding": [mixed()] },
+                        { "contentType": "multipart/form-data", "encoding": { "inner": mixed() } }
+                    ]
+                } }),
+            ),
+        ]);
+        let (bodies, diagnostics) = positional_bodies(&document);
+        let parts = |id: &str| -> PositionalPartsPlan {
+            bodies[id]
+                .as_ref()
+                .and_then(BodyPlan::positional_parts)
+                .expect("a body encoded by position")
+                .1
+                .clone()
+        };
+        let text_and_png = |payloads: [PayloadKind; 2], filename: bool| {
+            (
+                strings(&["text/plain", "image/png"]),
+                payloads.to_vec(),
+                false,
+                filename,
+            )
+        };
+        let unnamed = parts("unnamed");
+        assert_eq!(
+            unnamed
+                .prefix
+                .iter()
+                .map(|part| part_media_summary(&part.value))
+                .collect::<Vec<_>>(),
+            vec![
+                // An unconstrained part sends bytes for the byte-only media alone, and an unnamed part carries no filename.
+                text_and_png([PayloadKind::Text, PayloadKind::Binary], false),
+                // A string, a contentEncoding and a typeless `format: byte` each constrain the part to text.
+                text_and_png([PayloadKind::Text, PayloadKind::Text], false),
+                text_and_png([PayloadKind::Text, PayloadKind::Text], false),
+                text_and_png([PayloadKind::Text, PayloadKind::Text], false),
+                // A range takes bytes when it can match only byte media, and a textual range keeps its payload.
+                (
+                    strings(&["application/json", "image/*", "text/*"]),
+                    vec![PayloadKind::Json, PayloadKind::Binary, PayloadKind::Text],
+                    false,
+                    false,
+                ),
+            ]
+        );
+        // A part of array-modelled form data carries a Content-Disposition, so an upload under a byte media can carry a filename.
+        let form = parts("form");
+        assert_eq!(
+            part_media_summary(&form.prefix[0].value),
+            text_and_png([PayloadKind::Text, PayloadKind::Binary], true)
+        );
+        assert_eq!(
+            part_media_summary(&form.rest.as_ref().expect("an open rest").value),
+            (
+                strings(&["image/png", "text/plain"]),
+                vec![PayloadKind::Binary, PayloadKind::Text],
+                false,
+                true,
+            )
+        );
+        // A nested part takes the same rule, by position and, under nested form data, by name.
+        let nested = parts("nested");
+        assert!(
+            matches!(
+                &nested.prefix[0].value.nested,
+                Some(NestedPartsPlan::Positional(inner))
+                    if part_media_summary(&inner.prefix[0].value)
+                        == text_and_png([PayloadKind::Text, PayloadKind::Binary], false)
+            ),
+            "{nested:#?}"
+        );
+        assert!(
+            matches!(
+                &nested.prefix[1].value.nested,
+                Some(NestedPartsPlan::Named(fields))
+                    if part_media_summary(&fields[0])
+                        == text_and_png([PayloadKind::Text, PayloadKind::Binary], true)
+            ),
+            "{nested:#?}"
+        );
+        assert_eq!(diagnostics, vec![]);
+    }
+
+    #[test]
+    fn a_part_mixing_text_and_byte_media_stays_text_by_name() {
+        // A `multipart/form-data` body encoded by name keeps one payload for every media its list admits, in every version.
+        for version in ["3.0.3", "3.1.1", "3.2.0"] {
+            let (model, _) = cyclic_composition_model(
+                version,
+                form_data_operation(
+                    json!({}),
+                    json!({ "p": { "contentType": "text/plain, image/png" } }),
+                ),
+            );
+            assert_eq!(
+                field_p_media(&model),
+                (
+                    strings(&["text/plain", "image/png"]),
+                    vec![PayloadKind::Text, PayloadKind::Text],
+                    false
+                ),
+                "{version}"
+            );
+            let fields = model.operations[0]
+                .body_plan
+                .as_ref()
+                .and_then(BodyPlan::multipart_fields)
+                .expect("multipart body");
+            assert!(!fields[0].wrapper.filename, "{version}");
+            assert!(!fields[0].admits_upload(), "{version}");
+        }
+    }
+
+    #[test]
+    fn a_multipart_body_is_encoded_by_position_only_where_oasts_frames_it() {
+        let array = || json!({ "type": "array", "items": { "type": "string" } });
+        let document = operation_document(&[
+            (
+                "streamed",
+                json!({ "multipart/mixed": { "schema": array(), "x-oasts-streaming": true } }),
+            ),
+            (
+                "anyMultipart",
+                json!({ "multipart/*": { "schema": array() } }),
+            ),
+            (
+                "itemSchema",
+                json!({ "multipart/mixed": { "schema": array(), "itemSchema": { "type": "string" } } }),
+            ),
+            (
+                "unconstrained",
+                json!({ "multipart/mixed": { "schema": {} } }),
+            ),
+            (
+                "positional",
+                json!({ "multipart/mixed": { "schema": array() } }),
+            ),
+        ]);
+        let (bodies, diagnostics) = positional_bodies(&document);
+        assert!(
+            matches!(
+                bodies["streamed"],
+                Some(BodyPlan::TopLevelStream { items: None, .. })
+            ),
+            "{:#?}",
+            bodies["streamed"]
+        );
+        let any_arm = bodies["anyMultipart"]
+            .as_ref()
+            .and_then(BodyPlan::discriminated_arms)
+            .map(|(arms, _)| arms[0].plan.clone());
+        assert!(
+            matches!(any_arm, Some(BodyPlan::TopLevelBinary { .. })),
+            "{any_arm:#?}"
+        );
+        assert!(
+            matches!(bodies["itemSchema"], Some(BodyPlan::TopLevelBinary { .. })),
+            "{:#?}",
+            bodies["itemSchema"]
+        );
+        assert!(
+            matches!(
+                bodies["unconstrained"],
+                Some(BodyPlan::TopLevelBinary { .. })
+            ),
+            "{:#?}",
+            bodies["unconstrained"]
+        );
+        assert_eq!(
+            bodies["unconstrained"]
+                .as_ref()
+                .and_then(BodyPlan::positional_parts),
+            None
+        );
+        assert_eq!(
+            positional_summary(bodies["positional"].as_ref()).3,
+            0,
+            "an items-only array has no required slot"
+        );
+        // The media types that are not encoded by position keep the by-name diagnostics they had, so an array schema is still refused there.
+        let refused = diagnostics
+            .iter()
+            .filter(|(code, ..)| code == CODE_FORM_SCHEMA_PROPERTIES)
+            .map(|(_, _, pointer, _)| pointer.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            refused,
+            vec![
+                "/paths/~1streamed/post/requestBody/content/multipart~1mixed",
+                "/paths/~1anyMultipart/post/requestBody/content/multipart~1*",
+                "/paths/~1itemSchema/post/requestBody/content/multipart~1mixed",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_multipart_body_before_3_2_is_not_encoded_by_position() {
+        let mut document = operation_document(&[(
+            "upload",
+            json!({ "multipart/mixed": { "schema": { "type": "array", "items": { "type": "string" } } } }),
+        )]);
+        document["openapi"] = json!("3.1.0");
+        let (bodies, diagnostics) = positional_bodies(&document);
+        assert!(
+            matches!(bodies["upload"], Some(BodyPlan::TopLevelBinary { .. })),
+            "{:#?}",
+            bodies["upload"]
+        );
+        assert_eq!(
+            diagnostics
+                .iter()
+                .map(|(code, severity, ..)| (code.as_str(), *severity))
+                .collect::<Vec<_>>(),
+            vec![(CODE_FORM_SCHEMA_PROPERTIES, Severity::Error)]
+        );
+    }
+
+    #[test]
+    fn positional_slots_follow_prefix_items_then_the_rest() {
+        let string = || json!({ "type": "string" });
+        let document = operation_document(&[
+            // `prefixEncoding` past an empty prefix adds optional slots of the item schema.
+            (
+                "itemsOnly",
+                json!({ "multipart/mixed": {
+                    "schema": { "type": "array", "items": string() },
+                    "prefixEncoding": [{ "contentType": "text/csv" }, {}],
+                    "itemEncoding": { "contentType": "text/markdown" }
+                } }),
+            ),
+            // An unconstrained rest is extended by `prefixEncoding` but has no slot of its own without `itemEncoding`.
+            (
+                "openTail",
+                json!({ "multipart/mixed": {
+                    "schema": { "type": "array", "prefixItems": [string()] },
+                    "prefixEncoding": [{}, { "contentType": "image/png" }]
+                } }),
+            ),
+            // `items: false` admits nothing past the prefix, so later Encoding Objects describe no part.
+            (
+                "closedTail",
+                json!({ "multipart/mixed": {
+                    "schema": { "type": "array", "prefixItems": [string()], "items": false },
+                    "prefixEncoding": [{}, { "contentType": "image/png" }],
+                    "itemEncoding": { "contentType": "image/png" }
+                } }),
+            ),
+            // `items: false` with no `prefixItems` admits only an empty array.
+            (
+                "noItems",
+                json!({ "multipart/mixed": {
+                    "schema": { "type": "array", "items": false },
+                    "prefixEncoding": [{}],
+                    "itemEncoding": {}
+                } }),
+            ),
+            // A prefix slot past `prefixEncoding` takes `itemEncoding`, and an unconstrained rest described by it is a slot.
+            (
+                "itemTail",
+                json!({ "multipart/mixed": {
+                    "schema": { "type": "array", "prefixItems": [string(), { "type": "integer" }], "items": true },
+                    "prefixEncoding": [{ "contentType": "text/csv" }],
+                    "itemEncoding": { "contentType": "application/json" }
+                } }),
+            ),
+        ]);
+        let (bodies, diagnostics) = positional_bodies(&document);
+        // Only the body admitting no part is reported.
+        assert_eq!(
+            diagnostics
+                .iter()
+                .map(|(code, _, pointer, _)| (code.as_str(), pointer.as_str()))
+                .collect::<Vec<_>>(),
+            [(
+                CODE_POSITIONAL_BODY_ADMITS_NO_PART,
+                "/paths/~1noItems/post/requestBody/content/multipart~1mixed"
+            )]
+        );
+        let slots = |id: &str| {
+            let (_, prefix, rest, required) = positional_summary(bodies[id].as_ref());
+            let brief = |slot: SlotSummary| (slot.0, slot.1, slot.2);
+            (
+                prefix.into_iter().map(brief).collect::<Vec<_>>(),
+                rest.map(brief),
+                required,
+            )
+        };
+        assert_eq!(
+            slots("itemsOnly"),
+            (
+                vec![
+                    (false, strings(&["text/csv"]), vec![PayloadKind::Text]),
+                    (false, strings(&["text/plain"]), vec![PayloadKind::Text]),
+                ],
+                Some((false, strings(&["text/markdown"]), vec![PayloadKind::Text])),
+                0,
+            )
+        );
+        assert_eq!(
+            slots("openTail"),
+            (
+                vec![
+                    (true, strings(&["text/plain"]), vec![PayloadKind::Text]),
+                    (false, strings(&["image/png"]), vec![PayloadKind::Binary]),
+                ],
+                None,
+                1,
+            )
+        );
+        assert_eq!(
+            slots("closedTail"),
+            (
+                vec![(true, strings(&["text/plain"]), vec![PayloadKind::Text])],
+                None,
+                1,
+            )
+        );
+        assert_eq!(slots("noItems"), (vec![], None, 0));
+        assert_eq!(
+            slots("itemTail"),
+            (
+                vec![
+                    (true, strings(&["text/csv"]), vec![PayloadKind::Text]),
+                    (
+                        true,
+                        strings(&["application/json"]),
+                        vec![PayloadKind::Json]
+                    ),
+                ],
+                Some((
+                    false,
+                    strings(&["application/json"]),
+                    vec![PayloadKind::Json]
+                )),
+                2,
+            )
+        );
+    }
+
+    #[test]
+    fn a_positional_part_header_that_cannot_be_sent_is_reported() {
+        let string = || json!({ "schema": { "type": "string" } });
+        let document = operation_document(&[
+            (
+                "headers",
+                json!({ "multipart/mixed": {
+                    "schema": { "type": "array", "prefixItems": [{ "type": "string" }] },
+                    "prefixEncoding": [{ "headers": {
+                        "Content-Type": string(),
+                        "X-Gone": { "schema": false },
+                        "Bad Name": string(),
+                        "X-Body": { "content": { "application/json": { "schema": { "type": "string" } } } },
+                        "X-Trace": { "required": true, "schema": { "type": "string" } },
+                        "x-trace": string(),
+                        "X-Meta": { "schema": { "type": "object" } },
+                        "X-List": { "schema": { "type": "array", "items": { "type": "string" } } },
+                        "Content-Transfer-Encoding": { "schema": { "type": "string", "enum": ["8bit", "base64"] } },
+                        "X-Count": { "schema": { "type": "integer" } }
+                    } }]
+                } }),
+            ),
+            // One `itemEncoding` describing three slots is reported once.
+            (
+                "shared",
+                json!({ "multipart/mixed": {
+                    "schema": { "type": "array", "prefixItems": [{ "type": "string" }, { "type": "string" }], "items": { "type": "string" } },
+                    "itemEncoding": { "headers": { "Bad Name": string() } }
+                } }),
+            ),
+        ]);
+        let (bodies, diagnostics) = positional_bodies(&document);
+        let (_, prefix, _, _) = positional_summary(bodies["headers"].as_ref());
+        assert_eq!(
+            prefix[0].5,
+            vec![("X-Trace".to_owned(), true), ("X-Count".to_owned(), false)]
+        );
+        let header = |op: &str, encoding: &str, name: &str| {
+            format!(
+                "/paths/~1{op}/post/requestBody/content/multipart~1mixed/{encoding}/headers/{name}"
+            )
+        };
+        let reported = |op: &str, encoding: &str, name: &str, reason: &str| {
+            (
+                CODE_PART_HEADER_NEVER_EMITTED.to_owned(),
+                Severity::Warning,
+                header(op, encoding, name),
+                format!("multipart part header '{name}' is never emitted: {reason}"),
+            )
+        };
+        assert_eq!(
+            diagnostics,
+            vec![
+                reported(
+                    "headers",
+                    "prefixEncoding/0",
+                    "Bad Name",
+                    "its name is not an HTTP field name token (RFC 9110 §5.6.2)"
+                ),
+                reported(
+                    "headers",
+                    "prefixEncoding/0",
+                    "X-Body",
+                    "it is declared with content, and a part header is sent only from a schema"
+                ),
+                reported(
+                    "headers",
+                    "prefixEncoding/0",
+                    "x-trace",
+                    "an earlier header of this part has the same name ignoring case"
+                ),
+                reported(
+                    "headers",
+                    "prefixEncoding/0",
+                    "X-Meta",
+                    "its schema admits an object or an array, which a header value cannot carry"
+                ),
+                reported(
+                    "headers",
+                    "prefixEncoding/0",
+                    "X-List",
+                    "its schema admits an object or an array, which a header value cannot carry"
+                ),
+                reported(
+                    "headers",
+                    "prefixEncoding/0",
+                    "Content-Transfer-Encoding",
+                    "it admits a Content-Transfer-Encoding other than 7bit, 8bit or binary"
+                ),
+                reported(
+                    "shared",
+                    "itemEncoding",
+                    "Bad Name",
+                    "its name is not an HTTP field name token (RFC 9110 §5.6.2)"
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn positional_encodings_on_a_body_not_encoded_by_position_are_reported_as_ignored() {
+        let array = || json!({ "type": "array", "items": { "type": "string" } });
+        let object = || json!({ "type": "object", "properties": { "note": { "type": "string" } } });
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "components": { "schemas": { "List": array() } },
+            "paths": {}
+        });
+        let mut document = document;
+        let operations = operation_document(&[
+            (
+                "raw",
+                json!({ "multipart/mixed": { "prefixEncoding": [{}] } }),
+            ),
+            (
+                "object",
+                json!({ "multipart/mixed": { "schema": object(), "itemEncoding": {} } }),
+            ),
+            (
+                "composed",
+                json!({ "multipart/mixed": {
+                    "schema": { "$ref": "#/components/schemas/List", "prefixItems": [{ "type": "string" }] },
+                    "prefixEncoding": [{}]
+                } }),
+            ),
+            (
+                "formObject",
+                json!({ "multipart/form-data": { "schema": object(), "prefixEncoding": [{}], "itemEncoding": {} } }),
+            ),
+            (
+                "itemSchema",
+                json!({ "multipart/mixed": { "schema": array(), "itemSchema": { "type": "string" }, "prefixEncoding": [{}] } }),
+            ),
+            // Array-modelled form data and a body encoded by position use them.
+            (
+                "formArray",
+                json!({ "multipart/form-data": { "schema": array(), "prefixEncoding": [{}] } }),
+            ),
+            (
+                "positional",
+                json!({ "multipart/mixed": { "schema": array(), "prefixEncoding": [{}] } }),
+            ),
+            (
+                "formAny",
+                json!({ "multipart/form-data": { "prefixEncoding": [{}] } }),
+            ),
+            (
+                "streamed",
+                json!({ "multipart/mixed": { "schema": array(), "x-oasts-streaming": true, "prefixEncoding": [{}] } }),
+            ),
+            // Streaming is reported before the missing schema of form data.
+            (
+                "streamedForm",
+                json!({ "multipart/form-data": { "x-oasts-streaming": true, "itemEncoding": {} } }),
+            ),
+            // A range is reported before streaming and whatever its schema is.
+            (
+                "anyMultipart",
+                json!({ "multipart/*": { "schema": array(), "x-oasts-streaming": true, "prefixEncoding": [{}] } }),
+            ),
+            // itemSchema is reported before a range.
+            (
+                "anyItemSchema",
+                json!({ "multipart/*": { "schema": array(), "itemSchema": { "type": "string" }, "itemEncoding": {} } }),
+            ),
+        ]);
+        document["paths"] = operations["paths"].clone();
+        let (_, diagnostics) = positional_bodies(&document);
+        let ignored = diagnostics
+            .iter()
+            .filter(|(code, ..)| code == CODE_POSITIONAL_ENCODING_IGNORED)
+            .map(|(_, severity, pointer, message)| (*severity, pointer.as_str(), message.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ignored,
+            vec![
+                (
+                    Severity::Warning,
+                    "/paths/~1raw/post/requestBody/content/multipart~1mixed",
+                    "prefixEncoding on request body media 'multipart/mixed' is ignored: the body has no array schema, so it is sent as the caller's raw bytes",
+                ),
+                (
+                    Severity::Warning,
+                    "/paths/~1object/post/requestBody/content/multipart~1mixed",
+                    "itemEncoding on request body media 'multipart/mixed' is ignored: the body schema is not an array schema, so the body is not encoded by position",
+                ),
+                (
+                    Severity::Warning,
+                    "/paths/~1composed/post/requestBody/content/multipart~1mixed",
+                    "prefixEncoding on request body media 'multipart/mixed' is ignored: the body schema is an array only through allOf, oneOf or anyOf, which encoding by position does not resolve",
+                ),
+                (
+                    Severity::Warning,
+                    "/paths/~1formObject/post/requestBody/content/multipart~1form-data",
+                    "prefixEncoding and itemEncoding on request body media 'multipart/form-data' are ignored: the body schema is not an array schema, so the body is not encoded by position",
+                ),
+                (
+                    Severity::Warning,
+                    "/paths/~1itemSchema/post/requestBody/content/multipart~1mixed",
+                    "prefixEncoding on request body media 'multipart/mixed' is ignored: itemSchema is not supported on a multipart media type, which is then sent as it would be without one, not encoded by position",
+                ),
+                (
+                    Severity::Warning,
+                    "/paths/~1formAny/post/requestBody/content/multipart~1form-data",
+                    "prefixEncoding on request body media 'multipart/form-data' is ignored: the body has no array schema, so it is encoded by name, not by position",
+                ),
+                (
+                    Severity::Warning,
+                    "/paths/~1streamed/post/requestBody/content/multipart~1mixed",
+                    "prefixEncoding on request body media 'multipart/mixed' is ignored: the body is marked x-oasts-streaming, so it is sent as the caller's byte stream, not encoded by position",
+                ),
+                (
+                    Severity::Warning,
+                    "/paths/~1streamedForm/post/requestBody/content/multipart~1form-data",
+                    "itemEncoding on request body media 'multipart/form-data' is ignored: the body is marked x-oasts-streaming, so it is sent as the caller's byte stream, not encoded by position",
+                ),
+                (
+                    Severity::Warning,
+                    "/paths/~1anyMultipart/post/requestBody/content/multipart~1*",
+                    "prefixEncoding on request body media 'multipart/*' is ignored: the media type is a range, so the body is sent as the caller's raw bytes, not encoded by position",
+                ),
+                (
+                    Severity::Warning,
+                    "/paths/~1anyItemSchema/post/requestBody/content/multipart~1*",
+                    "itemEncoding on request body media 'multipart/*' is ignored: itemSchema is not supported on a multipart media type, which is then sent as it would be without one, not encoded by position",
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_declared_boundary_on_a_body_encoded_by_position_is_reported_as_ignored() {
+        let document = operation_document(&[
+            (
+                "positional",
+                json!({ "multipart/mixed; boundary=abc": { "schema": { "type": "array", "items": { "type": "string" } } } }),
+            ),
+            // Sent as the caller's own bytes, whose boundary the declared parameter describes.
+            ("raw", json!({ "multipart/related; boundary=xyz": {} })),
+        ]);
+        let (_, diagnostics) = positional_bodies(&document);
+        let reported = diagnostics
+            .iter()
+            .filter(|(code, ..)| code == CODE_MULTIPART_BOUNDARY_IGNORED)
+            .map(|(_, severity, pointer, message)| (*severity, pointer.as_str(), message.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            reported,
+            vec![(
+                Severity::Warning,
+                "/paths/~1positional/post/requestBody/content/multipart~1mixed; boundary=abc",
+                "request body media 'multipart/mixed;boundary=abc' declares a boundary parameter, which is ignored: the multipart encoder sends the boundary its own bytes use",
+            )]
+        );
+    }
+
+    /// What a slot of array-modelled form data sends: its naming, its value's field name, whether it is required, its admitted media, their payload kinds and whether it is an upload (`None` for a styled text part), its wrapper, and how many part headers it carries.
+    type FormSlotSummary = (
+        PartNaming,
+        String,
+        bool,
+        Option<(Vec<String>, Vec<PayloadKind>, bool)>,
+        FieldWrapperPlan,
+        usize,
+    );
+
+    fn form_slot_summary(part: &PositionalPartPlan) -> FormSlotSummary {
+        assert_eq!(part.value.position, PartPosition::ByPosition);
+        (
+            part.naming.clone(),
+            part.value.name.clone(),
+            part.value.required,
+            part.value.serialization.content_media().map(|media| {
+                (
+                    media.values.clone(),
+                    media.payloads.clone(),
+                    media.binary_upload,
+                )
+            }),
+            part.value.wrapper,
+            part.headers.len(),
+        )
+    }
+
+    fn form_positional_summary(
+        plan: Option<&BodyPlan>,
+    ) -> (String, Vec<FormSlotSummary>, Option<FormSlotSummary>, usize) {
+        let (media, parts) = plan
+            .and_then(BodyPlan::positional_parts)
+            .expect("a body encoded by position");
+        (
+            media.to_owned(),
+            parts.prefix.iter().map(form_slot_summary).collect(),
+            parts.rest.as_ref().map(form_slot_summary),
+            parts.required,
+        )
+    }
+
+    fn content(
+        values: &[&str],
+        payloads: &[PayloadKind],
+        upload: bool,
+    ) -> Option<(Vec<String>, Vec<PayloadKind>, bool)> {
+        Some((strings(values), payloads.to_vec(), upload))
+    }
+
+    fn field_wrapper(
+        wrapped: bool,
+        content_type_literal: bool,
+        filename: bool,
+    ) -> FieldWrapperPlan {
+        FieldWrapperPlan {
+            wrapped,
+            content_type_literal,
+            filename,
+        }
+    }
+
+    fn one_property(name: &str, schema: Value) -> Value {
+        json!({ "type": "object", "properties": { name: schema } })
+    }
+
+    #[test]
+    fn array_modelled_form_data_names_each_part_after_its_item_property() {
+        // OAS 3.2 §4.14.5.3: each item of the body array is an object whose one property names its part; `file` is `{}` with a byte-only contentType, so it is an upload with a filename.
+        let mut document = operation_document(&[(
+            "submitForm",
+            json!({ "multipart/form-data": {
+                "schema": {
+                    "type": "array",
+                    "prefixItems": [
+                        one_property("meta", json!({ "$ref": "#/components/schemas/Meta" })),
+                        one_property("file", json!({}))
+                    ],
+                    "items": one_property("note", json!({ "type": "string" }))
+                },
+                "prefixEncoding": [{}, { "contentType": "image/png" }]
+            } }),
+        )]);
+        document["components"] =
+            json!({ "schemas": { "Meta": one_property("title", json!({ "type": "string" })) } });
+        let (bodies, diagnostics) = positional_bodies(&document);
+        assert_eq!(
+            form_positional_summary(bodies["submitForm"].as_ref()),
+            (
+                "multipart/form-data".to_owned(),
+                vec![
+                    (
+                        PartNaming::Named("meta".to_owned()),
+                        "meta".to_owned(),
+                        true,
+                        content(&["application/json"], &[PayloadKind::Json], false),
+                        field_wrapper(false, true, false),
+                        0,
+                    ),
+                    (
+                        PartNaming::Named("file".to_owned()),
+                        "file".to_owned(),
+                        true,
+                        content(&["image/png"], &[PayloadKind::Binary], true),
+                        field_wrapper(false, true, true),
+                        0,
+                    ),
+                ],
+                Some((
+                    PartNaming::Named("note".to_owned()),
+                    "note".to_owned(),
+                    false,
+                    content(&["text/plain"], &[PayloadKind::Text], false),
+                    field_wrapper(false, true, false),
+                    0,
+                )),
+                2,
+            )
+        );
+        // An array schema is not an object schema whose properties name the fields, and this one names every part.
+        assert_eq!(diagnostics, vec![]);
+    }
+
+    #[test]
+    fn array_modelled_form_data_lets_the_caller_name_a_part_its_item_schema_does_not_name() {
+        let prefix = || json!([one_property("meta", json!({ "type": "string" }))]);
+        let document = operation_document(&[
+            // `items: {}` constrains nothing, so a part past the prefix takes any name, and its value is an upload by the default table.
+            (
+                "anyRest",
+                json!({ "multipart/form-data": {
+                    "schema": { "type": "array", "prefixItems": prefix(), "items": {} }
+                } }),
+            ),
+            // With `items` absent the rest opens only where `itemEncoding` describes it.
+            (
+                "allowedRest",
+                json!({ "multipart/form-data": {
+                    "schema": { "type": "array", "prefixItems": prefix() },
+                    "itemEncoding": { "contentType": "text/plain" }
+                } }),
+            ),
+            (
+                "closedRest",
+                json!({ "multipart/form-data": {
+                    "schema": { "type": "array", "prefixItems": prefix() }
+                } }),
+            ),
+            // The generic name/value pair: no properties, one additional property, described by `additionalProperties`.
+            (
+                "pairRest",
+                json!({ "multipart/form-data": {
+                    "schema": { "type": "array", "items": {
+                        "type": "object",
+                        "additionalProperties": { "type": "integer" },
+                        "maxProperties": 1
+                    } }
+                } }),
+            ),
+        ]);
+        let (bodies, diagnostics) = positional_bodies(&document);
+        let meta = || {
+            (
+                PartNaming::Named("meta".to_owned()),
+                "meta".to_owned(),
+                true,
+                content(&["text/plain"], &[PayloadKind::Text], false),
+                field_wrapper(false, true, false),
+                0,
+            )
+        };
+        assert_eq!(
+            form_positional_summary(bodies["anyRest"].as_ref()),
+            (
+                "multipart/form-data".to_owned(),
+                vec![meta()],
+                Some((
+                    PartNaming::Caller,
+                    String::new(),
+                    false,
+                    content(&["application/octet-stream"], &[PayloadKind::Binary], true),
+                    field_wrapper(false, true, true),
+                    0,
+                )),
+                1,
+            )
+        );
+        assert_eq!(
+            form_positional_summary(bodies["allowedRest"].as_ref()),
+            (
+                "multipart/form-data".to_owned(),
+                vec![meta()],
+                Some((
+                    PartNaming::Caller,
+                    String::new(),
+                    false,
+                    content(&["text/plain"], &[PayloadKind::Text], false),
+                    field_wrapper(false, true, false),
+                    0,
+                )),
+                1,
+            )
+        );
+        assert_eq!(
+            form_positional_summary(bodies["closedRest"].as_ref()),
+            ("multipart/form-data".to_owned(), vec![meta()], None, 1)
+        );
+        assert_eq!(
+            form_positional_summary(bodies["pairRest"].as_ref()),
+            (
+                "multipart/form-data".to_owned(),
+                vec![],
+                Some((
+                    PartNaming::Caller,
+                    String::new(),
+                    false,
+                    content(&["text/plain"], &[PayloadKind::Text], false),
+                    field_wrapper(false, true, false),
+                    0,
+                )),
+                0,
+            )
+        );
+        assert_eq!(diagnostics, vec![]);
+    }
+
+    #[test]
+    fn array_modelled_form_data_item_that_names_no_part_is_refused() {
+        let two = json!({ "type": "object", "properties": { "a": { "type": "string" }, "b": { "type": "string" } } });
+        let union = json!({ "oneOf": [one_property("a", json!({ "type": "string" })), one_property("b", json!({ "type": "string" }))] });
+        let document = operation_document(&[
+            // Item 0 has two properties and item 1 constrains nothing, which only the rest may; the rest is a union, reported once although a `prefixEncoding` entry past the prefix also takes it.
+            (
+                "unnamed",
+                json!({ "multipart/form-data": {
+                    "schema": { "type": "array", "prefixItems": [two, {}], "items": union },
+                    "prefixEncoding": [{}, {}, {}]
+                } }),
+            ),
+            // `maxProperties` other than 1 lets an item carry several parts.
+            (
+                "pairs",
+                json!({ "multipart/form-data": {
+                    "schema": { "type": "array", "items": {
+                        "type": "object",
+                        "additionalProperties": { "type": "string" },
+                        "maxProperties": 2
+                    } }
+                } }),
+            ),
+        ]);
+        let (bodies, diagnostics) = positional_bodies(&document);
+        assert!(
+            matches!(&bodies["unnamed"], Some(BodyPlan::Multipart { fields, .. }) if fields.is_empty()),
+            "{:#?}",
+            bodies["unnamed"]
+        );
+        assert_eq!(
+            diagnostics
+                .iter()
+                .map(|(code, severity, pointer, message)| (
+                    code.as_str(),
+                    *severity,
+                    pointer.as_str(),
+                    message.as_str()
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    CODE_FORM_SCHEMA_PROPERTIES,
+                    Severity::Error,
+                    "/paths/~1unnamed/post/requestBody/content/multipart~1form-data",
+                    "OpenAPI 3.2 array-modelled multipart/form-data needs each item schema to be an object with exactly one property, which names the part; item 0 is not",
+                ),
+                (
+                    CODE_FORM_SCHEMA_PROPERTIES,
+                    Severity::Error,
+                    "/paths/~1unnamed/post/requestBody/content/multipart~1form-data",
+                    "OpenAPI 3.2 array-modelled multipart/form-data needs each item schema to be an object with exactly one property, which names the part; item 1 is not",
+                ),
+                (
+                    CODE_FORM_SCHEMA_PROPERTIES,
+                    Severity::Error,
+                    "/paths/~1unnamed/post/requestBody/content/multipart~1form-data",
+                    "OpenAPI 3.2 array-modelled multipart/form-data needs each item schema to be an object with exactly one property, which names the part; item 2 is not",
+                ),
+                (
+                    CODE_FORM_SCHEMA_PROPERTIES,
+                    Severity::Error,
+                    "/paths/~1pairs/post/requestBody/content/multipart~1form-data",
+                    "OpenAPI 3.2 array-modelled multipart/form-data needs each item schema to be an object with exactly one property, which names the part; item 0 is not",
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn array_modelled_form_data_parts_are_diagnosed_as_form_fields() {
+        let document = operation_document(&[
+            (
+                "encoded",
+                json!({ "multipart/form-data; boundary=abc": {
+                    "schema": { "type": "array", "prefixItems": [
+                        one_property("tags", json!({ "type": "array", "items": { "type": "string" } })),
+                        one_property("count", json!({ "type": "integer" })),
+                        one_property("bad\u{1}", json!({ "type": "string" })),
+                        one_property("doc", json!({ "type": "string" })),
+                        one_property("obj", json!({ "type": "object", "properties": { "x": { "type": "string" } } }))
+                    ], "items": {} },
+                    "prefixEncoding": [
+                        { "style": "form", "explode": true, "contentType": "text/plain" },
+                        { "style": "form", "explode": false },
+                        {},
+                        { "contentType": "text/plain; charset=\u{1}", "headers": {
+                            "Content-Disposition": { "schema": { "const": "attachment" } },
+                            "X-Trace": { "schema": { "type": "string" } },
+                            "X Trace": { "schema": { "type": "string" } }
+                        } },
+                        { "style": "deepObject", "explode": true }
+                    ],
+                    "itemEncoding": { "headers": { "Content-Disposition": { "schema": { "const": "attachment" } } } }
+                } }),
+            ),
+            // A `prefixEncoding` entry past the prefix and the rest both take the rest schema, whose name is reported once.
+            (
+                "repeated",
+                json!({ "multipart/form-data": {
+                    "schema": { "type": "array", "items": one_property("bad\u{1}", json!({ "type": "string" })) },
+                    "prefixEncoding": [{}]
+                } }),
+            ),
+            // By-name `encoding` on array-modelled form data describes no part.
+            (
+                "byName",
+                json!({ "multipart/form-data": {
+                    "schema": { "type": "array", "items": one_property("note", json!({ "type": "string" })) },
+                    "encoding": { "note": { "contentType": "text/plain" } }
+                } }),
+            ),
+        ]);
+        let (bodies, diagnostics) = positional_bodies(&document);
+        let (_, prefix, _, _) = form_positional_summary(bodies["encoded"].as_ref());
+        // The styled array ignores its style and contentType and goes JSON; the styled integer keeps the style path.
+        assert_eq!(
+            prefix[0].3,
+            content(&["application/json"], &[PayloadKind::Json], false)
+        );
+        assert_eq!(prefix[1].3, None);
+        assert_eq!(
+            diagnostics
+                .iter()
+                .map(|(code, severity, pointer, message)| (
+                    code.as_str(),
+                    *severity,
+                    pointer.as_str(),
+                    message.as_str()
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    CODE_MULTIPART_BOUNDARY_IGNORED,
+                    Severity::Warning,
+                    "/paths/~1encoded/post/requestBody/content/multipart~1form-data; boundary=abc",
+                    "request body media 'multipart/form-data;boundary=abc' declares a boundary parameter, which is ignored: the multipart encoder sends the boundary its own bytes use",
+                ),
+                (
+                    CODE_ARRAY_FORM_DATA_ENCODING_IGNORED,
+                    Severity::Warning,
+                    "/paths/~1encoded/post/requestBody/content/multipart~1form-data; boundary=abc/prefixEncoding/0",
+                    "style, explode and allowReserved on the multipart/form-data part 'tags' are ignored, and so is its contentType: its value is an array or an object, which a part encoded by position sends as JSON",
+                ),
+                (
+                    "OASTS5101",
+                    Severity::Error,
+                    "/paths/~1encoded/post/requestBody/content/multipart~1form-data; boundary=abc/schema/prefixItems/2/properties/bad\u{1}",
+                    "multipart field name \"bad\\u{1}\" contains a control byte and cannot be represented",
+                ),
+                (
+                    "OASTS5105",
+                    Severity::Error,
+                    "/paths/~1encoded/post/requestBody/content/multipart~1form-data; boundary=abc/prefixEncoding/3",
+                    "encoding contentType value \"text/plain; charset=\\u{1}\" is malformed or has a control/non-ASCII parameter value",
+                ),
+                (
+                    "OASTS5103",
+                    Severity::Error,
+                    "/paths/~1encoded/post/requestBody/content/multipart~1form-data; boundary=abc/prefixEncoding/3/headers/Content-Disposition",
+                    "declared Content-Disposition for field 'doc' does not admit the encoder-owned value",
+                ),
+                (
+                    "OASTS5104",
+                    Severity::Warning,
+                    "/paths/~1encoded/post/requestBody/content/multipart~1form-data; boundary=abc/prefixEncoding/3/headers/X-Trace",
+                    "multipart field 'doc' declares header 'X-Trace', but it is never emitted because RFC 7578 §4.8 permits only Content-Disposition, Content-Type, and Content-Transfer-Encoding part headers",
+                ),
+                // A form-data part header is never sent, so a name that is not a token gets no OASTS5115 as a positional part header would.
+                (
+                    "OASTS5104",
+                    Severity::Warning,
+                    "/paths/~1encoded/post/requestBody/content/multipart~1form-data; boundary=abc/prefixEncoding/3/headers/X Trace",
+                    "multipart field 'doc' declares header 'X Trace', but it is never emitted because RFC 7578 §4.8 permits only Content-Disposition, Content-Type, and Content-Transfer-Encoding part headers",
+                ),
+                (
+                    CODE_ARRAY_FORM_DATA_ENCODING_IGNORED,
+                    Severity::Warning,
+                    "/paths/~1encoded/post/requestBody/content/multipart~1form-data; boundary=abc/prefixEncoding/4",
+                    "style, explode and allowReserved on the multipart/form-data part 'obj' are ignored: its value is an array or an object, which a part encoded by position sends as JSON",
+                ),
+                (
+                    "OASTS5101",
+                    Severity::Error,
+                    "/paths/~1repeated/post/requestBody/content/multipart~1form-data/schema/items/properties/bad\u{1}",
+                    "multipart field name \"bad\\u{1}\" contains a control byte and cannot be represented",
+                ),
+                (
+                    CODE_ARRAY_FORM_DATA_ENCODING_IGNORED,
+                    Severity::Warning,
+                    "/paths/~1byName/post/requestBody/content/multipart~1form-data/encoding/note",
+                    "encoding 'note' on request body media 'multipart/form-data' is ignored: array-modelled multipart/form-data is encoded by position, so only prefixEncoding and itemEncoding apply",
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn form_data_with_an_array_schema_is_array_modelled_only_where_oasts_frames_it_by_position() {
+        let array = || json!({ "type": "array", "items": one_property("note", json!({ "type": "string" })) });
+        let generic = "request media 'multipart/form-data' schema declares no object properties to correlate with encoded field names";
+        let mut document = operation_document(&[
+            (
+                "itemSchema",
+                json!({ "multipart/form-data": { "schema": array(), "itemSchema": { "type": "string" } } }),
+            ),
+            (
+                "streamed",
+                json!({ "multipart/form-data": { "schema": array(), "x-oasts-streaming": true } }),
+            ),
+            (
+                "anyMultipart",
+                json!({ "multipart/*": { "schema": array() } }),
+            ),
+        ]);
+        let (bodies, diagnostics) = positional_bodies(&document);
+        assert!(
+            matches!(&bodies["itemSchema"], Some(BodyPlan::Multipart { fields, .. }) if fields.is_empty()),
+            "{:#?}",
+            bodies["itemSchema"]
+        );
+        assert!(
+            matches!(
+                bodies["streamed"],
+                Some(BodyPlan::TopLevelStream { items: None, .. })
+            ),
+            "{:#?}",
+            bodies["streamed"]
+        );
+        let any_arm = bodies["anyMultipart"]
+            .as_ref()
+            .and_then(BodyPlan::discriminated_arms)
+            .map(|(arms, _)| arms[0].plan.clone());
+        assert!(
+            matches!(any_arm, Some(BodyPlan::TopLevelBinary { .. })),
+            "{any_arm:#?}"
+        );
+        // The by-name refusal stays as it was for the media types not encoded by position.
+        let refusals = diagnostics
+            .iter()
+            .filter(|(code, ..)| code == CODE_FORM_SCHEMA_PROPERTIES)
+            .map(|(_, _, pointer, message)| (pointer.as_str(), message.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            refusals,
+            vec![
+                (
+                    "/paths/~1itemSchema/post/requestBody/content/multipart~1form-data",
+                    generic
+                ),
+                (
+                    "/paths/~1streamed/post/requestBody/content/multipart~1form-data",
+                    generic
+                ),
+                (
+                    "/paths/~1anyMultipart/post/requestBody/content/multipart~1*",
+                    "request media 'multipart/*' schema declares no object properties to correlate with encoded field names"
+                ),
+            ]
+        );
+        document["openapi"] = json!("3.1.1");
+        document["paths"] = operation_document(&[(
+            "older",
+            json!({ "multipart/form-data": { "schema": array() } }),
+        )])["paths"]
+            .clone();
+        let (bodies, diagnostics) = positional_bodies(&document);
+        assert!(
+            matches!(&bodies["older"], Some(BodyPlan::Multipart { fields, .. }) if fields.is_empty()),
+            "{:#?}",
+            bodies["older"]
+        );
+        assert_eq!(
+            diagnostics
+                .iter()
+                .map(|(code, _, _, message)| (code.as_str(), message.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(CODE_FORM_SCHEMA_PROPERTIES, generic)]
+        );
+    }
+
+    /// A GET operation per entry, each answering 200 with the given content, in the given OpenAPI version.
+    fn response_document(version: &str, operations: &[(&str, Value)]) -> Value {
+        let paths = operations
+            .iter()
+            .map(|(id, content)| {
+                (
+                    format!("/{id}"),
+                    json!({ "get": {
+                        "operationId": id,
+                        "responses": { "200": { "description": "ok", "content": content } }
+                    } }),
+                )
+            })
+            .collect::<serde_json::Map<_, _>>();
+        json!({
+            "openapi": version,
+            "info": { "title": "t", "version": "1" },
+            "components": { "schemas": {
+                "List": { "type": "array", "items": { "type": "string" } },
+                "Meta": { "type": "object", "properties": { "title": { "type": "string" } } }
+            } },
+            "paths": paths
+        })
+    }
+
+    /// The first response media plan of every operation, by operation id, and every diagnostic the client model reported.
+    fn response_plans(
+        document: &Value,
+    ) -> (
+        std::collections::BTreeMap<String, ResponseMediaPlan>,
+        Vec<ReportedDiagnostic>,
+    ) {
+        let (_temp, analyzed, config, parse) = analyzed_with_diagnostics(
+            document,
+            json!({ "authEnforcement": "types", "baseUrl": { "source": "runtime" } }),
+        );
+        assert!(!parse.has_errors(), "{:#?}", parse.as_slice());
+        let mut sink = DiagnosticSink::new();
+        let model = build_client_model(&analyzed, &config, &mut sink);
+        let plans = model
+            .operations
+            .iter()
+            .map(|plan| {
+                (
+                    analyzed.ir.operations[plan.operation_index]
+                        .operation_id
+                        .clone()
+                        .unwrap_or_default(),
+                    plan.response_table[0].media[0].clone(),
+                )
+            })
+            .collect();
+        let diagnostics = sink
+            .as_slice()
+            .iter()
+            .map(|diagnostic| {
+                (
+                    diagnostic.code.to_owned(),
+                    diagnostic.severity,
+                    diagnostic
+                        .json_pointer
+                        .as_deref()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    diagnostic.message.clone(),
+                )
+            })
+            .collect();
+        (plans, diagnostics)
+    }
+
+    /// What one slot of a response decoded by position decodes: its naming, its payload kind, and the headers it surfaces with whether each is required.
+    type ResponseSlotSummary = (PartNaming, MultipartResponsePayload, Vec<(String, bool)>);
+
+    fn response_slot_summary(part: &PositionalResponsePart) -> ResponseSlotSummary {
+        (
+            part.naming.clone(),
+            part.shape.payload,
+            part.headers
+                .iter()
+                .map(|header| (header.name.clone(), header.required))
+                .collect(),
+        )
+    }
+
+    /// A positional response plan as its prefix slots, its rest slot, the required count and whether it is closed.
+    fn positional_response_summary(
+        plan: &ResponseMediaPlan,
+    ) -> (
+        Vec<ResponseSlotSummary>,
+        Option<ResponseSlotSummary>,
+        usize,
+        bool,
+    ) {
+        let positional = plan
+            .multipart
+            .as_ref()
+            .and_then(MultipartResponsePlan::as_positional)
+            .expect("a response decoded by position");
+        (
+            positional
+                .prefix
+                .iter()
+                .map(response_slot_summary)
+                .collect(),
+            positional.rest.as_ref().map(response_slot_summary),
+            positional.required,
+            positional.closed,
+        )
+    }
+
+    #[test]
+    fn a_multipart_response_is_decoded_by_position_where_its_schema_orders_the_parts() {
+        let array = || json!({ "type": "array", "items": { "type": "string" } });
+        let object = || json!({ "type": "object", "properties": { "note": { "type": "string" } } });
+        let document = response_document(
+            "3.2.0",
+            &[
+                ("array", json!({ "multipart/mixed": { "schema": array() } })),
+                ("absent", json!({ "multipart/mixed": {} })),
+                ("empty", json!({ "multipart/mixed": { "schema": {} } })),
+                (
+                    "annotated",
+                    json!({ "multipart/mixed": { "schema": { "description": "any parts" } } }),
+                ),
+                (
+                    "object",
+                    json!({ "multipart/mixed": { "schema": object() } }),
+                ),
+                (
+                    "composed",
+                    json!({ "multipart/mixed": { "schema": { "$ref": "#/components/schemas/List", "prefixItems": [{ "type": "string" }] } } }),
+                ),
+                (
+                    "itemSchema",
+                    json!({ "multipart/mixed": { "schema": array(), "itemSchema": { "type": "string" } } }),
+                ),
+                ("range", json!({ "multipart/*": { "schema": array() } })),
+                (
+                    "formArray",
+                    json!({ "multipart/form-data": { "schema": { "type": "array", "items": object() } } }),
+                ),
+                (
+                    "formObject",
+                    json!({ "multipart/form-data": { "schema": object() } }),
+                ),
+                ("formAbsent", json!({ "multipart/form-data": {} })),
+                (
+                    "streamed",
+                    json!({ "multipart/mixed": { "schema": array(), "x-oasts-streaming": true } }),
+                ),
+            ],
+        );
+        let (plans, diagnostics) = response_plans(&document);
+        let decoders = plans
+            .iter()
+            .map(|(id, plan)| (id.as_str(), plan.decoder))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            decoders,
+            vec![
+                ("absent", DecoderClass::MultipartPositional),
+                ("annotated", DecoderClass::MultipartPositional),
+                ("array", DecoderClass::MultipartPositional),
+                ("composed", DecoderClass::MultipartUnnamed),
+                ("empty", DecoderClass::MultipartPositional),
+                ("formAbsent", DecoderClass::Multipart),
+                ("formArray", DecoderClass::MultipartPositional),
+                ("formObject", DecoderClass::Multipart),
+                ("itemSchema", DecoderClass::MultipartUnnamed),
+                ("object", DecoderClass::MultipartUnnamed),
+                ("range", DecoderClass::MultipartUnnamed),
+                ("streamed", DecoderClass::Streaming(StreamKind::Raw)),
+            ]
+        );
+        // A plan is built exactly for the media decoded by position or by name.
+        let planned = plans
+            .iter()
+            .filter(|(_, plan)| plan.multipart.is_some())
+            .map(|(id, _)| id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            planned,
+            [
+                "absent",
+                "annotated",
+                "array",
+                "empty",
+                "formAbsent",
+                "formArray",
+                "formObject"
+            ]
+        );
+        let refused = diagnostics
+            .iter()
+            .filter(|(code, ..)| code == "OASTS5202")
+            .map(|(_, severity, pointer, message)| (*severity, pointer.as_str(), message.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            refused,
+            vec![
+                (
+                    Severity::Error,
+                    "/paths/~1object/get/responses/200/content/multipart~1mixed",
+                    "in OpenAPI 3.2 a multipart response other than multipart/form-data is decoded by position when its schema is an array schema or unconstrained; response media 'multipart/mixed' declares a schema that is neither",
+                ),
+                (
+                    Severity::Error,
+                    "/paths/~1composed/get/responses/200/content/multipart~1mixed",
+                    "in OpenAPI 3.2 a multipart response other than multipart/form-data is decoded by position when its schema is an array schema or unconstrained; response media 'multipart/mixed' declares a schema that is neither",
+                ),
+                (
+                    Severity::Error,
+                    "/paths/~1itemSchema/get/responses/200/content/multipart~1mixed",
+                    "multipart response media 'multipart/mixed' has no part-to-property mapping; only multipart/form-data names its parts (RFC 7578 section 4.2 Content-Disposition), so nothing decides which declared property a part belongs to",
+                ),
+                (
+                    Severity::Error,
+                    "/paths/~1range/get/responses/200/content/multipart~1*",
+                    "multipart response media 'multipart/*' has no part-to-property mapping; only multipart/form-data names its parts (RFC 7578 section 4.2 Content-Disposition), so nothing decides which declared property a part belongs to",
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_multipart_response_before_3_2_is_not_decoded_by_position() {
+        let document = response_document(
+            "3.1.1",
+            &[
+                (
+                    "array",
+                    json!({ "multipart/mixed": { "schema": { "type": "array", "items": { "type": "string" } } } }),
+                ),
+                ("absent", json!({ "multipart/mixed": {} })),
+            ],
+        );
+        let (plans, diagnostics) = response_plans(&document);
+        assert_eq!(plans["array"].decoder, DecoderClass::MultipartUnnamed);
+        assert_eq!(plans["absent"].decoder, DecoderClass::MultipartUnnamed);
+        let messages = diagnostics
+            .iter()
+            .filter(|(code, ..)| code == "OASTS5202")
+            .map(|(.., message)| message.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            messages,
+            ["multipart response media 'multipart/mixed' has no part-to-property mapping; only multipart/form-data names its parts (RFC 7578 section 4.2 Content-Disposition), so nothing decides which declared property a part belongs to";
+                2]
+        );
+    }
+
+    #[test]
+    fn an_ordered_unnamed_multipart_response_decodes_each_part_by_its_slot() {
+        let document = response_document(
+            "3.2.0",
+            &[
+                // OAS 3.2 §4.15.4.6: a JSON metadata part, then an image part whose empty schema `image/*` makes bytes, then any parts at all.
+                (
+                    "readDocument",
+                    json!({ "multipart/mixed": {
+                        "schema": {
+                            "type": "array",
+                            "prefixItems": [
+                                { "type": "object", "properties": { "author": { "type": "string" } } },
+                                {}
+                            ]
+                        },
+                        "prefixEncoding": [{}, { "contentType": "image/*" }]
+                    } }),
+                ),
+                // No schema: any parts, the first two described by position.
+                (
+                    "readPair",
+                    json!({ "multipart/mixed": {
+                        "prefixEncoding": [{}, { "contentType": "text/plain" }]
+                    } }),
+                ),
+                // `items: false` closes the tuple; an array value is one JSON part.
+                (
+                    "closedParts",
+                    json!({ "multipart/mixed": { "schema": {
+                        "type": "array",
+                        "prefixItems": [{ "type": "array", "items": { "type": "string" } }, { "type": "string" }],
+                        "items": false
+                    } } }),
+                ),
+                // An item schema past the prefix decodes every later part.
+                (
+                    "readTail",
+                    json!({ "multipart/mixed": {
+                        "schema": { "type": "array", "prefixItems": [{ "type": "string" }], "items": { "$ref": "#/components/schemas/Meta" } },
+                        "itemEncoding": { "contentType": "application/json" }
+                    } }),
+                ),
+            ],
+        );
+        let (plans, diagnostics) = response_plans(&document);
+        assert_eq!(diagnostics, Vec::<ReportedDiagnostic>::new());
+        let unnamed = |payload| (PartNaming::Unnamed, payload, Vec::new());
+        assert_eq!(
+            positional_response_summary(&plans["readDocument"]),
+            (
+                vec![
+                    unnamed(MultipartResponsePayload::Json),
+                    unnamed(MultipartResponsePayload::Binary)
+                ],
+                Some(unnamed(MultipartResponsePayload::Wire)),
+                2,
+                false
+            )
+        );
+        assert_eq!(
+            positional_response_summary(&plans["readPair"]),
+            (
+                vec![
+                    unnamed(MultipartResponsePayload::Wire),
+                    unnamed(MultipartResponsePayload::Wire)
+                ],
+                Some(unnamed(MultipartResponsePayload::Wire)),
+                0,
+                false
+            )
+        );
+        assert_eq!(
+            positional_response_summary(&plans["closedParts"]),
+            (
+                vec![
+                    unnamed(MultipartResponsePayload::Json),
+                    unnamed(MultipartResponsePayload::Text)
+                ],
+                None,
+                2,
+                true
+            )
+        );
+        // `itemEncoding` describes the prefix slot too, as no `prefixEncoding` entry does (§4.14.5.2).
+        assert_eq!(
+            positional_response_summary(&plans["readTail"]),
+            (
+                vec![unnamed(MultipartResponsePayload::Json)],
+                Some(unnamed(MultipartResponsePayload::Json)),
+                1,
+                false
+            )
+        );
+    }
+
+    #[test]
+    fn a_multipart_response_part_surfaces_the_headers_its_encoding_declares() {
+        // OAS 3.2 §4.15.4.7, as a response: Content-ID is `schema: false` and never present, Content-Location is required.
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "components": { "headers": {
+                "NoContentId": { "schema": false },
+                "ContentLocation": { "required": true, "schema": { "type": "string", "format": "uri" } }
+            } },
+            "paths": { "/page": { "get": {
+                "operationId": "readPage",
+                "responses": { "200": { "description": "ok", "content": {
+                    "multipart/related; type=\"text/html\"": {
+                        "schema": {
+                            "prefixItems": [{ "type": "string" }],
+                            "items": { "anyOf": [{ "type": "string" }, { "$comment": "binary" }] }
+                        },
+                        "prefixEncoding": [{
+                            "contentType": "text/html",
+                            "headers": {
+                                "Content-ID": { "$ref": "#/components/headers/NoContentId" },
+                                "Content-Location": { "$ref": "#/components/headers/ContentLocation" },
+                                "Content-Type": { "schema": { "type": "string" } },
+                                "X-Revision": { "schema": { "type": "integer" } },
+                                "X-Tags": { "schema": { "type": "array", "items": { "type": "string" } } }
+                            }
+                        }],
+                        "itemEncoding": {
+                            "contentType": "text/css,text/javascript,image/*",
+                            "headers": {
+                                "Content-Location": { "$ref": "#/components/headers/ContentLocation" }
+                            }
+                        }
+                    }
+                } } }
+            } } }
+        });
+        let (plans, diagnostics) = response_plans(&document);
+        assert_eq!(diagnostics, Vec::<ReportedDiagnostic>::new());
+        let location = ("Content-Location".to_owned(), true);
+        assert_eq!(
+            positional_response_summary(&plans["readPage"]),
+            (
+                vec![(
+                    PartNaming::Unnamed,
+                    MultipartResponsePayload::Text,
+                    vec![location.clone(), ("X-Revision".to_owned(), false)]
+                )],
+                // The rest constrains nothing and its media mix text with images, so each part decodes under the media it arrives under.
+                Some((
+                    PartNaming::Unnamed,
+                    MultipartResponsePayload::Selected,
+                    vec![location]
+                )),
+                1,
+                false
+            )
+        );
+        let rest = plans["readPage"]
+            .multipart
+            .as_ref()
+            .and_then(MultipartResponsePlan::as_positional)
+            .and_then(|plan| plan.rest.as_ref())
+            .expect("an open rest");
+        assert_eq!(
+            rest.shape.selected,
+            vec![
+                ("text/css".to_owned(), PayloadKind::Text),
+                ("text/javascript".to_owned(), PayloadKind::Text),
+                ("image/*".to_owned(), PayloadKind::Binary),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_response_part_mixing_text_and_byte_media_decodes_by_its_media_where_it_is_ordered_by_position()
+     {
+        let mixed = || json!({ "contentType": "text/plain, image/png, application/json" });
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": { "/r": { "get": {
+                "operationId": "readMixed",
+                "responses": { "200": { "description": "ok", "content": { "multipart/mixed": {
+                    "schema": { "type": "array", "prefixItems": [
+                        {},
+                        { "type": "string" },
+                        {},
+                        {},
+                        { "type": "object", "properties": { "inner": {} } }
+                    ] },
+                    "prefixEncoding": [
+                        mixed(),
+                        mixed(),
+                        { "contentType": "image/png, image/*" },
+                        { "contentType": "text/plain, application/xml" },
+                        { "contentType": "multipart/form-data", "encoding": { "inner": mixed() } }
+                    ]
+                } } } }
+            } } }
+        });
+        let (plans, diagnostics) = response_plans(&document);
+        assert_eq!(diagnostics, Vec::<ReportedDiagnostic>::new());
+        let positional = plans["readMixed"]
+            .multipart
+            .as_ref()
+            .and_then(MultipartResponsePlan::as_positional)
+            .expect("a response decoded by position");
+        let mixed_arms = vec![
+            ("text/plain".to_owned(), PayloadKind::Text),
+            ("image/png".to_owned(), PayloadKind::Binary),
+            ("application/json".to_owned(), PayloadKind::Json),
+        ];
+        let shapes = positional
+            .prefix
+            .iter()
+            .map(|part| (part.shape.payload, part.shape.selected.clone()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            shapes[..4],
+            [
+                (MultipartResponsePayload::Selected, mixed_arms.clone()),
+                // A string schema, a list of byte media alone and a list of text media alone each keep one decoding.
+                (MultipartResponsePayload::Text, vec![]),
+                (MultipartResponsePayload::Binary, vec![]),
+                (MultipartResponsePayload::Wire, vec![]),
+            ]
+        );
+        // A nested form-data part decodes its parts the same way.
+        assert!(
+            matches!(
+                &positional.prefix[4].shape.nested,
+                Some(MultipartResponsePlan::Named(nested))
+                    if nested.parts[0].shape.payload == MultipartResponsePayload::Selected
+                        && nested.parts[0].shape.selected == mixed_arms
+            ),
+            "{positional:#?}"
+        );
+    }
+
+    #[test]
+    fn a_response_part_beside_a_media_that_can_be_text_or_bytes_decodes_by_its_own_content_type() {
+        // `*/*`, `application/*` and `message/*` match text and byte media alike, and a string would corrupt a multipart body a `multipart/*` range admits, so these parts keep decoding by the Content-Type they arrive under.
+        let ranges = ["*/*", "application/*", "message/*", "multipart/*"];
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": { "/r": { "get": {
+                "operationId": "readRanges",
+                "responses": { "200": { "description": "ok", "content": { "multipart/mixed": {
+                    "schema": { "type": "array", "prefixItems": [{}, {}, {}, {}] },
+                    "prefixEncoding": ranges
+                        .iter()
+                        .map(|range| json!({ "contentType": format!("image/png, {range}") }))
+                        .collect::<Vec<_>>()
+                } } } }
+            } } }
+        });
+        let (plans, _) = response_plans(&document);
+        let positional = plans["readRanges"]
+            .multipart
+            .as_ref()
+            .and_then(MultipartResponsePlan::as_positional)
+            .expect("a response decoded by position");
+        let shapes = positional
+            .prefix
+            .iter()
+            .map(|part| (part.shape.payload, part.shape.selected.clone()))
+            .collect::<Vec<_>>();
+        assert_eq!(shapes, vec![(MultipartResponsePayload::Wire, vec![]); 4]);
+    }
+
+    #[test]
+    fn a_response_part_mixing_a_byte_media_with_a_malformed_one_keeps_the_value_as_declared() {
+        // A value that is no media type says nothing certain about bytes, so it is a text arm that no received Content-Type matches, kept as written.
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": { "/r": { "get": {
+                "operationId": "readOdd",
+                "responses": { "200": { "description": "ok", "content": { "multipart/mixed": {
+                    "schema": { "type": "array", "prefixItems": [{}] },
+                    "prefixEncoding": [{ "contentType": "image/png, not-a-media" }]
+                } } } }
+            } } }
+        });
+        let (plans, _) = response_plans(&document);
+        let positional = plans["readOdd"]
+            .multipart
+            .as_ref()
+            .and_then(MultipartResponsePlan::as_positional)
+            .expect("a response decoded by position");
+        assert_eq!(
+            (
+                positional.prefix[0].shape.payload,
+                positional.prefix[0].shape.selected.clone()
+            ),
+            (
+                MultipartResponsePayload::Selected,
+                vec![
+                    ("image/png".to_owned(), PayloadKind::Binary),
+                    ("not-a-media".to_owned(), PayloadKind::Text),
+                ]
+            )
+        );
+    }
+
+    #[test]
+    fn a_response_part_mixing_text_and_byte_media_decodes_by_its_own_content_type_by_name() {
+        // A by-name `multipart/form-data` response keeps the decoding it had before, in every version that parses response encodings.
+        for version in ["3.1.1", "3.2.0"] {
+            let document = json!({
+                "openapi": version,
+                "info": { "title": "t", "version": "1" },
+                "paths": { "/r": { "get": {
+                    "operationId": "readForm",
+                    "responses": { "200": { "description": "ok", "content": { "multipart/form-data": {
+                        "schema": { "type": "object", "properties": { "p": {} } },
+                        "encoding": { "p": { "contentType": "text/plain, image/png" } }
+                    } } } }
+                } } }
+            });
+            let (plans, _) = response_plans(&document);
+            let multipart = &plans["readForm"].multipart;
+            assert!(
+                matches!(
+                    multipart,
+                    Some(MultipartResponsePlan::Named(plan))
+                        if plan.parts[0].shape.payload == MultipartResponsePayload::Wire
+                            && plan.parts[0].shape.selected.is_empty()
+                ),
+                "{version}: {multipart:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_refused_text_content_type_on_a_positional_response_part_is_reported_once() {
+        let document = response_document(
+            "3.2.0",
+            &[
+                (
+                    "readObjects",
+                    json!({ "multipart/mixed": {
+                        "schema": { "type": "array", "items": { "type": "object" } },
+                        "prefixEncoding": [{ "contentType": "text/plain" }],
+                        "itemEncoding": { "contentType": "text/plain" }
+                    } }),
+                ),
+                // One `itemEncoding` describes both prefix slots and the rest, and is reported once.
+                (
+                    "readShared",
+                    json!({ "multipart/mixed": {
+                        "schema": { "type": "array", "prefixItems": [{ "type": "object" }, { "type": "object" }], "items": { "type": "object" } },
+                        "itemEncoding": { "contentType": "text/plain" }
+                    } }),
+                ),
+            ],
+        );
+        let (plans, diagnostics) = response_plans(&document);
+        assert_eq!(
+            diagnostics,
+            vec![
+                (
+                    CODE_RESPONSE_PART_CONTENT_TYPE_IGNORED.to_owned(),
+                    Severity::Warning,
+                    "/paths/~1readObjects/get/responses/200/content/multipart~1mixed/prefixEncoding/0".to_owned(),
+                    "multipart response part 0 declares contentType \"text/plain\", but its schema admits no string, so the part decodes as json instead".to_owned(),
+                ),
+                (
+                    CODE_RESPONSE_PART_CONTENT_TYPE_IGNORED.to_owned(),
+                    Severity::Warning,
+                    "/paths/~1readObjects/get/responses/200/content/multipart~1mixed/itemEncoding".to_owned(),
+                    "multipart response part 1 declares contentType \"text/plain\", but its schema admits no string, so the part decodes as json instead".to_owned(),
+                ),
+                (
+                    CODE_RESPONSE_PART_CONTENT_TYPE_IGNORED.to_owned(),
+                    Severity::Warning,
+                    "/paths/~1readShared/get/responses/200/content/multipart~1mixed/itemEncoding".to_owned(),
+                    "multipart response part 0 declares contentType \"text/plain\", but its schema admits no string, so the part decodes as json instead".to_owned(),
+                ),
+            ]
+        );
+        assert_eq!(
+            positional_response_summary(&plans["readObjects"]),
+            (
+                vec![(
+                    PartNaming::Unnamed,
+                    MultipartResponsePayload::Json,
+                    Vec::new()
+                )],
+                Some((
+                    PartNaming::Unnamed,
+                    MultipartResponsePayload::Json,
+                    Vec::new()
+                )),
+                0,
+                false
+            )
+        );
+    }
+
+    #[test]
+    fn positional_encodings_on_a_response_not_decoded_by_position_are_reported_as_ignored() {
+        let array = || json!({ "type": "array", "items": { "type": "string" } });
+        let object = || json!({ "type": "object", "properties": { "note": { "type": "string" } } });
+        let document = response_document(
+            "3.2.0",
+            &[
+                (
+                    "object",
+                    json!({ "multipart/mixed": { "schema": object(), "itemEncoding": {} } }),
+                ),
+                (
+                    "composed",
+                    json!({ "multipart/mixed": {
+                        "schema": { "$ref": "#/components/schemas/List", "prefixItems": [{ "type": "string" }] },
+                        "prefixEncoding": [{}]
+                    } }),
+                ),
+                (
+                    "formObject",
+                    json!({ "multipart/form-data": { "schema": object(), "prefixEncoding": [{}], "itemEncoding": {} } }),
+                ),
+                (
+                    "formAbsent",
+                    json!({ "multipart/form-data": { "prefixEncoding": [{}] } }),
+                ),
+                (
+                    "itemSchema",
+                    json!({ "multipart/mixed": { "schema": array(), "itemSchema": { "type": "string" }, "prefixEncoding": [{}] } }),
+                ),
+                (
+                    "range",
+                    json!({ "multipart/*": { "schema": array(), "x-oasts-streaming": true, "prefixEncoding": [{}] } }),
+                ),
+                (
+                    "streamed",
+                    json!({ "multipart/mixed": { "x-oasts-streaming": true, "itemEncoding": {} } }),
+                ),
+                // Decoded by position, so they describe its parts.
+                (
+                    "positional",
+                    json!({ "multipart/mixed": { "schema": array(), "prefixEncoding": [{}], "itemEncoding": {} } }),
+                ),
+                (
+                    "schemaless",
+                    json!({ "multipart/mixed": { "prefixEncoding": [{}] } }),
+                ),
+            ],
+        );
+        let (_, diagnostics) = response_plans(&document);
+        let ignored = diagnostics
+            .iter()
+            .filter(|(code, ..)| code == CODE_POSITIONAL_ENCODING_IGNORED)
+            .map(|(_, severity, pointer, message)| (*severity, pointer.as_str(), message.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ignored,
+            vec![
+                (
+                    Severity::Warning,
+                    "/paths/~1object/get/responses/200/content/multipart~1mixed",
+                    "itemEncoding on response media 'multipart/mixed' is ignored: the response schema is not an array schema, so the response is not decoded by position",
+                ),
+                (
+                    Severity::Warning,
+                    "/paths/~1composed/get/responses/200/content/multipart~1mixed",
+                    "prefixEncoding on response media 'multipart/mixed' is ignored: the response schema is an array only through allOf, oneOf or anyOf, which decoding by position does not resolve",
+                ),
+                (
+                    Severity::Warning,
+                    "/paths/~1formObject/get/responses/200/content/multipart~1form-data",
+                    "prefixEncoding and itemEncoding on response media 'multipart/form-data' are ignored: the response schema is not an array schema, so the response is not decoded by position",
+                ),
+                (
+                    Severity::Warning,
+                    "/paths/~1formAbsent/get/responses/200/content/multipart~1form-data",
+                    "prefixEncoding on response media 'multipart/form-data' is ignored: the response has no array schema, so it is decoded by name, not by position",
+                ),
+                (
+                    Severity::Warning,
+                    "/paths/~1itemSchema/get/responses/200/content/multipart~1mixed",
+                    "prefixEncoding on response media 'multipart/mixed' is ignored: itemSchema is not supported on a multipart media type, so the response is not decoded by position",
+                ),
+                (
+                    Severity::Warning,
+                    "/paths/~1range/get/responses/200/content/multipart~1*",
+                    "prefixEncoding on response media 'multipart/*' is ignored: the media type is a range, so the response is not decoded by position",
+                ),
+                (
+                    Severity::Warning,
+                    "/paths/~1streamed/get/responses/200/content/multipart~1mixed",
+                    "itemEncoding on response media 'multipart/mixed' is ignored: the response is marked x-oasts-streaming, so it is read as a byte stream, not decoded by position",
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn array_modelled_form_data_response_names_each_part_after_its_item_property() {
+        let one =
+            |name: &str, schema: Value| json!({ "type": "object", "properties": { name: schema } });
+        let document = response_document(
+            "3.2.0",
+            &[
+                (
+                    "readForm",
+                    json!({ "multipart/form-data": {
+                        "schema": {
+                            "type": "array",
+                            "prefixItems": [one("meta", json!({ "$ref": "#/components/schemas/Meta" })), one("file", json!({}))],
+                            "items": one("note", json!({ "type": "string" }))
+                        },
+                        // `style` makes the note's contentType ignored, so it keeps the text its schema implies; a form-data part surfaces no header.
+                        "prefixEncoding": [{ "headers": { "X-Trace": { "schema": { "type": "string" } } } }, { "contentType": "image/png" }],
+                        "itemEncoding": { "contentType": "application/json", "style": "form" }
+                    } }),
+                ),
+                // `items: {}`, the generic name/value pair, and the rest `prefixItems` alone leaves open are caller-named.
+                (
+                    "readCaller",
+                    json!({ "multipart/form-data": { "schema": {
+                        "type": "array",
+                        "prefixItems": [{ "type": "object", "additionalProperties": { "type": "object" }, "maxProperties": 1 }],
+                        "items": {}
+                    } } }),
+                ),
+                (
+                    "readOpen",
+                    json!({ "multipart/form-data": { "schema": {
+                        "type": "array",
+                        "prefixItems": [one("a", json!({ "type": "string" }))]
+                    } } }),
+                ),
+                (
+                    "readClosed",
+                    json!({ "multipart/form-data": { "schema": {
+                        "type": "array",
+                        "prefixItems": [one("a", json!({ "type": "string" }))],
+                        "items": false
+                    } } }),
+                ),
+            ],
+        );
+        let (plans, diagnostics) = response_plans(&document);
+        assert_eq!(diagnostics, Vec::<ReportedDiagnostic>::new());
+        let named = |name: &str, payload| (PartNaming::Named(name.to_owned()), payload, Vec::new());
+        let caller = |payload| (PartNaming::Caller, payload, Vec::new());
+        assert_eq!(
+            positional_response_summary(&plans["readForm"]),
+            (
+                vec![
+                    named("meta", MultipartResponsePayload::Json),
+                    named("file", MultipartResponsePayload::Binary)
+                ],
+                Some(named("note", MultipartResponsePayload::Text)),
+                2,
+                false
+            )
+        );
+        assert_eq!(
+            positional_response_summary(&plans["readCaller"]),
+            (
+                vec![caller(MultipartResponsePayload::Json)],
+                Some(caller(MultipartResponsePayload::Wire)),
+                1,
+                false
+            )
+        );
+        assert_eq!(
+            positional_response_summary(&plans["readOpen"]),
+            (
+                vec![named("a", MultipartResponsePayload::Text)],
+                Some(caller(MultipartResponsePayload::Wire)),
+                1,
+                false
+            )
+        );
+        assert_eq!(
+            positional_response_summary(&plans["readClosed"]),
+            (
+                vec![named("a", MultipartResponsePayload::Text)],
+                None,
+                1,
+                true
+            )
+        );
+        // Decoded by position, it has no by-name plan.
+        assert_eq!(
+            plans["readForm"]
+                .multipart
+                .as_ref()
+                .and_then(MultipartResponsePlan::as_named),
+            None
+        );
+        assert_eq!(
+            plans["readForm"]
+                .multipart
+                .clone()
+                .and_then(MultipartResponsePlan::into_named),
+            None
+        );
+    }
+
+    #[test]
+    fn by_name_encoding_on_an_array_modelled_form_data_response_is_reported_as_ignored() {
+        let one =
+            |name: &str| json!({ "type": "object", "properties": { name: { "type": "string" } } });
+        let encoding = || json!({ "a": { "contentType": "text/plain" }, "b": {} });
+        let document = response_document(
+            "3.2.0",
+            &[
+                (
+                    "positional",
+                    json!({ "multipart/form-data": {
+                        "schema": { "type": "array", "prefixItems": [one("a"), one("b")] },
+                        "encoding": encoding()
+                    } }),
+                ),
+                // Decoded by name, the entries describe its parts.
+                (
+                    "object",
+                    json!({ "multipart/form-data": {
+                        "schema": { "type": "object", "properties": { "a": { "type": "string" } } },
+                        "encoding": encoding()
+                    } }),
+                ),
+                (
+                    "unnamedItem",
+                    json!({ "multipart/form-data": {
+                        "schema": { "type": "array", "prefixItems": [{ "type": "object", "properties": { "a": {}, "b": {} } }] },
+                        "encoding": encoding()
+                    } }),
+                ),
+                // A byte stream decodes no part at all.
+                (
+                    "streamed",
+                    json!({ "multipart/form-data": {
+                        "schema": { "type": "array", "prefixItems": [one("a")] },
+                        "x-oasts-streaming": true,
+                        "encoding": encoding()
+                    } }),
+                ),
+            ],
+        );
+        let (_, diagnostics) = response_plans(&document);
+        let ignored = diagnostics
+            .iter()
+            .filter(|(code, ..)| code == CODE_ARRAY_FORM_DATA_ENCODING_IGNORED)
+            .map(|(_, severity, pointer, message)| (*severity, pointer.as_str(), message.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ignored,
+            vec![
+                (
+                    Severity::Warning,
+                    "/paths/~1positional/get/responses/200/content/multipart~1form-data/encoding/a",
+                    "encoding 'a' on response media 'multipart/form-data' is ignored: array-modelled multipart/form-data is decoded by position, so only prefixEncoding and itemEncoding apply",
+                ),
+                (
+                    Severity::Warning,
+                    "/paths/~1positional/get/responses/200/content/multipart~1form-data/encoding/b",
+                    "encoding 'b' on response media 'multipart/form-data' is ignored: array-modelled multipart/form-data is decoded by position, so only prefixEncoding and itemEncoding apply",
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn array_modelled_form_data_response_whose_item_names_no_part_is_decoded_by_name() {
+        let one =
+            |name: &str| json!({ "type": "object", "properties": { name: { "type": "string" } } });
+        let document = response_document(
+            "3.2.0",
+            &[
+                (
+                    "twoProperties",
+                    json!({ "multipart/form-data": {
+                        "schema": {
+                            "type": "array",
+                            "prefixItems": [one("a"), { "type": "object", "properties": { "b": {}, "c": {} } }]
+                        },
+                        "prefixEncoding": [{}, {}]
+                    } }),
+                ),
+                // Only the rest can be an unconstrained caller-named slot.
+                (
+                    "emptyPrefix",
+                    json!({ "multipart/form-data": { "schema": { "type": "array", "prefixItems": [{}] } } }),
+                ),
+                // A union of single-property objects is not one.
+                (
+                    "unionRest",
+                    json!({ "multipart/form-data": { "schema": {
+                        "type": "array",
+                        "prefixItems": [one("a")],
+                        "items": { "oneOf": [one("b"), one("c")] }
+                    } } }),
+                ),
+                (
+                    "pairOfTwo",
+                    json!({ "multipart/form-data": { "schema": {
+                        "type": "array",
+                        "items": { "type": "object", "additionalProperties": { "type": "string" }, "maxProperties": 2 }
+                    } } }),
+                ),
+            ],
+        );
+        let (plans, diagnostics) = response_plans(&document);
+        for plan in plans.values() {
+            assert_eq!(plan.decoder, DecoderClass::Multipart);
+            assert!(
+                plan.multipart
+                    .as_ref()
+                    .and_then(MultipartResponsePlan::as_positional)
+                    .is_none()
+            );
+        }
+        let message = |index: usize| {
+            format!(
+                "OpenAPI 3.2 array-modelled multipart/form-data needs each item schema to be an object with exactly one property, which names the part; item {index} of response media 'multipart/form-data' is not, so the response is decoded by part name into an object instead"
+            )
+        };
+        let pointer =
+            |id: &str| format!("/paths/~1{id}/get/responses/200/content/multipart~1form-data");
+        // Its positional Encoding Objects get no OASTS5116 beside it.
+        assert_eq!(
+            diagnostics,
+            vec![
+                (
+                    "OASTS5207".to_owned(),
+                    Severity::Warning,
+                    pointer("twoProperties"),
+                    message(1)
+                ),
+                (
+                    "OASTS5207".to_owned(),
+                    Severity::Warning,
+                    pointer("emptyPrefix"),
+                    message(0)
+                ),
+                (
+                    "OASTS5207".to_owned(),
+                    Severity::Warning,
+                    pointer("unionRest"),
+                    message(1)
+                ),
+                (
+                    "OASTS5207".to_owned(),
+                    Severity::Warning,
+                    pointer("pairOfTwo"),
+                    message(0)
+                ),
+            ]
+        );
+    }
+
+    /// A request part as its payload kinds, or, for a nested part, its media type and an outline of its own parts.
+    fn field_outline(field: &FormFieldPlan) -> String {
+        let media = field.serialization.content_media();
+        match &field.nested {
+            Some(NestedPartsPlan::Positional(parts)) => format!(
+                "{}{}",
+                media.map_or("", |media| media.values[0].as_str()),
+                parts_outline(parts)
+            ),
+            Some(NestedPartsPlan::Named(fields)) => format!(
+                "{}{{{}}}",
+                media.map_or("", |media| media.values[0].as_str()),
+                fields
+                    .iter()
+                    .map(|field| format!(
+                        "{}{}: {}",
+                        field.name,
+                        if field.required { "" } else { "?" },
+                        field_outline(field)
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            None => media
+                .expect("a multipart part in these tests is content-serialized")
+                .payloads
+                .iter()
+                .map(|payload| payload.as_str())
+                .collect::<Vec<_>>()
+                .join("|"),
+        }
+    }
+
+    /// The slots of a body or nested part encoded by position: `name=` for a named slot, `?` past the required count, `...` for the rest.
+    fn parts_outline(parts: &PositionalPartsPlan) -> String {
+        let part = |part: &PositionalPartPlan| {
+            let naming = match &part.naming {
+                PartNaming::Unnamed => String::new(),
+                PartNaming::Named(name) => format!("{name}="),
+                PartNaming::Caller => "*=".to_owned(),
+            };
+            format!("{naming}{}", field_outline(&part.value))
+        };
+        let mut slots = parts
+            .prefix
+            .iter()
+            .map(|slot| {
+                if slot.value.required {
+                    part(slot)
+                } else {
+                    format!("{}?", part(slot))
+                }
+            })
+            .collect::<Vec<_>>();
+        slots.extend(parts.rest.iter().map(|rest| format!("...{}", part(rest))));
+        format!("[{}]", slots.join(", "))
+    }
+
+    fn body_outline(plan: Option<&BodyPlan>) -> String {
+        match plan {
+            Some(BodyPlan::Multipart { fields, .. }) => format!(
+                "{{{}}}",
+                fields
+                    .iter()
+                    .map(|field| format!("{}: {}", field.name, field_outline(field)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            plan => parts_outline(
+                plan.and_then(BodyPlan::positional_parts)
+                    .expect("a multipart body")
+                    .1,
+            ),
+        }
+    }
+
+    #[test]
+    fn a_nested_multipart_request_part_is_encoded_by_its_own_parts() {
+        let nested = |schema: Value, encoding: Value| {
+            json!({ "multipart/mixed": {
+                "schema": { "type": "array", "prefixItems": [schema] },
+                "prefixEncoding": [encoding]
+            } })
+        };
+        let document = operation_document(&[
+            // OAS 3.2 §4.15.4.10, with its XML part's schema a string.
+            (
+                "sendBundle",
+                json!({ "multipart/mixed": {
+                    "schema": {
+                        "type": "array",
+                        "prefixItems": [
+                            { "type": "array" },
+                            { "type": "array", "prefixItems": [{ "type": "string" }, { "type": "string" }, {}] }
+                        ]
+                    },
+                    "prefixEncoding": [
+                        {},
+                        { "contentType": "multipart/mixed", "prefixEncoding": [
+                            { "contentType": "application/xml" }, {}, { "contentType": "image/png" }
+                        ] }
+                    ]
+                } }),
+            ),
+            // Two nested levels.
+            (
+                "twoLevels",
+                nested(
+                    json!({ "type": "array", "prefixItems": [
+                        { "type": "object" },
+                        { "type": "array", "prefixItems": [{ "type": "string" }, {}] }
+                    ] }),
+                    json!({ "contentType": "multipart/mixed", "prefixEncoding": [
+                        {},
+                        { "contentType": "multipart/mixed", "prefixEncoding": [{}, { "contentType": "image/png" }] }
+                    ] }),
+                ),
+            ),
+            // An object value under a nested multipart/form-data is encoded by name, an array value by position.
+            (
+                "nestedForm",
+                nested(
+                    json!({ "type": "object", "required": ["a"], "properties": { "a": { "type": "string" }, "b": { "type": "object" } } }),
+                    json!({ "contentType": "multipart/form-data", "encoding": { "a": { "contentType": "text/plain" } } }),
+                ),
+            ),
+            (
+                "nestedArrayForm",
+                nested(
+                    json!({ "type": "array", "prefixItems": [{ "type": "object", "properties": { "a": { "type": "string" } } }], "items": {} }),
+                    json!({ "contentType": "multipart/form-data", "prefixEncoding": [{}] }),
+                ),
+            ),
+            // An unconstrained value nests: `prefixEncoding` adds optional slots, and the rest stays closed without `itemEncoding`.
+            (
+                "unconstrained",
+                nested(
+                    json!({}),
+                    json!({ "contentType": "multipart/mixed", "prefixEncoding": [{}, { "contentType": "text/plain" }] }),
+                ),
+            ),
+            // Without nested fields a multipart contentType is carried as bytes, while a list keeps the value's own payload.
+            (
+                "notNested",
+                nested(
+                    json!({ "type": "array" }),
+                    json!({ "contentType": "multipart/mixed" }),
+                ),
+            ),
+            (
+                "list",
+                nested(
+                    json!({ "type": "array" }),
+                    json!({ "contentType": "multipart/mixed, application/json", "prefixEncoding": [{}] }),
+                ),
+            ),
+            // Under a by-name outer: an array property nests each item, a tuple is one nested part, and a binary upload stays the caller's bytes, `allOf` with an object included.
+            (
+                "sendForm",
+                json!({ "multipart/form-data": {
+                    "schema": { "type": "object", "properties": {
+                        "bundles": { "type": "array", "items": { "type": "array", "prefixItems": [{ "type": "object" }, { "type": "string" }] } },
+                        "tuple": { "type": "array", "prefixItems": [{ "type": "string" }] },
+                        "upload": { "type": "string", "format": "binary" },
+                        "both": { "allOf": [
+                            { "type": "string", "format": "binary" },
+                            { "type": "object", "properties": { "a": { "type": "string" } } }
+                        ] }
+                    } },
+                    "encoding": {
+                        "bundles": { "contentType": "multipart/mixed", "prefixEncoding": [{}, { "contentType": "text/plain" }] },
+                        "tuple": { "contentType": "multipart/mixed", "prefixEncoding": [{}] },
+                        "upload": { "contentType": "multipart/mixed", "prefixEncoding": [{}] },
+                        "both": { "contentType": "multipart/form-data", "encoding": { "a": {} } }
+                    }
+                } }),
+            ),
+        ]);
+        let (bodies, _) = positional_bodies(&document);
+        let outline = |id: &str| body_outline(bodies[id].as_ref());
+        assert_eq!(
+            outline("sendBundle"),
+            "[json, multipart/mixed[text, text, binary]]"
+        );
+        assert_eq!(
+            outline("twoLevels"),
+            "[multipart/mixed[json, multipart/mixed[text, binary]]]"
+        );
+        assert_eq!(
+            outline("nestedForm"),
+            "[multipart/form-data{a: text, b?: json}]"
+        );
+        assert_eq!(
+            outline("nestedArrayForm"),
+            "[multipart/form-data[a=text, ...*=binary]]"
+        );
+        assert_eq!(
+            outline("unconstrained"),
+            "[multipart/mixed[binary?, text?]]"
+        );
+        assert_eq!(outline("notNested"), "[binary]");
+        assert_eq!(outline("list"), "[json|json]");
+        assert_eq!(
+            outline("sendForm"),
+            "{bundles: multipart/mixed[json, text], tuple: multipart/mixed[text], upload: binary, both: binary}"
+        );
+    }
+
+    #[test]
+    fn a_positional_body_admitting_no_part_warns_that_every_call_fails() {
+        let operations = [
+            // No `prefixItems` and a closed rest: `items: false`, or no `items` and no `itemEncoding` to describe later parts; a `prefixEncoding` entry adds no slot past a closed rest.
+            (
+                "closed",
+                json!({ "multipart/mixed": { "schema": { "type": "array", "prefixItems": [], "items": false } } }),
+            ),
+            (
+                "undescribed",
+                json!({ "multipart/related": { "schema": { "type": "array", "prefixItems": [] } } }),
+            ),
+            (
+                "formData",
+                json!({ "multipart/form-data": {
+                    "schema": { "type": "array", "prefixItems": [], "items": false },
+                    "prefixEncoding": [{ "contentType": "text/plain" }]
+                } }),
+            ),
+            // One slot, or an open rest, admits a part.
+            (
+                "oneSlot",
+                json!({ "multipart/mixed": { "schema": { "type": "array", "prefixItems": [{ "type": "string" }], "items": false } } }),
+            ),
+            (
+                "described",
+                json!({ "multipart/mixed": {
+                    "schema": { "type": "array", "prefixItems": [] },
+                    "itemEncoding": { "contentType": "text/plain" }
+                } }),
+            ),
+        ];
+        let document = operation_document(&operations);
+        let (bodies, diagnostics) = positional_bodies(&document);
+        assert_eq!(
+            ["closed", "undescribed", "formData", "oneSlot", "described"]
+                .map(|id| body_outline(bodies[id].as_ref())),
+            ["[]", "[]", "[]", "[text]", "[...text]"]
+        );
+        let warned = diagnostics
+            .iter()
+            .filter(|(code, ..)| code == CODE_POSITIONAL_BODY_ADMITS_NO_PART)
+            .map(|(_, severity, pointer, message)| (*severity, pointer.clone(), message.clone()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            warned,
+            [
+                ("closed", "multipart~1mixed", "multipart/mixed"),
+                ("undescribed", "multipart~1related", "multipart/related"),
+                ("formData", "multipart~1form-data", "multipart/form-data"),
+            ]
+            .map(|(id, key, media)| (
+                Severity::Warning,
+                format!("/paths/~1{id}/post/requestBody/content/{key}"),
+                format!(
+                    "request body media '{media}' is encoded by position but its schema admits no part, and a multipart body carries at least one part (RFC 2046 §5.1.1), so every call with this body fails with outcome \"request-encode\""
+                )
+            ))
+        );
+
+        // Before OpenAPI 3.2 such a body is not encoded by position, so it is not reported.
+        let mut earlier = operation_document(&operations[..1]);
+        earlier["openapi"] = json!("3.1.0");
+        let (_, diagnostics) = positional_bodies(&earlier);
+        assert!(
+            diagnostics
+                .iter()
+                .all(|(code, ..)| code != CODE_POSITIONAL_BODY_ADMITS_NO_PART),
+            "{diagnostics:#?}"
+        );
+    }
+
+    #[test]
+    fn a_part_under_one_multipart_media_without_nested_fields_is_carried_as_bytes() {
+        let slot = |schema: Value, content_type: &str| {
+            json!({ "multipart/mixed": {
+                "schema": { "type": "array", "prefixItems": [schema] },
+                "prefixEncoding": [{ "contentType": content_type }]
+            } })
+        };
+        let by_name = |content_type: &str| {
+            json!({ "multipart/form-data": {
+                "schema": { "type": "object", "properties": { "bundle": { "type": "array" } } },
+                "encoding": { "bundle": { "contentType": content_type } }
+            } })
+        };
+        let operations = [
+            // One concrete multipart media type is bytes whatever the schema says.
+            (
+                "object",
+                slot(
+                    json!({ "type": "object", "properties": { "a": { "type": "string" } } }),
+                    "multipart/related",
+                ),
+            ),
+            ("unconstrained", slot(json!({}), "multipart/mixed")),
+            // A part by name of top-level form data, its array property one part per item.
+            ("byName", by_name("multipart/mixed")),
+            // In a list of a part constraining nothing, the multipart arm is a byte arm, and a list of byte media only is bytes as a whole.
+            ("mixedList", slot(json!({}), "text/plain, multipart/mixed")),
+            ("byteList", slot(json!({}), "image/png, multipart/mixed")),
+            // A range, a list under a schema that constrains the value, and a binary upload are left as they were.
+            ("range", slot(json!({}), "multipart/*")),
+            ("rangeList", slot(json!({}), "text/plain, multipart/*")),
+            (
+                "constrainedList",
+                slot(
+                    json!({ "type": "array" }),
+                    "application/json, multipart/mixed",
+                ),
+            ),
+            (
+                "upload",
+                slot(
+                    json!({ "type": "string", "format": "binary" }),
+                    "multipart/mixed",
+                ),
+            ),
+        ];
+        let document = operation_document(&operations);
+        let (bodies, diagnostics) = positional_bodies(&document);
+        let outline = |id: &str| body_outline(bodies[id].as_ref());
+        assert_eq!(
+            [
+                "object",
+                "unconstrained",
+                "byName",
+                "mixedList",
+                "byteList",
+                "range",
+                "rangeList",
+                "constrainedList",
+                "upload"
+            ]
+            .map(outline),
+            [
+                "[binary]",
+                "[binary]",
+                "{bundle: binary}",
+                "[text|binary]",
+                "[binary|binary]",
+                "[text]",
+                "[text|text]",
+                "[json|json]",
+                "[binary]",
+            ]
+        );
+        let message = |label: &str, media: &str| {
+            format!(
+                "multipart part {label} declares the multipart media type '{media}' but no nested encoding, prefixEncoding or itemEncoding, which oasts needs to frame its parts, so under that media type the part is sent and decoded as bytes"
+            )
+        };
+        let pointer = |id: &str, rest: &str| {
+            format!("/paths/~1{id}/post/requestBody/content/multipart~1{rest}")
+        };
+        let unframed = diagnostics
+            .iter()
+            .filter(|(code, ..)| code == CODE_MULTIPART_PART_UNFRAMED)
+            .map(|(_, severity, pointer, message)| (*severity, pointer.clone(), message.clone()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            unframed,
+            [
+                ("object", "mixed/prefixEncoding/0", "0", "multipart/related"),
+                (
+                    "unconstrained",
+                    "mixed/prefixEncoding/0",
+                    "0",
+                    "multipart/mixed"
+                ),
+                (
+                    "byName",
+                    "form-data/encoding/bundle",
+                    "'bundle'",
+                    "multipart/mixed"
+                ),
+                (
+                    "mixedList",
+                    "mixed/prefixEncoding/0",
+                    "0",
+                    "multipart/mixed"
+                ),
+                ("byteList", "mixed/prefixEncoding/0", "0", "multipart/mixed"),
+            ]
+            .map(|(id, rest, label, media)| (
+                Severity::Warning,
+                pointer(id, rest),
+                message(label, media)
+            ))
+        );
+
+        // Before OpenAPI 3.2 a part has no nesting to declare, so its multipart media type keeps the value's payload.
+        let mut earlier = operation_document(&[("byName", by_name("multipart/mixed"))]);
+        earlier["openapi"] = json!("3.1.0");
+        let (bodies, diagnostics) = positional_bodies(&earlier);
+        assert_eq!(body_outline(bodies["byName"].as_ref()), "{bundle: text}");
+        assert_eq!(diagnostics, vec![]);
+
+        // A response part is decoded as bytes under such a media type, and so is the multipart arm of a list.
+        let response = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": { "/r": { "get": {
+                "operationId": "readBundles",
+                "responses": { "200": { "description": "ok", "content": { "multipart/mixed": {
+                    "schema": { "type": "array", "prefixItems": [{ "type": "object" }, {}, {}] },
+                    "prefixEncoding": [
+                        { "contentType": "multipart/mixed" },
+                        { "contentType": "text/plain, multipart/mixed" },
+                        { "contentType": "multipart/*" }
+                    ]
+                } } } }
+            } } }
+        });
+        let (plans, diagnostics) = response_plans(&response);
+        let positional = plans["readBundles"]
+            .multipart
+            .as_ref()
+            .and_then(MultipartResponsePlan::as_positional)
+            .expect("a response decoded by position");
+        let shapes = positional
+            .prefix
+            .iter()
+            .map(|part| (part.shape.payload, part.shape.selected.clone()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            shapes,
+            [
+                (MultipartResponsePayload::Binary, vec![]),
+                (
+                    MultipartResponsePayload::Selected,
+                    vec![
+                        ("text/plain".to_owned(), PayloadKind::Text),
+                        ("multipart/mixed".to_owned(), PayloadKind::Binary)
+                    ]
+                ),
+                (MultipartResponsePayload::Wire, vec![]),
+            ]
+        );
+        let unframed = diagnostics
+            .iter()
+            .filter(|(code, ..)| code == CODE_MULTIPART_PART_UNFRAMED)
+            .map(|(_, _, pointer, message)| (pointer.clone(), message.clone()))
+            .collect::<Vec<_>>();
+        let pointer = |index: usize| {
+            format!("/paths/~1r/get/responses/200/content/multipart~1mixed/prefixEncoding/{index}")
+        };
+        assert_eq!(
+            unframed,
+            [
+                (pointer(0), message("0", "multipart/mixed")),
+                (pointer(1), message("1", "multipart/mixed")),
+            ]
+        );
+    }
+
+    #[test]
+    fn nesting_a_request_part_cannot_take_is_reported() {
+        let slot = |schema: Value, encoding: Value| {
+            json!({ "multipart/mixed": {
+                "schema": { "type": "array", "prefixItems": [schema] },
+                "prefixEncoding": [encoding]
+            } })
+        };
+        let document = operation_document(&[
+            (
+                "notArray",
+                slot(
+                    json!({ "type": "string" }),
+                    json!({ "contentType": "multipart/mixed", "itemEncoding": {} }),
+                ),
+            ),
+            (
+                "composed",
+                slot(
+                    json!({ "oneOf": [{ "type": "array" }, { "type": "string" }] }),
+                    json!({ "contentType": "multipart/mixed", "prefixEncoding": [{}] }),
+                ),
+            ),
+            (
+                "binary",
+                slot(
+                    json!({ "type": "string", "format": "binary" }),
+                    json!({ "contentType": "multipart/mixed", "prefixEncoding": [{}], "itemEncoding": {} }),
+                ),
+            ),
+            (
+                "list",
+                slot(
+                    json!({ "type": "array" }),
+                    json!({ "contentType": "multipart/mixed, application/json", "prefixEncoding": [{}] }),
+                ),
+            ),
+            (
+                "range",
+                slot(
+                    json!({ "type": "array" }),
+                    json!({ "contentType": "multipart/*", "prefixEncoding": [{}] }),
+                ),
+            ),
+            (
+                "boundary",
+                slot(
+                    json!({ "type": "array", "prefixItems": [{ "type": "string" }] }),
+                    json!({ "contentType": "multipart/mixed; boundary=abc", "prefixEncoding": [{}] }),
+                ),
+            ),
+            // A nested part's header is checked as an outer part's is, and its own nesting is reported at its level.
+            (
+                "deep",
+                slot(
+                    json!({ "type": "array", "prefixItems": [{ "type": "string" }, { "type": "string" }] }),
+                    json!({ "contentType": "multipart/mixed", "prefixEncoding": [
+                        { "headers": { "X-Data": { "schema": { "type": "object" } } } },
+                        { "contentType": "multipart/mixed", "prefixEncoding": [{}] }
+                    ] }),
+                ),
+            ),
+            // A by-name field of form data, a nested form-data property, and an array-modelled slot are diagnosed alike.
+            (
+                "form",
+                json!({ "multipart/form-data": {
+                    "schema": { "type": "object", "properties": {
+                        "nested": { "type": "object", "properties": { "inner": { "type": "string" } } }
+                    } },
+                    "encoding": { "nested": {
+                        "contentType": "multipart/form-data",
+                        "encoding": { "inner": { "contentType": "multipart/mixed", "prefixEncoding": [{}] } }
+                    } }
+                } }),
+            ),
+            (
+                "arrayForm",
+                json!({ "multipart/form-data": {
+                    "schema": { "type": "array", "prefixItems": [
+                        { "type": "object", "properties": { "file": { "type": "string" } } }
+                    ] },
+                    "prefixEncoding": [{ "contentType": "multipart/mixed", "prefixEncoding": [{}] }]
+                } }),
+            ),
+            // A nested array-modelled form data reports by its slot's name, or by position for a caller-named slot, and an item that names no part leaves the part not nested.
+            (
+                "nestedFormSlots",
+                slot(
+                    json!({ "type": "array",
+                        "prefixItems": [{ "type": "object", "properties": { "a": { "type": "string" } } }],
+                        "items": { "type": "object", "additionalProperties": { "type": "string" }, "maxProperties": 1 } }),
+                    json!({ "contentType": "multipart/form-data",
+                        "prefixEncoding": [{ "contentType": "multipart/mixed", "prefixEncoding": [{}] }],
+                        "itemEncoding": { "contentType": "multipart/mixed", "prefixEncoding": [{}] } }),
+                ),
+            ),
+            (
+                "nestedFormUnnamed",
+                slot(
+                    json!({ "type": "array", "prefixItems": [{ "type": "object", "properties": { "a": {}, "b": {} } }] }),
+                    json!({ "contentType": "multipart/form-data",
+                        "prefixEncoding": [{ "contentType": "multipart/mixed", "prefixEncoding": [{}] }] }),
+                ),
+            ),
+            // Nested by-name `encoding` alone is reported too.
+            (
+                "encodingOnly",
+                json!({ "multipart/form-data": {
+                    "schema": { "type": "object", "properties": { "strForm": { "type": "string" } } },
+                    "encoding": { "strForm": { "contentType": "multipart/form-data", "encoding": { "a": {} } } }
+                } }),
+            ),
+            // One nested Encoding Object serves both slots, and its header is reported once.
+            (
+                "shared",
+                json!({ "multipart/mixed": {
+                    "schema": { "type": "array", "prefixItems": [
+                        { "type": "array", "prefixItems": [{ "type": "string" }] },
+                        { "type": "array", "prefixItems": [{ "type": "string" }] }
+                    ] },
+                    "itemEncoding": { "contentType": "multipart/mixed", "prefixEncoding": [
+                        { "headers": { "X-Shared": { "schema": { "type": "array" } } } }
+                    ] }
+                } }),
+            ),
+            // No nested fields, no nesting to report: the part is carried as bytes (`CODE_MULTIPART_PART_UNFRAMED`).
+            (
+                "plain",
+                slot(
+                    json!({ "type": "string" }),
+                    json!({ "contentType": "multipart/mixed" }),
+                ),
+            ),
+        ]);
+        let (_, diagnostics) = positional_bodies(&document);
+        let nesting = diagnostics
+            .iter()
+            .filter(|(code, ..)| {
+                [
+                    CODE_POSITIONAL_ENCODING_IGNORED,
+                    CODE_MULTIPART_BOUNDARY_IGNORED,
+                    CODE_PART_HEADER_NEVER_EMITTED,
+                ]
+                .contains(&code.as_str())
+            })
+            .map(|(code, severity, pointer, message)| {
+                (code.as_str(), *severity, pointer.as_str(), message.as_str())
+            })
+            .collect::<Vec<_>>();
+        let pointer = |id: &str, rest: &str| {
+            format!("/paths/~1{id}/post/requestBody/content/multipart~1{rest}")
+        };
+        let not_array = "the value it carries is not an array schema, so its nested parts are not ordered by position";
+        let media_choice =
+            "its contentType is not one concrete multipart media type, so the part is not nested";
+        let (p_not_array, p_composed, p_binary, p_list, p_range, p_boundary) = (
+            pointer("notArray", "mixed/prefixEncoding/0"),
+            pointer("composed", "mixed/prefixEncoding/0"),
+            pointer("binary", "mixed/prefixEncoding/0"),
+            pointer("list", "mixed/prefixEncoding/0"),
+            pointer("range", "mixed/prefixEncoding/0"),
+            pointer("boundary", "mixed/prefixEncoding/0"),
+        );
+        let (p_header, p_deep, p_form, p_array_form) = (
+            pointer(
+                "deep",
+                "mixed/prefixEncoding/0/prefixEncoding/0/headers/X-Data",
+            ),
+            pointer("deep", "mixed/prefixEncoding/0/prefixEncoding/1"),
+            pointer("form", "form-data/encoding/nested/encoding/inner"),
+            pointer("arrayForm", "form-data/prefixEncoding/0"),
+        );
+        let p_form_named = pointer("nestedFormSlots", "mixed/prefixEncoding/0/prefixEncoding/0");
+        let p_form_caller = pointer("nestedFormSlots", "mixed/prefixEncoding/0/itemEncoding");
+        let p_encoding_only = pointer("encodingOnly", "form-data/encoding/strForm");
+        let p_form_unnamed = pointer("nestedFormUnnamed", "mixed/prefixEncoding/0");
+        let p_shared = pointer(
+            "shared",
+            "mixed/itemEncoding/prefixEncoding/0/headers/X-Shared",
+        );
+        let ignored = |fields: &str, verb: &str, label: &str, reason: &str| {
+            format!("nested {fields} on multipart part {label} {verb} ignored: {reason}")
+        };
+        let expected = vec![
+            (
+                CODE_POSITIONAL_ENCODING_IGNORED,
+                ignored("itemEncoding", "is", "0", not_array),
+                p_not_array.as_str(),
+            ),
+            (
+                CODE_POSITIONAL_ENCODING_IGNORED,
+                ignored(
+                    "prefixEncoding",
+                    "is",
+                    "0",
+                    "the value it carries is an array only through allOf, oneOf or anyOf, which nesting by position does not resolve",
+                ),
+                p_composed.as_str(),
+            ),
+            (
+                CODE_POSITIONAL_ENCODING_IGNORED,
+                ignored(
+                    "prefixEncoding and itemEncoding",
+                    "are",
+                    "0",
+                    "the part is a binary upload, so it is sent as the caller's bytes, not nested",
+                ),
+                p_binary.as_str(),
+            ),
+            (
+                CODE_POSITIONAL_ENCODING_IGNORED,
+                ignored("prefixEncoding", "is", "0", media_choice),
+                p_list.as_str(),
+            ),
+            (
+                CODE_POSITIONAL_ENCODING_IGNORED,
+                ignored("prefixEncoding", "is", "0", media_choice),
+                p_range.as_str(),
+            ),
+            (
+                CODE_MULTIPART_BOUNDARY_IGNORED,
+                "multipart part 0 declares a boundary parameter on its nested media type 'multipart/mixed; boundary=abc', which is ignored: the multipart encoder sends the boundary its own bytes use".to_owned(),
+                p_boundary.as_str(),
+            ),
+            (
+                CODE_PART_HEADER_NEVER_EMITTED,
+                "multipart part header 'X-Data' is never emitted: its schema admits an object or an array, which a header value cannot carry".to_owned(),
+                p_header.as_str(),
+            ),
+            (
+                CODE_POSITIONAL_ENCODING_IGNORED,
+                ignored("prefixEncoding", "is", "1", not_array),
+                p_deep.as_str(),
+            ),
+            (
+                CODE_POSITIONAL_ENCODING_IGNORED,
+                ignored("prefixEncoding", "is", "'inner'", not_array),
+                p_form.as_str(),
+            ),
+            (
+                CODE_POSITIONAL_ENCODING_IGNORED,
+                ignored("prefixEncoding", "is", "'file'", not_array),
+                p_array_form.as_str(),
+            ),
+            (
+                CODE_POSITIONAL_ENCODING_IGNORED,
+                ignored("prefixEncoding", "is", "'a'", not_array),
+                p_form_named.as_str(),
+            ),
+            (
+                CODE_POSITIONAL_ENCODING_IGNORED,
+                ignored("prefixEncoding", "is", "1", not_array),
+                p_form_caller.as_str(),
+            ),
+            (
+                CODE_POSITIONAL_ENCODING_IGNORED,
+                ignored(
+                    "prefixEncoding",
+                    "is",
+                    "0",
+                    "item 0 of its array-modelled multipart/form-data value is not an object with exactly one property, which names the part, so the part is not nested",
+                ),
+                p_form_unnamed.as_str(),
+            ),
+            (
+                CODE_POSITIONAL_ENCODING_IGNORED,
+                ignored("encoding", "is", "'strForm'", not_array),
+                p_encoding_only.as_str(),
+            ),
+            (
+                CODE_PART_HEADER_NEVER_EMITTED,
+                "multipart part header 'X-Shared' is never emitted: its schema admits an object or an array, which a header value cannot carry".to_owned(),
+                p_shared.as_str(),
+            ),
+        ];
+        assert_eq!(
+            nesting,
+            expected
+                .iter()
+                .map(|(code, message, pointer)| (
+                    *code,
+                    Severity::Warning,
+                    *pointer,
+                    message.as_str()
+                ))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn a_part_before_3_2_never_nests() {
+        // Parsing already drops nested fields before OpenAPI 3.2 (OASTS2201), so the gate is checked on an Encoding Object that carries them anyway.
+        let part = EncodingObject {
+            content_type: Some(vec!["multipart/mixed".to_owned()]),
+            headers: Vec::new(),
+            style: None,
+            explode: None,
+            allow_reserved: false,
+            allow_reserved_explicit: false,
+            encodings: Vec::new(),
+            prefix_encodings: vec![EncodingObject {
+                content_type: None,
+                headers: Vec::new(),
+                style: None,
+                explode: None,
+                allow_reserved: false,
+                allow_reserved_explicit: false,
+                encodings: Vec::new(),
+                prefix_encodings: Vec::new(),
+                item_encoding: None,
+                source: SourceRef::default(),
+            }],
+            item_encoding: None,
+            source: SourceRef::default(),
+        };
+        let schema = SchemaNode::Any {
+            meta: SchemaMeta::default(),
+        };
+        assert!(matches!(
+            nested_media(&schema, Some(&part), OasVersion::V3_1),
+            NestedMedia::Plain
+        ));
+        assert!(matches!(
+            nested_media(&schema, Some(&part), OasVersion::V3_2),
+            NestedMedia::Nests(..)
+        ));
+    }
+
+    #[test]
+    fn a_form_data_field_declaring_a_multipart_content_type_before_3_2_keeps_its_plan() {
+        let document = json!({
+            "openapi": "3.1.1",
+            "info": { "title": "t", "version": "1" },
+            "paths": { "/form": { "post": {
+                "operationId": "sendForm",
+                "requestBody": { "content": { "multipart/form-data": {
+                    "schema": { "type": "object", "properties": {
+                        "tuple": { "type": "array", "prefixItems": [{ "type": "string" }] }
+                    } },
+                    "encoding": { "tuple": { "contentType": "multipart/mixed" } }
+                } } },
+                "responses": { "204": { "description": "ok" } }
+            } } }
+        });
+        let (bodies, _) = positional_bodies(&document);
+        assert_eq!(body_outline(bodies["sendForm"].as_ref()), "{tuple: json}");
+    }
+
+    /// A response part as its payload kind, or, for a nested part, an outline of its own parts; `[]` marks a part repeated by name.
+    fn shape_outline(shape: &MultipartResponseShape) -> String {
+        let value = match &shape.nested {
+            Some(plan) => response_plan_outline(plan),
+            None => shape.payload.as_str().to_owned(),
+        };
+        if shape.repeated {
+            format!("{value}[]")
+        } else {
+            value
+        }
+    }
+
+    fn response_plan_outline(plan: &MultipartResponsePlan) -> String {
+        match plan {
+            MultipartResponsePlan::Named(plan) => format!(
+                "{{{}}}",
+                plan.parts
+                    .iter()
+                    .map(|part| format!("{}: {}", part.name, shape_outline(&part.shape)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            MultipartResponsePlan::Positional(plan) => {
+                let part = |part: &PositionalResponsePart| {
+                    let naming = match &part.naming {
+                        PartNaming::Unnamed => String::new(),
+                        PartNaming::Named(name) => format!("{name}="),
+                        PartNaming::Caller => "*=".to_owned(),
+                    };
+                    format!("{naming}{}", shape_outline(&part.shape))
+                };
+                let mut slots = plan
+                    .prefix
+                    .iter()
+                    .enumerate()
+                    .map(|(index, slot)| {
+                        if index < plan.required {
+                            part(slot)
+                        } else {
+                            format!("{}?", part(slot))
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                slots.extend(plan.rest.iter().map(|rest| format!("...{}", part(rest))));
+                format!("[{}]", slots.join(", "))
+            }
+        }
+    }
+
+    #[test]
+    fn a_nested_multipart_response_part_decodes_by_its_own_parts() {
+        let slot = |schema: Value, encoding: Value| {
+            json!({ "multipart/mixed": {
+                "schema": { "type": "array", "prefixItems": [schema], "items": false },
+                "prefixEncoding": [encoding]
+            } })
+        };
+        let document = response_document(
+            "3.2.0",
+            &[
+                // OAS 3.2 §4.15.4.10, with its XML part's schema a string: both tuples leave later parts open, and those decode by their own Content-Type.
+                (
+                    "readBundle",
+                    json!({ "multipart/mixed": {
+                        "schema": {
+                            "type": "array",
+                            "prefixItems": [
+                                { "type": "array" },
+                                { "type": "array", "prefixItems": [{ "type": "string" }, { "type": "string" }, {}] }
+                            ]
+                        },
+                        "prefixEncoding": [
+                            {},
+                            { "contentType": "multipart/mixed", "prefixEncoding": [
+                                { "contentType": "application/xml" }, {}, { "contentType": "image/png" }
+                            ] }
+                        ]
+                    } }),
+                ),
+                (
+                    "readForm",
+                    json!({ "multipart/form-data": {
+                        "schema": { "type": "object", "properties": {
+                            "bundles": { "type": "array", "items": { "type": "array", "prefixItems": [{ "type": "object" }, { "type": "string" }] } }
+                        } },
+                        "encoding": { "bundles": { "contentType": "multipart/mixed", "prefixEncoding": [{}, { "contentType": "text/plain" }] } }
+                    } }),
+                ),
+                (
+                    "readNestedForm",
+                    slot(
+                        json!({ "type": "object", "properties": { "a": { "type": "string" } } }),
+                        json!({ "contentType": "multipart/form-data", "encoding": { "a": { "contentType": "text/plain" } } }),
+                    ),
+                ),
+                (
+                    "readNestedArrayForm",
+                    slot(
+                        json!({ "type": "array", "prefixItems": [{ "type": "object", "properties": { "a": { "type": "string" } } }], "items": {} }),
+                        json!({ "contentType": "multipart/form-data", "prefixEncoding": [{}] }),
+                    ),
+                ),
+                (
+                    "readNestedUnnamed",
+                    slot(
+                        json!({ "type": "array", "prefixItems": [{ "type": "object", "properties": { "a": {}, "b": {} } }] }),
+                        json!({ "contentType": "multipart/form-data", "prefixEncoding": [{}] }),
+                    ),
+                ),
+                // An unconstrained value nests, its parts decoded by their own Content-Type past `prefixEncoding`.
+                (
+                    "readUnconstrained",
+                    slot(
+                        json!({}),
+                        json!({ "contentType": "multipart/mixed", "prefixEncoding": [{}, { "contentType": "image/png" }] }),
+                    ),
+                ),
+                // `format: binary` is a string on a response, which does not nest.
+                (
+                    "readBinary",
+                    slot(
+                        json!({ "type": "string", "format": "binary" }),
+                        json!({ "contentType": "multipart/mixed", "prefixEncoding": [{}] }),
+                    ),
+                ),
+                (
+                    "readList",
+                    slot(
+                        json!({ "type": "array" }),
+                        json!({ "contentType": "multipart/mixed, application/json", "itemEncoding": {} }),
+                    ),
+                ),
+            ],
+        );
+        let (plans, diagnostics) = response_plans(&document);
+        let outline = |id: &str| {
+            response_plan_outline(plans[id].multipart.as_ref().expect("a multipart response"))
+        };
+        assert_eq!(
+            outline("readBundle"),
+            "[json, [text, text, binary, ...wire], ...wire]"
+        );
+        assert_eq!(outline("readForm"), "{bundles: [json, text, ...wire][]}");
+        assert_eq!(outline("readNestedForm"), "[{a: text}]");
+        assert_eq!(outline("readNestedArrayForm"), "[[a=text, ...*=wire]]");
+        assert_eq!(outline("readNestedUnnamed"), "[json]");
+        assert_eq!(outline("readUnconstrained"), "[[wire?, binary?, ...wire]]");
+        assert_eq!(outline("readBinary"), "[text]");
+        assert_eq!(outline("readList"), "[json]");
+        let pointer = |id: &str| {
+            format!("/paths/~1{id}/get/responses/200/content/multipart~1mixed/prefixEncoding/0")
+        };
+        assert_eq!(
+            diagnostics,
+            vec![
+                (
+                    CODE_POSITIONAL_ENCODING_IGNORED.to_owned(),
+                    Severity::Warning,
+                    pointer("readNestedUnnamed"),
+                    "nested prefixEncoding on multipart part 0 is ignored: item 0 of its array-modelled multipart/form-data value is not an object with exactly one property, which names the part, so the part is not nested".to_owned()
+                ),
+                (
+                    CODE_POSITIONAL_ENCODING_IGNORED.to_owned(),
+                    Severity::Warning,
+                    pointer("readBinary"),
+                    "nested prefixEncoding on multipart part 0 is ignored: the value it carries is not an array schema, so its nested parts are not ordered by position".to_owned()
+                ),
+                (
+                    CODE_POSITIONAL_ENCODING_IGNORED.to_owned(),
+                    Severity::Warning,
+                    pointer("readList"),
+                    "nested itemEncoding on multipart part 0 is ignored: its contentType is not one concrete multipart media type, so the part is not nested".to_owned()
+                ),
+            ]
+        );
     }
 }
