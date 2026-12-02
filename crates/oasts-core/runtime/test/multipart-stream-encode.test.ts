@@ -496,3 +496,138 @@ describe("a streamed multipart request body sent through the transport", () => {
     assert.ok("outcome" in result && result.outcome === "network");
   });
 });
+
+/** The form-data stream body a source frames under the boundary `frame`, as text. */
+async function sentText(
+  plan: PositionalPartPlan,
+  parts: Iterable<unknown> | AsyncIterable<unknown>,
+): Promise<string> {
+  const serialized = await multipartStreamBody(
+    "multipart/form-data",
+    plan,
+    fixedBoundary("frame"),
+  )(parts);
+  return textOf(streamOf(serialized));
+}
+
+// OpenAPI 3.2.1 section 4.14.5.3: each item of a `multipart/form-data` stream is an object with one property, whose name populates the part's Content-Disposition name.
+describe("a streamed multipart/form-data request body", () => {
+  const NOTE_PART = {
+    naming: { kind: "named", name: "note" },
+    wrapper: false,
+    payload: "text",
+    contentType: { kind: "fixed", value: "text/plain" },
+  } as const satisfies PositionalPartPlan;
+
+  const CALLER_PART = {
+    naming: { kind: "caller" },
+    wrapper: false,
+    payload: "text",
+    contentType: { kind: "fixed", value: "text/plain" },
+  } as const satisfies PositionalPartPlan;
+
+  const FILE_PART = {
+    naming: { kind: "named", name: "file" },
+    wrapper: false,
+    payload: "binary",
+    contentType: { kind: "fixed", value: "image/png" },
+    filename: true,
+  } as const satisfies PositionalPartPlan;
+
+  for (const [label, parts] of [
+    ["an iterable", [{ note: "a" }, { note: "b" }]],
+    ["an async iterable", fromArray([{ note: "a" }, { note: "b" }])],
+  ] as const) {
+    test(`names each part after its item's one property, from ${label}`, async () => {
+      assert.equal(
+        await sentText(NOTE_PART, parts),
+        '--frame\r\nContent-Disposition: form-data; name="note"\r\nContent-Type: text/plain\r\n\r\na\r\n' +
+          '--frame\r\nContent-Disposition: form-data; name="note"\r\nContent-Type: text/plain\r\n\r\nb\r\n--frame--',
+      );
+    });
+  }
+
+  test("names each part of a caller-named item after that item's one member", async () => {
+    assert.equal(
+      await sentText(CALLER_PART, [{ first: "x" }, { second: "y" }]),
+      '--frame\r\nContent-Disposition: form-data; name="first"\r\nContent-Type: text/plain\r\n\r\nx\r\n' +
+        '--frame\r\nContent-Disposition: form-data; name="second"\r\nContent-Type: text/plain\r\n\r\ny\r\n--frame--',
+    );
+  });
+
+  test("gives a file part its file name, as a part named by form data does", async () => {
+    assert.equal(
+      await sentText(FILE_PART, [{ file: new File(["PNG"], "p.png") }]),
+      '--frame\r\nContent-Disposition: form-data; name="file"; filename="p.png"\r\nContent-Type: image/png\r\n\r\nPNG\r\n--frame--',
+    );
+  });
+
+  test("matches the buffered encoder of array-modelled form data, part for part", async () => {
+    const parts = [{ note: "a" }, { note: "b" }];
+    const buffered = await positionalMultipartBody(
+      { prefix: [], rest: NOTE_PART, required: 0 },
+      "multipart/form-data",
+    )(parts);
+    assert.ok(buffered.body instanceof Uint8Array);
+    const streamed = await multipartStreamBody(
+      "multipart/form-data",
+      NOTE_PART,
+      fixedBoundary(boundaryOf(buffered.contentType)),
+    )(parts);
+    assert.deepEqual(await bytesOf(streamOf(streamed)), buffered.body);
+  });
+
+  for (const [label, plan, parts, message] of [
+    [
+      "a second item named after another property",
+      NOTE_PART,
+      [{ note: "a" }, { other: "b" }],
+      'positional multipart part 1 must be named "note", not "other"',
+    ],
+    [
+      "a second caller-named item with two members",
+      CALLER_PART,
+      [{ first: "x" }, { second: "y", third: "z" }],
+      "positional multipart part 1 must have exactly one member, which names the part; it has 2",
+    ],
+    [
+      "an item that is no object",
+      NOTE_PART,
+      ["a"],
+      "positional multipart part 0 must be an object with one member, which names the part",
+    ],
+  ] as const) {
+    test(`${label} errors the body and closes the source once`, async () => {
+      const source = observed(parts);
+      const serialized = await multipartStreamBody(
+        "multipart/form-data",
+        plan,
+        fixedBoundary("frame"),
+      )(source.source);
+      await assert.rejects(textOf(streamOf(serialized)), { message });
+      assert.equal(source.returns(), 1);
+    });
+  }
+
+  test("is read back part by part by the stream decoder of the same form data", async () => {
+    const serialized = await multipartStreamBody(
+      "multipart/form-data",
+      NOTE_PART,
+      fixedBoundary("frame"),
+    )([{ note: "a" }, { note: "b" }]);
+    const received: unknown[] = [];
+    for await (const part of decodeMultipartStream(
+      streamOf(serialized),
+      new AbortController().signal,
+      [["boundary", "frame"]],
+      {
+        slot: { payload: "text", naming: { kind: "named", name: "note" } },
+        limit: MULTIPART_STREAM_DEFAULT_LIMIT,
+      },
+      null,
+    )) {
+      received.push(part);
+    }
+    assert.deepEqual(received, [{ note: "a" }, { note: "b" }]);
+  });
+});
