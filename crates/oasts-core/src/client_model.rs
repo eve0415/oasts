@@ -55,6 +55,8 @@ const CODE_POSITIONAL_ENCODING_IGNORED: &str = "OASTS5116";
 const CODE_MULTIPART_BOUNDARY_IGNORED: &str = "OASTS5117";
 /// By-name `encoding`, and RFC 6570 fields on an array or object value, on OpenAPI 3.2 array-modelled `multipart/form-data`, which encoding by position ignores.
 const CODE_ARRAY_FORM_DATA_ENCODING_IGNORED: &str = "OASTS5118";
+/// A multipart part declaring a concrete `multipart/*` media type without the nested fields that frame its parts, which is carried as bytes instead.
+const CODE_MULTIPART_PART_UNFRAMED: &str = "OASTS5120";
 const CODE_OAUTH2_EMPTY_FLOWS: &str = "OASTS5403";
 const CODE_OAUTH2_FLOW_REQUIRED_URL: &str = "OASTS5404";
 const CODE_OAUTH2_FLOW_URL: &str = "OASTS5405";
@@ -2174,12 +2176,9 @@ fn nested_media<'a>(
     encoding: Option<&'a EncodingObject>,
     version: OasVersion,
 ) -> NestedMedia<'a> {
-    let Some(encoding) = encoding.filter(|encoding| {
-        version >= OasVersion::V3_2
-            && (!encoding.encodings.is_empty()
-                || !encoding.prefix_encodings.is_empty()
-                || encoding.item_encoding.is_some())
-    }) else {
+    let Some(encoding) =
+        encoding.filter(|encoding| version >= OasVersion::V3_2 && declares_nesting(encoding))
+    else {
         return NestedMedia::Plain;
     };
     let single = match encoding.content_type.as_deref() {
@@ -2212,6 +2211,66 @@ fn nested_media<'a>(
             source: encoding.source.clone(),
         }),
     )
+}
+
+/// Whether an Encoding Object declares nested `encoding`, `prefixEncoding` or `itemEncoding` (OAS 3.2 §4.15.2), the only fields through which oasts frames a part's own multipart body.
+fn declares_nesting(encoding: &EncodingObject) -> bool {
+    !encoding.encodings.is_empty()
+        || !encoding.prefix_encodings.is_empty()
+        || encoding.item_encoding.is_some()
+}
+
+/// Whether a declared media value is one concrete `multipart/*` media type.
+fn concrete_multipart(value: &str) -> bool {
+    crate::media::canonical_encoding_content_type(value).is_ok_and(|parsed| {
+        parsed.range_kind == MediaRangeKind::Concrete
+            && media_essence(&parsed.full).starts_with("multipart/")
+    })
+}
+
+/// Which of an OpenAPI 3.2 multipart part's declared `contentType` values are concrete `multipart/*` media types that oasts does not frame, index-aligned with the declared list, so the part carries their bodies as bytes in both directions.
+/// oasts frames a part's own multipart body only through nested fields under one concrete `multipart/*` media type (`nested_media`), so the one value of an Encoding Object declaring no nested `encoding`, `prefixEncoding` or `itemEncoding` is such a media type; so is each one in the list of a part taking a payload per media type (`FieldFraming::PerMedia`) whose schema constrains nothing, since a list never nests.
+/// Empty before OpenAPI 3.2, for a part with no declared `contentType`, and for any other list.
+fn unframed_multipart_media(
+    schema: &SchemaNode,
+    encoding: Option<&EncodingObject>,
+    version: OasVersion,
+    framing: FieldFraming,
+    projector: &PrimitiveDomainProjector<'_>,
+) -> Vec<bool> {
+    let Some((encoding, declared)) = encoding
+        .filter(|_| version >= OasVersion::V3_2 && framing != FieldFraming::Urlencoded)
+        .and_then(|encoding| Some((encoding, encoding.content_type.as_deref()?)))
+    else {
+        return Vec::new();
+    };
+    match declared {
+        [value] if !declares_nesting(encoding) => vec![concrete_multipart(value)],
+        [_, _, ..]
+            if framing == FieldFraming::PerMedia && unconstrained_part(schema, projector) =>
+        {
+            declared
+                .iter()
+                .map(|value| concrete_multipart(value))
+                .collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Whether every declared media of a part is carried as bytes, with at least one an unframed `multipart/*` media type (`unframed_multipart_media`): the part is then bytes as a whole, as a part declared with byte media only is.
+fn unframed_multipart_bytes(
+    schema: &SchemaNode,
+    declared: &[String],
+    unframed: &[bool],
+    projector: &PrimitiveDomainProjector<'_>,
+) -> bool {
+    unframed.contains(&true)
+        && unframed.iter().zip(declared).all(|(unframed, value)| {
+            *unframed
+                || (unconstrained_part(schema, projector)
+                    && binary_only_media(std::slice::from_ref(value)))
+        })
 }
 
 enum NestedMedia<'a> {
@@ -2349,21 +2408,27 @@ fn content_field_parts(
                     }
                 }
             }
+            let part = part_schema(schema, position, projector);
+            let unframed = unframed_multipart_media(part, encoding, version, framing, projector);
             let binary_upload = explicit_binary_upload(
                 schema,
                 position,
                 projector,
                 &mut HashSet::new(),
                 &mut HashSet::new(),
-            ) || (multipart
-                && binary_only_part(part_schema(schema, position, projector), values, projector));
+            ) || (multipart && binary_only_part(part, values, projector))
+                || unframed_multipart_bytes(part, values, &unframed, projector);
             let byte_arms = if framing == FieldFraming::PerMedia
                 && !binary_upload
-                && unconstrained_part(part_schema(schema, position, projector), projector)
+                && unconstrained_part(part, projector)
             {
                 values
                     .iter()
-                    .map(|value| binary_only_media(std::slice::from_ref(value)))
+                    .enumerate()
+                    .map(|(index, value)| {
+                        unframed.get(index).copied().unwrap_or(false)
+                            || binary_only_media(std::slice::from_ref(value))
+                    })
                     .collect()
             } else {
                 Vec::new()
@@ -2919,15 +2984,20 @@ fn multipart_response_shape(
     let by_name = position == PartPosition::ByName;
     let repeated = by_name && matches!(resolved, SchemaNode::Array { .. });
     let derived = multipart_response_payload(schema, version, !by_name, projector, &mut visited);
+    let part = part_schema(schema, position, projector);
+    let unframed = unframed_multipart_media(part, encoding, version, framing, projector);
+    report_unframed_multipart(encoding, &unframed, label, sink);
+    let whole_bytes = declared
+        .is_some_and(|declared| unframed_multipart_bytes(part, declared, &unframed, projector));
     let selected = match declared {
-        Some(declared) if framing == FieldFraming::PerMedia => per_media_response_payloads(
-            part_schema(schema, position, projector),
-            declared,
-            projector,
-        ),
+        Some(declared) if framing == FieldFraming::PerMedia && !whole_bytes => {
+            per_media_response_payloads(part, declared, &unframed, projector)
+        }
         _ => Vec::new(),
     };
-    let (payload, refused) = if selected.is_empty() {
+    let (payload, refused) = if whole_bytes {
+        (MultipartResponsePayload::Binary, None)
+    } else if selected.is_empty() {
         declared.map_or((derived, None), |declared| {
             declared_response_payload(resolved, declared, derived, position, projector)
         })
@@ -2952,24 +3022,28 @@ fn multipart_response_shape(
     (shape, refused)
 }
 
-/// The payload each declared media type of a part decodes to, when the part constrains nothing and its media mix text and byte media, and nothing otherwise: bytes for a byte-only media type (`binary_only_media`), JSON for a JSON one and text for any other, as the request side sends them, unless one of them leaves the payload undecided.
+/// The payload each declared media type of a part decodes to, when the part constrains nothing and its media mix text and byte media, and nothing otherwise: bytes for a byte-only media type (`binary_only_media`) or an unframed `multipart/*` one (`unframed`, from `unframed_multipart_media`), JSON for a JSON one and text for any other, as the request side sends them, unless one of them leaves the payload undecided.
 fn per_media_response_payloads(
     schema: &SchemaNode,
     declared: &[String],
+    unframed: &[bool],
     projector: &PrimitiveDomainProjector<'_>,
 ) -> Vec<(String, PayloadKind)> {
     if !unconstrained_part(schema, projector) {
         return Vec::new();
     }
-    // A media type that can match bytes and text alike (`*/*`, `application/*`, `message/*`), or a multipart body whose bytes a string would corrupt, leaves the part decoding by its own Content-Type.
+    // A media type that can match bytes and text alike (`*/*`, `application/*`, `message/*`), or a `multipart/*` range whose bytes a string would corrupt, leaves the part decoding by its own Content-Type.
     let arms = declared
         .iter()
-        .map(|value| {
+        .enumerate()
+        .map(|(index, value)| {
             let Ok(parsed) = crate::media::canonical_encoding_content_type(value) else {
                 return Some((value.clone(), PayloadKind::Text));
             };
             let essence = media_essence(&parsed.full);
-            let payload = if binary_only_media(std::slice::from_ref(value)) {
+            let payload = if unframed.get(index).copied().unwrap_or(false)
+                || binary_only_media(std::slice::from_ref(value))
+            {
                 PayloadKind::Binary
             } else if is_json(essence) {
                 PayloadKind::Json
@@ -3080,6 +3154,36 @@ fn report_ignored_nesting(
             Severity::Warning,
         ),
     );
+}
+
+/// Reports each declared `multipart/*` media type of a part carried as bytes because it is not framed (`unframed_multipart_media`), when its Encoding Object declares no nested fields; a part declaring nesting that cannot apply is reported as `OASTS5116` instead.
+fn report_unframed_multipart(
+    encoding: Option<&EncodingObject>,
+    unframed: &[bool],
+    label: &str,
+    sink: &mut DiagnosticSink,
+) {
+    let Some(encoding) = encoding.filter(|encoding| !declares_nesting(encoding)) else {
+        return;
+    };
+    let declared = encoding.content_type.as_deref().unwrap_or_default();
+    for (value, _) in declared
+        .iter()
+        .zip(unframed)
+        .filter(|(_, unframed)| **unframed)
+    {
+        push_once(
+            sink,
+            source_diagnostic(
+                CODE_MULTIPART_PART_UNFRAMED,
+                format!(
+                    "multipart part {label} declares the multipart media type '{value}' but no nested encoding, prefixEncoding or itemEncoding, which oasts needs to frame its parts, so under that media type the part is sent and decoded as bytes"
+                ),
+                &encoding.source,
+                Severity::Warning,
+            ),
+        );
+    }
 }
 
 /// The payload a part decodes to under its declared `contentType`, and the first declared value that had to be refused.
@@ -4278,10 +4382,15 @@ fn diagnose_form_field(
     }
     if multipart {
         diagnose_multipart_headers(name, field.named.then_some(name), encoding, projector, sink);
+        // A top-level part by name takes one payload for every media it admits; a part of array-modelled form data takes one per media.
+        let framing = match field.position {
+            PartPosition::ByName => FieldFraming::ByName,
+            PartPosition::ByPosition => FieldFraming::PerMedia,
+        };
         diagnose_nested_part(
             part_schema(schema, field.position, projector),
             encoding,
-            media.oas_version,
+            (media.oas_version, framing),
             &format!("'{name}'"),
             projector,
             sink,
@@ -4294,13 +4403,30 @@ fn diagnose_form_field(
 fn diagnose_nested_part(
     schema: &SchemaNode,
     encoding: Option<&EncodingObject>,
-    version: OasVersion,
+    part: (OasVersion, FieldFraming),
     label: &str,
     projector: &PrimitiveDomainProjector<'_>,
     sink: &mut DiagnosticSink,
 ) {
+    let (version, framing) = part;
     let (source, nested) = match nested_media(schema, encoding, version) {
-        NestedMedia::Plain => return,
+        NestedMedia::Plain => {
+            // A part declaring `style`, `explode` or `allowReserved` is styled text whose `contentType` is ignored, and a binary upload is the caller's bytes under every media type anyway.
+            if !encoding.is_some_and(EncodingObject::has_rfc6570_fields)
+                && !explicit_binary_upload(
+                    schema,
+                    PartPosition::ByPosition,
+                    projector,
+                    &mut HashSet::new(),
+                    &mut HashSet::new(),
+                )
+            {
+                let unframed =
+                    unframed_multipart_media(schema, encoding, version, framing, projector);
+                report_unframed_multipart(encoding, &unframed, label, sink);
+            }
+            return;
+        }
         NestedMedia::Ignored(encoding, reason) => (encoding, Err(reason)),
         NestedMedia::Nests(encoding, nested) => (encoding, Ok(nested)),
     };
@@ -4362,7 +4488,7 @@ fn diagnose_nested_part(
                     diagnose_nested_part(
                         &slot.schema,
                         slot.encoding,
-                        version,
+                        (version, FieldFraming::PerMedia),
                         &index.to_string(),
                         projector,
                         sink,
@@ -4379,7 +4505,7 @@ fn diagnose_nested_part(
                     diagnose_nested_part(
                         &named.value,
                         encoding.as_deref(),
-                        version,
+                        (version, FieldFraming::PerMedia),
                         &label,
                         projector,
                         sink,
@@ -4398,7 +4524,7 @@ fn diagnose_nested_part(
                     diagnose_nested_part(
                         part_schema(&property.schema, PartPosition::ByName, projector),
                         encoding,
-                        version,
+                        (version, FieldFraming::PerMedia),
                         &format!("'{}'", property.name),
                         projector,
                         sink,
@@ -4563,7 +4689,7 @@ fn diagnose_positional_media(
         diagnose_nested_part(
             &slot.schema,
             slot.encoding,
-            media.oas_version,
+            (media.oas_version, FieldFraming::PerMedia),
             &index.to_string(),
             projector,
             sink,
@@ -15495,8 +15621,8 @@ mod tests {
 
     #[test]
     fn a_response_part_beside_a_media_that_can_be_text_or_bytes_decodes_by_its_own_content_type() {
-        // `*/*`, `application/*` and `message/*` match text and byte media alike, and a string would corrupt a multipart body, so these parts keep decoding by the Content-Type they arrive under.
-        let ranges = ["*/*", "application/*", "message/*", "multipart/mixed"];
+        // `*/*`, `application/*` and `message/*` match text and byte media alike, and a string would corrupt a multipart body a `multipart/*` range admits, so these parts keep decoding by the Content-Type they arrive under.
+        let ranges = ["*/*", "application/*", "message/*", "multipart/*"];
         let document = json!({
             "openapi": "3.2.0",
             "info": { "title": "t", "version": "1" },
@@ -16152,7 +16278,7 @@ mod tests {
                     json!({ "contentType": "multipart/mixed", "prefixEncoding": [{}, { "contentType": "text/plain" }] }),
                 ),
             ),
-            // Without nested fields a multipart contentType keeps the value's own payload, and so does a list.
+            // Without nested fields a multipart contentType is carried as bytes, while a list keeps the value's own payload.
             (
                 "notNested",
                 nested(
@@ -16211,11 +16337,200 @@ mod tests {
             outline("unconstrained"),
             "[multipart/mixed[binary?, text?]]"
         );
-        assert_eq!(outline("notNested"), "[json]");
+        assert_eq!(outline("notNested"), "[binary]");
         assert_eq!(outline("list"), "[json|json]");
         assert_eq!(
             outline("sendForm"),
             "{bundles: multipart/mixed[json, text], tuple: multipart/mixed[text], upload: binary, both: binary}"
+        );
+    }
+
+    #[test]
+    fn a_part_under_one_multipart_media_without_nested_fields_is_carried_as_bytes() {
+        let slot = |schema: Value, content_type: &str| {
+            json!({ "multipart/mixed": {
+                "schema": { "type": "array", "prefixItems": [schema] },
+                "prefixEncoding": [{ "contentType": content_type }]
+            } })
+        };
+        let by_name = |content_type: &str| {
+            json!({ "multipart/form-data": {
+                "schema": { "type": "object", "properties": { "bundle": { "type": "array" } } },
+                "encoding": { "bundle": { "contentType": content_type } }
+            } })
+        };
+        let operations = [
+            // One concrete multipart media type is bytes whatever the schema says.
+            (
+                "object",
+                slot(
+                    json!({ "type": "object", "properties": { "a": { "type": "string" } } }),
+                    "multipart/related",
+                ),
+            ),
+            ("unconstrained", slot(json!({}), "multipart/mixed")),
+            // A part by name of top-level form data, its array property one part per item.
+            ("byName", by_name("multipart/mixed")),
+            // In a list of a part constraining nothing, the multipart arm is a byte arm, and a list of byte media only is bytes as a whole.
+            ("mixedList", slot(json!({}), "text/plain, multipart/mixed")),
+            ("byteList", slot(json!({}), "image/png, multipart/mixed")),
+            // A range, a list under a schema that constrains the value, and a binary upload are left as they were.
+            ("range", slot(json!({}), "multipart/*")),
+            ("rangeList", slot(json!({}), "text/plain, multipart/*")),
+            (
+                "constrainedList",
+                slot(
+                    json!({ "type": "array" }),
+                    "application/json, multipart/mixed",
+                ),
+            ),
+            (
+                "upload",
+                slot(
+                    json!({ "type": "string", "format": "binary" }),
+                    "multipart/mixed",
+                ),
+            ),
+        ];
+        let document = operation_document(&operations);
+        let (bodies, diagnostics) = positional_bodies(&document);
+        let outline = |id: &str| body_outline(bodies[id].as_ref());
+        assert_eq!(
+            [
+                "object",
+                "unconstrained",
+                "byName",
+                "mixedList",
+                "byteList",
+                "range",
+                "rangeList",
+                "constrainedList",
+                "upload"
+            ]
+            .map(outline),
+            [
+                "[binary]",
+                "[binary]",
+                "{bundle: binary}",
+                "[text|binary]",
+                "[binary|binary]",
+                "[text]",
+                "[text|text]",
+                "[json|json]",
+                "[binary]",
+            ]
+        );
+        let message = |label: &str, media: &str| {
+            format!(
+                "multipart part {label} declares the multipart media type '{media}' but no nested encoding, prefixEncoding or itemEncoding, which oasts needs to frame its parts, so under that media type the part is sent and decoded as bytes"
+            )
+        };
+        let pointer = |id: &str, rest: &str| {
+            format!("/paths/~1{id}/post/requestBody/content/multipart~1{rest}")
+        };
+        let unframed = diagnostics
+            .iter()
+            .filter(|(code, ..)| code == CODE_MULTIPART_PART_UNFRAMED)
+            .map(|(_, severity, pointer, message)| (*severity, pointer.clone(), message.clone()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            unframed,
+            [
+                ("object", "mixed/prefixEncoding/0", "0", "multipart/related"),
+                (
+                    "unconstrained",
+                    "mixed/prefixEncoding/0",
+                    "0",
+                    "multipart/mixed"
+                ),
+                (
+                    "byName",
+                    "form-data/encoding/bundle",
+                    "'bundle'",
+                    "multipart/mixed"
+                ),
+                (
+                    "mixedList",
+                    "mixed/prefixEncoding/0",
+                    "0",
+                    "multipart/mixed"
+                ),
+                ("byteList", "mixed/prefixEncoding/0", "0", "multipart/mixed"),
+            ]
+            .map(|(id, rest, label, media)| (
+                Severity::Warning,
+                pointer(id, rest),
+                message(label, media)
+            ))
+        );
+
+        // Before OpenAPI 3.2 a part has no nesting to declare, so its multipart media type keeps the value's payload.
+        let mut earlier = operation_document(&[("byName", by_name("multipart/mixed"))]);
+        earlier["openapi"] = json!("3.1.0");
+        let (bodies, diagnostics) = positional_bodies(&earlier);
+        assert_eq!(body_outline(bodies["byName"].as_ref()), "{bundle: text}");
+        assert!(
+            diagnostics
+                .iter()
+                .all(|(code, ..)| code != CODE_MULTIPART_PART_UNFRAMED),
+            "{diagnostics:#?}"
+        );
+
+        // A response part is decoded as bytes under such a media type, and so is the multipart arm of a list.
+        let response = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": { "/r": { "get": {
+                "operationId": "readBundles",
+                "responses": { "200": { "description": "ok", "content": { "multipart/mixed": {
+                    "schema": { "type": "array", "prefixItems": [{ "type": "object" }, {}, {}] },
+                    "prefixEncoding": [
+                        { "contentType": "multipart/mixed" },
+                        { "contentType": "text/plain, multipart/mixed" },
+                        { "contentType": "multipart/*" }
+                    ]
+                } } } }
+            } } }
+        });
+        let (plans, diagnostics) = response_plans(&response);
+        let positional = plans["readBundles"]
+            .multipart
+            .as_ref()
+            .and_then(MultipartResponsePlan::as_positional)
+            .expect("a response decoded by position");
+        let shapes = positional
+            .prefix
+            .iter()
+            .map(|part| (part.shape.payload, part.shape.selected.clone()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            shapes,
+            [
+                (MultipartResponsePayload::Binary, vec![]),
+                (
+                    MultipartResponsePayload::Selected,
+                    vec![
+                        ("text/plain".to_owned(), PayloadKind::Text),
+                        ("multipart/mixed".to_owned(), PayloadKind::Binary)
+                    ]
+                ),
+                (MultipartResponsePayload::Wire, vec![]),
+            ]
+        );
+        let unframed = diagnostics
+            .iter()
+            .filter(|(code, ..)| code == CODE_MULTIPART_PART_UNFRAMED)
+            .map(|(_, _, pointer, message)| (pointer.clone(), message.clone()))
+            .collect::<Vec<_>>();
+        let pointer = |index: usize| {
+            format!("/paths/~1r/get/responses/200/content/multipart~1mixed/prefixEncoding/{index}")
+        };
+        assert_eq!(
+            unframed,
+            [
+                (pointer(0), message("0", "multipart/mixed")),
+                (pointer(1), message("1", "multipart/mixed")),
+            ]
         );
     }
 
@@ -16344,7 +16659,7 @@ mod tests {
                     ] }
                 } }),
             ),
-            // No nested fields, nothing to report.
+            // No nested fields, no nesting to report: the part is carried as bytes (`CODE_MULTIPART_PART_UNFRAMED`).
             (
                 "plain",
                 slot(
