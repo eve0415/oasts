@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 
 use crate::client_model::{
     AuthAlternative, AuthKind, AuthSchemeUse, BaseUrlPlan, BodyPlan, ClientModel, DecoderClass,
-    FieldSerializationPlan, FormFieldPlan, HelperId, MultipartResponsePayload,
+    FieldFraming, FieldSerializationPlan, FormFieldPlan, HelperId, MultipartResponsePayload,
     MultipartResponsePlan, MultipartResponseShape, NamedMultipartResponsePlan, NestedPartsPlan,
     OperationPlan, ParameterPlan, PartHeaderPlan, PartMediaPlan, PartNaming, PartPosition,
     PayloadDisposition, PayloadKind, PositionalPartPlan, PositionalPartsPlan,
@@ -2838,7 +2838,13 @@ fn write_querystring_input(
     };
     match &plan.encoding {
         QuerystringEncoding::FormUrlencoded { fields } => {
-            output.push_str(&render_form_input(renderer, fields, 2, axis));
+            output.push_str(&render_form_input(
+                renderer,
+                fields,
+                FieldFraming::Urlencoded,
+                2,
+                axis,
+            ));
         }
         QuerystringEncoding::Json | QuerystringEncoding::Text => {
             output.push_str(&renderer.render_querystring_value(parameter, value_axis, 2));
@@ -2932,7 +2938,7 @@ fn render_body_input(
             indent,
         ),
         BodyPlan::FormUrlencoded { fields, .. } | BodyPlan::Multipart { fields, .. } => {
-            render_form_input(renderer, fields, indent, axis)
+            render_form_input(renderer, fields, FieldFraming::ByName, indent, axis)
         }
         BodyPlan::ContentTypeDiscriminated { arms, all_concrete } => {
             let inline_json = json_body_count(plan) > 1;
@@ -2982,9 +2988,11 @@ fn render_discriminated_body_input(
     render_body_input(renderer, plan, stem, indent, axis, body_twin)
 }
 
+/// The object a form body or a nested multipart part by name takes, each field framed as `framing` says.
 fn render_form_input(
     renderer: &TypesEmitter<'_, '_>,
     fields: &[FormFieldPlan],
+    framing: FieldFraming,
     indent: usize,
     axis: TypeAxis,
 ) -> String {
@@ -2996,7 +3004,13 @@ fn render_form_input(
             output.push('?');
         }
         output.push_str(": ");
-        output.push_str(&render_form_field_input(renderer, field, indent + 2, axis));
+        output.push_str(&render_form_field_input(
+            renderer,
+            field,
+            framing,
+            indent + 2,
+            axis,
+        ));
         output.push_str(";\n");
     }
     push_indent(&mut output, indent);
@@ -3040,6 +3054,7 @@ pub(super) fn form_field_render_schema<'a>(
 fn render_form_field_input(
     renderer: &TypesEmitter<'_, '_>,
     field: &FormFieldPlan,
+    framing: FieldFraming,
     indent: usize,
     axis: TypeAxis,
 ) -> String {
@@ -3052,7 +3067,14 @@ fn render_form_field_input(
     // The runtime iterates a repeated field before it applies the wrapper, so a wrapped field's
     // body is one array element. An unwrapped non-binary field still renders its array schema
     // directly because its serializer receives each element after the runtime performs the split.
-    let body = field_value_input(renderer, field, rendered.schema, field_axis, indent);
+    let body = field_value_input(
+        renderer,
+        field,
+        framing,
+        rendered.schema,
+        field_axis,
+        indent,
+    );
     let repeat = |body: String| {
         if rendered.repeated && (rendered.schema.is_none() || field.wrapper.wrapped) {
             format!("({body})[]")
@@ -3149,7 +3171,14 @@ fn mixed_wrapper_members(
                 let body = match payload {
                     PayloadKind::Binary => "Blob | File".to_owned(),
                     PayloadKind::Text => "string".to_owned(),
-                    PayloadKind::Json => field_value_input(renderer, field, schema, axis, indent),
+                    PayloadKind::Json => field_value_input(
+                        renderer,
+                        field,
+                        FieldFraming::PerMedia,
+                        schema,
+                        axis,
+                        indent,
+                    ),
                 };
                 MixedWrapperMember {
                     body,
@@ -3180,9 +3209,11 @@ fn byte_range_content_type(value: &str) -> String {
 }
 
 /// The value one part of a form field or a positional slot takes: its schema's type, `Blob | File` for an upload, or, for a nested multipart part, the tuple or object its own parts make up.
+/// A part taking a payload per media (`FieldFraming::PerMedia`) whose every media sends text takes a string where its schema types `unknown`, since a text payload is a string, as `*/*` or `application/*` over an unconstrained schema sends; a part by name keeps its schema's type.
 fn field_value_input(
     renderer: &TypesEmitter<'_, '_>,
     field: &FormFieldPlan,
+    framing: FieldFraming,
     schema: Option<&SchemaNode>,
     axis: TypeAxis,
     indent: usize,
@@ -3192,9 +3223,22 @@ fn field_value_input(
             render_positional_input(renderer, parts, indent, axis)
         }
         (Some(NestedPartsPlan::Named(fields)), _) => {
-            render_form_input(renderer, fields, indent, axis)
+            render_form_input(renderer, fields, FieldFraming::PerMedia, indent, axis)
         }
-        (None, Some(schema)) => renderer.render_type(schema, TypePosition::Request, axis, indent),
+        (None, Some(schema)) => {
+            let rendered = renderer.render_type(schema, TypePosition::Request, axis, indent);
+            let text_only = field.serialization.content_media().is_some_and(|media| {
+                media
+                    .payloads
+                    .iter()
+                    .all(|payload| *payload == PayloadKind::Text)
+            });
+            if framing == FieldFraming::PerMedia && text_only && rendered == "unknown" {
+                "string".to_owned()
+            } else {
+                rendered
+            }
+        }
         (None, None) => "Blob | File".to_owned(),
     }
 }
@@ -3298,7 +3342,7 @@ fn render_positional_part_input(
     if let Some(key) = key {
         return format!(
             "{{ {key}: {} }}",
-            render_form_field_input(renderer, field, indent, axis)
+            render_form_field_input(renderer, field, FieldFraming::PerMedia, indent, axis)
         );
     }
     let field_axis = if axis == TypeAxis::Wire && !form_field_transforms(renderer.model, field) {
@@ -3309,6 +3353,7 @@ fn render_positional_part_input(
     let body = field_value_input(
         renderer,
         field,
+        FieldFraming::PerMedia,
         form_field_render_schema(renderer.model, field).schema,
         field_axis,
         indent,
@@ -12636,6 +12681,71 @@ mod tests {
         assert!(
             content
                 .contains("file?: { body: Blob | File; contentType: string; filename?: string };"),
+            "{content}"
+        );
+    }
+
+    #[test]
+    fn an_unconstrained_text_part_on_the_per_media_paths_takes_a_string() {
+        let document = positional_document(
+            json!({ "multipart/mixed": {
+                "schema": { "type": "array", "prefixItems": [
+                    {},
+                    {},
+                    { "type": "array", "prefixItems": [{}] },
+                    { "type": "object" },
+                    {}
+                ] },
+                "prefixEncoding": [
+                    { "contentType": "*/*" },
+                    { "contentType": "application/*" },
+                    { "contentType": "multipart/mixed", "prefixEncoding": [{ "contentType": "*/*" }] },
+                    { "contentType": "*/*" },
+                    { "contentType": "application/json" }
+                ]
+            } }),
+            json!({}),
+        );
+        let content = emit_validated_operation(document, "upload", true, false);
+        // `*/*` and `application/*` are not byte media, so their parts send text, which is a string, a nested part's included; a constrained schema and a JSON part keep their type.
+        assert!(
+            content.contains(
+                "body: [{ body: string; contentType: string }, { body: string; contentType: string }, [{ body: string; contentType: string }], { body: { [key: string]: unknown }; contentType: string }, unknown];"
+            ),
+            "{content}"
+        );
+        let document = positional_document(
+            json!({ "multipart/form-data": {
+                "schema": { "type": "object", "properties": { "any": {} } },
+                "encoding": { "any": { "contentType": "*/*" } }
+            } }),
+            json!({}),
+        );
+        let content = emit_validated_operation(document, "upload", true, false);
+        // A part by name keeps its schema's type.
+        assert!(
+            content.contains("any?: { body: unknown; contentType: string };"),
+            "{content}"
+        );
+        // A part of array-modelled form data, and a part by name of a nested form-data part, take a payload per media, so they take a string too.
+        let document = positional_document(
+            json!({ "multipart/form-data": {
+                "schema": { "type": "array", "prefixItems": [
+                    { "type": "object", "properties": { "a": {} } },
+                    { "type": "object", "properties": { "b": { "type": "object", "properties": { "x": {} } } } }
+                ] },
+                "prefixEncoding": [
+                    { "contentType": "*/*" },
+                    { "contentType": "multipart/form-data", "encoding": { "x": { "contentType": "application/*" } } }
+                ]
+            } }),
+            json!({}),
+        );
+        let content = emit_validated_operation(document, "upload", true, false);
+        assert!(
+            content.contains(
+                "body: [{ a: { body: string; contentType: string } }, { b: {\n    x?: { body: string; contentType: string };\n  } }];"
+            ),
             "{content}"
         );
     }
