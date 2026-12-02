@@ -2942,7 +2942,7 @@ fn multipart_response_shape(
     (shape, refused)
 }
 
-/// The payload each declared media type of a part decodes to, when the part constrains nothing and its media mix text and byte media, and nothing otherwise: bytes for a byte-only media type (`binary_only_media`), JSON for a JSON one and text for any other, as the request side sends them.
+/// The payload each declared media type of a part decodes to, when the part constrains nothing and its media mix text and byte media, and nothing otherwise: bytes for a byte-only media type (`binary_only_media`), JSON for a JSON one and text for any other, as the request side sends them, unless one of them leaves the payload undecided.
 fn per_media_response_payloads(
     schema: &SchemaNode,
     declared: &[String],
@@ -2951,21 +2951,31 @@ fn per_media_response_payloads(
     if !unconstrained_part(schema, projector) {
         return Vec::new();
     }
+    // A media type that can match bytes and text alike (`*/*`, `application/*`, `message/*`), or a multipart body whose bytes a string would corrupt, leaves the part decoding by its own Content-Type.
     let arms = declared
         .iter()
         .map(|value| {
-            let media = crate::media::canonical_encoding_content_type(value)
-                .map_or_else(|()| value.clone(), |parsed| parsed.full);
+            let Ok(parsed) = crate::media::canonical_encoding_content_type(value) else {
+                return Some((value.clone(), PayloadKind::Text));
+            };
+            let essence = media_essence(&parsed.full);
             let payload = if binary_only_media(std::slice::from_ref(value)) {
                 PayloadKind::Binary
-            } else if is_json(&media) {
+            } else if is_json(essence) {
                 PayloadKind::Json
+            } else if essence.starts_with("multipart/")
+                || matches!(essence, "*/*" | "application/*" | "message/*")
+            {
+                return None;
             } else {
                 PayloadKind::Text
             };
-            (media, payload)
+            Some((parsed.full, payload))
         })
-        .collect::<Vec<_>>();
+        .collect::<Option<Vec<_>>>();
+    let Some(arms) = arms else {
+        return Vec::new();
+    };
     let bytes = arms
         .iter()
         .filter(|(_, payload)| *payload == PayloadKind::Binary)
@@ -15471,6 +15481,38 @@ mod tests {
             ),
             "{positional:#?}"
         );
+    }
+
+    #[test]
+    fn a_response_part_beside_a_media_that_can_be_text_or_bytes_decodes_by_its_own_content_type() {
+        // `*/*`, `application/*` and `message/*` match text and byte media alike, and a string would corrupt a multipart body, so these parts keep decoding by the Content-Type they arrive under.
+        let ranges = ["*/*", "application/*", "message/*", "multipart/mixed"];
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": { "/r": { "get": {
+                "operationId": "readRanges",
+                "responses": { "200": { "description": "ok", "content": { "multipart/mixed": {
+                    "schema": { "type": "array", "prefixItems": [{}, {}, {}, {}] },
+                    "prefixEncoding": ranges
+                        .iter()
+                        .map(|range| json!({ "contentType": format!("image/png, {range}") }))
+                        .collect::<Vec<_>>()
+                } } } }
+            } } }
+        });
+        let (plans, _) = response_plans(&document);
+        let positional = plans["readRanges"]
+            .multipart
+            .as_ref()
+            .and_then(MultipartResponsePlan::as_positional)
+            .expect("a response decoded by position");
+        let shapes = positional
+            .prefix
+            .iter()
+            .map(|part| (part.shape.payload, part.shape.selected.clone()))
+            .collect::<Vec<_>>();
+        assert_eq!(shapes, vec![(MultipartResponsePayload::Wire, vec![]); 4]);
     }
 
     #[test]
