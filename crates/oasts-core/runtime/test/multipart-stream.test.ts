@@ -99,7 +99,7 @@ async function replay(
 }
 
 type Framed = {
-  readonly encapsulations: number;
+  readonly encapsulations: readonly Uint8Array[];
   readonly error: unknown;
   readonly closed: boolean;
 };
@@ -112,12 +112,12 @@ function frame(
     vector.boundary,
     vector.limit ?? MULTIPART_STREAM_DEFAULT_LIMIT,
   );
-  let encapsulations = 0;
+  const encapsulations: Uint8Array[] = [];
   try {
     for (const chunk of chunks) {
-      encapsulations += framer.push(Uint8Array.from(chunk)).length;
+      encapsulations.push(...framer.push(Uint8Array.from(chunk)));
     }
-    encapsulations += framer.finish().length;
+    encapsulations.push(...framer.finish());
   } catch (error: unknown) {
     return { encapsulations, error, closed: framer.closed };
   }
@@ -166,16 +166,18 @@ describe("streamed multipart vectors in every chunking", () => {
   for (const vector of MULTIPART_STREAM_DECODE_VECTORS) {
     test(`${vector.cite}: ${vector.description}`, async () => {
       const { outcome } = vector;
-      for (const chunks of chunkings(vector)) {
+      const replays = chunkings(vector);
+      // The vector's own chunking frames the reference encapsulations, which the header probe and the buffered differential below tie to the hand-written parts; every other chunking must frame the same bytes.
+      const reference = frame(vector, [...vector.chunks, ...(vector.unread ?? [])]);
+      for (const chunks of replays) {
         const label = `chunks ${JSON.stringify(chunks.map((chunk) => chunk.length))}`;
         const framed = frame(vector, chunks);
+        assert.deepEqual(framed, reference, label);
         const decoded = await replay(vector, chunks);
         if (outcome.kind === "parts") {
-          assert.deepEqual(
-            framed,
-            { encapsulations: outcome.parts.length, error: COMPLETED, closed: true },
-            label,
-          );
+          assert.equal(framed.encapsulations.length, outcome.parts.length, label);
+          assert.equal(framed.error, COMPLETED, label);
+          assert.equal(framed.closed, true, label);
           assert.equal(decoded.rejection, COMPLETED, label);
           assert.deepEqual(
             decoded.items,
@@ -185,11 +187,11 @@ describe("streamed multipart vectors in every chunking", () => {
           continue;
         }
         if (outcome.kind === "framing-error") {
-          assert.equal(framed.encapsulations, outcome.partsYielded, label);
+          assert.equal(framed.encapsulations.length, outcome.partsYielded, label);
           assertMessage(framed.error, outcome.message, label);
         } else {
           // The framer completes the part that fails to decode.
-          assert.ok(framed.encapsulations > outcome.partsYielded, label);
+          assert.ok(framed.encapsulations.length > outcome.partsYielded, label);
         }
         assert.equal(decoded.items.length, outcome.partsYielded, label);
         assert.ok(isSequenceFailure(decoded.rejection), label);
