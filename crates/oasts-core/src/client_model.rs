@@ -4885,7 +4885,7 @@ fn diagnose_array_form_data(
                 rest_reported |= slot.from_rest;
                 let message = if stream {
                     format!(
-                        "OpenAPI 3.2 multipart/form-data streamed by itemSchema needs its item schema to be an object with exactly one property, which names the part; the itemSchema of request body media '{}' is not",
+                        "OpenAPI 3.2 multipart/form-data streamed by itemSchema needs its item schema to be an object with exactly one property, since the property name of each item populates its part's Content-Disposition name (OpenAPI 3.2 §4.14.5.3); the itemSchema of request body media '{}' is not",
                         media.full
                     )
                 } else {
@@ -15524,7 +15524,7 @@ mod tests {
             vec![
                 (
                     "/paths/~1itemSchema/post/requestBody/content/multipart~1form-data",
-                    "OpenAPI 3.2 multipart/form-data streamed by itemSchema needs its item schema to be an object with exactly one property, which names the part; the itemSchema of request body media 'multipart/form-data' is not"
+                    "OpenAPI 3.2 multipart/form-data streamed by itemSchema needs its item schema to be an object with exactly one property, since the property name of each item populates its part's Content-Disposition name (OpenAPI 3.2 §4.14.5.3); the itemSchema of request body media 'multipart/form-data' is not"
                 ),
                 (
                     "/paths/~1streamed/post/requestBody/content/multipart~1form-data",
@@ -15968,7 +15968,7 @@ mod tests {
                     CODE_FORM_SCHEMA_PROPERTIES.to_owned(),
                     Severity::Error,
                     pointer("formUnnamed", "form-data"),
-                    "OpenAPI 3.2 multipart/form-data streamed by itemSchema needs its item schema to be an object with exactly one property, which names the part; the itemSchema of request body media 'multipart/form-data' is not".to_owned(),
+                    "OpenAPI 3.2 multipart/form-data streamed by itemSchema needs its item schema to be an object with exactly one property, since the property name of each item populates its part's Content-Disposition name (OpenAPI 3.2 §4.14.5.3); the itemSchema of request body media 'multipart/form-data' is not".to_owned(),
                 ),
                 warning(
                     CODE_PART_HEADER_NEVER_EMITTED,
@@ -16085,7 +16085,7 @@ mod tests {
                     "OASTS5202".to_owned(),
                     Severity::Error,
                     pointer("formUnnamed", "form-data"),
-                    "OpenAPI 3.2 multipart/form-data streamed by itemSchema needs its item schema to be an object with exactly one property, which names the part; the itemSchema of response media 'multipart/form-data' is not, so no part of the stream can be decoded".to_owned(),
+                    "OpenAPI 3.2 multipart/form-data streamed by itemSchema needs its item schema to be an object with exactly one property, since the property name of each item populates its part's Content-Disposition name (OpenAPI 3.2 §4.14.5.3); the itemSchema of response media 'multipart/form-data' is not, so no part of the stream can be decoded".to_owned(),
                 ),
                 (
                     CODE_RESPONSE_PART_CONTENT_TYPE_IGNORED.to_owned(),

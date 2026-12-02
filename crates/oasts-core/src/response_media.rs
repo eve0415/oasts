@@ -340,7 +340,7 @@ fn response_media_diagnostic(
         return Some(source_diagnostic(
             "OASTS5202",
             format!(
-                "OpenAPI 3.2 multipart/form-data streamed by itemSchema needs its item schema to be an object with exactly one property, which names the part; the itemSchema of response media '{}' is not, so no part of the stream can be decoded",
+                "OpenAPI 3.2 multipart/form-data streamed by itemSchema needs its item schema to be an object with exactly one property, since the property name of each item populates its part's Content-Disposition name (OpenAPI 3.2 §4.14.5.3); the itemSchema of response media '{}' is not, so no part of the stream can be decoded",
                 media.essence
             ),
             &media.source,
