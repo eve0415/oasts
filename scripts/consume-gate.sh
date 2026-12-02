@@ -684,6 +684,7 @@ printf '%s\n' \
   'export { submitForm } from "./generated-msw/client/operations/submitform.js";' \
   'export { readMixed } from "./generated-msw/client/operations/readmixed.js";' \
   'export { readPage } from "./generated-msw/client/operations/readpage.js";' \
+  'export { sendDigest } from "./generated-msw/client/operations/senddigest.js";' \
   'export { createTransport } from "./generated-msw/runtime/transport.js";' \
   'export { uploadDocumentHandler } from "./generated-msw/msw/handlers/uploaddocument.js";' \
   'export { publishPageHandler } from "./generated-msw/msw/handlers/publishpage.js";' \
@@ -692,6 +693,7 @@ printf '%s\n' \
   'export { submitFormHandler } from "./generated-msw/msw/handlers/submitform.js";' \
   'export { readMixedHandler } from "./generated-msw/msw/handlers/readmixed.js";' \
   'export { readPageHandler } from "./generated-msw/msw/handlers/readpage.js";' \
+  'export { sendDigestHandler } from "./generated-msw/msw/handlers/senddigest.js";' \
   'export { HttpResponse } from "msw";' \
   'export { setupServer } from "msw/node";' \
   >"$encoding_fixture/encoding-entry.ts"
@@ -729,6 +731,10 @@ const server = bundle.setupServer(
     return respond({ match: 204, status: 204 });
   }, { baseUrl }),
   bundle.submitFormHandler(({ body, respond }) => {
+    received.push(body);
+    return respond({ match: 204, status: 204 });
+  }, { baseUrl }),
+  bundle.sendDigestHandler(({ body, respond }) => {
     received.push(body);
     return respond({ match: 204, status: 204 });
   }, { baseUrl }),
@@ -880,8 +886,36 @@ try {
     { body: "p {}", headers: { "Content-Location": "https://encoding.example.test/site.css" } },
     { body: png, headers: { "Content-Location": "https://encoding.example.test/logo.png" } },
   ]);
-  assert.equal(received.length, 4);
-  assert.equal(wire.length, 7);
+
+  // 8. A part whose multipart media type declares no nested fields is the caller's own multipart body, sent under the Content-Type the caller names, boundary included, and received as its bytes; a Content-Type naming no boundary is refused before anything is sent.
+  const digestBody = "--in\r\nContent-Type: text/plain\r\n\r\nleaf\r\n--in--";
+  const digest = await bundle.sendDigest(transport, {
+    body: [
+      { body: new Blob([digestBody]), contentType: "multipart/mixed; boundary=in" },
+      { body: "note", contentType: "text/plain" },
+      { body: new Blob([digestBody]), contentType: 'multipart/related; type="text/html"; boundary=in' },
+    ],
+  });
+  assert.equal(digest.ok, true, JSON.stringify(digest));
+  const digestBoundary = boundaryOf(wire[7].contentType, "multipart/mixed");
+  assert.equal(
+    wire[7].sent,
+    `--${digestBoundary}\r\nContent-Type: multipart/mixed; boundary=in\r\n\r\n${digestBody}\r\n` +
+      `--${digestBoundary}\r\nContent-Type: text/plain\r\n\r\nnote\r\n` +
+      `--${digestBoundary}\r\nContent-Type: multipart/related; boundary=in; type="text/html"\r\n\r\n${digestBody}\r\n--${digestBoundary}--`,
+  );
+  assert.deepEqual(received[4], [fromLatin1(digestBody), "note", fromLatin1(digestBody)]);
+  const unbounded = await bundle.sendDigest(transport, {
+    body: [
+      { body: new Blob([digestBody]), contentType: "multipart/mixed" },
+      { body: "note", contentType: "text/plain" },
+      { body: new Blob([digestBody]), contentType: 'multipart/related; type="text/html"; boundary=in' },
+    ],
+  });
+  assert.equal(unbounded.outcome, "request-encode", JSON.stringify(unbounded));
+  assert.equal(unbounded.message, "contentType must name the boundary of the multipart body it carries");
+  assert.equal(received.length, 5);
+  assert.equal(wire.length, 8);
 } finally {
   server.close();
 }

@@ -436,3 +436,44 @@ paths:
       responses:
         '204':
           description: Stored
+  /digests:
+    # A multipart/* contentType with no nested encoding, prefixEncoding or itemEncoding gives oasts no parts to frame, so the part carries a multipart body the caller has framed, and the caller names its boundary.
+    post:
+      operationId: sendDigest
+      requestBody:
+        required: true
+        content:
+          multipart/mixed:
+            schema:
+              type: array
+              prefixItems:
+                - {}
+                - {}
+                - type: object
+            prefixEncoding:
+              - contentType: multipart/mixed
+              - contentType: text/plain, multipart/mixed
+              - contentType: multipart/related; type="text/html"
+      responses:
+        '204':
+          description: Stored
+  /archives:
+    # The same holds for a part named by its property.
+    post:
+      operationId: submitArchive
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required:
+                - archive
+              properties:
+                archive: {}
+            encoding:
+              archive:
+                contentType: multipart/mixed
+      responses:
+        '204':
+          description: Stored

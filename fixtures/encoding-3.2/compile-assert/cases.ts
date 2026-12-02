@@ -16,9 +16,11 @@ import type { ReadMixedResult } from "../generated/client/operations/readmixed.j
 import type { ReadPageResult } from "../generated/client/operations/readpage.js";
 import type { ReadTailResult } from "../generated/client/operations/readtail.js";
 import type { SendBundleInput } from "../generated/client/operations/sendbundle.js";
+import type { SendDigestInput } from "../generated/client/operations/senddigest.js";
 import type { SendNotesInput } from "../generated/client/operations/sendnotes.js";
 import type { SendRemarksInput } from "../generated/client/operations/sendremarks.js";
 import type { SendTripleInput } from "../generated/client/operations/sendtriple.js";
+import type { SubmitArchiveInput } from "../generated/client/operations/submitarchive.js";
 import type { SubmitAttachmentsInput } from "../generated/client/operations/submitattachments.js";
 import type { SubmitFormInput } from "../generated/client/operations/submitform.js";
 import type { UploadAssetsInput } from "../generated/client/operations/uploadassets.js";
@@ -27,6 +29,8 @@ import type { UploadDocumentInput } from "../generated/client/operations/uploadd
 import type { ClosedPartsResolverInput } from "../generated-msw/msw/handlers/closedparts.js";
 import type { PublishPageResolverInput } from "../generated-msw/msw/handlers/publishpage.js";
 import type { SendBundleResolverInput } from "../generated-msw/msw/handlers/sendbundle.js";
+import type { SendDigestResolverInput } from "../generated-msw/msw/handlers/senddigest.js";
+import type { SubmitArchiveResolverInput } from "../generated-msw/msw/handlers/submitarchive.js";
 import type { SubmitAttachmentsResolverInput } from "../generated-msw/msw/handlers/submitattachments.js";
 import type { SubmitFormResolverInput } from "../generated-msw/msw/handlers/submitform.js";
 import type { UploadAssetsResolverInput } from "../generated-msw/msw/handlers/uploadassets.js";
@@ -71,6 +75,33 @@ type AssertClosedPartsInput = Expect<Equal<ClosedPartsInput["body"], [string, Me
 // A nested multipart/mixed part is the tuple of its own parts.
 type AssertSendBundleInput = Expect<
   Equal<SendBundleInput["body"], [unknown[], [string, string, Blob | File]]>
+>;
+// A part carrying a multipart body oasts does not frame is the caller's bytes, under a `contentType` that names the boundary they were framed with.
+type Digest = { body: Blob | File; contentType: `multipart/mixed; boundary=${string}` };
+type AssertSendDigestInput = Expect<
+  Equal<
+    SendDigestInput["body"],
+    [
+      Digest,
+      { body: string; contentType: "text/plain" } | Digest,
+      { body: Blob | File; contentType: `multipart/related; type="text/html"; boundary=${string}` },
+    ]
+  >
+>;
+export const digest: SendDigestInput["body"][0] = {
+  body: new Blob(["--b--"]),
+  contentType: "multipart/mixed; boundary=b",
+};
+export const digestWithoutBoundary: SendDigestInput["body"][0] = {
+  body: new Blob(["--b--"]),
+  // @ts-expect-error The `contentType` of a multipart body oasts does not frame names its boundary.
+  contentType: "multipart/mixed",
+};
+type AssertSubmitArchiveInput = Expect<
+  Equal<
+    SubmitArchiveInput["body"]["archive"],
+    { body: Blob | File; contentType: `multipart/mixed; boundary=${string}`; filename?: string }
+  >
 >;
 
 // A required part header cannot be left out.
@@ -167,6 +198,13 @@ type AssertClosedPartsResolver = Expect<
 >;
 type AssertSendBundleResolver = Expect<
   Equal<SendBundleResolverInput["body"], [unknown[], [string, string, Uint8Array]]>
+>;
+// A part carrying a multipart body oasts does not frame arrives as its bytes, whatever boundary it was sent with.
+type AssertSendDigestResolver = Expect<
+  Equal<SendDigestResolverInput["body"], [Uint8Array, string | Uint8Array, Uint8Array]>
+>;
+type AssertSubmitArchiveResolver = Expect<
+  Equal<SubmitArchiveResolverInput["body"], { archive: Uint8Array }>
 >;
 type AssertSubmitFormResolver = Expect<
   Equal<
