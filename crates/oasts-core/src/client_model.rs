@@ -14380,7 +14380,17 @@ mod tests {
             ),
         ]);
         let (bodies, diagnostics) = positional_bodies(&document);
-        assert_eq!(diagnostics, vec![]);
+        // Only the body admitting no part is reported.
+        assert_eq!(
+            diagnostics
+                .iter()
+                .map(|(code, _, pointer, _)| (code.as_str(), pointer.as_str()))
+                .collect::<Vec<_>>(),
+            [(
+                CODE_POSITIONAL_BODY_ADMITS_NO_PART,
+                "/paths/~1noItems/post/requestBody/content/multipart~1mixed"
+            )]
+        );
         let slots = |id: &str| {
             let (_, prefix, rest, required) = positional_summary(bodies[id].as_ref());
             let brief = |slot: SlotSummary| (slot.0, slot.1, slot.2);
