@@ -3871,11 +3871,17 @@ fn push_part_payload_notes(note: &mut String, parts: &[&PositionalResponsePart],
     {
         note.push_str(" A binary part decodes to Uint8Array.");
     }
-    if parts
-        .iter()
-        .any(|part| part.shape.payload == MultipartResponsePayload::Selected)
-    {
+    let selected = |scalar: bool| {
+        parts.iter().any(|part| {
+            part.shape.payload == MultipartResponsePayload::Selected
+                && part.shape.scalar.is_some() == scalar
+        })
+    };
+    if selected(false) {
         note.push_str(" A part whose media mix text and bytes decodes under the declared media its Content-Type matches, a text media to a string and a byte media to Uint8Array, and one matching none of them to its raw bytes as Uint8Array.");
+    }
+    if selected(true) {
+        note.push_str(&format!(" A number or boolean part whose media mix JSON and text decodes under the declared media its Content-Type matches, a JSON media as JSON and a text media as the number or boolean its text spells, and one matching none of them fails the {failure}."));
     }
     if parts.iter().any(|part| !part.headers.is_empty()) {
         note.push_str(&format!(" A part whose Encoding Object declares headers decodes to an object of its body and those headers, as the raw strings received; a missing required header fails the {failure}."));
@@ -4152,7 +4158,8 @@ fn render_multipart_part_type(
             "Uint8Array".to_owned()
         };
     }
-    if shape.payload == MultipartResponsePayload::Selected {
+    // A part carrying a number or a boolean decodes to the value its schema types under a JSON and a text media alike.
+    if shape.payload == MultipartResponsePayload::Selected && shape.scalar.is_none() {
         // Text media decode to a string, byte media to bytes, and JSON media to the value the schema types, one item of it for a part repeated by name.
         let schema = if shape.repeated {
             schema_array_items(renderer.model, &shape.schema, &mut HashSet::new())
@@ -5570,16 +5577,9 @@ fn render_multipart_shape(shape: &MultipartResponseShape) -> String {
 }
 
 /// A part's `payload` value, followed by its `nested` plan for a nested multipart part.
-/// A part decoded by the media it arrives under follows its `payload` with the admitted media and the payload each decodes to.
+/// A part decoded by the media it arrives under follows its `payload` with the admitted media and the payload each decodes to, and a part carrying a number or a boolean as text ends with its `scalar` kind.
 fn render_response_content(shape: &MultipartResponseShape) -> String {
-    if let Some(scalar) = shape.scalar {
-        return format!(
-            "{}, scalar: {}",
-            render_ts_string(shape.payload.as_str()),
-            render_ts_string(scalar.as_str())
-        );
-    }
-    match &shape.nested {
+    let content = match &shape.nested {
         None if shape.payload == MultipartResponsePayload::Selected => format!(
             "{}, admitted: [{}], payloads: [{}]",
             render_ts_string(shape.payload.as_str()),
@@ -5598,6 +5598,10 @@ fn render_response_content(shape: &MultipartResponseShape) -> String {
         ),
         None => render_ts_string(shape.payload.as_str()),
         Some(plan) => format!("\"multipart\", nested: {}", render_response_plan(plan)),
+    };
+    match shape.scalar {
+        Some(scalar) => format!("{content}, scalar: {}", render_ts_string(scalar.as_str())),
+        None => content,
     }
 }
 
@@ -15462,6 +15466,98 @@ mod tests {
             "{}",
             operation_file(&files, "getbundle")
         );
+    }
+
+    /// A multipart response whose number and boolean parts list JSON and text media, by name under `/bundle` and, in OpenAPI 3.2, by position under `/readings`, with `picked` as the version spells a nullable integer; returns the operation modules.
+    fn mixed_list_response_modules(version: &str, picked: Value) -> (String, Option<String>) {
+        let mut document = scalar_part_response_document(
+            version,
+            json!({
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "picked": picked,
+                        "flags": { "type": "array", "items": { "type": "boolean" } },
+                        "ratio": { "$ref": "#/components/schemas/Count" },
+                        "label": { "type": "string" },
+                        "only": { "type": "integer" }
+                    }
+                },
+                "encoding": {
+                    "picked": { "contentType": "application/json, text/plain" },
+                    "flags": { "contentType": "text/plain, application/json" },
+                    "ratio": { "contentType": "application/json, application/xml" },
+                    "label": { "contentType": "application/json, text/plain" },
+                    "only": { "contentType": "text/plain, text/csv" }
+                }
+            }),
+        );
+        // Only OpenAPI 3.2 orders a multipart body by position.
+        let positional = version.starts_with("3.2");
+        if positional {
+            document["paths"]["/readings"] = json!({
+                "get": {
+                    "operationId": "readreadings",
+                    "responses": { "200": { "description": "ok", "content": { "multipart/mixed": {
+                        "schema": { "type": "array", "prefixItems": [{ "type": "integer" }], "items": false },
+                        "prefixEncoding": [{ "contentType": "application/json, text/plain" }]
+                    } } } }
+                }
+            });
+        }
+        let (files, diagnostics) = emit_files_with_types(document, false, json!({}));
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        (
+            operation_file(&files, "getbundle"),
+            positional.then(|| operation_file(&files, "readreadings")),
+        )
+    }
+
+    #[test]
+    fn a_3_2_scalar_response_part_listed_as_json_and_text_decodes_by_its_media() {
+        let (bundle, readings) =
+            mixed_list_response_modules("3.2.0", json!({ "type": ["integer", "null"] }));
+        let readings = readings.expect("a 3.2 document orders by position");
+        // Each media takes the payload the request side sends it under, so a third media that is neither JSON nor text is text; a string part or a list of text media alone keeps one payload.
+        assert!(
+            bundle.contains(
+                "plan: { parts: [{ name: \"picked\", payload: \"selected\", admitted: [\"application/json\", \"text/plain\"], payloads: [\"json\", \"text\"], scalar: \"number\", repeated: false }, { name: \"flags\", payload: \"selected\", admitted: [\"text/plain\", \"application/json\"], payloads: [\"text\", \"json\"], scalar: \"boolean\", repeated: true }, { name: \"ratio\", payload: \"selected\", admitted: [\"application/json\", \"application/xml\"], payloads: [\"json\", \"text\"], scalar: \"number\", repeated: false }, { name: \"label\", payload: \"text\", repeated: false }, { name: \"only\", payload: \"text\", scalar: \"number\", repeated: false }], additional: { payload: \"wire\", repeated: false } }"
+            ),
+            "{bundle}"
+        );
+        // The decoded type is the schema's under either media.
+        assert!(
+            bundle.contains("picked?: number | null;\n    flags?: boolean[];\n    ratio?: Count;\n    label?: string;\n    only?: number;"),
+            "{bundle}"
+        );
+        assert!(
+            readings.contains(
+                "plan: { prefix: [{ naming: { kind: \"unnamed\" }, payload: \"selected\", admitted: [\"application/json\", \"text/plain\"], payloads: [\"json\", \"text\"], scalar: \"number\" }], rest: null, required: 1 }"
+            ),
+            "{readings}"
+        );
+        assert!(
+            readings.contains(" A number or boolean part whose media mix JSON and text decodes under the declared media its Content-Type matches, a JSON media as JSON and a text media as the number or boolean its text spells, and one matching none of them fails the decode."),
+            "{readings}"
+        );
+        assert!(!readings.contains("mix text and bytes"), "{readings}");
+    }
+
+    #[test]
+    fn a_scalar_response_part_listed_as_json_and_text_before_3_2_decodes_as_text() {
+        // Before OpenAPI 3.2 a response's Encoding Objects are not read, so each part takes its schema's text default.
+        let plan = "plan: { parts: [{ name: \"picked\", payload: \"text\", scalar: \"number\", repeated: false }, { name: \"flags\", payload: \"text\", scalar: \"boolean\", repeated: true }, { name: \"ratio\", payload: \"text\", scalar: \"number\", repeated: false }, { name: \"label\", payload: \"text\", repeated: false }, { name: \"only\", payload: \"text\", scalar: \"number\", repeated: false }], additional: { payload: \"wire\", repeated: false } }";
+        for (version, picked) in [
+            ("3.0.3", json!({ "type": "integer", "nullable": true })),
+            ("3.1.0", json!({ "type": ["integer", "null"] })),
+        ] {
+            let (bundle, _) = mixed_list_response_modules(version, picked);
+            assert!(bundle.contains(plan), "{version}: {bundle}");
+            assert!(
+                bundle.contains("picked?: number | null;\n    flags?: boolean[];\n    ratio?: Count;\n    label?: string;\n    only?: number;"),
+                "{version}: {bundle}"
+            );
+        }
     }
 
     #[test]

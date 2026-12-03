@@ -604,6 +604,7 @@ pub enum MultipartResponsePayload {
     /// (RFC 7578 §4.4). This is the one place the wire, not the description, picks the decoding.
     Wire,
     /// An OpenAPI 3.2 part that constrains nothing, decoded by position or nested, whose Encoding Object admits both text and byte media (`FieldFraming::PerMedia`): each part decodes under the declared media its own Content-Type matches, as `MultipartResponseShape::selected` lists them.
+    /// So does an OpenAPI 3.2 part carrying a number or a boolean whose Encoding Object admits both JSON and text media, in any position, whose text media converts by its `MultipartResponseShape::scalar` kind.
     Selected,
 }
 
@@ -634,7 +635,7 @@ pub struct MultipartResponseShape {
     pub nested: Option<MultipartResponsePlan>,
     /// Each media type the part's Encoding Object admits with the payload a part received under it decodes to, when `payload` is `Selected`, and empty otherwise.
     pub selected: Vec<(String, PayloadKind)>,
-    /// The scalar a part decoded as text carries (`ScalarPartKind`), or `None` for a part that does not decode as scalar text.
+    /// The scalar a part decoded as text, or under its text media when `payload` is `Selected`, carries (`ScalarPartKind`), or `None` for a part that does not decode as scalar text.
     pub scalar: Option<ScalarPartKind>,
 }
 
@@ -3344,8 +3345,8 @@ fn multipart_response_shape(
     let whole_bytes = declared
         .is_some_and(|declared| unframed_multipart_bytes(part, declared, &unframed, projector));
     let selected = match declared {
-        Some(declared) if framing == FieldFraming::PerMedia && !whole_bytes => {
-            per_media_response_payloads(part, declared, &unframed, projector)
+        Some(declared) if !whole_bytes => {
+            per_media_response_payloads(part, declared, (position, framing), &unframed, projector)
         }
         _ => Vec::new(),
     };
@@ -3366,9 +3367,12 @@ fn multipart_response_shape(
         label,
         sink,
     );
-    let scalar = (payload == MultipartResponsePayload::Text && nested.is_none())
-        .then(|| scalar_part_kind(part, projector))
-        .flatten();
+    let scalar = (matches!(
+        payload,
+        MultipartResponsePayload::Text | MultipartResponsePayload::Selected
+    ) && nested.is_none())
+    .then(|| scalar_part_kind(part, projector))
+    .flatten();
     let shape = MultipartResponseShape {
         payload,
         repeated,
@@ -3380,15 +3384,19 @@ fn multipart_response_shape(
     (shape, refused)
 }
 
-/// The payload each declared media type of a part decodes to, when the part constrains nothing and its media mix text and byte media, and nothing otherwise: bytes for a byte-only media type (`binary_only_media`) or an unframed `multipart/*` one (`unframed`, from `unframed_multipart_media`), JSON for a JSON one and text for any other, as the request side sends them, unless one of them leaves the payload undecided.
+/// The payload each declared media type of a part decodes to, when the part decodes by the media it arrives under, and nothing otherwise.
+/// Under `FieldFraming::PerMedia`, a part that constrains nothing and whose media mix text and byte media does: bytes for a byte-only media type (`binary_only_media`) or an unframed `multipart/*` one (`unframed`, from `unframed_multipart_media`), JSON for a JSON one and text for any other, as the request side sends them, unless one of them leaves the payload undecided.
+/// In any framing, so does a part carrying a number or a boolean (`scalar_part_kind`) whose media mix JSON and text (`scalar_media_payloads`).
 fn per_media_response_payloads(
     schema: &SchemaNode,
     declared: &[String],
+    part: (PartPosition, FieldFraming),
     unframed: &[bool],
     projector: &PrimitiveDomainProjector<'_>,
 ) -> Vec<(String, PayloadKind)> {
-    if !unconstrained_part(schema, projector) {
-        return Vec::new();
+    let (position, framing) = part;
+    if framing != FieldFraming::PerMedia || !unconstrained_part(schema, projector) {
+        return scalar_media_payloads(schema, declared, position, projector);
     }
     // A media type that can match bytes and text alike (`*/*`, `application/*`, `message/*`), or a `multipart/*` range whose bytes a string would corrupt, leaves the part decoding by its own Content-Type.
     let arms = declared
@@ -3423,6 +3431,38 @@ fn per_media_response_payloads(
         .filter(|(_, payload)| *payload == PayloadKind::Binary)
         .count();
     if bytes == 0 || bytes == arms.len() {
+        return Vec::new();
+    }
+    arms
+}
+
+/// The payload each declared media type of a part carrying a number or a boolean (`scalar_part_kind`) decodes to, classified as the request side sends it (`content_payload_kind`): JSON for a JSON media type and text for any other, whose text converts by the part's scalar kind.
+/// Nothing when the part carries no scalar or when the list does not mix JSON and text, since one payload then serves every declared media type.
+fn scalar_media_payloads(
+    schema: &SchemaNode,
+    declared: &[String],
+    position: PartPosition,
+    projector: &PrimitiveDomainProjector<'_>,
+) -> Vec<(String, PayloadKind)> {
+    if scalar_part_kind(schema, projector).is_none() {
+        return Vec::new();
+    }
+    let resolved = projector.resolve_schema(schema).unwrap_or(schema);
+    let arms = declared
+        .iter()
+        .map(|value| {
+            let media = crate::media::canonical_encoding_content_type(value)
+                .map_or_else(|()| value.clone(), |parsed| parsed.full);
+            let payload =
+                content_payload_kind(resolved, &media, position, projector, &mut HashSet::new());
+            (media, payload)
+        })
+        .collect::<Vec<_>>();
+    let json = arms
+        .iter()
+        .filter(|(_, payload)| *payload == PayloadKind::Json)
+        .count();
+    if json == 0 || json == arms.len() {
         return Vec::new();
     }
     arms
@@ -6446,7 +6486,7 @@ mod tests {
 
     #[test]
     fn a_3_2_response_part_decodes_by_its_declared_content_type() {
-        // A text contentType is honoured only where the part's item schema admits a string, so `object`, `unparsable` and `either` keep the JSON decoding their object schema implies, and each part with a refused text value is reported once.
+        // A text contentType is honoured only where the part's item schema admits a string, so `object`, `unparsable` and `either` keep the JSON decoding their object schema implies, and each part with a refused text value is reported once; `mixed`, an integer listed as JSON and text, decodes by the media it arrives under.
         let pointer = |name: &str| {
             format!(
                 "/paths/~1bundle/get/responses/200/content/multipart~1form-data/encoding/{name}"
@@ -6459,7 +6499,7 @@ mod tests {
                     ("object".to_owned(), MultipartResponsePayload::Json),
                     ("integer".to_owned(), MultipartResponsePayload::Json),
                     ("unconstrained".to_owned(), MultipartResponsePayload::Wire),
-                    ("mixed".to_owned(), MultipartResponsePayload::Text),
+                    ("mixed".to_owned(), MultipartResponsePayload::Selected),
                     ("unparsable".to_owned(), MultipartResponsePayload::Json),
                     ("styled".to_owned(), MultipartResponsePayload::Text),
                     ("tags".to_owned(), MultipartResponsePayload::Text),
