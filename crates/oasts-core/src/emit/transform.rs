@@ -682,7 +682,7 @@ fn unconvertible_transform_diagnostics(
                     StreamKind::Sequence(SequenceKind::JsonLines | SequenceKind::JsonSeq) => {
                         "the JSON sequence item schema applies an int64 transform, but the sequence decoder"
                     }
-                    // A multipart part stream parses no JSON at the stream level, so it never reaches here, as a raw stream does not.
+                    // A multipart part stream parses no JSON at the stream level, so it never reaches here, as a raw stream does not; its converted parts are refused below.
                     StreamKind::Sse
                     | StreamKind::Sequence(
                         SequenceKind::SseJson
@@ -697,6 +697,23 @@ fn unconvertible_transform_diagnostics(
                     CODE_UNCONVERTIBLE_TRANSFORM,
                     format!(
                         "response '{}' entry '{}': {reader} cannot preserve unsafe integer tokens; set the integer representation back to number",
+                        response.match_key, entry.media,
+                    ),
+                    &entry.source,
+                ));
+            }
+            // A checked part stream converts each part as a JSON sequence converts each item, and an int64 is lost the same way: a JSON part is read with `JSON.parse`, and a text part is the string the int64 codec does not take.
+            if matches!(
+                entry.multipart,
+                Some(MultipartResponsePlan::Stream { checked: true, .. })
+            ) && model
+                .transform_facts()
+                .reaches_kind(&entry.schema, TransformKind::IntegerBigInt)
+            {
+                diagnostics.push(source_diagnostic(
+                    CODE_UNCONVERTIBLE_TRANSFORM,
+                    format!(
+                        "response '{}' entry '{}': the multipart item schema applies an int64 transform, but the part stream decoder, which reads a JSON part with JSON.parse and a text part as its string, cannot preserve unsafe integer tokens; set the integer representation back to number",
                         response.match_key, entry.media,
                     ),
                     &entry.source,
@@ -728,6 +745,7 @@ fn unconvertible_transform_diagnostics(
 /// `contentType`. A multipart payload is the object its parts decode to, which is not what any
 /// schema renders, so no pair names it. Binary parts render `Uint8Array` and never reach their
 /// schema, so they cannot put a wire string behind a `Date` either.
+/// A checked multipart part stream is the exception: each part is converted on its own, as an event of a stream is.
 fn multipart_response_transform_terms(
     model: &EmissionModel<'_>,
     entry: &ResponseMediaPlan,
@@ -745,6 +763,8 @@ fn multipart_response_transform_terms(
             .chain(&plan.rest)
             .map(|part| &part.shape)
             .collect(),
+        // A checked stream converts each part through its own codec, and only the int64 it cannot preserve is refused, above; an unchecked one binds no per-part hook at all.
+        MultipartResponsePlan::Stream { checked: true, .. } => return None,
         MultipartResponsePlan::Stream { slot, .. } => vec![&slot.shape],
     };
     let shapes = shapes
@@ -7422,8 +7442,85 @@ mod operation_pair_tests {
     }
 
     #[test]
-    fn a_converting_item_schema_of_a_streamed_multipart_response_is_refused() {
-        // OAS 3.2 §4.14.3.1.1: each part is one item, decoded by the part stream decoder, which no codec converts.
+    fn a_checked_multipart_part_stream_converts_each_part_through_its_own_codec() {
+        // OAS 3.2 §4.14.3.1.1: the item schema applies to each part, so a part checked as JSON or text is converted on its own, as each item of a JSON sequence is, before a declared header wraps it.
+        let streamed = |media: &str, item: Value, encoding: Value| {
+            json!({
+                "openapi": "3.2.0",
+                "info": { "title": "t", "version": "1" },
+                "paths": { "/parts": { "get": {
+                    "operationId": "readParts",
+                    "responses": { "200": { "description": "ok", "content": { media: {
+                        "itemSchema": item,
+                        "itemEncoding": encoding
+                    } } } }
+                } } }
+            })
+        };
+        let at = json!({ "type": "string", "format": "date-time" });
+        for (document, data) in [
+            (
+                streamed(
+                    "multipart/mixed",
+                    at.clone(),
+                    json!({ "contentType": "text/plain" }),
+                ),
+                "AsyncIterable<Date>",
+            ),
+            (
+                streamed(
+                    "multipart/form-data",
+                    json!({ "type": "object", "properties": { "at": at }, "required": ["at"] }),
+                    json!({}),
+                ),
+                "AsyncIterable<{ at: Date }>",
+            ),
+            (
+                streamed(
+                    "multipart/mixed",
+                    at.clone(),
+                    json!({ "contentType": "application/json", "headers": { "X-Id": { "required": true, "schema": { "type": "string" } } } }),
+                ),
+                "AsyncIterable<{ body: Date; headers: { \"X-Id\": string } }>",
+            ),
+        ] {
+            let (files, diagnostics, has_errors) = compile_document(document, date_mode);
+            assert!(!has_errors, "{data}: {diagnostics:#?}");
+            assert!(refused(&diagnostics).is_empty(), "{data}: {diagnostics:#?}");
+            let codecs = &files
+                .iter()
+                .find(|file| file.relative_path == "client/transform/operations/readparts.ts")
+                .expect("operation codecs")
+                .content;
+            assert!(
+                codecs.contains("export function decodeReadPartsResponse200Part(value: ReadPartsResponse200PartWire, path: ApplicationPath = []): ReadPartsResponse200Part {"),
+                "{codecs}"
+            );
+            let client = &files
+                .iter()
+                .find(|file| file.relative_path == "client/operations/readparts.ts")
+                .expect("operation client")
+                .content;
+            assert!(
+                client.contains("onItem: checkReadPartsResponse200Part }"),
+                "{client}"
+            );
+            assert!(
+                client.contains("function checkReadPartsResponse200Part(data: ReadPartsResponse200PartWire): unknown {\n  return decodeReadPartsResponse200Part(data);\n}"),
+                "{client}"
+            );
+            assert!(
+                client.contains(&format!(
+                    "ok: true; status: 200; data: {data}; meta: ResponseMeta }}"
+                )),
+                "{client}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unchecked_or_int64_multipart_part_stream_is_refused() {
+        // A part that may arrive as byte media binds no per-part hook, so its conversion is refused; an int64 is lost whichever way a checked part is read, as it is for a JSON sequence.
         let streamed = |item: Value, content_type: &str| {
             json!({
                 "openapi": "3.2.0",
@@ -7440,7 +7537,7 @@ mod operation_pair_tests {
         let (_files, diagnostics, has_errors) = compile_document(
             streamed(
                 json!({ "type": "string", "format": "date-time" }),
-                "text/plain",
+                "text/plain, image/png",
             ),
             date_mode,
         );
@@ -7452,10 +7549,28 @@ mod operation_pair_tests {
             ],
             "{diagnostics:#?}"
         );
+        for content_type in ["application/json", "text/plain"] {
+            let (_files, diagnostics, has_errors) = compile_document(
+                streamed(
+                    json!({ "type": "integer", "format": "int64" }),
+                    content_type,
+                ),
+                bigint_mode,
+            );
+            assert!(has_errors, "{content_type}: {diagnostics:#?}");
+            assert_eq!(
+                refused(&diagnostics),
+                [
+                    "response '200' entry 'multipart/mixed': the multipart item schema applies an int64 transform, but the part stream decoder, which reads a JSON part with JSON.parse and a text part as its string, cannot preserve unsafe integer tokens; set the integer representation back to number"
+                ],
+                "{content_type}: {diagnostics:#?}"
+            );
+        }
+        // An unchecked part keeps the refusal of a payload no codec converts, whichever conversion its item schema applies.
         let (_files, diagnostics, has_errors) = compile_document(
             streamed(
                 json!({ "type": "integer", "format": "int64" }),
-                "application/json",
+                "text/plain, image/png",
             ),
             bigint_mode,
         );

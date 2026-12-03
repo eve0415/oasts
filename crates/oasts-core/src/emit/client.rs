@@ -1112,7 +1112,7 @@ pub(super) struct EntryConversion {
 /// A multipart-decoded payload is not reachable here. It renders as the object its parts decode to,
 /// which is not the shape any schema-keyed codec converts, so
 /// `unconvertible_transform_diagnostics` refuses one that would have converted rather than leaving
-/// it a wire string under a type that says `Date`.
+/// it a wire string under a type that says `Date`. A checked multipart part stream is converted part by part instead, through the per-event hook, since each part decodes to the value its item schema describes.
 pub(super) fn response_conversions(
     model: &EmissionModel<'_>,
     plan: &OperationPlan,
@@ -1144,11 +1144,9 @@ pub(super) fn response_conversions(
             // a branch that carries no `contentType` discriminant, where `Whole` would otherwise
             // apply. Streaming-marked entries of the JSON family are excluded by the decoder for
             // the same reason they are above: their payload is bytes, not events.
-            // A multipart stream's parts are no schema's rendering, so no pair converts them, and a converting item schema is refused instead (OASTS4302).
+            // A multipart stream converts each part where its parts are checked, as a JSON sequence converts each item: the codec runs on the value its item schema describes, before a declared part header wraps it. A part that may arrive as byte media is never checked, and a converting item schema there is refused instead (OASTS4302).
             let converts_events = |entry: &ResponseMediaPlan| {
-                entry.multipart.is_none()
-                    && entry.decoder.stream().is_some_and(StreamKind::checks_items)
-                    && model.transform_facts().reaches(&entry.schema)
+                checks_stream_items(entry) && model.transform_facts().reaches(&entry.schema)
             };
             if !response.content_type_discriminated && !response.media.iter().any(&converts_events)
             {
