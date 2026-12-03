@@ -435,6 +435,60 @@ describe("a scalar text part received", () => {
     assert.deepEqual(decoded, { summary: { total: 12 } });
   });
 
+  // A part whose media mix JSON and text, as `application/json, text/plain` declares them: the JSON media is parsed whatever the scalar kind, and the text media converts by it.
+  const PICKED = {
+    name: "picked",
+    payload: "selected",
+    admitted: ["application/json", "text/plain"],
+    payloads: ["json", "text"],
+    scalar: "number",
+    repeated: false,
+  } as const satisfies MultipartResponsePartPlan;
+
+  function picked(headers: readonly string[], body: string): WirePart {
+    return { headers: ['Content-Disposition: form-data; name="picked"', ...headers], body };
+  }
+
+  for (const [body, value] of [
+    ["5", 5],
+    [" 5", 5],
+    ["5\n", 5],
+    ["null", null],
+    ['"5"', "5"],
+  ] as const) {
+    test(`under a JSON media of a list mixing JSON and text, parses ${JSON.stringify(body)} as JSON`, () => {
+      const decoded = decodeNamed(
+        [PICKED],
+        wire([picked(["Content-Type: application/json"], body)]),
+      );
+      assert.deepEqual(decoded, { picked: value });
+    });
+  }
+
+  test("under a text media of a list mixing JSON and text, converts the text by the scalar kind", () => {
+    assert.deepEqual(decodeNamed([PICKED], wire([picked(["Content-Type: text/plain"], "5")])), {
+      picked: 5,
+    });
+    for (const body of ["null", "x"]) {
+      const message = decodeFailure(() =>
+        decodeNamed([PICKED], wire([picked(["Content-Type: text/plain"], body)])),
+      );
+      assert.equal(message, 'multipart part "picked" is not the number text its schema declares');
+    }
+    // A part with no Content-Type is text/plain (RFC 7578 §4.4).
+    assert.deepEqual(decodeNamed([PICKED], wire([picked([], "7")])), { picked: 7 });
+  });
+
+  test("under a Content-Type matching none of the media of a list mixing JSON and text, fails rather than keeping its bytes", () => {
+    const message = decodeFailure(() =>
+      decodeNamed([PICKED], wire([picked(["Content-Type: application/xml"], "5")])),
+    );
+    assert.equal(
+      message,
+      'multipart part "picked" has a Content-Type its Encoding Object does not declare',
+    );
+  });
+
   test("buffered through the transport, as the converted value or a response-decode failure", async () => {
     const descriptor = operation(null, [
       {

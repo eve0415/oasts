@@ -269,12 +269,14 @@ export type ScalarPartKind = "number" | "boolean" | "number|boolean";
 
 // How one part's body decodes: as a single value by its payload kind, or, for an OpenAPI 3.2 part whose Encoding Object declares nesting (§4.15.2), as a multipart body of its own, split at the boundary its own Content-Type carries and decoded by position or, under `multipart/form-data`, by name.
 // An OpenAPI 3.2 part that constrains nothing, decoded by position or nested, whose Encoding Object admits both text and byte media decodes by the media its own Content-Type matches: `payloads[i]` for `admitted[i]`.
+// So does an OpenAPI 3.2 part carrying a number or a boolean whose Encoding Object admits both JSON and text media, whose `scalar` converts the text one.
 export type MultipartResponseContent =
   | { readonly payload: MultipartResponsePayload; readonly scalar?: ScalarPartKind }
   | {
       readonly payload: "selected";
       readonly admitted: readonly string[];
       readonly payloads: readonly Exclude<MultipartResponsePayload, "wire">[];
+      readonly scalar?: ScalarPartKind;
     }
   | { readonly payload: "multipart"; readonly nested: NestedMultipartResponsePlan };
 
@@ -1111,7 +1113,12 @@ function decodePartContent(
   label: string,
 ): unknown {
   if (content.payload === "selected") {
-    return decodePart(selectedPartPayload(content.admitted, content.payloads, contentType), contentType, body, label, undefined);
+    const payload = selectedPartPayload(content.admitted, content.payloads, contentType);
+    // A part carrying a number or a boolean admits no raw bytes, so a Content-Type matching none of its media fails.
+    if (payload === undefined && content.scalar !== undefined) {
+      throw new DecodeError(`multipart part ${label} has a Content-Type its Encoding Object does not declare`);
+    }
+    return decodePart(payload ?? "binary", contentType, body, label, content.scalar);
   }
   if (content.payload !== "multipart") {
     return decodePart(content.payload, contentType, body, label, content.scalar);
@@ -1126,12 +1133,12 @@ function decodePartContent(
   }
 }
 
-// The payload of the admitted media type a part's Content-Type matches most narrowly: its own type and subtype whatever the parameters, since every media of one type and subtype takes the same payload, then a range of its type, then `*/*`. A part with no Content-Type is `text/plain` (RFC 2046 §5.1), and one that matches none of them is its raw bytes, which the type of a part mixing text and byte media always admits and which lose nothing it carried.
+// The payload of the admitted media type a part's Content-Type matches most narrowly: its own type and subtype whatever the parameters, since every media of one type and subtype takes the same payload, then a range of its type, then `*/*`. A part with no Content-Type is `text/plain` (RFC 2046 §5.1), and one that matches none of them is `undefined`, which a part mixing text and byte media decodes as its raw bytes, since its type always admits them and they lose nothing it carried.
 function selectedPartPayload(
   admitted: readonly string[],
   payloads: readonly Exclude<MultipartResponsePayload, "wire">[],
   contentType: string | undefined,
-): Exclude<MultipartResponsePayload, "wire"> {
+): Exclude<MultipartResponsePayload, "wire"> | undefined {
   const essence = partMediaEssence(contentType);
   const slash = essence.indexOf("/");
   const range = slash < 0 ? undefined : `${essence.slice(0, slash)}/*`;
@@ -1145,7 +1152,7 @@ function selectedPartPayload(
       selected = payloads[index];
     }
   }
-  return selected ?? "binary";
+  return selected;
 }
 
 // A nested part's boundary is in its own Content-Type (RFC 2046 §5.1.1), never in the enclosing one, and nothing in an OpenAPI description can declare it.
