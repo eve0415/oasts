@@ -7706,6 +7706,7 @@ mod tests {
         ResponseMediaPlan {
             media: media.to_owned(),
             content_type: media.to_owned(),
+            range_kind: MediaRangeKind::Concrete,
             decoder,
             multipart: None,
             schema: string_schema(None),
@@ -13787,6 +13788,13 @@ mod tests {
             ),
             "{content}"
         );
+        // The Accept header asks for each stream by the key it is selected by.
+        assert!(
+            content.contains(
+                "  accept: \"application/json, multipart/mixed, multipart/related;type=\\\"text/html\\\"\",\n"
+            ),
+            "{content}"
+        );
         // The checks keep the names the validators artifact declares them under, which come from the declared keys.
         assert!(
             content.contains(
@@ -13835,10 +13843,36 @@ mod tests {
             )),
             "{content}"
         );
+        // The Accept header lists each entry by the key it is selected by.
+        assert!(
+            content.contains(
+                "  accept: \"multipart/mixed, multipart/mixed;boundary=b, multipart/mixed;boundary=c\",\n"
+            ),
+            "{content}"
+        );
         assert!(
             content.contains(&format!(
                 r#"media: [["multipart/mixed;boundary=c", {stream}], ["multipart/mixed", {{ decodeParts: decodePositionalMultipartResponse, "#
             )),
+            "{content}"
+        );
+    }
+
+    #[test]
+    fn the_accept_header_keeps_the_parameters_of_every_key_that_is_not_a_multipart_stream() {
+        // Only a stream's key loses its boundary: a buffered multipart key, decoded by position, keeps the boundary it declares, and a JSON key its charset.
+        let document = positional_response_document(
+            json!({
+                "application/json; charset=utf-8": { "schema": { "type": "string" } },
+                "multipart/mixed; boundary=z": { "schema": { "type": "array", "items": {} } }
+            }),
+            json!({}),
+        );
+        let content = emit_validated_operation(document, "read", false, true);
+        assert!(
+            content.contains(
+                "  accept: \"application/json;charset=utf-8, multipart/mixed;boundary=z\",\n"
+            ),
             "{content}"
         );
     }

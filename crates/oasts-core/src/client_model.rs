@@ -549,6 +549,8 @@ pub struct ResponseMediaPlan {
     pub media: String,
     /// The key the runtime's most-specific selection and the emitted `contentType` discriminant literal use, so parameter-differing keys stay distinct arms: `media`, except that an OpenAPI 3.2 multipart stream leaves out a declared `boundary` (`stream_content_type`).
     pub content_type: String,
+    /// Whether the declared key is a concrete media type or a range, which orders it in the `Accept` header.
+    pub(crate) range_kind: MediaRangeKind,
     pub decoder: DecoderClass,
     /// The entry's declared schema, always the IR node — an absent `schema` keyword leaves the IR's
     /// unconstrained default here rather than erasing it, so the client renders the same payload
@@ -812,11 +814,12 @@ pub fn build_client_model(
                 }
             }
             let response_table = response_table(operation, oas_version, &projector, sink);
-            let accept = build_accept(operation.responses.iter().flat_map(|response| {
+            // Each entry is accepted under the key the runtime selects it by, so a multipart stream asks for its media without the boundary the server chooses.
+            let accept = build_accept(response_table.iter().flat_map(|response| {
                 response
-                    .media_types
+                    .media
                     .iter()
-                    .map(|media| (media.full.as_str(), media.range_kind))
+                    .map(|media| (media.content_type.as_str(), media.range_kind))
             }));
             OperationPlan {
                 operation_index,
@@ -3653,6 +3656,7 @@ fn response_table(
                     ResponseMediaPlan {
                         media: media.full.clone(),
                         content_type,
+                        range_kind: media.range_kind,
                         decoder,
                         multipart,
                         schema: media.schema.clone(),
