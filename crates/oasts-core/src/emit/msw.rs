@@ -1360,6 +1360,23 @@ fn response_transform_diagnostics(
                     continue;
                 }
                 Ok(Some(stream_part)) => {
+                    // A text part is written with `String`, which keeps a bigint's digits but writes a `Date` or a Temporal value in a form its item schema does not describe.
+                    if part_writes_text(&stream_part.value)
+                        && super::client::reaches_non_integer_transform(
+                            model,
+                            &stream_part.value.schema,
+                        )
+                    {
+                        diagnostics.push(response_body_projection_diagnostic(
+                            &media.source,
+                            &format!(
+                                "response '{}' media '{}' applies a date/time transform this artifact does not reproduce: the kernel writes each text part from its value as a string, and MSW handlers import only the types artifact and their own kernel, so the client's codecs are out of reach",
+                                response_status_key(&response.status),
+                                media.full
+                            ),
+                        ));
+                        continue;
+                    }
                     if !part_writes_json(&stream_part.value) {
                         continue;
                     }
@@ -1412,6 +1429,15 @@ fn handler_stream_part_of(
         );
     }
     Ok(Some(part))
+}
+
+/// Whether the kernel writes some value of a part as text: under a text media it admits, or as the text a styled primitive of form data is.
+fn part_writes_text(field: &FormFieldPlan) -> bool {
+    field_payload(field) == "text"
+        || field
+            .serialization
+            .content_media()
+            .is_some_and(|media| media.payloads.contains(&PayloadKind::Text))
 }
 
 /// Whether the kernel writes some value of a part with `JSON.stringify`: under a JSON media it admits, or as the JSON a styled part of form data is.
@@ -5339,6 +5365,103 @@ paths:
         assert!(
             texts.contains("body: AsyncIterable<bigint> | Iterable<bigint> };"),
             "{texts}"
+        );
+    }
+
+    #[test]
+    fn a_streamed_text_part_reaching_a_date_transform_refuses_the_handler() {
+        // The kernel writes a text part with `String`, which gives a `Date` no RFC 3339 form, while `JSON.stringify` writes a JSON part's `Date` as its ISO string.
+        let document = r#"
+openapi: 3.2.0
+info: { title: Stamps, version: 1.0.0 }
+paths:
+  /texts:
+    get:
+      operationId: readTexts
+      responses:
+        "200":
+          description: ok
+          content:
+            multipart/mixed:
+              itemSchema: { type: string, format: date-time }
+              itemEncoding: { contentType: text/plain }
+  /either:
+    get:
+      operationId: readEither
+      responses:
+        "200":
+          description: ok
+          content:
+            multipart/mixed:
+              itemSchema: { type: string, format: date-time }
+              itemEncoding: { contentType: "application/json, text/plain" }
+  /form:
+    get:
+      operationId: readForm
+      responses:
+        "200":
+          description: ok
+          content:
+            multipart/form-data:
+              itemSchema: { type: object, properties: { at: { type: string, format: date-time } } }
+  /stamps:
+    get:
+      operationId: readStamps
+      responses:
+        "200":
+          description: ok
+          content:
+            multipart/mixed:
+              itemSchema: { type: string, format: date-time }
+              itemEncoding: { contentType: application/json }
+"#;
+        let (files, diagnostics) = generate_with_config(document, |config| {
+            config.types.date_time = DateTimeRepresentation::Date;
+        });
+        let refusal = |media: &str| {
+            format!(
+                "response body cannot be encoded from its declared type, so no handler is emitted: response '200' media '{media}' applies a date/time transform this artifact does not reproduce: the kernel writes each text part from its value as a string, and MSW handlers import only the types artifact and their own kernel, so the client's codecs are out of reach"
+            )
+        };
+        assert_eq!(
+            diagnostics
+                .iter()
+                .map(|diagnostic| (
+                    diagnostic.code,
+                    diagnostic.message.clone(),
+                    diagnostic.json_pointer.as_deref()
+                ))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    "OASTS6204",
+                    refusal("multipart/form-data"),
+                    Some("/paths/~1form/get/responses/200/content/multipart~1form-data"),
+                ),
+                (
+                    "OASTS6204",
+                    refusal("multipart/mixed"),
+                    Some("/paths/~1either/get/responses/200/content/multipart~1mixed"),
+                ),
+                (
+                    "OASTS6204",
+                    refusal("multipart/mixed"),
+                    Some("/paths/~1texts/get/responses/200/content/multipart~1mixed"),
+                ),
+            ]
+        );
+        assert!(files.iter().all(|file| {
+            !matches!(
+                file.relative_path.as_str(),
+                "msw/handlers/readtexts.ts"
+                    | "msw/handlers/readeither.ts"
+                    | "msw/handlers/readform.ts"
+            )
+        }));
+        let stamps = generated(&files, "msw/handlers/readstamps.ts");
+        assert!(
+            stamps.contains("body: AsyncIterable<Date> | Iterable<Date> };"),
+            "{stamps}"
         );
     }
 
