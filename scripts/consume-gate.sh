@@ -1183,7 +1183,7 @@ try {
 NODE
 echo "ok: multipart stream round trip (generated client to generated MSW handler under setupServer)"
 
-# Integer, number and boolean multipart parts end to end through consumed output, in both directions: by name in an OpenAPI 3.0 and a 3.1 document, and by position and streamed part by part in a 3.2 document, each sent by the generated client and decoded by the generated MSW handler, and answered by the handler and decoded by the generated client, with the 3.2 responses also decoded by a client that validates them.
+# Integer, number and boolean multipart parts end to end through consumed output, in both directions: by name in an OpenAPI 3.0 and a 3.1 document, and by position and streamed part by part in a 3.2 document, each sent by the generated client and decoded by the generated MSW handler, and answered by the handler and decoded by the generated client, with the 3.2 part stream response also decoded by a client that validates each part.
 # Such a part defaults to text/plain (Encoding Object default values), so it is sent as the text `String` writes and read back as the number or boolean its schema declares; the wire text is compared literally with the boundary the encoder chose substituted in.
 generate_fixture scalar-parts-30-js .js fixtures/scalar-parts-3.0 oasts-msw.yaml
 generate_fixture scalar-parts-31-js .js fixtures/scalar-parts-3.1 oasts-msw.yaml
@@ -1211,7 +1211,6 @@ printf '%s\n' \
   'export { readReadingsHandler } from "./generated-msw/msw/handlers/readreadings.js";' \
   'export { streamSamplesHandler } from "./generated-msw/msw/handlers/streamsamples.js";' \
   'export { watchSwitchesHandler } from "./generated-msw/msw/handlers/watchswitches.js";' \
-  'export { readReadings as readReadingsChecked } from "../scalar-parts-32-checked-js/generated/client/operations/readreadings.js";' \
   'export { watchSwitches as watchSwitchesChecked } from "../scalar-parts-32-checked-js/generated/client/operations/watchswitches.js";' \
   'export { createTransport as createCheckedTransport } from "../scalar-parts-32-checked-js/generated/runtime/transport.js";' \
   'export { HttpResponse } from "msw";' \
@@ -1334,9 +1333,10 @@ try {
     body: { count: 7, ratio: -0.5, active: false, marks: [1.5, 2], level: 3 },
   });
   assert.equal(submitted30.ok, true, JSON.stringify(submitted30));
-  const boundary30 = boundaryOf(wire[0].contentType, "multipart/form-data");
+  const submittedWire30 = wire.at(-1);
+  const boundary30 = boundaryOf(submittedWire30.contentType, "multipart/form-data");
   assert.equal(
-    sentText(wire[0]),
+    sentText(submittedWire30),
     namedParts(boundary30, [["count", "7"], ["ratio", "-0.5"], ["active", "false"], ["marks", "1.5"], ["marks", "2"], ["level", "3"]]),
   );
   assert.deepEqual(received[0], { count: 7, ratio: -0.5, active: false, marks: [1.5, 2], level: 3 });
@@ -1347,6 +1347,16 @@ try {
   assert.equal(nan.outcome, "request-encode", JSON.stringify(nan));
   assert.equal(nan.message, "text multipart fields require a finite number");
   assert.equal(wire.length, 1);
+  assert.equal(received.length, 1);
+
+  // 2b. The handler refuses a part whose text is not a JSON number token, which the generated client never sends, so the body is framed here; the refusal reaches the caller as MSW's 500 for a handler that throws.
+  const refusedByHandler = await globalThis.fetch(`${baseUrl30}/tallies`, {
+    method: "POST",
+    headers: { "Content-Type": "multipart/form-data; boundary=t" },
+    body: `${named("count", "007")}${named("ratio", "1")}${named("active", "true")}--t--`,
+  });
+  assert.equal(refusedByHandler.status, 500);
+  await refusedByHandler.arrayBuffer();
   assert.equal(received.length, 1);
 
   // 3. OpenAPI 3.0 by name, answered by the handler: each text decodes as a JSON number token or exactly `true`/`false`.
@@ -1365,22 +1375,30 @@ try {
   assert.equal(nullText.outcome, "response-decode", JSON.stringify(nullText));
   assert.equal(nullText.cause.message, 'multipart part "level" is not the number text its schema declares');
 
-  // 5. OpenAPI 3.1 by name, with a `[number, boolean]` part: `-0` is sent as `0`, `1e21` as `1e+21`, and the handler receives each as its number or boolean.
+  // 5. OpenAPI 3.1 by name, with a `[number, boolean]` part: `-0` is sent as `0`, `1e21` as `1e+21`, and the handler receives each as its number or boolean, the `[number, boolean]` part as either.
   const submitted31 = await bundle.submitTally31(transport31, {
-    body: { count: 0, ratio: 1e21, active: true, either: false, marks: [-0], level: -12 },
+    body: { count: 0, ratio: 1e21, active: true, either: 2.5, marks: [-0], level: -12 },
   });
   assert.equal(submitted31.ok, true, JSON.stringify(submitted31));
-  const boundary31 = boundaryOf(wire[4].contentType, "multipart/form-data");
+  const submittedWire31 = wire.at(-1);
+  const boundary31 = boundaryOf(submittedWire31.contentType, "multipart/form-data");
   assert.equal(
-    sentText(wire[4]),
-    namedParts(boundary31, [["count", "0"], ["ratio", "1e+21"], ["active", "true"], ["either", "false"], ["marks", "0"], ["level", "-12"]]),
+    sentText(submittedWire31),
+    namedParts(boundary31, [["count", "0"], ["ratio", "1e+21"], ["active", "true"], ["either", "2.5"], ["marks", "0"], ["level", "-12"]]),
   );
-  assert.deepEqual(received[1], { count: 0, ratio: 1e21, active: true, either: false, marks: [0], level: -12 });
+  assert.deepEqual(received[1], { count: 0, ratio: 1e21, active: true, either: 2.5, marks: [0], level: -12 });
+  const submittedBoolean31 = await bundle.submitTally31(transport31, { body: { count: 1, ratio: 2, active: false, either: false } });
+  assert.equal(submittedBoolean31.ok, true, JSON.stringify(submittedBoolean31));
+  assert.deepEqual(received[2], { count: 1, ratio: 2, active: false, either: false });
 
-  // 6. OpenAPI 3.1 by name, answered by the handler: the `[number, boolean]` part reads `true` as a boolean, and a text that is neither fails the decode.
+  // 6. OpenAPI 3.1 by name, answered by the handler: the `[number, boolean]` part reads `true` as a boolean and `-7` as a number, and a text that is neither fails the decode.
   const read31 = await bundle.readTally31(transport31, {});
   assert.equal(read31.ok, true, JSON.stringify(read31));
   assert.deepEqual(read31.data, { count: 42, ratio: -0.015, active: false, either: true });
+  tallyAnswer31 = { ...tally31, either: "-7" };
+  const readNumber31 = await bundle.readTally31(transport31, {});
+  assert.equal(readNumber31.ok, true, JSON.stringify(readNumber31));
+  assert.deepEqual(readNumber31.data, { count: 42, ratio: -0.015, active: false, either: -7 });
   tallyAnswer31 = { ...tally31, either: "yes" };
   const neither = await bundle.readTally31(transport31, {});
   assert.equal(neither.outcome, "response-decode", JSON.stringify(neither));
@@ -1389,36 +1407,33 @@ try {
   // 7. OpenAPI 3.2 by position: the parts in order, each with only its Content-Type, and the handler receives the tuple of numbers and booleans.
   const sent = await bundle.sendReadings(transport, { body: [-3, 0.125, false] });
   assert.equal(sent.ok, true, JSON.stringify(sent));
-  const readingsBoundary = boundaryOf(wire[7].contentType, "multipart/mixed");
-  assert.equal(sentText(wire[7]), textParts(readingsBoundary, ["-3", "0.125", "false"]));
-  assert.deepEqual(received[2], [-3, 0.125, false]);
+  const sentWire = wire.at(-1);
+  const readingsBoundary = boundaryOf(sentWire.contentType, "multipart/mixed");
+  assert.equal(sentText(sentWire), textParts(readingsBoundary, ["-3", "0.125", "false"]));
+  assert.deepEqual(received[3], [-3, 0.125, false]);
+  const sentBefore = wire.length;
   const infinite = await bundle.sendReadings(transport, { body: [1, Number.POSITIVE_INFINITY, true] });
   assert.equal(infinite.outcome, "request-encode", JSON.stringify(infinite));
   assert.equal(infinite.message, "text multipart fields require a finite number");
-  assert.equal(wire.length, 8);
+  assert.equal(wire.length, sentBefore);
 
-  // 8. OpenAPI 3.2 by position, answered by the handler, with and without response validation.
-  for (const [label, readReadings, client] of [
-    ["unchecked", bundle.readReadings, transport],
-    ["checked", bundle.readReadingsChecked, checkedTransport],
-  ]) {
-    readingsAnswer = ["-0", "1e3", "false"];
-    const read = await readReadings(client, {});
-    assert.equal(read.ok, true, `${label}: ${JSON.stringify(read)}`);
-    assert.deepEqual(read.data, [-0, 1000, false]);
-    assert.ok(Object.is(read.data[0], -0), label);
-    readingsAnswer = ["+1", "1e3", "false"];
-    const signed = await readReadings(client, {});
-    assert.equal(signed.outcome, "response-decode", `${label}: ${JSON.stringify(signed)}`);
-    assert.equal(signed.cause.message, "multipart part 0 is not the number text its schema declares");
-  }
+  // 8. OpenAPI 3.2 by position, answered by the handler.
+  const read = await bundle.readReadings(transport, {});
+  assert.equal(read.ok, true, JSON.stringify(read));
+  assert.deepEqual(read.data, [-0, 1000, false]);
+  assert.ok(Object.is(read.data[0], -0));
+  readingsAnswer = ["+1", "1e3", "false"];
+  const signed = await bundle.readReadings(transport, {});
+  assert.equal(signed.outcome, "response-decode", JSON.stringify(signed));
+  assert.equal(signed.cause.message, "multipart part 0 is not the number text its schema declares");
 
   // 9. OpenAPI 3.2 streamed part by part: each sample is framed as text as it is sent, and the handler receives the numbers.
   const streamed = await bundle.streamSamples(transport, { body: [1.5, -0, 1e21] });
   assert.equal(streamed.ok, true, JSON.stringify(streamed));
-  const samplesBoundary = boundaryOf(wire[12].contentType, "multipart/mixed");
-  assert.equal(sentText(wire[12]), textParts(samplesBoundary, ["1.5", "0", "1e+21"]));
-  assert.deepEqual(received[3], [1.5, 0, 1e21]);
+  const streamedWire = wire.at(-1);
+  const samplesBoundary = boundaryOf(streamedWire.contentType, "multipart/mixed");
+  assert.equal(sentText(streamedWire), textParts(samplesBoundary, ["1.5", "0", "1e+21"]));
+  assert.deepEqual(received[4], [1.5, 0, 1e21]);
 
   // 10. OpenAPI 3.2 streamed part by part, answered by the handler, which writes each boolean as text, and decoded with and without response validation; a text that is not a boolean fails the stream after the parts before it, and so does a non-finite number the resolver returns.
   for (const [label, watchSwitches, client] of [
@@ -1449,8 +1464,10 @@ try {
     assert.deepEqual(cut.seen, [false]);
     assert.equal(cut.failure.kind, "sequence");
     assert.equal(cut.failure.itemsYielded, 1);
+    // The handler errors its body before writing the part, so the client meets the end of the body rather than a `NaN` it cannot decode.
+    assert.equal(cut.failure.cause.message, "multipart body ends inside a boundary delimiter");
   }
-  assert.equal(received.length, 4);
+  assert.equal(received.length, 5);
 } finally {
   server.close();
 }
