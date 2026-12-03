@@ -4158,7 +4158,7 @@ fn render_multipart_part_type(
             "Uint8Array".to_owned()
         };
     }
-    // A part carrying a number or a boolean decodes to the value its schema types under a JSON and a text media alike.
+    // A part carrying a number or a boolean decodes to the value its schema types under every media it lists.
     if shape.payload == MultipartResponsePayload::Selected && shape.scalar.is_none() {
         // Text media decode to a string, byte media to bytes, and JSON media to the value the schema types, one item of it for a part repeated by name.
         let schema = if shape.repeated {

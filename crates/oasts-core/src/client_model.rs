@@ -604,7 +604,7 @@ pub enum MultipartResponsePayload {
     /// (RFC 7578 §4.4). This is the one place the wire, not the description, picks the decoding.
     Wire,
     /// An OpenAPI 3.2 part that constrains nothing, decoded by position or nested, whose Encoding Object admits both text and byte media (`FieldFraming::PerMedia`): each part decodes under the declared media its own Content-Type matches, as `MultipartResponseShape::selected` lists them.
-    /// So does an OpenAPI 3.2 part carrying a number or a boolean whose Encoding Object admits both JSON and text media, in any position, whose text media converts by its `MultipartResponseShape::scalar` kind.
+    /// So does an OpenAPI 3.2 part carrying a number or a boolean whose Encoding Object lists both a JSON and a non-JSON media type, in any position, whose non-JSON media convert their text by its `MultipartResponseShape::scalar` kind.
     Selected,
 }
 
