@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 
+import { createMultipartBodyFramer } from "../msw-project.ts";
 import { createMultipartFramer } from "../serialize.ts";
 
 // Retained memory is read after a full collection, which this file asks V8 for itself, so it holds however the suite is run and needs no runner flag.
@@ -63,6 +64,18 @@ function assertWholePart(parts: readonly Uint8Array[]): void {
 test("the client framer retains a small multiple of a part dripped one byte per chunk", (t) => {
   const { perBodyByte, parts } = retainedWhileInFlight(() =>
     createMultipartFramer(BOUNDARY, 67108864),
+  );
+  t.diagnostic(`retained ${perBodyByte.toFixed(1)} bytes per body byte`);
+  assert.ok(
+    perBodyByte < RETAINED_BYTES_PER_BODY_BYTE,
+    `retained ${perBodyByte.toFixed(1)} bytes per body byte`,
+  );
+  assertWholePart(parts);
+});
+
+test("the MSW request framer retains a small multiple of a part dripped one byte per chunk", (t) => {
+  const { perBodyByte, parts } = retainedWhileInFlight(() =>
+    createMultipartBodyFramer(BOUNDARY, 67108864),
   );
   t.diagnostic(`retained ${perBodyByte.toFixed(1)} bytes per body byte`);
   assert.ok(
