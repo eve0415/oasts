@@ -358,12 +358,19 @@ describe("the MSW multipart stream encoder", () => {
     await assert.rejects(encoded(BINARY_PART, ["text"]), /part 0 must be bytes/u);
   });
 
-  test("a text part takes a string or a bigint, and a JSON part what JSON.stringify writes", async () => {
+  test("a text part takes a string, a finite number, a boolean or a bigint, and a JSON part what JSON.stringify writes", async () => {
     assert.equal(
-      await encoded(TEXT_PART, [12n]),
-      "--frame\r\nContent-Type: text/plain\r\n\r\n12\r\n--frame--",
+      await encoded(TEXT_PART, [12n, 1]),
+      "--frame\r\nContent-Type: text/plain\r\n\r\n12\r\n--frame\r\nContent-Type: text/plain\r\n\r\n1\r\n--frame--",
     );
-    await assert.rejects(encoded(TEXT_PART, [1]), /part 0 must be a string/u);
+    await assert.rejects(
+      encoded(TEXT_PART, [new Blob(["1"])]),
+      /^TypeError: multipart stream part 0 must be a string, number, boolean or bigint$/u,
+    );
+    await assert.rejects(
+      encoded(TEXT_PART, [Number.NaN]),
+      /^TypeError: multipart stream part 0 must be a finite number$/u,
+    );
     const json = {
       naming: { kind: "unnamed" },
       wrapper: false,

@@ -1,0 +1,104 @@
+openapi: 3.2.0
+info:
+  title: Number and boolean multipart parts by position and streamed
+  version: 1.0.0
+servers:
+  - url: https://scalar.example.test
+components:
+  schemas:
+    # One reading per part, told apart by position; each primitive part defaults to text/plain (Encoding Object, default values).
+    Readings:
+      type: array
+      prefixItems:
+        - type: integer
+        - type: number
+        - type: boolean
+      items: false
+    # A nullable integer whose Encoding Object offers JSON or text: each part decodes by the media its Content-Type matches.
+    Pick:
+      type: object
+      properties:
+        picked:
+          type:
+            - integer
+            - 'null'
+paths:
+  /readings:
+    post:
+      operationId: sendReadings
+      requestBody:
+        required: true
+        content:
+          multipart/mixed:
+            schema:
+              $ref: '#/components/schemas/Readings'
+      responses:
+        '200':
+          description: The readings as the server decoded them.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Readings'
+    get:
+      operationId: readReadings
+      responses:
+        '200':
+          description: The latest readings, one part each.
+          content:
+            multipart/mixed:
+              schema:
+                $ref: '#/components/schemas/Readings'
+  /samples:
+    post:
+      operationId: streamSamples
+      requestBody:
+        required: true
+        description: Samples sent one text part at a time.
+        content:
+          multipart/mixed:
+            itemSchema:
+              type: number
+      responses:
+        '204':
+          description: Every sample was received.
+  /switches:
+    get:
+      operationId: watchSwitches
+      responses:
+        '200':
+          description: Each switch state as one text part, as it changes.
+          content:
+            multipart/mixed:
+              itemSchema:
+                type: boolean
+  /picks:
+    post:
+      operationId: sendPick
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/Pick'
+            encoding:
+              picked:
+                contentType: application/json, text/plain
+      responses:
+        '200':
+          description: The pick as the server decoded it.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Pick'
+    get:
+      operationId: readPick
+      responses:
+        '200':
+          description: The latest pick, as JSON or as text.
+          content:
+            multipart/form-data:
+              schema:
+                $ref: '#/components/schemas/Pick'
+              encoding:
+                picked:
+                  contentType: application/json, text/plain

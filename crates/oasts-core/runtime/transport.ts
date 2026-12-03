@@ -1547,8 +1547,12 @@ async function multipartPayload(kind: MultipartValueContent['payload'], value: u
     throw new TypeError('binary multipart fields require Uint8Array, Blob, or File');
   }
   if (kind === 'text') {
-    if (typeof value !== 'string' && typeof value !== 'bigint') {
-      throw new TypeError('text multipart fields require a string or bigint');
+    // A text part carries a scalar as the text `String` writes for it; no receiver reads `NaN` or `Infinity` back as a number, so they are refused rather than sent.
+    if (typeof value === 'number' && !Number.isFinite(value)) {
+      throw new TypeError('text multipart fields require a finite number');
+    }
+    if (!isParamPrimitive(value)) {
+      throw new TypeError('text multipart fields require a string, number, boolean or bigint');
     }
     return UTF8_ENCODER.encode(String(value));
   }

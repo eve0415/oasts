@@ -228,7 +228,7 @@ describe("positional multipart request body", () => {
         { body: "<html/>", headers: location("index.html") },
         { body: new Blob(["p{}"]), contentType: "text/css", headers: location("site.css") },
       ]),
-      "text multipart fields require a string or bigint",
+      "text multipart fields require a string, number, boolean or bigint",
     );
   });
 

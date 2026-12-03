@@ -1,0 +1,55 @@
+openapi: 3.0.3
+info:
+  title: Number and boolean multipart parts by name
+  version: 1.0.0
+servers:
+  - url: https://scalar.example.test
+components:
+  schemas:
+    # Every property is a primitive other than a string, so each part defaults to text/plain (Encoding Object, default values) and carries its value as text.
+    Tally:
+      type: object
+      required:
+        - count
+        - ratio
+        - active
+      properties:
+        count:
+          type: integer
+        ratio:
+          type: number
+        active:
+          type: boolean
+        marks:
+          type: array
+          items:
+            type: number
+        level:
+          type: integer
+          nullable: true
+paths:
+  /tallies:
+    post:
+      operationId: submitTally
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/Tally'
+      responses:
+        '200':
+          description: The tally as the server decoded it.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Tally'
+    get:
+      operationId: readTally
+      responses:
+        '200':
+          description: The current tally, one form-data part per property.
+          content:
+            multipart/form-data:
+              schema:
+                $ref: '#/components/schemas/Tally'

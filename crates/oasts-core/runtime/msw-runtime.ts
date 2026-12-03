@@ -36,6 +36,9 @@ export type ResponsePayloadKind =
 
 type SequentialPayloadKind = Exclude<ResponsePayloadKind, "json" | "text" | "binary" | "stream">;
 
+// The scalar a multipart part carried as text holds, where its schema admits a number, a boolean or both and no string: it applies to a text payload alone, never to a JSON or byte one or to part headers.
+export type ScalarPartKind = "number" | "boolean" | "number|boolean";
+
 /** How one part of an OpenAPI 3.2 multipart response streamed by `itemSchema` is written, as the client writes a part of a request body encoded by position: how it is named, whether the resolver's item is a `{ body, contentType?, headers?, filename? }` wrapper, the part headers it carries, and how its body is serialized under which Content-Type. */
 export type MultipartStreamPartDescriptor = {
   readonly naming:
@@ -716,8 +719,19 @@ async function streamPartPayload(
     throw new TypeError(`multipart stream part ${index} must be bytes`);
   }
   if (payload === "text") {
-    if (typeof body !== "string" && typeof body !== "bigint") {
-      throw new TypeError(`multipart stream part ${index} must be a string`);
+    // No receiver reads `NaN` or an infinity back as the number it was, so neither is sent.
+    if (typeof body === "number" && !Number.isFinite(body)) {
+      throw new TypeError(`multipart stream part ${index} must be a finite number`);
+    }
+    if (
+      typeof body !== "string" &&
+      typeof body !== "number" &&
+      typeof body !== "boolean" &&
+      typeof body !== "bigint"
+    ) {
+      throw new TypeError(
+        `multipart stream part ${index} must be a string, number, boolean or bigint`,
+      );
     }
     return MULTIPART_ENCODER.encode(String(body));
   }

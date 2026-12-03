@@ -242,7 +242,10 @@ for (const engine of ["generated", "zod"] as const) {
       ]);
     } else {
       assert.equal(result["outcome"], "request-encode", JSON.stringify(result));
-      assert.equal(result["message"], "text multipart fields require a string or bigint");
+      assert.equal(
+        result["message"],
+        "text multipart fields require a string, number, boolean or bigint",
+      );
     }
     assert.deepEqual(sent, []);
   });

@@ -9111,6 +9111,9 @@ mod tests {
             "document-3.2",
             "encoding-3.2",
             "multipart-stream-3.2",
+            "scalar-parts-3.0",
+            "scalar-parts-3.1",
+            "scalar-parts-3.2",
         ] {
             let (_config, graph) = load_fixture(name);
             let mut sink = DiagnosticSink::new();

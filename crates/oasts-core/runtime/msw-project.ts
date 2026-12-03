@@ -5,6 +5,7 @@ import {
   parseMediaType,
   type ApplicationPath,
   type ParsedMediaType,
+  type ScalarPartKind,
   type SourcePointer,
 } from "./msw-runtime.ts";
 
@@ -219,6 +220,8 @@ export type MultipartContentTypeDescriptor =
 export type MultipartValueDescriptor = {
   readonly payload: "json" | "text" | "binary";
   readonly payloads?: readonly ("json" | "text" | "binary")[];
+  // The scalar a text payload of this part holds, where its schema admits no string.
+  readonly scalar?: ScalarPartKind;
   readonly contentType: MultipartContentTypeDescriptor;
 };
 
@@ -1731,7 +1734,27 @@ function decodePartContent(
     return body;
   }
   const text = BODY_UTF8_DECODER.decode(body);
-  return payload === "json" ? JSON.parse(text) : text;
+  if (payload === "json") {
+    return JSON.parse(text);
+  }
+  return content.scalar === undefined ? text : scalarPartValue(content.scalar, text, label);
+}
+
+// This module's own copy of the client runtime's scalar part rule, since the MSW artifact imports nothing from it; one set of frozen vectors drives both copies.
+const SCALAR_PART_NUMBER = /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$/u;
+
+// The scalar a text part carries: a number by the JSON number token, which must convert to a finite number, then, for a part admitting both, exactly `true` or `false`. The text `null` is refused whatever the part's nullability, as a null part is refused on send.
+function scalarPartValue(kind: ScalarPartKind, text: string, label: string): number | boolean {
+  if (kind !== "boolean" && SCALAR_PART_NUMBER.test(text)) {
+    const value = Number(text);
+    if (Number.isFinite(value)) {
+      return value;
+    }
+  }
+  if (kind !== "number" && (text === "true" || text === "false")) {
+    return text === "true";
+  }
+  throw new TypeError(`multipart part ${label} is not the ${kind} text its schema declares`);
 }
 
 // A nested part is split only where its descriptor declares nesting, at the boundary of its own Content-Type (RFC 2046 §5.1.1), which its sender chooses.
