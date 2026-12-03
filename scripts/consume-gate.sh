@@ -1211,6 +1211,9 @@ printf '%s\n' \
   'export { readReadingsHandler } from "./generated-msw/msw/handlers/readreadings.js";' \
   'export { streamSamplesHandler } from "./generated-msw/msw/handlers/streamsamples.js";' \
   'export { watchSwitchesHandler } from "./generated-msw/msw/handlers/watchswitches.js";' \
+  'export { readPick } from "./generated-msw/client/operations/readpick.js";' \
+  'export { sendPickHandler } from "./generated-msw/msw/handlers/sendpick.js";' \
+  'export { readPickHandler } from "./generated-msw/msw/handlers/readpick.js";' \
   'export { watchSwitches as watchSwitchesChecked } from "../scalar-parts-32-checked-js/generated/client/operations/watchswitches.js";' \
   'export { createTransport as createCheckedTransport } from "../scalar-parts-32-checked-js/generated/runtime/transport.js";' \
   'export { HttpResponse } from "msw";' \
@@ -1250,6 +1253,7 @@ let tallyAnswer30 = tally30;
 let tallyAnswer31 = tally31;
 let readingsAnswer = ["-0", "1e3", "false"];
 let switchesAnswer = [true, false, true];
+let pickAnswer = "";
 const received = [];
 const echo = ({ body, respond }) => {
   received.push(body);
@@ -1259,6 +1263,7 @@ const server = bundle.setupServer(
   bundle.submitTallyHandler30(echo, { baseUrl: baseUrl30 }),
   bundle.submitTallyHandler31(echo, { baseUrl: baseUrl31 }),
   bundle.sendReadingsHandler(echo, { baseUrl }),
+  bundle.sendPickHandler(echo, { baseUrl }),
   bundle.streamSamplesHandler(
     async ({ body, respond }) => {
       const samples = [];
@@ -1274,6 +1279,7 @@ const server = bundle.setupServer(
   bundle.readTallyHandler30(() => multipartResponse("t", "multipart/form-data", tallyText(tallyAnswer30)), { baseUrl: baseUrl30 }),
   bundle.readTallyHandler31(() => multipartResponse("t", "multipart/form-data", tallyText(tallyAnswer31)), { baseUrl: baseUrl31 }),
   bundle.readReadingsHandler(() => multipartResponse("r", "multipart/mixed", readingsText(readingsAnswer)), { baseUrl }),
+  bundle.readPickHandler(() => multipartResponse("p", "multipart/form-data", pickAnswer), { baseUrl }),
   // A streamed response takes the parts, which the kernel frames as text.
   bundle.watchSwitchesHandler(
     ({ respond }) => respond({ match: 200, status: 200, contentType: "multipart/mixed", body: switchesAnswer }),
@@ -1468,6 +1474,50 @@ try {
     assert.equal(cut.failure.cause.message, "multipart body ends inside a boundary delimiter");
   }
   assert.equal(received.length, 5);
+
+  // 11. OpenAPI 3.2 by name, a nullable integer part listed as `application/json, text/plain`: the handler decoding the bytes as a request part and the client decoding the same bytes as a response part read them alike, by the media the part's Content-Type matches, parsing a JSON one and converting a text one by the number rule, and both refuse a text that is not a number and a Content-Type matching neither media.
+  // The body ends at its close delimiter, since the handler refuses bytes after it.
+  const pickPart = (contentType, text) =>
+    `--p\r\nContent-Disposition: form-data; name="picked"\r\nContent-Type: ${contentType}\r\n\r\n${text}\r\n--p--`;
+  const handlePick = () =>
+    globalThis.fetch(`${baseUrl}/picks`, {
+      method: "POST",
+      headers: { "Content-Type": "multipart/form-data; boundary=p" },
+      body: pickAnswer,
+    });
+  for (const [contentType, text, value] of [
+    ["application/json", "5", 5],
+    ["application/json", " 5", 5],
+    ["application/json", "5\n", 5],
+    ["application/json", "null", null],
+    ["application/json", '"5"', "5"],
+    ["text/plain", "5", 5],
+  ]) {
+    const label = `${contentType} ${JSON.stringify(text)}`;
+    pickAnswer = pickPart(contentType, text);
+    const read = await bundle.readPick(transport, {});
+    assert.equal(read.ok, true, `${label}: ${JSON.stringify(read)}`);
+    assert.deepEqual(read.data, { picked: value }, label);
+    const handled = await handlePick();
+    assert.equal(handled.status, 200, label);
+    assert.deepEqual(await handled.json(), { picked: value }, label);
+    assert.deepEqual(received.at(-1), { picked: value }, label);
+  }
+  for (const [contentType, text, message] of [
+    ["text/plain", "null", 'multipart part "picked" is not the number text its schema declares'],
+    ["text/plain", "x", 'multipart part "picked" is not the number text its schema declares'],
+    ["application/xml", "5", 'multipart part "picked" has a Content-Type its Encoding Object does not declare'],
+  ]) {
+    const label = `${contentType} ${JSON.stringify(text)}`;
+    pickAnswer = pickPart(contentType, text);
+    const read = await bundle.readPick(transport, {});
+    assert.equal(read.outcome, "response-decode", `${label}: ${JSON.stringify(read)}`);
+    assert.equal(read.cause.message, message, label);
+    const handled = await handlePick();
+    assert.equal(handled.status, 500, label);
+    await handled.arrayBuffer();
+  }
+  assert.equal(received.length, 11);
 } finally {
   server.close();
 }
