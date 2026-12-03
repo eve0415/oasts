@@ -462,7 +462,8 @@ describe("multipart descriptor boundary", () => {
         { body: "x", contentType: "text/plain", filename: 4 },
       ],
       [multipartField({ payload: "binary" }), "not binary"],
-      [multipartField({ payload: "text" }), 4],
+      [multipartField({ payload: "text" }), new Blob(["x"])],
+      [multipartField({ payload: "text" }), Number.NaN],
       [multipartField({ payload: "json" }), () => undefined],
       [multipartField({ contentType: { kind: "selected", admitted: ["text/*"] } }), "x"],
       [

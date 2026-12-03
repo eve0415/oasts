@@ -1063,12 +1063,30 @@ function wireClassifiedPayload(
   return "binary";
 }
 
-// `label` names the part in the error a malformed JSON body raises: its quoted name, or its index for a part decoded by position.
+// The JSON number token (RFC 8259 §6) and nothing around it, so `007`, `+1`, `0x10`, `.5` and padded text are not numbers, although `Number` reads each of them as one.
+const SCALAR_PART_NUMBER = /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$/u;
+
+// The scalar a text part carries: a number by the JSON number token, which must convert to a finite number, then, for a part admitting both, exactly `true` or `false`. The text `null` is refused whatever the part's nullability, as a null part is refused on send.
+function scalarPartValue(kind: ScalarPartKind, text: string, label: string): number | boolean {
+  if (kind !== "boolean" && SCALAR_PART_NUMBER.test(text)) {
+    const value = Number(text);
+    if (Number.isFinite(value)) {
+      return value;
+    }
+  }
+  if (kind !== "number" && (text === "true" || text === "false")) {
+    return text === "true";
+  }
+  throw new DecodeError(`multipart part ${label} is not the ${kind} text its schema declares`);
+}
+
+// `label` names the part in the error a malformed JSON body or an unconvertible scalar raises: its quoted name, or its index for a part decoded by position.
 function decodePart(
   declared: MultipartResponsePayload,
   contentType: string | undefined,
   body: Uint8Array,
   label: string,
+  scalar: ScalarPartKind | undefined,
 ): unknown {
   const payload = declared === "wire" ? wireClassifiedPayload(contentType) : declared;
   if (payload === "binary") {
@@ -1076,7 +1094,7 @@ function decodePart(
   }
   const text = UTF8_DECODER.decode(body);
   if (payload !== "json") {
-    return text;
+    return scalar === undefined ? text : scalarPartValue(scalar, text, label);
   }
   try {
     return JSON.parse(text);
@@ -1093,10 +1111,10 @@ function decodePartContent(
   label: string,
 ): unknown {
   if (content.payload === "selected") {
-    return decodePart(selectedPartPayload(content.admitted, content.payloads, contentType), contentType, body, label);
+    return decodePart(selectedPartPayload(content.admitted, content.payloads, contentType), contentType, body, label, undefined);
   }
   if (content.payload !== "multipart") {
-    return decodePart(content.payload, contentType, body, label);
+    return decodePart(content.payload, contentType, body, label, content.scalar);
   }
   const parameters = [["boundary", partBoundary(contentType, label)]] as const;
   try {
