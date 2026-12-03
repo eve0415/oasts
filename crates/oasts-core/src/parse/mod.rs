@@ -9110,6 +9110,7 @@ mod tests {
             "streaming-3.2",
             "document-3.2",
             "encoding-3.2",
+            "multipart-stream-3.2",
         ] {
             let (_config, graph) = load_fixture(name);
             let mut sink = DiagnosticSink::new();
