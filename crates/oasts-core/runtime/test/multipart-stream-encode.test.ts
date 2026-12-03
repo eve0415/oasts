@@ -236,13 +236,59 @@ describe("multipartStreamBody", () => {
     const reader = streamOf(serialized).getReader();
     const first = await reader.read();
     assert.equal(source.nexts(), 1);
-    assert.equal(DECODER.decode(first.value), "--frame\r\nContent-Type: image/jpeg\r\n\r\na");
+    assert.equal(
+      DECODER.decode(first.value),
+      "--frame\r\nContent-Type: image/jpeg\r\n\r\na\r\n--frame",
+    );
     const second = await reader.read();
     assert.equal(source.nexts(), 2);
-    assert.equal(DECODER.decode(second.value), "\r\n--frame\r\nContent-Type: image/jpeg\r\n\r\nb");
+    assert.equal(DECODER.decode(second.value), "\r\nContent-Type: image/jpeg\r\n\r\nb\r\n--frame");
     const last = await reader.read();
-    assert.equal(DECODER.decode(last.value), "\r\n--frame--");
+    assert.equal(DECODER.decode(last.value), "--");
     assert.deepEqual(await reader.read(), { done: true, value: undefined });
+  });
+
+  test("a part goes out with the delimiter that ends it, before the source yields the next part", async () => {
+    let taken = 0;
+    const source: AsyncIterable<unknown> = {
+      [Symbol.asyncIterator]: () => ({
+        next: async () => {
+          taken += 1;
+          return taken === 1 ? { done: false, value: ENCODER.encode("a") } : NEVER_SETTLES;
+        },
+      }),
+    };
+    const serialized = await multipartStreamBody(
+      "multipart/mixed",
+      BINARY_PART,
+      fixedBoundary("frame"),
+    )(source);
+    const reader = streamOf(serialized).getReader();
+    const first = await reader.read();
+    assert.equal(
+      DECODER.decode(first.value),
+      "--frame\r\nContent-Type: image/jpeg\r\n\r\na\r\n--frame",
+    );
+    assert.equal(taken, 1);
+    await reader.cancel();
+  });
+
+  test("a refused part leaves the delimiter ending the part before it on the wire", async () => {
+    const serialized = await multipartStreamBody(
+      "multipart/mixed",
+      BYTE_RANGE_PART,
+      fixedBoundary("frame"),
+    )([
+      { body: ENCODER.encode("a"), headers: { "Content-Range": "bytes 0-0/2" } },
+      { body: ENCODER.encode("b"), headers: {} },
+    ]);
+    const reader = streamOf(serialized).getReader();
+    const first = await reader.read();
+    assert.equal(
+      DECODER.decode(first.value),
+      "--frame\r\nContent-Type: video/mp4\r\nContent-Range: bytes 0-0/2\r\n\r\na\r\n--frame",
+    );
+    await assert.rejects(reader.read(), /part 1 is missing required header Content-Range/u);
   });
 
   test("cancelling the body closes the source, even while a part is still awaited", async () => {

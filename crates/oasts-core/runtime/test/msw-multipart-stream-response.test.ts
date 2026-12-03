@@ -264,10 +264,39 @@ describe("the MSW multipart stream encoder", () => {
     await Promise.resolve();
     assert.equal(log.nexts, 0);
     const first = await reader.read();
-    assert.equal(DECODER.decode(first.value), "--frame\r\nContent-Type: image/jpeg\r\n\r\na");
+    assert.equal(
+      DECODER.decode(first.value),
+      "--frame\r\nContent-Type: image/jpeg\r\n\r\na\r\n--frame",
+    );
     assert.equal(log.nexts, 1);
-    await reader.read();
+    const second = await reader.read();
+    assert.equal(DECODER.decode(second.value), "\r\nContent-Type: image/jpeg\r\n\r\nb\r\n--frame");
     assert.equal(log.nexts, 2);
+  });
+
+  test("a part goes out with the delimiter that ends it, before the source yields the next part", async () => {
+    const { source, log } = observed([ENCODER.encode("a")]);
+    const reader = encodeMultipartStreamResponse(source, BINARY_PART, "frame").getReader();
+    const first = await reader.read();
+    assert.equal(
+      DECODER.decode(first.value),
+      "--frame\r\nContent-Type: image/jpeg\r\n\r\na\r\n--frame",
+    );
+    assert.equal(log.nexts, 1);
+    await reader.cancel();
+  });
+
+  test("a refused part leaves the delimiter ending the part before it on the wire", async () => {
+    const { source } = observed([
+      { body: ENCODER.encode("a"), headers: { "Content-Range": "bytes 0-0/2" } },
+      { body: ENCODER.encode("b"), headers: {} },
+    ]);
+    const reader = encodeMultipartStreamResponse(source, BYTE_RANGE_PART, "frame").getReader();
+    assert.equal(
+      DECODER.decode((await reader.read()).value),
+      "--frame\r\nContent-Type: video/mp4\r\nContent-Range: bytes 0-0/2\r\n\r\na\r\n--frame",
+    );
+    await assert.rejects(reader.read(), /part 1 is missing required header Content-Range/u);
   });
 
   test("cancelling the body closes the source with the reason", async () => {
@@ -286,7 +315,7 @@ describe("the MSW multipart stream encoder", () => {
     const reader = encodeMultipartStreamResponse(source, BYTE_RANGE_PART, "frame").getReader();
     assert.equal(
       DECODER.decode((await reader.read()).value),
-      "--frame\r\nContent-Type: video/mp4\r\nContent-Range: bytes 0-0/2\r\n\r\na",
+      "--frame\r\nContent-Type: video/mp4\r\nContent-Range: bytes 0-0/2\r\n\r\na\r\n--frame",
     );
     await assert.rejects(reader.read(), /part 1 is missing required header Content-Range/u);
     assert.equal(log.returned.length, 1);

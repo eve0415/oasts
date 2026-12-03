@@ -1773,7 +1773,8 @@ export function encodeMultipartStream(
         if (framed === 0) {
           throw new TypeError("multipart stream body has no parts to send, and a multipart body needs at least one");
         }
-        controller.enqueue(UTF8_ENCODER.encode(`\r\n--${boundary}--`));
+        // The delimiter after the last part is already on the wire, so `--` turns it into the close delimiter.
+        controller.enqueue(UTF8_ENCODER.encode("--"));
         controller.close();
         return;
       }
@@ -1791,8 +1792,11 @@ export function encodeMultipartStream(
           .catch(IGNORE_MULTIPART_SOURCE_CLOSE_FAILURE);
         throw cause;
       }
-      const delimiter = framed === 0 ? `--${boundary}\r\n` : `\r\n--${boundary}\r\n`;
-      controller.enqueue(concatMultipartBytes([UTF8_ENCODER.encode(delimiter), encapsulated]));
+      // Each part goes out with the delimiter that ends it, so the receiver can take the part without waiting for the next one; the next chunk then begins with the line break that ends that delimiter's line.
+      const opening = framed === 0 ? `--${boundary}\r\n` : "\r\n";
+      controller.enqueue(
+        concatMultipartBytes([UTF8_ENCODER.encode(opening), encapsulated, UTF8_ENCODER.encode(`\r\n--${boundary}`)]),
+      );
       framed += 1;
     },
     async cancel(reason: unknown) {
