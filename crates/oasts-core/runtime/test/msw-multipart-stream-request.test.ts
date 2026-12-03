@@ -15,6 +15,7 @@ import { multipartStreamBody, type PositionalPartPlan } from "../transport.ts";
 import {
   MULTIPART_STREAM_DECODE_VECTORS,
   MULTIPART_STREAM_DEFAULT_LIMIT,
+  MULTIPART_STREAM_INCREMENTAL,
   type MultipartStreamDecodeVector,
 } from "./vectors-multipart-stream.ts";
 
@@ -23,6 +24,7 @@ const COMPLETED = Symbol("completed");
 const NEVER_SETTLES = new Promise<never>(() => {});
 // The bodies these tests read never end, so an implementation that reads past what it needs fails on this bound instead of hanging the run.
 const NEVER_HANGS = { timeout: 10_000 } as const;
+const GATE_NOT_SET = (): void => {};
 const SOURCE = { logicalSourceId: "openapi.yaml", jsonPointer: "/paths/~1upload/post" } as const;
 const BODY_SOURCE = {
   logicalSourceId: "openapi.yaml",
@@ -446,6 +448,36 @@ describe("MSW streamed multipart request body reading", () => {
       assert.equal(log.cancelled.length, 1);
     },
   );
+
+  test("a part is yielded as soon as the delimiter after it arrives", NEVER_HANGS, async () => {
+    let resolve: (message: string) => void = GATE_NOT_SET;
+    const secondRead = new Promise<string>((settle) => {
+      resolve = settle;
+    });
+    let pulls = 0;
+    const body = new ReadableStream<Uint8Array>(
+      {
+        async pull(controller) {
+          pulls += 1;
+          if (pulls === 1) {
+            controller.enqueue(Uint8Array.from(MULTIPART_STREAM_INCREMENTAL.first));
+            return;
+          }
+          resolve("the decoder read past the first part before yielding it");
+          await NEVER_SETTLES;
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const iterator = decodeMultipartStreamBody(
+      body,
+      MULTIPART_STREAM_INCREMENTAL.boundary,
+      { part: IMAGE_PART, limit: MULTIPART_STREAM_DEFAULT_LIMIT },
+      BODY_SOURCE,
+    )[Symbol.asyncIterator]();
+    const first = await Promise.race([iterator.next(), secondRead]);
+    assert.deepEqual(first, { done: false, value: MULTIPART_STREAM_INCREMENTAL.item });
+  });
 
   test(
     "a framing error after a part fails the stream without waiting for another chunk",
