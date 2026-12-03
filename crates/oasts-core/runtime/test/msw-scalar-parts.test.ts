@@ -449,7 +449,6 @@ const TEXT_RESPONSE_PART = {
   naming: { kind: "unnamed" },
   wrapper: false,
   payload: "text",
-  scalar: "number",
   contentType: { kind: "fixed", value: "text/plain" },
 } as const satisfies StreamResponsePart;
 
@@ -498,7 +497,6 @@ describe("MSW multipart stream response parts carrying a scalar, by shape", () =
       naming: { kind: "named", name: "ready" },
       wrapper: false,
       payload: "text",
-      scalar: "boolean",
       contentType: { kind: "none" },
     } as const satisfies StreamResponsePart;
     assert.equal(
@@ -513,7 +511,6 @@ describe("MSW multipart stream response parts carrying a scalar, by shape", () =
       wrapper: true,
       headers: [{ name: "X-Seq", required: true }],
       payload: "text",
-      scalar: "number",
       contentType: { kind: "none" },
     } as const satisfies StreamResponsePart;
     assert.equal(
@@ -532,7 +529,6 @@ describe("MSW multipart stream response parts carrying a scalar, by shape", () =
       wrapper: true,
       payload: "json",
       payloads: ["json", "text"],
-      scalar: "number",
       contentType: { kind: "selected", admitted: ["application/json", "text/plain"] },
     } as const satisfies StreamResponsePart;
     assert.equal(

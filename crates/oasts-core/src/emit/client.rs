@@ -5119,7 +5119,6 @@ fn write_multipart_field(output: &mut String, model: &EmissionModel<'_>, field: 
     });
     output.push_str(", payload: ");
     output.push_str(&render_ts_string(field_payload(field)));
-    write_part_scalar(output, model, field);
     write_part_content_type(output, field);
     output.push_str(", filename: ");
     output.push_str(if field.wrapper.filename {
@@ -5174,7 +5173,6 @@ pub(super) fn write_positional_part(
     write_part_naming(output, &part.naming);
     output.push_str(", payload: ");
     output.push_str(&render_ts_string(field_payload(&part.value)));
-    write_part_scalar(output, model, &part.value);
     write_part_content_type(output, &part.value);
     output.push_str(", wrapper: ");
     // The element is a wrapper when the caller selects the media or supplies part headers, each independent of the other.
@@ -5189,26 +5187,6 @@ pub(super) fn write_positional_part(
     }
     write_nested_parts(output, model, &part.value);
     output.push_str(" }");
-}
-
-/// A part descriptor's `scalar` member, written only for a part whose text carries a scalar (`ScalarPartKind`).
-/// An int64 part under the `bigint` integer representation is sent as the exact digits its value has and names no scalar, since a `number` would round it.
-pub(super) fn write_part_scalar(
-    output: &mut String,
-    model: &EmissionModel<'_>,
-    field: &FormFieldPlan,
-) {
-    let Some(scalar) = field.scalar else {
-        return;
-    };
-    if model
-        .transform_facts()
-        .reaches_kind(&field.schema, TransformKind::IntegerBigInt)
-    {
-        return;
-    }
-    output.push_str(", scalar: ");
-    output.push_str(&render_ts_string(scalar.as_str()));
 }
 
 /// The opening of a positional part descriptor, through its `naming`, the same in both directions.
@@ -15345,9 +15323,10 @@ mod tests {
         );
         let (files, diagnostics) = emit_files_with_types(request, false, json!({}));
         assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        // A request part is written from its value whatever its kind, so its descriptor names no scalar.
         assert!(
             operation_file(&files, "upload").contains(
-                "{ name: \"maybe\", required: false, repeated: false, wrapper: false, payload: \"text\", scalar: \"number\", contentType: { kind: \"fixed\", value: \"text/plain\" }, filename: false },\n    { name: \"counts\", required: false, repeated: true, wrapper: false, payload: \"text\", scalar: \"number\", contentType: { kind: \"fixed\", value: \"text/plain\" }, filename: false },\n    { name: \"label\", required: false, repeated: false, wrapper: false, payload: \"text\", contentType: { kind: \"fixed\", value: \"text/plain\" }, filename: false },\n    { name: \"file\", required: false, repeated: false, wrapper: false, payload: \"binary\", contentType: { kind: \"fixed\", value: \"application/octet-stream\" }, filename: true },"
+                "{ name: \"maybe\", required: false, repeated: false, wrapper: false, payload: \"text\", contentType: { kind: \"fixed\", value: \"text/plain\" }, filename: false },\n    { name: \"counts\", required: false, repeated: true, wrapper: false, payload: \"text\", contentType: { kind: \"fixed\", value: \"text/plain\" }, filename: false },\n    { name: \"label\", required: false, repeated: false, wrapper: false, payload: \"text\", contentType: { kind: \"fixed\", value: \"text/plain\" }, filename: false },\n    { name: \"file\", required: false, repeated: false, wrapper: false, payload: \"binary\", contentType: { kind: \"fixed\", value: \"application/octet-stream\" }, filename: true },"
             ),
             "{}",
             operation_file(&files, "upload")
@@ -15355,7 +15334,7 @@ mod tests {
     }
 
     #[test]
-    fn scalar_part_kinds_cover_text_entries_of_a_request_part_and_its_styled_text() {
+    fn scalar_part_kinds_stay_off_the_parts_a_request_sends() {
         let document = scalar_part_request_document(
             "3.1.0",
             "multipart/form-data",
@@ -15385,9 +15364,10 @@ mod tests {
             ["OASTS5109"],
             "{diagnostics:#?}"
         );
+        // A request part is written from its value whatever its kind, so its descriptor names no scalar.
         assert!(
             operation_file(&files, "upload").contains(
-                "{ name: \"picked\", required: false, repeated: false, wrapper: true, payload: \"json\", scalar: \"number\", contentType: { kind: \"selected\", admitted: [\"application/json\", \"text/plain\"] }, payloads: [\"json\", \"text\"], filename: false },\n    { name: \"json\", required: false, repeated: false, wrapper: false, payload: \"json\", contentType: { kind: \"fixed\", value: \"application/json\" }, filename: false },\n    { name: \"styled\", required: false, repeated: false, wrapper: false, payload: \"text\", scalar: \"boolean\", contentType: { kind: \"none\" }, filename: false },"
+                "{ name: \"picked\", required: false, repeated: false, wrapper: true, payload: \"json\", contentType: { kind: \"selected\", admitted: [\"application/json\", \"text/plain\"] }, payloads: [\"json\", \"text\"], filename: false },\n    { name: \"json\", required: false, repeated: false, wrapper: false, payload: \"json\", contentType: { kind: \"fixed\", value: \"application/json\" }, filename: false },\n    { name: \"styled\", required: false, repeated: false, wrapper: false, payload: \"text\", contentType: { kind: \"none\" }, filename: false },"
             ),
             "{}",
             operation_file(&files, "upload")
@@ -15424,9 +15404,10 @@ mod tests {
         let (files, diagnostics) = emit_files_with_types(document, false, json!({}));
         assert!(diagnostics.is_empty(), "{diagnostics:#?}");
         let upload = operation_file(&files, "upload");
+        // A request part is written from its value whatever its kind, so its descriptor names no scalar.
         assert!(
             upload.contains(
-                "prefix: [\n      { naming: { kind: \"unnamed\" }, payload: \"text\", scalar: \"number\", contentType: { kind: \"fixed\", value: \"text/plain\" }, wrapper: true, headers: [{ name: \"X-Id\", required: false }] },\n      { naming: { kind: \"unnamed\" }, payload: \"text\", contentType: { kind: \"fixed\", value: \"text/plain\" }, wrapper: false },\n    ],\n    rest: { naming: { kind: \"unnamed\" }, payload: \"text\", scalar: \"boolean\", contentType: { kind: \"fixed\", value: \"text/plain\" }, wrapper: false },"
+                "prefix: [\n      { naming: { kind: \"unnamed\" }, payload: \"text\", contentType: { kind: \"fixed\", value: \"text/plain\" }, wrapper: true, headers: [{ name: \"X-Id\", required: false }] },\n      { naming: { kind: \"unnamed\" }, payload: \"text\", contentType: { kind: \"fixed\", value: \"text/plain\" }, wrapper: false },\n    ],\n    rest: { naming: { kind: \"unnamed\" }, payload: \"text\", contentType: { kind: \"fixed\", value: \"text/plain\" }, wrapper: false },"
             ),
             "{upload}"
         );
@@ -15437,9 +15418,10 @@ mod tests {
             "{upload}"
         );
         let stream = operation_file(&files, "stream");
+        // A streamed request part is written from its value whatever its kind, so its descriptor names no scalar.
         assert!(
             stream.contains(
-                "{ naming: { kind: \"unnamed\" }, payload: \"text\", scalar: \"number\", contentType: { kind: \"fixed\", value: \"text/plain\" }, wrapper: false }"
+                "{ naming: { kind: \"unnamed\" }, payload: \"text\", contentType: { kind: \"fixed\", value: \"text/plain\" }, wrapper: false }"
             ),
             "{stream}"
         );
@@ -15483,38 +15465,6 @@ mod tests {
     }
 
     #[test]
-    fn scalar_part_kinds_leave_an_int64_part_sent_as_a_bigint_exact() {
-        let document = scalar_part_request_document(
-            "3.1.0",
-            "multipart/form-data",
-            json!({ "schema": {
-                "type": "object",
-                "properties": { "id": { "type": "integer", "format": "int64" } }
-            } }),
-        );
-        let (files, diagnostics) =
-            emit_files_with_types(document.clone(), false, json!({ "integer": "bigint" }));
-        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
-        assert!(
-            operation_file(&files, "upload").contains(
-                "{ name: \"id\", required: false, repeated: false, wrapper: false, payload: \"text\", contentType: { kind: \"fixed\", value: \"text/plain\" }, filename: false },"
-            ),
-            "{}",
-            operation_file(&files, "upload")
-        );
-        // Without the bigint representation an int64 is a number like any other integer.
-        let (files, diagnostics) = emit_files_with_types(document, false, json!({}));
-        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
-        assert!(
-            operation_file(&files, "upload").contains(
-                "{ name: \"id\", required: false, repeated: false, wrapper: false, payload: \"text\", scalar: \"number\", contentType: { kind: \"fixed\", value: \"text/plain\" }, filename: false },"
-            ),
-            "{}",
-            operation_file(&files, "upload")
-        );
-    }
-
-    #[test]
     fn scalar_part_kinds_reach_the_parts_of_an_openapi_3_2_nested_part() {
         let content = json!({
             "schema": {
@@ -15541,9 +15491,10 @@ mod tests {
         let (files, diagnostics) = emit_files_with_types(document, false, json!({}));
         assert!(diagnostics.is_empty(), "{diagnostics:#?}");
         let upload = operation_file(&files, "upload");
+        // A nested request part is written from its value whatever its kind, so its descriptor names no scalar.
         assert!(
             upload.contains(
-                "payload: \"multipart\", contentType: { kind: \"fixed\", value: \"multipart/form-data\" }, filename: false, nested: [{ name: \"count\", required: false, repeated: false, wrapper: false, payload: \"text\", scalar: \"number\", contentType: { kind: \"fixed\", value: \"text/plain\" }, filename: false }, { name: \"flag\", required: false, repeated: false, wrapper: false, payload: \"text\", scalar: \"boolean\", contentType: { kind: \"fixed\", value: \"text/plain\" }, filename: false }] },"
+                "payload: \"multipart\", contentType: { kind: \"fixed\", value: \"multipart/form-data\" }, filename: false, nested: [{ name: \"count\", required: false, repeated: false, wrapper: false, payload: \"text\", contentType: { kind: \"fixed\", value: \"text/plain\" }, filename: false }, { name: \"flag\", required: false, repeated: false, wrapper: false, payload: \"text\", contentType: { kind: \"fixed\", value: \"text/plain\" }, filename: false }] },"
             ),
             "{upload}"
         );

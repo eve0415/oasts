@@ -51,8 +51,6 @@ export type MultipartStreamPartDescriptor = {
   readonly payload: "json" | "text" | "binary";
   // Index-aligned with a selected `contentType`'s `admitted`, where the resolver picks the media.
   readonly payloads?: readonly ("json" | "text" | "binary")[];
-  // The scalar a text payload of this part holds, where its item schema admits no string.
-  readonly scalar?: ScalarPartKind;
   readonly contentType:
     | { readonly kind: "none" }
     | { readonly kind: "fixed"; readonly value: string }

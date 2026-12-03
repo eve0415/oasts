@@ -28,8 +28,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::client::{
     PartSender, collect_positional_part_import, field_payload, parenthesize_slot,
-    render_positional_part_input, schema_array_items, write_part_headers, write_part_scalar,
-    write_positional_part,
+    render_positional_part_input, schema_array_items, write_part_headers, write_positional_part,
 };
 use super::paths::relative_import;
 use super::{
@@ -1658,7 +1657,7 @@ fn write_positional_part_members(
         }
         PartNaming::Caller => output.push_str("{ kind: \"caller\" }"),
     }
-    write_part_content_descriptor(output, model, &part.value)?;
+    write_part_content_descriptor(output, &part.value)?;
     if part.value.wrapper.filename {
         output.push_str(", filename: true");
     }
@@ -1805,7 +1804,7 @@ fn write_multipart_field_descriptor(
     } else {
         "false"
     });
-    write_part_content_descriptor(output, model, field)?;
+    write_part_content_descriptor(output, field)?;
     output.push_str(", filename: ");
     output.push_str(if field.wrapper.filename {
         "true"
@@ -1820,12 +1819,11 @@ fn write_multipart_field_descriptor(
 /// A part's `payload` and `contentType` members, then `payloads` where the sender selects the media; a nested part's payload is `"multipart"`.
 fn write_part_content_descriptor(
     output: &mut String,
-    model: &EmissionModel<'_>,
     field: &FormFieldPlan,
 ) -> Result<(), (SourceRef, String)> {
     output.push_str(", payload: ");
     output.push_str(&render_ts_string(part_payload_name(field)));
-    write_part_scalar(output, model, field);
+    write_part_scalar(output, field);
     output.push_str(", contentType: ");
     match &field.serialization {
         FieldSerializationPlan::Style { .. } => output.push_str("{ kind: \"none\" }"),
@@ -1873,6 +1871,14 @@ fn write_part_content_descriptor(
         }
     }
     Ok(())
+}
+
+/// A part descriptor's `scalar` member, written only for a part whose text carries a scalar (`ScalarPartKind`); the kernel converts that text back to the value it decodes to.
+fn write_part_scalar(output: &mut String, field: &FormFieldPlan) {
+    if let Some(scalar) = field.scalar {
+        output.push_str(", scalar: ");
+        output.push_str(&render_ts_string(scalar.as_str()));
+    }
 }
 
 fn rendered_media_values(media: &PartMediaPlan) -> String {
@@ -9175,7 +9181,7 @@ paths:
     }
 
     #[test]
-    fn scalar_part_kinds_reach_openapi_3_2_request_parts_by_position_and_streamed_and_streamed_responses()
+    fn scalar_part_kinds_reach_openapi_3_2_request_parts_by_position_and_streamed_but_not_streamed_responses()
      {
         let document = r#"
 openapi: 3.2.0
@@ -9230,10 +9236,10 @@ paths:
             ),
             "{stream}"
         );
-        // The kernel frames each part of the streamed response from the same descriptor the client sends a part by.
+        // The kernel frames each part of the streamed response from the same descriptor the client sends a part by, which names no scalar, since a part is written from its value whatever its kind.
         assert!(
             stream.contains(
-                "const responsePayloads = { [\"multipart/mixed\"]: { kind: \"multipart-stream\", media: \"multipart/mixed\", part: { naming: { kind: \"unnamed\" }, payload: \"text\", scalar: \"boolean\", contentType: { kind: \"fixed\", value: \"text/plain\" }, wrapper: true, headers: [{ name: \"X-Id\", required: false }] } } } as const;"
+                "const responsePayloads = { [\"multipart/mixed\"]: { kind: \"multipart-stream\", media: \"multipart/mixed\", part: { naming: { kind: \"unnamed\" }, payload: \"text\", contentType: { kind: \"fixed\", value: \"text/plain\" }, wrapper: true, headers: [{ name: \"X-Id\", required: false }] } } } as const;"
             ),
             "{stream}"
         );
