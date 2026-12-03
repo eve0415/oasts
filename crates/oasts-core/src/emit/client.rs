@@ -15480,7 +15480,8 @@ mod tests {
                         "flags": { "type": "array", "items": { "type": "boolean" } },
                         "ratio": { "$ref": "#/components/schemas/Count" },
                         "label": { "type": "string" },
-                        "only": { "type": "integer" }
+                        "only": { "type": "integer" },
+                        "odd": { "type": "integer" }
                     }
                 },
                 "encoding": {
@@ -15488,7 +15489,8 @@ mod tests {
                     "flags": { "contentType": "text/plain, application/json" },
                     "ratio": { "contentType": "application/json, application/xml" },
                     "label": { "contentType": "application/json, text/plain" },
-                    "only": { "contentType": "text/plain, text/csv" }
+                    "only": { "contentType": "text/plain, text/csv" },
+                    "odd": { "contentType": "application/json, text/" }
                 }
             }),
         );
@@ -15518,16 +15520,16 @@ mod tests {
         let (bundle, readings) =
             mixed_list_response_modules("3.2.0", json!({ "type": ["integer", "null"] }));
         let readings = readings.expect("a 3.2 document orders by position");
-        // Each media takes the payload the request side sends it under, so a third media that is neither JSON nor text is text; a string part or a list of text media alone keeps one payload.
+        // Each media takes the payload the request side sends it under, so a third media that is neither JSON nor text is text, as is a value that does not parse; a string part or a list of text media alone keeps one payload.
         assert!(
             bundle.contains(
-                "plan: { parts: [{ name: \"picked\", payload: \"selected\", admitted: [\"application/json\", \"text/plain\"], payloads: [\"json\", \"text\"], scalar: \"number\", repeated: false }, { name: \"flags\", payload: \"selected\", admitted: [\"text/plain\", \"application/json\"], payloads: [\"text\", \"json\"], scalar: \"boolean\", repeated: true }, { name: \"ratio\", payload: \"selected\", admitted: [\"application/json\", \"application/xml\"], payloads: [\"json\", \"text\"], scalar: \"number\", repeated: false }, { name: \"label\", payload: \"text\", repeated: false }, { name: \"only\", payload: \"text\", scalar: \"number\", repeated: false }], additional: { payload: \"wire\", repeated: false } }"
+                "plan: { parts: [{ name: \"picked\", payload: \"selected\", admitted: [\"application/json\", \"text/plain\"], payloads: [\"json\", \"text\"], scalar: \"number\", repeated: false }, { name: \"flags\", payload: \"selected\", admitted: [\"text/plain\", \"application/json\"], payloads: [\"text\", \"json\"], scalar: \"boolean\", repeated: true }, { name: \"ratio\", payload: \"selected\", admitted: [\"application/json\", \"application/xml\"], payloads: [\"json\", \"text\"], scalar: \"number\", repeated: false }, { name: \"label\", payload: \"text\", repeated: false }, { name: \"only\", payload: \"text\", scalar: \"number\", repeated: false }, { name: \"odd\", payload: \"selected\", admitted: [\"application/json\", \"text/\"], payloads: [\"json\", \"text\"], scalar: \"number\", repeated: false }], additional: { payload: \"wire\", repeated: false } }"
             ),
             "{bundle}"
         );
         // The decoded type is the schema's under either media.
         assert!(
-            bundle.contains("picked?: number | null;\n    flags?: boolean[];\n    ratio?: Count;\n    label?: string;\n    only?: number;"),
+            bundle.contains("picked?: number | null;\n    flags?: boolean[];\n    ratio?: Count;\n    label?: string;\n    only?: number;\n    odd?: number;"),
             "{bundle}"
         );
         assert!(
@@ -15546,7 +15548,7 @@ mod tests {
     #[test]
     fn a_scalar_response_part_listed_as_json_and_text_before_3_2_decodes_as_text() {
         // Before OpenAPI 3.2 a response's Encoding Objects are not read, so each part takes its schema's text default.
-        let plan = "plan: { parts: [{ name: \"picked\", payload: \"text\", scalar: \"number\", repeated: false }, { name: \"flags\", payload: \"text\", scalar: \"boolean\", repeated: true }, { name: \"ratio\", payload: \"text\", scalar: \"number\", repeated: false }, { name: \"label\", payload: \"text\", repeated: false }, { name: \"only\", payload: \"text\", scalar: \"number\", repeated: false }], additional: { payload: \"wire\", repeated: false } }";
+        let plan = "plan: { parts: [{ name: \"picked\", payload: \"text\", scalar: \"number\", repeated: false }, { name: \"flags\", payload: \"text\", scalar: \"boolean\", repeated: true }, { name: \"ratio\", payload: \"text\", scalar: \"number\", repeated: false }, { name: \"label\", payload: \"text\", repeated: false }, { name: \"only\", payload: \"text\", scalar: \"number\", repeated: false }, { name: \"odd\", payload: \"text\", scalar: \"number\", repeated: false }], additional: { payload: \"wire\", repeated: false } }";
         for (version, picked) in [
             ("3.0.3", json!({ "type": "integer", "nullable": true })),
             ("3.1.0", json!({ "type": ["integer", "null"] })),
@@ -15554,7 +15556,7 @@ mod tests {
             let (bundle, _) = mixed_list_response_modules(version, picked);
             assert!(bundle.contains(plan), "{version}: {bundle}");
             assert!(
-                bundle.contains("picked?: number | null;\n    flags?: boolean[];\n    ratio?: Count;\n    label?: string;\n    only?: number;"),
+                bundle.contains("picked?: number | null;\n    flags?: boolean[];\n    ratio?: Count;\n    label?: string;\n    only?: number;\n    odd?: number;"),
                 "{version}: {bundle}"
             );
         }
