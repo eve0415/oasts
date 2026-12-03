@@ -9317,15 +9317,13 @@ mod tests {
             "{}",
             json.content
         );
+        let paths = files
+            .iter()
+            .map(|file| file.relative_path.as_str())
+            .collect::<Vec<_>>();
         assert!(
-            !files
-                .iter()
-                .any(|file| file.relative_path == "validators/operations/sendnotes.ts"),
-            "{:#?}",
-            files
-                .iter()
-                .map(|file| &file.relative_path)
-                .collect::<Vec<_>>()
+            !paths.contains(&"validators/operations/sendnotes.ts"),
+            "{paths:#?}"
         );
     }
 
