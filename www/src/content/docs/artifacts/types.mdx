@@ -28,6 +28,7 @@ Validation-only constraints — numeric ranges, string patterns, length bounds, 
 
 A multipart request body or response is typed `unknown` in this artifact, and its remark says so, because its parts are not one value of its schema.
 The [client](/artifacts/client#multipart-parts) types the parts: by name as an object, and in OpenAPI 3.2 [by position](/artifacts/client#multipart-by-position) as a tuple.
+An OpenAPI 3.2 multipart media type [streamed by `itemSchema`](/guides/streaming#openapi-32-multipart-streams) is typed `unknown` as a request body and `AsyncIterable<unknown>` as a response, and the client types each part.
 
 A keyword the document's dialect does not define is dropped rather than reinterpreted, and the supported keywords beside it are kept.
 Two of them are read in the scope their neighbours leave: `additionalProperties` applies to the keys `patternProperties` did not match, and `items` to the indices past `prefixItems`.

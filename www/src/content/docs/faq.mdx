@@ -25,7 +25,7 @@ The `deviceAuthorization` OAuth flow, a security scheme's `oauth2MetadataUrl` an
 Media Type Objects written as a `$ref` to `components.mediaTypes` are followed, and the sequential media types (JSON Lines, JSON text sequences and server-sent events) stream item by item, typed by `itemSchema`: see [Streaming](/guides/streaming#openapi-32-sequential-media-types).
 A document's `$self` is the base of its relative references and a name other documents can reference it by, an unrecognised `jsonSchemaDialect` or `$schema` is reported with `OASTS2206`, and an example's `dataValue` and `serializedValue` reach the generated documentation.
 Multipart content ordered by position is read too: `prefixEncoding` and `itemEncoding`, nested multipart parts, and `multipart/form-data` modelled as an array (see [Multipart by position](/artifacts/client#multipart-by-position)).
-`itemSchema` on a multipart media type, which streams its parts, is not read yet: it gets an `OASTS2110` warning, and the body or response is never ordered by position, so a request body with an array schema gets `OASTS5106` and a response other than `multipart/form-data` gets `OASTS5202`; otherwise it is handled as it would be without `itemSchema`.
+A concrete multipart media type with an `itemSchema` streams its parts, typed and decoded one by one, in requests and responses (see [Multipart streams](/guides/streaming#openapi-32-multipart-streams)).
 What else 3.2 adds is not read yet.
 
 Every document one compile reads is interpreted under the entry document's version, so a referenced document declaring a different one gets an `OASTS2108` warning saying so.
