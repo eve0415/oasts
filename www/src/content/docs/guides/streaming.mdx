@@ -385,7 +385,7 @@ if (result.ok) {
 }
 ```
 
-Each part decodes as a part of a [multipart body ordered by position](/artifacts/client#multipart-by-position) does past its fixed slots: an unconstrained part whose `contentType` carries only bytes is its `Uint8Array`, a JSON part its parsed value, a text part its string, and a part whose Encoding Object declares headers is `{ body, headers }`, with every required header required.
+Each part decodes as a part of a [multipart body ordered by position](/artifacts/client#multipart-by-position) does past its fixed slots: an unconstrained part whose `contentType` carries only bytes is its `Uint8Array`, a JSON part its parsed value, a text part its string, or the number or boolean its schema declares, [converted](/artifacts/client#multipart-parts) from the text, and a part whose Encoding Object declares headers is `{ body, headers }`, with every required header required.
 An unconstrained part with no such `contentType` is typed `unknown` and decodes by its own Content-Type.
 `itemEncoding` describes every part, and without it each part takes the default content type of its schema; `prefixEncoding` describes no part of a stream and gets an `OASTS2126` warning.
 
@@ -426,9 +426,9 @@ Each of these fails the stream with a `SequenceStreamFailure` after the parts be
 - a part over either bound;
 - a framing error, such as a part with no empty line ending its headers;
 - a part missing a header its Encoding Object requires;
-- a part that does not decode, or, with response validation on, a part that fails its check.
+- a part that does not decode, such as the text `yes` in a `type: boolean` part, or, with response validation on, a part that fails its check.
 
-With response validation on, each part is checked as it is yielded, before its headers wrap it, where every media type its Encoding Object admits is JSON or `text/*`; a part that may arrive as bytes is never checked.
+With response validation on, each part is checked as it is yielded, after a number or boolean text part converts and before its headers wrap it, where every media type its Encoding Object admits is JSON or `text/*`; a part that may arrive as bytes is never checked.
 Under a date/time representation such a part converts as it is yielded where it decodes as written, every media type the part admits being JSON or every one `text/*`; any other part stream reaching a converting schema, and every part stream under [`types.integer: bigint`](/artifacts/types#integer-width) reaching a `format: int64`, is refused with `OASTS4302`.
 Breaking out of the loop and aborting the signal cancel the body as for any stream.
 
@@ -456,9 +456,9 @@ await uploadFrames(transport, { body: frames() });
 
 A `ReadableStream` of parts is read as a source of parts too, unlike a sequential body, whose `ReadableStream` is bytes you have already framed.
 The client frames the parts under a random boundary, `oxb-` followed by 32 lowercase hexadecimal digits, and sends each part only as the body is read, so no part is taken from the source before `fetch` reads it and a `Blob` is read only when its part is.
-A part that carries the boundary, a part missing a required header, a header value with a control character, and a source with no part at all, since a multipart body carries at least one (RFC 2046 §5.1.1), error the body `fetch` is already sending, so the call ends with the `network` outcome, as for [sequential items](#sending-items); an item schema that admits no part, such as `itemSchema: false`, gets an `OASTS5119` warning, since every call fails that way.
+A part that carries the boundary, a part missing a required header, a header value with a control character, a `NaN`, `Infinity` or `-Infinity` in a text part, and a source with no part at all, since a multipart body carries at least one (RFC 2046 §5.1.1), error the body `fetch` is already sending, so the call ends with the `network` outcome, as for [sequential items](#sending-items); an item schema that admits no part, such as `itemSchema: false`, gets an `OASTS5119` warning, since every call fails that way.
 A `ReadableStream` that another reader has locked fails the call with `request-encode`.
-Parts are sent as you supply them, with no request validation or conversion, so an item schema that a date/time or `bigint` representation would convert is refused with `OASTS4302`.
+Parts are sent as you supply them, with no request validation and no conversion beyond the `String(value)` a number or boolean text part is written as, so an item schema that a date/time or `bigint` representation would convert is refused with `OASTS4302`.
 
 A streamed body is sent with `duplex: "half"`, which the Fetch Standard requires for a request whose body is a stream, so it depends on the platform's `fetch` accepting a stream as a request body.
 Chromium-based browsers accept one from version 105 and hold the response until the body is sent ([Chrome for Developers, "Streaming requests with the fetch API"](https://developer.chrome.com/docs/capabilities/web-apis/fetch-streaming-requests)), and not every browser supports it ([MDN, `Request.duplex`](https://developer.mozilla.org/en-US/docs/Web/API/Request/duplex)), so feature-detect it before relying on it in a browser.
