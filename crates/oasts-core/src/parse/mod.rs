@@ -365,8 +365,6 @@ struct MediaObjectSchema {
     schema: SchemaNode,
     schema_present: bool,
     sequence: Option<Sequence>,
-    /// Whether an OpenAPI 3.2 request-body or response `multipart/*` media type declared an `itemSchema`, which is ignored (`CODE_ITEM_SCHEMA_IGNORED`).
-    item_schema_ignored: bool,
 }
 
 /// The Encoding Objects a Media Type Object applies, by name and by position.
@@ -425,9 +423,11 @@ enum SequentialEssence {
     JsonLines,
     JsonSeq,
     EventStream,
+    /// A `multipart/*` media type with `itemSchema`, whose parts are the items (§4.14.3.1.1, §4.14.5.2); never derived from the essence alone.
+    Multipart,
 }
 
-/// The framing of a canonical essence an OpenAPI 3.2 document declares, or `None` when it is not sequential. The specification also lists `multipart/mixed`, whose parts are not typed one at a time here.
+/// The framing of a canonical essence an OpenAPI 3.2 document declares, or `None` when it is not sequential by its essence alone. The specification also lists `multipart/mixed`, and a `multipart/*` media type is streamed only where it declares `itemSchema`, which `parse_media_object_schema` decides.
 fn sequential_essence(essence: &str) -> Option<SequentialEssence> {
     match essence {
         "application/jsonl" | "application/x-ndjson" => Some(SequentialEssence::JsonLines),
@@ -441,6 +441,13 @@ fn sequential_essence(essence: &str) -> Option<SequentialEssence> {
         }
         _ => None,
     }
+}
+
+/// Whether an OpenAPI 3.2 request-body or response Media Type Object is a stream of multipart parts: one concrete `multipart/*` media type with `itemSchema` (§4.14.3.1.1). A range such as `multipart/*` names no one media type to frame and keeps `itemSchema` ignored.
+fn streams_multipart_parts(essence: &str, media: &Value) -> bool {
+    essence.starts_with("multipart/")
+        && essence != "multipart/*"
+        && media.get("itemSchema").is_some()
 }
 
 /// Whether a raw schema object's own keywords decide whether it is an array, so a `$ref` beside them is not followed to decide it.
@@ -2152,7 +2159,6 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 encodings: encodings.by_name,
                 prefix_encodings: encodings.by_position,
                 item_encoding: encodings.item,
-                item_schema_ignored: parsed_schema.item_schema_ignored,
                 streaming_marked: media
                     .value
                     .get("x-oasts-streaming")
@@ -2183,7 +2189,8 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             .unwrap_or(node)
     }
 
-    /// The schema a resolved Media Type Object gives its content, with the framing of an OpenAPI 3.2 sequential media type in a request body or response, and whether its `itemSchema` was ignored on an OpenAPI 3.2 request-body or response multipart media type.
+    /// The schema a resolved Media Type Object gives its content, with the framing of an OpenAPI 3.2 sequential media type in a request body or response.
+    /// An OpenAPI 3.2 request-body or response `multipart/*` media type with `itemSchema` is a stream of parts, each one item `itemSchema` types (§4.14.3.1.1), whatever its `schema` says (§4.14.5.3 lets either one order the parts).
     /// Every Media Type Object passes here, parameter and header content included, so this is also where positional encoding fields are reported in a document or a place they cannot apply to.
     fn parse_media_object_schema(
         &mut self,
@@ -2193,7 +2200,10 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
     ) -> MediaObjectSchema {
         let sequential = match owner {
             ContentOwner::Payload if self.version >= OasVersion::V3_2 => {
-                sequential_essence(essence)
+                sequential_essence(essence).or_else(|| {
+                    streams_multipart_parts(essence, media.value)
+                        .then_some(SequentialEssence::Multipart)
+                })
             }
             ContentOwner::Payload | ContentOwner::WholeValue => None,
         };
@@ -2225,7 +2235,6 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 ));
             }
         }
-        let mut item_schema_ignored = false;
         if media.value.get("itemSchema").is_some() {
             let ignored = if self.version < OasVersion::V3_2 {
                 Some((
@@ -2233,8 +2242,6 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                     "media type 'itemSchema' requires OpenAPI 3.2 and is ignored".to_owned(),
                 ))
             } else if sequential.is_none() {
-                item_schema_ignored =
-                    matches!(owner, ContentOwner::Payload) && essence.starts_with("multipart/");
                 Some((
                     CODE_ITEM_SCHEMA_IGNORED,
                     format!("'itemSchema' is not supported on '{essence}' and is ignored"),
@@ -2262,7 +2269,6 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             schema,
             schema_present,
             sequence,
-            item_schema_ignored,
         }
     }
 
@@ -2298,6 +2304,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
         let sequence = match framing {
             SequentialEssence::JsonLines => Sequence::JsonLines,
             SequentialEssence::JsonSeq => Sequence::JsonSeq,
+            SequentialEssence::Multipart => Sequence::Multipart,
             SequentialEssence::EventStream => {
                 if let Some((node, envelope)) = &item
                     && let SseDataSchema::Json(content_schema) = self.sse_data_schema(node)
@@ -2683,6 +2690,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                     admits_form_data(essence),
                     owner,
                     &format!("'{essence}'"),
+                    streams_multipart_parts(essence, media.value),
                 );
             }
             let by_name = media.value.get("encoding").is_some();
@@ -2737,12 +2745,14 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
 
     /// The OpenAPI 3.2 `encoding`, `prefixEncoding` and `itemEncoding` of multipart content, a Media Type Object's or a nested part's.
     /// The positional fields beside `encoding` are an error and ignored, and `encoding` applies only to content that can be `multipart/form-data`, whose parts have names; `content` names the other content in that diagnostic.
+    /// `streamed` says the content is a Media Type Object with `itemSchema`, whose every part is encoded by `itemEncoding`, so a `prefixEncoding` beside it is ignored.
     fn parse_multipart_encodings(
         &mut self,
         node: &NodeView<'graph>,
         form_data: bool,
         owner: ContentOwner,
         content: &str,
+        streamed: bool,
     ) -> MediaEncodings {
         let mut encodings = MediaEncodings::default();
         let by_name = node.value.get("encoding");
@@ -2764,7 +2774,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 EncodingParent::UnnamedParts
             };
             (encodings.by_position, encodings.item) =
-                self.parse_positional_encodings(node, parent, owner);
+                self.parse_positional_encodings(node, parent, owner, streamed);
         }
         if let Some(value) = by_name {
             let pointer = append_pointer(&node.pointer, "encoding");
@@ -2796,11 +2806,20 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
         node: &NodeView<'graph>,
         parent: EncodingParent,
         owner: ContentOwner,
+        streamed: bool,
     ) -> (Vec<EncodingObject>, Option<Box<EncodingObject>>) {
         let mut by_position = Vec::new();
         if let Some(value) = node.value.get("prefixEncoding") {
             let pointer = append_pointer(&node.pointer, "prefixEncoding");
-            if let Some(entries) = value.as_array() {
+            if streamed {
+                // §4.14.5.2: `itemEncoding` with `itemSchema` is what streams multipart content, one Encoding Object for every part.
+                self.sink.push(self.warning_diagnostic(
+                    CODE_ENCODING_IGNORED,
+                    node.doc_id,
+                    &pointer,
+                    "'prefixEncoding' does not apply beside 'itemSchema', whose every streamed part is encoded by 'itemEncoding', and is ignored".to_owned(),
+                ));
+            } else if let Some(entries) = value.as_array() {
                 by_position.reserve_exact(entries.len());
                 for (index, entry) in entries.iter().enumerate() {
                     let entry_node = NodeView {
@@ -2998,6 +3017,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 essences.iter().any(|essence| admits_form_data(essence)),
                 owner,
                 "a multipart part other than multipart/form-data",
+                false,
             );
         };
         let diagnostics = NESTED_ENCODING_FIELDS
@@ -9090,6 +9110,7 @@ mod tests {
             "streaming-3.2",
             "document-3.2",
             "encoding-3.2",
+            "multipart-stream-3.2",
         ] {
             let (_config, graph) = load_fixture(name);
             let mut sink = DiagnosticSink::new();
@@ -14191,6 +14212,7 @@ mod tests {
             None => "none".to_owned(),
             Some(Sequence::JsonLines) => "json-lines".to_owned(),
             Some(Sequence::JsonSeq) => "json-seq".to_owned(),
+            Some(Sequence::Multipart) => "multipart".to_owned(),
             Some(Sequence::EventStream(SseData::Text)) => "sse text".to_owned(),
             Some(Sequence::EventStream(SseData::Json { envelope })) => {
                 format!("sse json, envelope {}", schema_shape(envelope))
@@ -15050,27 +15072,61 @@ mod tests {
 
     #[test]
     fn item_schema_on_a_media_type_that_is_not_sequential_is_ignored() {
-        for essence in ["application/json", "multipart/mixed"] {
+        let (actual, diagnostics) = streamed_response(
+            "3.2.0",
+            json!({ "application/json": { "itemSchema": { "type": "string" }, "schema": { "type": "object" } } }),
+            json!({}),
+        );
+        assert_eq!(
+            diagnostics,
+            [owned(
+                CODE_ITEM_SCHEMA_IGNORED,
+                &format!("{EVENTS}/application~1json/itemSchema"),
+                "'itemSchema' is not supported on 'application/json' and is ignored"
+            )]
+        );
+        assert_eq!(
+            actual,
+            (
+                "none".to_owned(),
+                format!("object @{EVENTS}/application~1json/schema"),
+                true
+            )
+        );
+    }
+
+    #[test]
+    fn a_multipart_item_schema_types_each_part_whatever_the_schema_beside_it() {
+        // §4.14.3.1.1 applies `itemSchema` to each item, so an object `schema` beside it does not turn the stream back into one decoded object; that schema is still parsed for its own diagnostics.
+        for essence in [
+            "multipart/mixed",
+            "multipart/form-data",
+            "multipart/byteranges",
+        ] {
             let escaped = essence.replace('/', "~1");
             let (actual, diagnostics) = streamed_response(
                 "3.2.0",
-                json!({ essence: { "itemSchema": { "type": "string" }, "schema": { "type": "object" } } }),
+                json!({ essence: {
+                    "itemSchema": { "type": "string" },
+                    "schema": { "type": "object", "properties": { "n": { "type": "number", "multipleOf": 0 } } }
+                } }),
                 json!({}),
             );
             assert_eq!(
                 diagnostics,
-                [owned(
-                    CODE_ITEM_SCHEMA_IGNORED,
-                    &format!("{EVENTS}/{escaped}/itemSchema"),
-                    &format!("'itemSchema' is not supported on '{essence}' and is ignored")
+                [(
+                    CODE_MULTIPLE_OF.to_owned(),
+                    Severity::Error,
+                    format!("{EVENTS}/{escaped}/schema/properties/n/multipleOf"),
+                    "multipleOf must be a positive number within the binary64 domain".to_owned()
                 )],
                 "{essence}"
             );
             assert_eq!(
                 actual,
                 (
-                    "none".to_owned(),
-                    format!("object @{EVENTS}/{escaped}/schema"),
+                    "multipart".to_owned(),
+                    format!("String @{EVENTS}/{escaped}/itemSchema"),
                     true
                 ),
                 "{essence}"
@@ -16086,7 +16142,7 @@ mod tests {
             );
             assert!(media.encodings.is_empty());
             assert_eq!(media.prefix_encodings[1].headers[0].0, "X-Id");
-            assert!(!media.item_schema_ignored);
+            assert_eq!(media.sequence, None);
         }
         for media in [
             request_media(&ir, "multipart/form-data"),
@@ -16739,8 +16795,8 @@ mod tests {
     }
 
     #[test]
-    fn an_ignored_multipart_item_schema_is_recorded() {
-        let (_temp, ir, _sink) = parse_value(&json!({
+    fn a_multipart_item_schema_streams_the_parts_of_a_request_body_or_response() {
+        let (_temp, ir, sink) = parse_value(&json!({
             "openapi": "3.2.0",
             "paths": { "/up": { "post": {
                 "parameters": [{
@@ -16750,7 +16806,8 @@ mod tests {
                 }],
                 "requestBody": { "content": {
                     "multipart/mixed": { "itemSchema": {} },
-                    "multipart/related": { "schema": { "type": "array" } }
+                    "multipart/related": { "schema": { "type": "array" } },
+                    "multipart/*": { "itemSchema": {} }
                 } },
                 "responses": { "200": { "description": "ok", "content": {
                     "multipart/form-data": { "itemSchema": {} },
@@ -16758,14 +16815,15 @@ mod tests {
                 } } }
             } } }
         }));
-        let ignored = |media: &MediaType| (media.essence.clone(), media.item_schema_ignored);
+        let framing = |media: &MediaType| (media.essence.clone(), media.sequence.clone());
         assert_eq!(
             [
-                ignored(request_media(&ir, "multipart/mixed")),
-                ignored(request_media(&ir, "multipart/related")),
-                ignored(response_media(&ir, "multipart/form-data")),
-                ignored(response_media(&ir, "application/json")),
-                ignored(
+                framing(request_media(&ir, "multipart/mixed")),
+                framing(request_media(&ir, "multipart/related")),
+                framing(request_media(&ir, "multipart/*")),
+                framing(response_media(&ir, "multipart/form-data")),
+                framing(response_media(&ir, "application/json")),
+                framing(
                     &ir.operations[0]
                         .querystring
                         .as_ref()
@@ -16774,19 +16832,103 @@ mod tests {
                 ),
             ],
             [
-                ("multipart/mixed".to_owned(), true),
-                ("multipart/related".to_owned(), false),
-                ("multipart/form-data".to_owned(), true),
-                ("application/json".to_owned(), false),
-                ("multipart/mixed".to_owned(), false),
+                ("multipart/mixed".to_owned(), Some(Sequence::Multipart)),
+                ("multipart/related".to_owned(), None),
+                ("multipart/*".to_owned(), None),
+                ("multipart/form-data".to_owned(), Some(Sequence::Multipart)),
+                ("application/json".to_owned(), None),
+                ("multipart/mixed".to_owned(), None),
             ]
         );
-        let (_temp, ir, _sink) = parse_value(&encoding_document(
+        assert_eq!(
+            sorted_diagnostics(&sink),
+            [
+                diagnostic(
+                    CODE_ITEM_SCHEMA_IGNORED,
+                    Severity::Warning,
+                    "/paths/~1up/post/parameters/0/content/multipart~1mixed/itemSchema",
+                    "'itemSchema' is not supported on 'multipart/mixed' and is ignored"
+                ),
+                diagnostic(
+                    CODE_ITEM_SCHEMA_IGNORED,
+                    Severity::Warning,
+                    "/paths/~1up/post/requestBody/content/multipart~1*/itemSchema",
+                    "'itemSchema' is not supported on 'multipart/*' and is ignored"
+                ),
+                diagnostic(
+                    CODE_ITEM_SCHEMA_IGNORED,
+                    Severity::Warning,
+                    "/paths/~1up/post/responses/200/content/application~1json/itemSchema",
+                    "'itemSchema' is not supported on 'application/json' and is ignored"
+                ),
+            ]
+        );
+        let (_temp, ir, sink) = parse_value(&encoding_document(
             "3.1.1",
             json!({ "multipart/mixed": { "itemSchema": {} } }),
             json!({}),
         ));
-        assert!(!request_media(&ir, "multipart/mixed").item_schema_ignored);
+        assert_eq!(request_media(&ir, "multipart/mixed").sequence, None);
+        assert_eq!(
+            sorted_diagnostics(&sink),
+            [diagnostic(
+                CODE_UNSUPPORTED,
+                Severity::Warning,
+                &format!("{UP_REQUEST}/multipart~1mixed/itemSchema"),
+                "media type 'itemSchema' requires OpenAPI 3.2 and is ignored"
+            )]
+        );
+    }
+
+    #[test]
+    fn a_prefix_encoding_beside_a_multipart_item_schema_is_ignored() {
+        let streamed = json!({
+            "multipart/byteranges": {
+                "itemSchema": {},
+                "prefixEncoding": [{ "contentType": "text/plain" }],
+                "itemEncoding": { "contentType": "video/mp4" }
+            }
+        });
+        let (_temp, ir, sink) =
+            parse_value(&encoding_document("3.2.0", streamed.clone(), streamed));
+        let message = "'prefixEncoding' does not apply beside 'itemSchema', whose every streamed part is encoded by 'itemEncoding', and is ignored";
+        assert_eq!(
+            sorted_diagnostics(&sink),
+            [
+                diagnostic(
+                    CODE_ENCODING_IGNORED,
+                    Severity::Warning,
+                    &format!("{UP_REQUEST}/multipart~1byteranges/prefixEncoding"),
+                    message
+                ),
+                diagnostic(
+                    CODE_ENCODING_IGNORED,
+                    Severity::Warning,
+                    &format!("{UP_RESPONSE}/multipart~1byteranges/prefixEncoding"),
+                    message
+                ),
+            ]
+        );
+        for media in [
+            request_media(&ir, "multipart/byteranges"),
+            response_media(&ir, "multipart/byteranges"),
+        ] {
+            assert_eq!(encoding_tree(media), ["/itemEncoding video/mp4"]);
+            assert_eq!(media.sequence, Some(Sequence::Multipart));
+        }
+        // Without `itemSchema` the same `prefixEncoding` applies.
+        let positional = json!({
+            "multipart/byteranges": {
+                "schema": { "type": "array" },
+                "prefixEncoding": [{ "contentType": "text/plain" }]
+            }
+        });
+        let (_temp, ir, sink) = parse_value(&encoding_document("3.2.0", positional, json!({})));
+        assert_eq!(sorted_diagnostics(&sink), []);
+        assert_eq!(
+            encoding_tree(request_media(&ir, "multipart/byteranges")),
+            ["/prefixEncoding/0 text/plain"]
+        );
     }
 
     #[test]

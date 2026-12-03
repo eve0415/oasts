@@ -921,3 +921,264 @@ try {
 }
 NODE
 echo "ok: multipart by position round trip (generated client to generated MSW handler under setupServer)"
+
+# OpenAPI 3.2 multipart streamed part by part through `itemSchema`, end to end through consumed output: the streaming multipart (§4.15.4.8) and byte ranges (§4.15.4.9) responses framed by the generated MSW handler from the parts its resolver returns and decoded by the generated client as they arrive, a streamed request body framed by the client and decoded by the handler as it arrives, a multipart/form-data stream in both directions, and a response key that declares a boundary the handler replaces with its own.
+# The transport `fetch` wrapper copies a streamed request body chunk by chunk as it is sent rather than cloning it, since a clone would read the source ahead of the handler; a response is cloned only where its timing is not under test.
+generate_fixture multipart-stream-js .js fixtures/multipart-stream-3.2 oasts-msw.yaml
+multipart_stream_fixture="$work/multipart-stream-js"
+ln -s "$runtime_root/node_modules" "$multipart_stream_fixture/node_modules"
+printf '%s\n' \
+  'export { watchCamera } from "./generated-msw/client/operations/watchcamera.js";' \
+  'export { readRanges } from "./generated-msw/client/operations/readranges.js";' \
+  'export { uploadFrames } from "./generated-msw/client/operations/uploadframes.js";' \
+  'export { streamForm } from "./generated-msw/client/operations/streamform.js";' \
+  'export { readPreviews } from "./generated-msw/client/operations/readpreviews.js";' \
+  'export { createTransport } from "./generated-msw/runtime/transport.js";' \
+  'export { watchCameraHandler } from "./generated-msw/msw/handlers/watchcamera.js";' \
+  'export { readRangesHandler } from "./generated-msw/msw/handlers/readranges.js";' \
+  'export { uploadFramesHandler } from "./generated-msw/msw/handlers/uploadframes.js";' \
+  'export { streamFormHandler } from "./generated-msw/msw/handlers/streamform.js";' \
+  'export { readPreviewsHandler } from "./generated-msw/msw/handlers/readpreviews.js";' \
+  'export { setupServer } from "msw/node";' \
+  >"$multipart_stream_fixture/multipart-stream-entry.ts"
+multipart_stream_bundle="$multipart_stream_fixture/multipart-stream-bundle.mjs"
+if ! "$esbuild_bin" "$multipart_stream_fixture/multipart-stream-entry.ts" --bundle --format=esm --platform=node \
+  --target=es2022 --packages=external --outfile="$multipart_stream_bundle" >"$work/esbuild-multipart-stream.log" 2>&1; then
+  cat "$work/esbuild-multipart-stream.log" >&2
+  exit 1
+fi
+node --input-type=module - "$multipart_stream_bundle" <<'NODE'
+import assert from "node:assert/strict";
+import { pathToFileURL } from "node:url";
+import { setTimeout as delay } from "node:timers/promises";
+
+const bundle = await import(pathToFileURL(process.argv[2]).href);
+const baseUrl = "https://stream.example.test";
+// Every wait is bounded, so a stream that stalls fails here rather than hanging the gate.
+const within = (promise, label) => {
+  let timer;
+  const expired = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`timed out: ${label}`)), 5000);
+  });
+  return Promise.race([promise, expired]).finally(() => clearTimeout(timer));
+};
+const latin1 = (bytes) => Buffer.from(bytes).toString("latin1");
+// Image and video bytes holding CR LF, so a part body that went through text decoding or lost its line breaks shows up.
+const shots = [Uint8Array.of(0xff, 0xd8, 0x0d, 0x0a, 0x01), Uint8Array.of(0xff, 0xd8, 0x02), Uint8Array.of(0xff, 0xd8, 0x0a, 0x03)];
+const clip = Uint8Array.of(0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x0d, 0x0a, 0x2d, 0x2d);
+const pngs = [Uint8Array.of(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a), Uint8Array.of(0x89, 0x50, 0x4e, 0x47, 0x1a, 0x0a)];
+
+let shotsYielded = 0;
+const cameraFirstPartTaken = Promise.withResolvers();
+let framesYielded = 0;
+const handlerTookFirstFrame = Promise.withResolvers();
+const framesReceived = [];
+const notesReceived = [];
+const server = bundle.setupServer(
+  // Three shots with a pause after the first, and the last held back until the client has taken the first.
+  bundle.watchCameraHandler(
+    ({ respond }) =>
+      respond({
+        match: 200,
+        status: 200,
+        contentType: "multipart/mixed",
+        body: (async function* () {
+          shotsYielded = 1;
+          yield shots[0];
+          await delay(20);
+          shotsYielded = 2;
+          yield shots[1];
+          await within(cameraFirstPartTaken.promise, "the client taking the first camera part");
+          shotsYielded = 3;
+          yield shots[2];
+        })(),
+      }),
+    { baseUrl },
+  ),
+  bundle.readRangesHandler(
+    ({ respond }) =>
+      respond({
+        match: 206,
+        status: 206,
+        contentType: "multipart/byteranges",
+        body: [
+          { body: clip.slice(0, 8), headers: { "Content-Range": "bytes 0-7/12" } },
+          { body: clip.slice(8), headers: { "Content-Range": "bytes 8-11/12" } },
+        ],
+      }),
+    { baseUrl },
+  ),
+  bundle.uploadFramesHandler(
+    async ({ body, respond }) => {
+      for await (const part of body) {
+        framesReceived.push({ part, framesYieldedBefore: framesYielded });
+        if (framesReceived.length === 1) {
+          handlerTookFirstFrame.resolve();
+        }
+      }
+      return respond({ match: 204, status: 204 });
+    },
+    { baseUrl },
+  ),
+  // The form-data stream is echoed back part by part.
+  bundle.streamFormHandler(
+    async ({ body, respond }) => {
+      for await (const part of body) {
+        notesReceived.push(part);
+      }
+      return respond({ match: 200, status: 200, contentType: "multipart/form-data", body: notesReceived });
+    },
+    { baseUrl },
+  ),
+  // The handler names the declared key, and frames the parts under a boundary of its own.
+  bundle.readPreviewsHandler(
+    ({ respond }) =>
+      respond({ match: 200, status: 200, contentType: "multipart/mixed;boundary=preview", body: ["alpha", "beta"] }),
+    { baseUrl },
+  ),
+);
+server.listen({ onUnhandledFrame: "error" });
+const wire = [];
+let cloneResponses = false;
+const transport = bundle.createTransport({
+  baseUrl,
+  fetch: async (request) => {
+    const entry = { accept: request.headers.get("accept"), contentType: request.headers.get("content-type"), chunks: [] };
+    wire.push(entry);
+    let sent = request;
+    if (request.body !== null) {
+      const tap = new TransformStream({
+        transform(chunk, controller) {
+          entry.chunks.push(chunk);
+          controller.enqueue(chunk);
+        },
+      });
+      sent = new Request(request, { body: request.body.pipeThrough(tap), duplex: "half" });
+    }
+    const response = await globalThis.fetch(sent);
+    entry.responseContentType = response.headers.get("content-type");
+    if (cloneResponses) {
+      entry.response = response.clone();
+    }
+    return response;
+  },
+});
+const sentText = (entry) => entry.chunks.map(latin1).join("");
+const boundaryOf = (contentType, media) => {
+  assert.ok(contentType.startsWith(`${media}; boundary=oxb-`), contentType);
+  const boundary = contentType.slice(`${media}; boundary=`.length);
+  assert.match(boundary, /^oxb-[0-9a-f]{32}$/);
+  return boundary;
+};
+const collect = async (items, label) => {
+  const seen = [];
+  const iterator = items[Symbol.asyncIterator]();
+  for (;;) {
+    const step = await within(iterator.next(), label);
+    if (step.done) {
+      return seen;
+    }
+    seen.push(step.value);
+  }
+};
+try {
+  // 1. The first camera part reaches the client while the handler is still producing: the third shot cannot be yielded until the client has taken the first.
+  const camera = await within(bundle.watchCamera(transport, {}), "the camera response");
+  assert.equal(camera.ok, true, JSON.stringify(camera));
+  assert.equal(camera.status, 200);
+  assert.equal(wire[0].accept, "multipart/mixed");
+  boundaryOf(wire[0].responseContentType, "multipart/mixed");
+  const cameraParts = camera.data[Symbol.asyncIterator]();
+  const firstShot = await within(cameraParts.next(), "the first camera part");
+  assert.deepEqual(firstShot, { done: false, value: shots[0] });
+  const shotsYieldedAtFirst = shotsYielded;
+  cameraFirstPartTaken.resolve();
+  assert.ok(shotsYieldedAtFirst < 3, `the handler had yielded ${shotsYieldedAtFirst} shots when the first arrived`);
+  const restShots = [];
+  for (;;) {
+    const step = await within(cameraParts.next(), "the remaining camera parts");
+    if (step.done) {
+      break;
+    }
+    restShots.push(step.value);
+  }
+  assert.deepEqual(restShots, [shots[1], shots[2]]);
+
+  cloneResponses = true;
+  // 2. Each byte range decodes to its bytes wrapped with its Content-Range header, and the handler framed each part with its Content-Type and that header.
+  const ranges = await within(bundle.readRanges(transport, {}), "the byte ranges response");
+  assert.equal(ranges.ok, true, JSON.stringify(ranges));
+  assert.equal(ranges.status, 206);
+  assert.equal(wire[1].accept, "multipart/byteranges");
+  assert.deepEqual(await collect(ranges.data, "the byte ranges"), [
+    { body: clip.slice(0, 8), headers: { "Content-Range": "bytes 0-7/12" } },
+    { body: clip.slice(8), headers: { "Content-Range": "bytes 8-11/12" } },
+  ]);
+  const rangesBoundary = boundaryOf(wire[1].responseContentType, "multipart/byteranges");
+  assert.equal(
+    latin1(new Uint8Array(await wire[1].response.arrayBuffer())),
+    `--${rangesBoundary}\r\nContent-Type: video/mp4\r\nContent-Range: bytes 0-7/12\r\n\r\n\x00\x00\x00\x18ftyp\r\n` +
+      `--${rangesBoundary}\r\nContent-Type: video/mp4\r\nContent-Range: bytes 8-11/12\r\n\r\n\r\n--\r\n--${rangesBoundary}--`,
+  );
+
+  // 3. The handler decodes the first frame before the client's source yields the second, and the wire carries each frame with its Content-Type and its required header.
+  const upload = await within(
+    bundle.uploadFrames(transport, {
+      body: (async function* () {
+        framesYielded = 1;
+        yield { body: new Blob([pngs[0]]), headers: { "X-Frame-Index": "0" } };
+        await within(handlerTookFirstFrame.promise, "the handler taking the first frame");
+        framesYielded = 2;
+        yield { body: new Blob([pngs[1]]), headers: { "X-Frame-Index": "1" } };
+      })(),
+    }),
+    "the frame upload",
+  );
+  assert.equal(upload.ok, true, JSON.stringify(upload));
+  assert.equal(upload.status, 204);
+  assert.deepEqual(framesReceived, [
+    { part: { body: pngs[0], headers: { "X-Frame-Index": "0" } }, framesYieldedBefore: 1 },
+    { part: { body: pngs[1], headers: { "X-Frame-Index": "1" } }, framesYieldedBefore: 2 },
+  ]);
+  const framesBoundary = boundaryOf(wire[2].contentType, "multipart/mixed");
+  assert.equal(
+    sentText(wire[2]),
+    `--${framesBoundary}\r\nContent-Type: image/png\r\nX-Frame-Index: 0\r\n\r\n\x89PNG\r\n\r\n` +
+      `--${framesBoundary}\r\nContent-Type: image/png\r\nX-Frame-Index: 1\r\n\r\n\x89PNG\x1a\n\r\n--${framesBoundary}--`,
+  );
+
+  // 4. A form-data stream: each part is named after its item's property on the way out and keyed by its Content-Disposition name on the way back.
+  const form = await within(bundle.streamForm(transport, { body: [{ note: "first" }, { note: "second" }] }), "the form stream");
+  assert.equal(form.ok, true, JSON.stringify(form));
+  assert.equal(form.status, 200);
+  assert.deepEqual(notesReceived, [{ note: "first" }, { note: "second" }]);
+  assert.deepEqual(await collect(form.data, "the echoed notes"), [{ note: "first" }, { note: "second" }]);
+  assert.equal(wire[3].accept, "multipart/form-data");
+  const formBoundary = boundaryOf(wire[3].contentType, "multipart/form-data");
+  assert.equal(
+    sentText(wire[3]),
+    `--${formBoundary}\r\nContent-Disposition: form-data; name="note"\r\nContent-Type: text/plain\r\n\r\nfirst\r\n` +
+      `--${formBoundary}\r\nContent-Disposition: form-data; name="note"\r\nContent-Type: text/plain\r\n\r\nsecond\r\n--${formBoundary}--`,
+  );
+  const echoBoundary = boundaryOf(wire[3].responseContentType, "multipart/form-data");
+  assert.equal(
+    await wire[3].response.text(),
+    `--${echoBoundary}\r\nContent-Disposition: form-data; name="note"\r\nContent-Type: text/plain\r\n\r\nfirst\r\n` +
+      `--${echoBoundary}\r\nContent-Disposition: form-data; name="note"\r\nContent-Type: text/plain\r\n\r\nsecond\r\n--${echoBoundary}--`,
+  );
+
+  // 5. A key declaring `boundary=preview` is requested without it and decodes a body framed under the handler's own boundary.
+  const previews = await within(bundle.readPreviews(transport, {}), "the previews response");
+  assert.equal(previews.ok, true, JSON.stringify(previews));
+  assert.equal(wire[4].accept, "multipart/mixed");
+  const previewsBoundary = boundaryOf(wire[4].responseContentType, "multipart/mixed");
+  assert.deepEqual(await collect(previews.data, "the previews"), ["alpha", "beta"]);
+  assert.equal(
+    await wire[4].response.text(),
+    `--${previewsBoundary}\r\nContent-Type: text/plain\r\n\r\nalpha\r\n--${previewsBoundary}\r\nContent-Type: text/plain\r\n\r\nbeta\r\n--${previewsBoundary}--`,
+  );
+} finally {
+  server.close();
+}
+NODE
+echo "ok: multipart stream round trip (generated client to generated MSW handler under setupServer)"

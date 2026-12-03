@@ -836,7 +836,6 @@ mod tests {
             encodings,
             prefix_encodings: Vec::new(),
             item_encoding: None,
-            item_schema_ignored: false,
             streaming_marked: false,
             sequence: None,
             oas_version: OasVersion::V3_1,

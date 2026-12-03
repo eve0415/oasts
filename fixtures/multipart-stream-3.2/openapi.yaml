@@ -1,0 +1,93 @@
+openapi: 3.2.1
+info:
+  title: Multipart streamed part by part
+  version: 1.0.0
+servers:
+  - url: https://stream.example.test
+components:
+  schemas:
+    # The item of a multipart/form-data stream: an object with exactly one property, whose name becomes the part's Content-Disposition name (§4.14.5.3).
+    Note:
+      type: object
+      properties:
+        note:
+          type: string
+          maxLength: 200
+paths:
+  /camera:
+    get:
+      operationId: watchCamera
+      responses:
+        '200':
+          description: The streaming multipart example (§4.15.4.8), each part one image as it is taken.
+          content:
+            multipart/mixed:
+              itemSchema:
+                $comment: A single data image from the device
+              itemEncoding:
+                contentType: image/jpg
+  /video:
+    get:
+      operationId: readRanges
+      responses:
+        '206':
+          description: The streaming byte ranges example (§4.15.4.9), each part one range with its required Content-Range header.
+          content:
+            multipart/byteranges:
+              itemSchema:
+                $comment: A single range of bytes from a video
+              itemEncoding:
+                contentType: video/mp4
+                headers:
+                  Content-Range:
+                    required: true
+                    schema:
+                      type: string
+  /frames:
+    post:
+      operationId: uploadFrames
+      requestBody:
+        required: true
+        description: Frames sent one part at a time, each with its required index header.
+        content:
+          multipart/mixed:
+            itemSchema:
+              $comment: A single frame
+            itemEncoding:
+              contentType: image/png
+              headers:
+                X-Frame-Index:
+                  required: true
+                  schema:
+                    type: string
+      responses:
+        '204':
+          description: Every frame was received.
+  /notes:
+    post:
+      operationId: streamForm
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            itemSchema:
+              $ref: '#/components/schemas/Note'
+      responses:
+        '200':
+          description: The notes echoed back, one form-data part each.
+          content:
+            multipart/form-data:
+              itemSchema:
+                $ref: '#/components/schemas/Note'
+  /previews:
+    get:
+      operationId: readPreviews
+      responses:
+        '200':
+          description: Text previews under a declared boundary, which the server is free to replace with its own.
+          content:
+            multipart/mixed; boundary=preview:
+              itemSchema:
+                type: string
+              itemEncoding:
+                contentType: text/plain

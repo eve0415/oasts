@@ -7,8 +7,10 @@ use crate::client_model::{
 use crate::config::ResolvedConfig;
 use crate::diag::DiagnosticSink;
 use crate::ir::{
-    AdditionalProperties, OasVersion, Operation, QuerystringParam, SchemaNode, SourceRef, TupleRest,
+    AdditionalProperties, MediaType, OasVersion, Operation, QuerystringParam, SchemaNode, Sequence,
+    SourceRef, TupleRest,
 };
+use crate::response_media::MultipartItemChecks;
 use crate::semantic::Analyzed;
 
 use crate::transform::TransformFacts;
@@ -77,6 +79,8 @@ pub(crate) struct EmissionModel<'input> {
     caller_serialized_querystrings: Vec<SourceRef>,
     /// The source of every text querystring whose schema also admits null, typed without it (`querystring_excludes_null`), classified in the same walk.
     null_excluding_querystrings: Vec<SourceRef>,
+    /// The source of every OpenAPI 3.2 multipart response stream whose parts are checked against its item schema (`multipart_item_checked`), classified once, and only for a document that streams one, for the reason the querystrings are.
+    checked_multipart_streams: Vec<SourceRef>,
 }
 
 /// The two mutable side-channels emission writes: the diagnostic sink and the case-folded
@@ -122,6 +126,12 @@ impl<'sink> Registrar<'sink> {
     }
 }
 
+impl MultipartItemChecks for EmissionModel<'_> {
+    fn multipart_item_checked(&self, media: &MediaType) -> bool {
+        self.checked_multipart_streams.contains(&media.source)
+    }
+}
+
 impl<'input> EmissionModel<'input> {
     pub(crate) fn new(
         analyzed: &'input Analyzed,
@@ -143,11 +153,13 @@ impl<'input> EmissionModel<'input> {
             transform_facts: TransformFacts::compute(&analyzed.ir, config),
             caller_serialized_querystrings: Vec::new(),
             null_excluding_querystrings: Vec::new(),
+            checked_multipart_streams: Vec::new(),
         };
         (
             model.caller_serialized_querystrings,
             model.null_excluding_querystrings,
         ) = model.classify_querystrings();
+        model.checked_multipart_streams = model.classify_multipart_streams();
         model.allocate_paths(registrar);
         model.resolve_variant_shapes(registrar);
         // After variance, because a wire name composes onto `variant_name(position)` — including the
@@ -200,6 +212,29 @@ impl<'input> EmissionModel<'input> {
             }
         }
         (caller_serialized, null_excluding)
+    }
+
+    /// The OpenAPI 3.2 multipart response streams whose parts are checked.
+    fn classify_multipart_streams(&self) -> Vec<SourceRef> {
+        if self.analyzed.ir.version < OasVersion::V3_2 {
+            return Vec::new();
+        }
+        let streams = self
+            .every_operation()
+            .into_iter()
+            .flat_map(|operation| &operation.responses)
+            .flat_map(|response| &response.media_types)
+            .filter(|media| matches!(media.sequence, Some(Sequence::Multipart)))
+            .collect::<Vec<_>>();
+        if streams.is_empty() {
+            return Vec::new();
+        }
+        let projector = PrimitiveDomainProjector::new(&self.analyzed.ir);
+        streams
+            .into_iter()
+            .filter(|media| projector.multipart_item_checked(media))
+            .map(|media| media.source.clone())
+            .collect()
     }
 
     /// Names each transforming component's wire twins, one per declaring position.

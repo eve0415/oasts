@@ -1057,7 +1057,9 @@ fn body_is_keyable(plan: &BodyPlan) -> bool {
             !fields.iter().any(part_uploads)
         }
         BodyPlan::PositionalMultipart { parts, .. } => !positional_parts_upload(parts),
-        BodyPlan::TopLevelStream { .. } | BodyPlan::Sequence { .. } => false,
+        BodyPlan::TopLevelStream { .. }
+        | BodyPlan::Sequence { .. }
+        | BodyPlan::MultipartSequence { .. } => false,
     }
 }
 
@@ -1083,10 +1085,12 @@ fn positional_parts_upload(parts: &PositionalPartsPlan) -> bool {
 /// Whether any arm of this body can be a stream. A discriminated body is checked arm by arm: the
 /// caller picks the wire type at the call site, so an operation offering one streaming media among
 /// several buffered ones can still be handed a stream, and a retry would resend an exhausted one.
-/// An OpenAPI 3.2 sequential body counts too: the items it is handed may be a one-shot iterator.
+/// An OpenAPI 3.2 sequential body counts too, a stream of multipart parts included: the items it is handed may be a one-shot iterator.
 fn body_can_stream(plan: &BodyPlan) -> bool {
     match plan {
-        BodyPlan::TopLevelStream { .. } | BodyPlan::Sequence { .. } => true,
+        BodyPlan::TopLevelStream { .. }
+        | BodyPlan::Sequence { .. }
+        | BodyPlan::MultipartSequence { .. } => true,
         BodyPlan::ContentTypeDiscriminated { arms, .. } => {
             arms.iter().any(|arm| body_can_stream(&arm.plan))
         }
@@ -1655,6 +1659,21 @@ mod tests {
             &mut sink,
         );
         (files, sink.into_sorted_vec())
+    }
+
+    /// The client model the emitter reads, for the plan-level answers no emitted operation reaches.
+    fn client_model(document: &str, config: &str) -> ClientModel {
+        let temp = TempDir::new().expect("temp dir");
+        fs::write(temp.path().join("openapi.yaml"), document).expect("write document");
+        fs::write(temp.path().join("oasts.yaml"), config).expect("write config");
+        let mut sink = DiagnosticSink::new();
+        let resolved = load_single(None, temp.path()).expect("config loads");
+        let graph =
+            load_graph(&resolved, &mut InputRecorder::off(), &mut sink).expect("graph loads");
+        let ir = parse(&graph, &mut sink).expect("document parses");
+        drop(graph);
+        let analyzed = analyze(ir, &resolved, &mut sink);
+        build_client_model(&analyzed, &resolved, &mut sink)
     }
 
     fn emitted<'files>(files: &'files [GeneratedFile], path: &str) -> &'files str {
@@ -2900,6 +2919,21 @@ paths:
             items: None,
         };
         assert!(!body_is_keyable(&stream));
+        // OAS 3.2 §4.14.3.1.1: a multipart itemSchema body takes its parts from the caller's iterable, which a refetch would find drained.
+        let model = client_model(
+            "openapi: 3.2.0\ninfo:\n  title: t\n  version: '1'\npaths:\n  /images:\n    put:\n      operationId: putImages\n      requestBody:\n        required: true\n        content:\n          multipart/mixed:\n            itemSchema:\n              type: string\n      responses:\n        '204':\n          description: stored\n",
+            TANSTACK_CONFIG,
+        );
+        let plan = model.operations[0]
+            .body_plan
+            .as_ref()
+            .expect("the operation has a body");
+        assert!(
+            matches!(plan, BodyPlan::MultipartSequence { .. }),
+            "{plan:?}"
+        );
+        assert!(body_can_stream(plan));
+        assert!(!body_is_keyable(plan));
     }
 
     #[test]
@@ -4294,6 +4328,56 @@ paths:
             [
                 "operation 'putRecords' emits no descriptor: its request body can be a stream, which cannot be consumed twice and so cannot be retried",
                 "operation 'watchFeed' emits no descriptor: it responds with a stream, which is consumable once and cannot be handed to two cache readers",
+            ],
+            "{diagnostics:#?}"
+        );
+        let descriptors = files
+            .iter()
+            .filter(|file| file.relative_path.starts_with("tanstack/operations/"))
+            .count();
+        assert_eq!(descriptors, 0);
+    }
+
+    #[test]
+    fn an_openapi_3_2_multipart_part_stream_request_emits_no_descriptor() {
+        // The parts come from the caller's iterable, which a retry would find exhausted, whether the operation is a query or a mutation.
+        let document = "openapi: 3.2.0\ninfo:\n  title: t\n  version: '1'\npaths:\n  /images:\n    put:\n      operationId: putImages\n      requestBody:\n        required: true\n        content:\n          multipart/mixed:\n            itemSchema:\n              type: string\n      responses:\n        '204':\n          description: stored\n    query:\n      operationId: findImages\n      requestBody:\n        required: true\n        content:\n          multipart/mixed:\n            itemSchema:\n              type: string\n      responses:\n        '200':\n          description: ok\n          content:\n            application/json:\n              schema:\n                type: string\n";
+        let (files, diagnostics) = emit(document, TANSTACK_CONFIG);
+        let skipped = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == CODE_INELIGIBLE_QUERY)
+            .map(|diagnostic| diagnostic.message.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            skipped,
+            [
+                "operation 'findImages' emits no descriptor: its request body can be a stream, which cannot be consumed twice and so cannot be retried",
+                "operation 'putImages' emits no descriptor: its request body can be a stream, which cannot be consumed twice and so cannot be retried",
+            ],
+            "{diagnostics:#?}"
+        );
+        let descriptors = files
+            .iter()
+            .filter(|file| file.relative_path.starts_with("tanstack/operations/"))
+            .count();
+        assert_eq!(descriptors, 0);
+    }
+
+    #[test]
+    fn an_openapi_3_2_multipart_part_stream_response_emits_no_descriptor() {
+        // OAS 3.2 §4.14.3.1.1: a multipart itemSchema response yields its parts from one body as they arrive, which a second cache reader would find drained, form-data included.
+        let document = "openapi: 3.2.0\ninfo:\n  title: t\n  version: '1'\npaths:\n  /images:\n    get:\n      operationId: readImages\n      responses:\n        '200':\n          description: ok\n          content:\n            multipart/mixed:\n              itemSchema: {}\n              itemEncoding:\n                contentType: image/png\n  /notes:\n    get:\n      operationId: readNotes\n      responses:\n        '200':\n          description: ok\n          content:\n            multipart/form-data:\n              itemSchema:\n                type: object\n                properties:\n                  note:\n                    type: string\n";
+        let (files, diagnostics) = emit(document, TANSTACK_CONFIG);
+        let skipped = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == CODE_INELIGIBLE_QUERY)
+            .map(|diagnostic| diagnostic.message.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            skipped,
+            [
+                "operation 'readImages' emits no descriptor: it responds with a stream, which is consumable once and cannot be handed to two cache readers",
+                "operation 'readNotes' emits no descriptor: it responds with a stream, which is consumable once and cannot be handed to two cache readers",
             ],
             "{diagnostics:#?}"
         );

@@ -1,6 +1,6 @@
 ---
 title: Streaming
-description: Server-sent events, OpenAPI 3.2 JSON Lines and JSON text sequences, and raw byte bodies, in both directions, with events and sequence items typed one by one and raw bytes passed through.
+description: Server-sent events, OpenAPI 3.2 JSON Lines, JSON text sequences and multipart streams, and raw byte bodies, in both directions, with events, sequence items and parts typed one by one and raw bytes passed through.
 sidebar:
   order: 3
 ---
@@ -8,6 +8,7 @@ sidebar:
 A response whose media type is `text/event-stream` becomes an async iterable of typed events — no flag needed, the media type decides.
 A byte body becomes a `ReadableStream` only when you mark its media type with `x-oasts-streaming: true`; without the marker `application/octet-stream` and friends are buffered as `Uint8Array`.
 In an OpenAPI 3.2 document, JSON Lines and JSON text sequences stream too, item by item, and `text/event-stream` takes the 3.2 reading: see [OpenAPI 3.2 sequential media types](#openapi-32-sequential-media-types).
+A multipart media type with an `itemSchema` streams part by part: see [OpenAPI 3.2 multipart streams](#openapi-32-multipart-streams).
 Every kind works in either direction.
 
 ## Server-sent events
@@ -144,6 +145,7 @@ In an OpenAPI 3.2 document the media type alone decides that a request or respon
 - `application/jsonl` and `application/x-ndjson` are JSON Lines, one JSON value per line
 - `application/json-seq`, and any subtype ending in `+json-seq`, are [JSON text sequences](#json-text-sequences)
 - `text/event-stream` is server-sent events, read as [OpenAPI 3.2 describes them](#server-sent-events-in-openapi-32)
+- a concrete `multipart/*` media type with an `itemSchema` is a stream of parts, covered in [OpenAPI 3.2 multipart streams](#openapi-32-multipart-streams)
 
 `x-oasts-streaming` still turns any other media type into a raw byte stream.
 An OpenAPI 3.0 or 3.1 document reads none of these as a sequence, and its `text/event-stream` keeps the reading at the top of this page.
@@ -189,7 +191,7 @@ A `schema` that is not an array schema leaves each item untyped and gets an `OAS
 `schema: true` and `schema: {}` leave the items untyped without one, and so does an array schema with `prefixItems`, which types positions rather than every item alike.
 When both are declared, `itemSchema` types the items and `schema` is still checked for its own diagnostics.
 An entry with only `schema` still streams: its array-level keywords such as `maxItems` are not applied, because the sequence never exists as one array.
-`itemSchema` on any other media type, `multipart/*` included, gets an `OASTS2110` warning and is ignored.
+`itemSchema` on a concrete `multipart/*` media type [streams its parts](#openapi-32-multipart-streams); on any other media type, a multipart range such as `multipart/*` included, it gets an `OASTS2110` warning and is ignored.
 
 Items render their application form, like events: under [`types.dateTime: date`](/guides/dates) each `Tick` arrives with its `Date`, converted as it is yielded.
 
@@ -325,11 +327,147 @@ paths:
 In an OpenAPI 3.0 or 3.1 document the `$ref` gets an `OASTS2201` warning and is ignored, so the entry is read without a schema.
 `itemSchema` on a Media Type Object there gets the same warning and is not read.
 
+## OpenAPI 3.2 multipart streams
+
+In an OpenAPI 3.2 document, a concrete `multipart/*` media type that declares `itemSchema`, such as `multipart/mixed`, `multipart/byteranges` or `multipart/form-data`, streams its parts: each part is one item, typed by `itemSchema` and encoded by `itemEncoding`, and a response yields each part as it arrives.
+The specification's streaming multipart and streaming byte ranges examples (sections 4.15.4.8 and 4.15.4.9) read like this:
+
+```yaml title="openapi.yaml"
+/camera:
+  get:
+    operationId: watchCamera
+    responses:
+      "200":
+        description: One image per part, as it is taken.
+        content:
+          multipart/mixed:
+            itemSchema:
+              $comment: A single data image from the device
+            itemEncoding:
+              contentType: image/jpg
+/video:
+  get:
+    operationId: readRanges
+    responses:
+      "206":
+        description: One range of the video per part.
+        content:
+          multipart/byteranges:
+            itemSchema:
+              $comment: A single range of bytes from a video
+            itemEncoding:
+              contentType: video/mp4
+              headers:
+                Content-Range:
+                  required: true
+                  schema:
+                    type: string
+```
+
+```ts title="generated/client/operations/watchcamera.ts"
+// The data of the 200 branch:
+AsyncIterable<Uint8Array>
+```
+
+```ts title="generated/client/operations/readranges.ts"
+// The data of the 206 branch:
+AsyncIterable<{ body: Uint8Array; headers: { "Content-Range": string } }>
+```
+
+```ts
+const result = await readRanges(transport, {});
+
+if (result.ok) {
+  for await (const range of result.data) {
+    range.headers["Content-Range"]; // "bytes 0-1023/146515"
+    range.body; // Uint8Array
+  }
+}
+```
+
+Each part decodes as a part of a [multipart body ordered by position](/artifacts/client#multipart-by-position) does past its fixed slots: an unconstrained part whose `contentType` carries only bytes is its `Uint8Array`, a JSON part its parsed value, a text part its string, and a part whose Encoding Object declares headers is `{ body, headers }`, with every required header required.
+An unconstrained part with no such `contentType` is typed `unknown` and decodes by its own Content-Type.
+`itemEncoding` describes every part, and without it each part takes the default content type of its schema; `prefixEncoding` describes no part of a stream and gets an `OASTS2126` warning.
+
+Unlike JSON Lines, a multipart media type streams only when it declares `itemSchema`.
+With `schema` alone it is one buffered body, [ordered by position](/artifacts/client#multipart-by-position) when the schema is an array schema, and by name when it is `multipart/form-data` with any other schema.
+When both are declared, `itemSchema` types the parts and `schema` is still checked for its own diagnostics, as for JSON Lines.
+A multipart range such as `multipart/*` never streams: its `itemSchema` gets the `OASTS2110` warning and is ignored.
+
+### Form data
+
+A `multipart/form-data` stream yields one-member objects keyed by each part's Content-Disposition name, so its item schema needs exactly one property, such as `{ note: string }`; a part named otherwise fails the stream.
+An item schema that constrains nothing, or one with no `properties`, an `additionalProperties` schema and `maxProperties: 1`, lets the sender name each part, you on a request and the server on a response, typed `{ [name: string]: V }`.
+Any other item schema names no part, so a request body gets `OASTS5106` and a response `OASTS5202`, both errors.
+A by-name `encoding` map beside `itemSchema` describes no part and is ignored with `OASTS5118`, except on a response whose item names no part, which gets only `OASTS5202`.
+
+### When a part arrives
+
+A part is yielded as soon as the delimiter after it arrives, so a slow producer's first part is in your hands before its second exists, and both encoders send each part together with the delimiter that ends it.
+Bytes before the first delimiter are discarded, and the body is cancelled once the close delimiter arrives, so an epilogue is never read.
+
+The boundary is read from the Content-Type the response carries: the server chooses it for each stream, so a `boundary` parameter on the declared key is never required to match.
+A stream key is therefore selected without its declared `boundary`, the client's `Accept` header lists it without one, and a result type that names the `contentType` names it without one, while the MSW handler type and the TSDoc keep the declared key.
+Of two streamed keys of one response that differ only by their `boundary`, only one can be selected, and the other gets an `OASTS5208` warning.
+A response whose Content-Type has no `boundary` parameter, or `boundary=""`, is a `response-decode` failure and its body is cancelled unread.
+A Content-Type that does not parse, such as `boundary=` with no value, a bare `boundary` or an unterminated quoted value, matches no declared key, and the body is then read to its end before the `response-decode` failure is reported, as for any other Content-Type that matches no declared key.
+
+### Bounds and failures
+
+The bounds are fixed, not configurable:
+
+- A part body holds at most 67108864 bytes (64 MiB), or, for a part of bytes whose item schema declares a `maxLength`, that length, the smallest one among its `allOf` branches.
+- A part's header block holds at most 16384 bytes (16 KiB) before the empty line that ends it.
+
+Both are checked while the bytes arrive, so nothing is buffered without a bound.
+Each of these fails the stream with a `SequenceStreamFailure` after the parts before it were yielded, its `itemsYielded` counting them:
+
+- a stream that ends before its close delimiter, truncated mid-part or cut off after a whole one;
+- a part over either bound;
+- a framing error, such as a part with no empty line ending its headers;
+- a part missing a header its Encoding Object requires;
+- a part that does not decode, or, with response validation on, a part that fails its check.
+
+With response validation on, each part is checked as it is yielded, before its headers wrap it, where every media type its Encoding Object admits is JSON or `text/*`; a part that may arrive as bytes is never checked.
+Under a date/time representation such a part converts as it is yielded where it decodes as written, every media type the part admits being JSON or every one `text/*`; any other part stream reaching a converting schema, and every part stream under [`types.integer: bigint`](/artifacts/types#integer-width) reaching a `format: int64`, is refused with `OASTS4302`.
+Breaking out of the loop and aborting the signal cancel the body as for any stream.
+
+### Sending parts
+
+A streamed request body takes the parts from a synchronous or asynchronous iterable, each in the input form an element [ordered by position](/artifacts/client#multipart-by-position) takes past its fixed slots:
+
+```ts title="generated/client/operations/uploadframes.ts"
+export type UploadFramesInput = {
+  body:
+    | AsyncIterable<{ body: Blob | File; headers: { "X-Frame-Index": string } }>
+    | Iterable<{ body: Blob | File; headers: { "X-Frame-Index": string } }>;
+};
+```
+
+```ts
+async function* frames() {
+  for (const [index, frame] of capturedFrames.entries()) {
+    yield { body: frame, headers: { "X-Frame-Index": String(index) } };
+  }
+}
+
+await uploadFrames(transport, { body: frames() });
+```
+
+A `ReadableStream` of parts is read as a source of parts too, unlike a sequential body, whose `ReadableStream` is bytes you have already framed.
+The client frames the parts under a random boundary, `oxb-` followed by 32 lowercase hexadecimal digits, and sends each part only as the body is read, so no part is taken from the source before `fetch` reads it and a `Blob` is read only when its part is.
+A part that carries the boundary, a part missing a required header, a header value with a control character, and a source with no part at all, since a multipart body carries at least one (RFC 2046 §5.1.1), error the body `fetch` is already sending, so the call ends with the `network` outcome, as for [sequential items](#sending-items); an item schema that admits no part, such as `itemSchema: false`, gets an `OASTS5119` warning, since every call fails that way.
+A `ReadableStream` that another reader has locked fails the call with `request-encode`.
+Parts are sent as you supply them, with no request validation or conversion, so an item schema that a date/time or `bigint` representation would convert is refused with `OASTS4302`.
+
+A streamed body is sent with `duplex: "half"`, which the Fetch Standard requires for a request whose body is a stream, so it depends on the platform's `fetch` accepting a stream as a request body.
+Chromium-based browsers accept one from version 105 and hold the response until the body is sent ([Chrome for Developers, "Streaming requests with the fetch API"](https://developer.chrome.com/docs/capabilities/web-apis/fetch-streaming-requests)), and not every browser supports it ([MDN, `Request.duplex`](https://developer.mozilla.org/en-US/docs/Web/API/Request/duplex)), so feature-detect it before relying on it in a browser.
+
 ## What the other artifacts do with streams
 
-- **[Validation](/artifacts/validation)** — on the response side, SSE events and OpenAPI 3.2 sequence items are validated individually, as wire values. Request items and raw streams are not validated.
-- **[MSW](/artifacts/msw)** — a streaming response's handler returns the framed bytes as a `ReadableStream<Uint8Array>`. For an OpenAPI 3.2 sequential response it can return the items instead, as a synchronous or asynchronous iterable, and the handler frames them. A 3.2 JSON Lines or JSON text sequence request body reaches the resolver as an `AsyncIterable` of decoded items; a JSON Lines line that does not parse rejects the iteration with a `body-decode` handler error, and a JSON text sequence record that does not parse is skipped. Any other streaming request body, raw bytes or server-sent events in any version, has no buffered value to project, so its operation gets no handler and an `OASTS6206` warning naming it. The rest of the document still generates handlers.
-- **[TanStack Query](/artifacts/tanstack)** — a streaming operation gets **no** descriptor at all, read or write, and an `OASTS6301` warning says why: a response stream is consumable once and cannot be handed to two cache readers, and a request-body stream cannot be re-sent on a retry. OpenAPI 3.2 sequential bodies count as streams in either direction, since an iterable cannot be re-sent either. Call the client operation directly.
+- **[Validation](/artifacts/validation)** — on the response side, SSE events, OpenAPI 3.2 sequence items and the parts of a multipart stream that are JSON or text are validated individually, as wire values. Request items and parts, byte parts and raw streams are not validated.
+- **[MSW](/artifacts/msw)** — a streaming response's handler returns the framed bytes as a `ReadableStream<Uint8Array>`. For an OpenAPI 3.2 sequential response it can return the items instead, as a synchronous or asynchronous iterable, and the handler frames them. A 3.2 JSON Lines or JSON text sequence request body reaches the resolver as an `AsyncIterable` of decoded items; a JSON Lines line that does not parse rejects the iteration with a `body-decode` handler error, and a JSON text sequence record that does not parse is skipped. A 3.2 multipart stream reaches the resolver as an `AsyncIterable` of decoded parts, and its response takes the parts, from an iterable or a `ReadableStream` of them, which the handler frames under a boundary of its own: see [the MSW artifact](/artifacts/msw#request-values-arrive-decoded). Any other streaming request body, raw bytes or server-sent events in any version, has no buffered value to project, so its operation gets no handler and an `OASTS6206` warning naming it. The rest of the document still generates handlers.
+- **[TanStack Query](/artifacts/tanstack)** — a streaming operation gets **no** descriptor at all, read or write, and an `OASTS6301` warning says why: a response stream is consumable once and cannot be handed to two cache readers, and a request-body stream cannot be re-sent on a retry. OpenAPI 3.2 sequential bodies and multipart streams count as streams in either direction, since an iterable cannot be re-sent either. Call the client operation directly.
 
 <Aside type="caution" title="One framing per content type in an MSW handler">
   A handler frames the items it returns by content type, not by status.

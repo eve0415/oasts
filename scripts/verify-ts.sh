@@ -9,7 +9,7 @@ bin=target/debug/oasts
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 pnpm exec tsc -p crates/oasts-core/runtime
-for f in petstore-3.0 tictactoe-3.1 petstore-3.2 rules-3.2 methods-3.2 params-3.2 security-3.2 streaming-3.2 document-3.2 encoding-3.2; do
+for f in petstore-3.0 tictactoe-3.1 petstore-3.2 rules-3.2 methods-3.2 params-3.2 security-3.2 streaming-3.2 document-3.2 encoding-3.2 multipart-stream-3.2; do
   cp -r "fixtures/$f" "$work/$f"
   (cd "$work/$f" && "$OLDPWD/$bin" generate)
   pnpm exec tsc --strict --noEmit --skipLibCheck false --target es2022 --module esnext --moduleResolution bundler "$work/$f"/generated/types/**/*.ts
@@ -93,6 +93,9 @@ strict_null_checks_off() {
 #   encoding-3.2          RevisionTag — the schema of a multipart part header.
 #                         Part header values are sent and received as the raw strings on the wire, so the header is typed `string` and the component is never named.
 #                         Not a wiring gap.
+#   multipart-stream-3.2  Note — the item schema of a multipart/form-data part stream.
+#                         The types artifact represents a streamed multipart payload as `unknown`, so the item schema is unnamed there by design; the client artifact models the parts and the validators artifact checks them with their own declaration.
+#                         Not a wiring gap.
 #   transform-composition-3.1  Left/Right/Required/Audited — NOT a form body; this fixture has none.
 #                         A composing schema's codec inlines its `allOf` branches' conversions
 #                         instead of calling the branch codecs, which orphans the branch codec
@@ -116,6 +119,7 @@ orphan_debt=(
   "strict-flags-3.1/manifest.ts"
   "multipart-response-3.0/snippetfiles.ts"
   "encoding-3.2/revisiontag.ts"
+  "multipart-stream-3.2/note.ts"
 )
 
 # Args: work-dir config fixture.
@@ -398,7 +402,7 @@ for identity in composition-identity-3.1 composition-identity-3.0; do
   echo "compile-assert matrix ok: $identity"
 done
 
-for f in client-showcase-3.1 petstore-3.0 petstore-3.2 rules-3.2 methods-3.2 params-3.2 security-3.2 streaming-3.2 document-3.2 encoding-3.2 tictactoe-3.1 auth-showcase-3.1 server-variables-enum-3.1 relative-server-3.1 wire-fidelity-3.1 media-classification-3.1 form-composition-3.1 multipart-response-3.0 streaming-3.1; do
+for f in client-showcase-3.1 petstore-3.0 petstore-3.2 rules-3.2 methods-3.2 params-3.2 security-3.2 streaming-3.2 document-3.2 encoding-3.2 multipart-stream-3.2 tictactoe-3.1 auth-showcase-3.1 server-variables-enum-3.1 relative-server-3.1 wire-fidelity-3.1 media-classification-3.1 form-composition-3.1 multipart-response-3.0 streaming-3.1; do
   # A fixture whose client config lives in a separate file says so on disk.
   fixture_config=oasts.yaml
   if [[ -f "fixtures/$f/oasts-client.yaml" ]]; then
@@ -578,6 +582,8 @@ generate_and_verify streaming-3.2 oasts-msw.yaml "$work/streaming-3.2-msw" msw "
 generate_and_verify streaming-3.2 oasts-msw-date.yaml "$work/streaming-3.2-msw-date" msw "streaming-3.2 (date)" link
 # OpenAPI 3.2 multipart bodies ordered by position: a resolver receives the parts as a tuple, nested and array-modelled form data included, which no row above exercises.
 generate_and_verify encoding-3.2 oasts-msw.yaml "$work/encoding-3.2-msw" msw "encoding-3.2" link
+# OpenAPI 3.2 multipart streamed by itemSchema: a resolver receives a streamed request body as an async iterable of parts and answers a streamed response with parts the kernel frames, which no row above exercises.
+generate_and_verify multipart-stream-3.2 oasts-msw.yaml "$work/multipart-stream-3.2-msw" msw "multipart-stream-3.2" link
 
 # The tanstack artifact. Descriptors import no TanStack package, so unlike the msw and zod rows this
 # one needs no node_modules link — if it ever does, something started depending on a peer.
@@ -629,6 +635,13 @@ generate_and_verify encoding-3.2 oasts-tanstack.yaml "$work/encoding-3.2-tanstac
 pnpm exec tsc --strict --noEmit --skipLibCheck false --target es2022 --module esnext \
   --moduleResolution bundler "$work/encoding-3.2-msw/compile-assert/cases.ts"
 echo "compile-assert matrix ok: encoding-3.2"
+# Every operation of the multipart stream document streams its request body or its response, so every one is skipped, as every other stream is.
+generate_and_verify multipart-stream-3.2 oasts-tanstack.yaml "$work/multipart-stream-3.2-tanstack" tanstack "multipart-stream-3.2"
+# The multipart stream compile-assert reads the client and msw trees together, so the client tree is generated beside it in the msw row's directory, which already carries the node_modules link.
+(cd "$work/multipart-stream-3.2-msw" && "$OLDPWD/$bin" generate --config oasts.yaml)
+pnpm exec tsc --strict --noEmit --skipLibCheck false --target es2022 --module esnext \
+  --moduleResolution bundler "$work/multipart-stream-3.2-msw/compile-assert/cases.ts"
+echo "compile-assert matrix ok: multipart-stream-3.2"
 
 # Colliding path segments generate, end to end. The unit tests pin the allocated names; these pin
 # that the whole tree still compiles with them, and that the compile-assert matrix agrees on which

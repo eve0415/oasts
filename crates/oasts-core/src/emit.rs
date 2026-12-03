@@ -55,8 +55,8 @@ use crate::ir::{
 use crate::media::{is_json, is_xml};
 use crate::num::{first_number_outside_binary64, render_number_value};
 use crate::response_media::{
-    SequenceKind, StreamKind, media_carries_json_value, media_has_validatable_schema,
-    media_stream_kind, sse_envelope,
+    MultipartItemChecks, SequenceKind, StreamKind, media_carries_json_value,
+    media_has_validatable_schema, media_stream_kind, sse_envelope,
 };
 use crate::semantic::{
     AllocatedCallbackName, AllocatedSchemaName, Analyzed, CallbackParent, EnumMember, ResolvedLink,
@@ -717,6 +717,8 @@ fn merge_emission(
 /// The TypeScript globals the types and client artifacts name for a stream: bytes are `ReadableStream<Uint8Array>`, a response stream of items is `AsyncIterable<Item>`, and an OpenAPI 3.2 sequential request body takes all three, `ReadableStream<Uint8Array> | AsyncIterable<Item> | Iterable<Item>`.
 pub(super) fn stream_payload_globals(kind: StreamKind, request: bool) -> &'static [&'static str] {
     match (kind, request) {
+        // A stream of multipart parts takes no pre-framed bytes, since the encoder chooses its boundary.
+        (StreamKind::Sequence(SequenceKind::Multipart), true) => &["AsyncIterable", "Iterable"],
         (StreamKind::Sequence(_), true) => &["AsyncIterable", "Iterable", "ReadableStream"],
         (StreamKind::Sse | StreamKind::Raw, true) | (StreamKind::Raw, false) => &["ReadableStream"],
         (StreamKind::Sse | StreamKind::Sequence(_), false) => &["AsyncIterable"],
@@ -3591,7 +3593,9 @@ impl Emitter<'_, '_> {
                     TypeAxis::Application,
                     &mut imports,
                 );
-            } else if let Some(StreamKind::Sequence(_)) = media_stream_kind(media_type) {
+            } else if let Some(StreamKind::Sequence(kind)) = media_stream_kind(media_type)
+                && kind != SequenceKind::Multipart
+            {
                 self.collect_operation_imports(
                     &media_type.schema,
                     TypePosition::Request,
@@ -3624,8 +3628,10 @@ impl Emitter<'_, '_> {
         for response in &operation.responses {
             for media_type in &response.media_types {
                 // An item stream renders its schema too — as an event's decoded `data`, or as each item — so it names the same components a JSON entry would.
-                // A raw stream renders as bytes and names nothing, which is why this asks for the family rather than for "is it streaming".
-                let sse = media_stream_kind(media_type).is_some_and(StreamKind::checks_items);
+                // A raw stream renders as bytes and names nothing, which is why this asks for the family rather than for "is it streaming", and so does a multipart stream here, whose parts this artifact renders as `unknown`.
+                let sse = media_stream_kind(media_type).is_some_and(|kind| {
+                    kind.checks_items() && kind != StreamKind::Sequence(SequenceKind::Multipart)
+                });
                 if !sse && !media_carries_json_value(media_type) {
                     continue;
                 }
@@ -3701,7 +3707,7 @@ impl Emitter<'_, '_> {
                     declared.insert(format!("{response_name}Headers"));
                 }
                 declared.extend(
-                    response_envelopes(response_name, response)
+                    response_envelopes(response_name, response, self.model)
                         .into_iter()
                         .map(|(name, _, _)| name),
                 );
@@ -3772,7 +3778,8 @@ impl Emitter<'_, '_> {
                 );
             }
             // The event schema each framed event of a JSON-data event stream is checked against, its `data` still text, under the name the validators and Zod artifacts give that check. The framed event is never converted, so it is declared in its wire form only.
-            for (name, envelope, source) in response_envelopes(&response_name, response) {
+            for (name, envelope, source) in response_envelopes(&response_name, response, self.model)
+            {
                 write_source_metadata(&mut content, source, 0);
                 content.push_str("export type ");
                 content.push_str(&name);
@@ -4188,6 +4195,8 @@ impl Emitter<'_, '_> {
         // An OpenAPI 3.2 sequential request body takes that tradeoff the other way: it accepts the items themselves, framed only as fetch reads the body, with no per-item transform or validation, so they are typed on the wire surface, and a framing failure surfaces as fetch's own rejection, which the result reports as the `network` outcome.
         // A byte stream is still accepted as items the caller already framed.
         match (stream, position) {
+            // An OpenAPI 3.2 multipart stream request body is rendered by its essence, as a buffered multipart body is: the part type the caller hands over is the client plan's, not the schema's alone.
+            (Some(StreamKind::Sequence(SequenceKind::Multipart)), TypePosition::Request) => {}
             (Some(StreamKind::Sse | StreamKind::Raw), TypePosition::Request) => {
                 return "ReadableStream<Uint8Array>".to_owned();
             }
@@ -4272,6 +4281,8 @@ impl Emitter<'_, '_> {
             | (SequenceKind::JsonLines | SequenceKind::JsonSeq, _) => {
                 self.render_type(schema, position, axis, indent)
             }
+            // A part's type depends on the bytes or text the client decodes it to, a byte container this artifact leaves to the client, as it leaves every multipart body.
+            (SequenceKind::Multipart, _) => "unknown".to_owned(),
         }
     }
 
@@ -4344,11 +4355,13 @@ fn select_request_media(media_types: &[crate::ir::MediaType]) -> Option<&crate::
         .or_else(|| media_types.first())
 }
 
-/// Whether the types artifact renders this entry's payload as `unknown`. An OpenAPI 3.2 sequential entry renders its items whatever the essence.
+/// Whether the types artifact renders this entry's payload as `unknown`. An OpenAPI 3.2 sequential entry renders its items whatever the essence, except a multipart stream, whose request body is `unknown` and whose response parts are each `unknown`, as a buffered multipart body is.
 fn media_is_unknown(media: &crate::ir::MediaType) -> bool {
-    !matches!(media_stream_kind(media), Some(StreamKind::Sequence(_)))
-        && !is_json(&media.essence)
-        && !media.essence.starts_with("text/")
+    let renders_items = matches!(
+        media_stream_kind(media),
+        Some(StreamKind::Sequence(kind)) if kind != SequenceKind::Multipart
+    );
+    !renders_items && !is_json(&media.essence) && !media.essence.starts_with("text/")
 }
 
 pub(super) fn response_status_type_suffix(status: &ResponseStatus) -> String {
@@ -5013,7 +5026,9 @@ impl StreamedUnits {
                 StreamKind::Sequence(SequenceKind::SseJson | SequenceKind::SseText { .. }) => {
                     events = true;
                 }
-                StreamKind::Sequence(SequenceKind::JsonLines | SequenceKind::JsonSeq) => {
+                StreamKind::Sequence(
+                    SequenceKind::JsonLines | SequenceKind::JsonSeq | SequenceKind::Multipart,
+                ) => {
                     items = true;
                 }
                 StreamKind::Sse | StreamKind::Raw => {}
@@ -5883,6 +5898,7 @@ pub(super) fn response_media_names<'media>(
 pub(super) fn response_envelopes<'response>(
     response_name: &str,
     response: &'response ResponseEntry,
+    checks: &impl MultipartItemChecks,
 ) -> Vec<(String, &'response SchemaNode, &'response SourceRef)> {
     if response
         .media_types
@@ -5894,7 +5910,7 @@ pub(super) fn response_envelopes<'response>(
     let checked = response
         .media_types
         .iter()
-        .filter(|media| media_has_validatable_schema(media))
+        .filter(|media| media_has_validatable_schema(media, checks))
         .collect::<Vec<_>>();
     let media = checked
         .iter()
@@ -6050,11 +6066,12 @@ pub(super) fn request_body_validator_positions<'a>(
             .unwrap_or_default(),
         // None of these carries a schema value a validator or a transform could bind to: a text
         // body renders `string` whatever its schema says, binary bodies are opaque bytes, and a
-        // streaming or sequential body has no whole value at all.
+        // streaming or sequential body has no whole value at all, a stream of multipart parts included.
         BodyPlan::TopLevelText { .. }
         | BodyPlan::TopLevelBinary { .. }
         | BodyPlan::TopLevelStream { .. }
-        | BodyPlan::Sequence { .. } => Vec::new(),
+        | BodyPlan::Sequence { .. }
+        | BodyPlan::MultipartSequence { .. } => Vec::new(),
         // Checked part by part, because a check of the whole value would see the caller's part wrappers and files rather than the items its schema describes.
         BodyPlan::PositionalMultipart { parts, .. } => {
             positional_part_positions(parts, &base, body.required)
@@ -8260,7 +8277,6 @@ mod tests {
                     encodings: Vec::new(),
                     prefix_encodings: Vec::new(),
                     item_encoding: None,
-                    item_schema_ignored: false,
                     streaming_marked: false,
                     sequence: None,
                     oas_version: crate::ir::OasVersion::V3_1,
@@ -8287,7 +8303,6 @@ mod tests {
                         encodings: Vec::new(),
                         prefix_encodings: Vec::new(),
                         item_encoding: None,
-                        item_schema_ignored: false,
                         streaming_marked: false,
                         sequence: None,
                         oas_version: crate::ir::OasVersion::V3_1,

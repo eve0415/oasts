@@ -10,7 +10,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { constants } from "node:fs";
-import { access, cp, mkdtemp, symlink } from "node:fs/promises";
+import { access, cp, mkdir, mkdtemp, symlink, writeFile } from "node:fs/promises";
 import { register } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -51,6 +51,52 @@ let getReservedPet: ExportedFunction;
 let createReservedTransport: ExportedFunction;
 // The methods fixture's client and handler exports, by export name.
 const methodExports = new Map<string, ExportedFunction>();
+let readFramesHandler: ExportedFunction;
+let readFrames: ExportedFunction;
+let createFramesTransport: ExportedFunction;
+
+// An OpenAPI 3.2 response streamed one image part at a time (§4.15.4.8), declared under a boundary the server never uses.
+const MULTIPART_STREAM_DOCUMENT = {
+  openapi: "3.2.0",
+  info: { title: "frames", version: "1" },
+  servers: [{ url: "https://api.test/v1" }],
+  paths: {
+    "/frames": {
+      get: {
+        operationId: "readFrames",
+        responses: {
+          "200": {
+            description: "each frame as it is captured",
+            content: {
+              "multipart/mixed; boundary=declared": {
+                itemSchema: {},
+                itemEncoding: { contentType: "image/png" },
+              },
+            },
+          },
+        },
+      },
+    },
+  },
+};
+const MULTIPART_STREAM_CONFIG = [
+  "schemaVersion: 1",
+  "input:",
+  "  path: ./openapi.yaml",
+  "output: ./generated-msw",
+  "artifacts:",
+  "  types: true",
+  "  client: true",
+  "  msw: true",
+  "client:",
+  "  authEnforcement: types",
+  "  baseUrl:",
+  "    source: runtime",
+  "validation:",
+  "  engine: 'off'",
+  "  unchecked: allow",
+  "",
+].join("\n");
 
 // Registered last, so it only answers when no generated handler matched. That makes "did our
 // matcher match?" an observable fact rather than an inference from an unhandled-request warning.
@@ -98,6 +144,18 @@ before(async () => {
     cwd: methodsFixtureRoot,
     stdio: "pipe",
   });
+  const multipartStreamRoot = path.join(temporaryRoot, "multipart-stream-3.2");
+  await mkdir(multipartStreamRoot);
+  // JSON is YAML, so the document is written as it is declared above.
+  await writeFile(
+    path.join(multipartStreamRoot, "openapi.yaml"),
+    JSON.stringify(MULTIPART_STREAM_DOCUMENT),
+  );
+  await writeFile(path.join(multipartStreamRoot, "oasts-msw.yaml"), MULTIPART_STREAM_CONFIG);
+  execFileSync(binary, ["generate", "--config", "oasts-msw.yaml"], {
+    cwd: multipartStreamRoot,
+    stdio: "pipe",
+  });
   // Emitted handlers import `msw` bare, the way a consumer's would. Nothing resolves that from a
   // temp directory, so the runtime workspace's install is linked in beside the generated tree.
   const fixtureModules = path.join(fixtureRoot, "node_modules");
@@ -117,6 +175,11 @@ before(async () => {
   await cp(path.join(methodsFixtureRoot, "generated-msw"), path.join(generatedRoot, "methods"), {
     recursive: true,
   });
+  await cp(
+    path.join(multipartStreamRoot, "generated-msw"),
+    path.join(generatedRoot, "multipart-stream"),
+    { recursive: true },
+  );
 
   register(new URL("./resolve-generated.mjs", import.meta.url), {
     data: { generatedRootUrl: pathToFileURL(generatedRoot).href },
@@ -204,6 +267,21 @@ before(async () => {
   getReservedPet = requiredFunction(await loadRules("client/operations/getpet.ts"), "getPet");
   createReservedTransport = requiredFunction(
     await loadRules("runtime/transport.ts"),
+    "createTransport",
+  );
+
+  const loadMultipartStream = async (relative: string): Promise<unknown> =>
+    import(pathToFileURL(path.join(generatedRoot, "multipart-stream", relative)).href);
+  readFramesHandler = requiredFunction(
+    await loadMultipartStream("msw/handlers/readframes.ts"),
+    "readFramesHandler",
+  );
+  readFrames = requiredFunction(
+    await loadMultipartStream("client/operations/readframes.ts"),
+    "readFrames",
+  );
+  createFramesTransport = requiredFunction(
+    await loadMultipartStream("runtime/transport.ts"),
     "createTransport",
   );
 
@@ -1005,4 +1083,75 @@ test("a CONNECT operation fails to encode in the client exactly as a TRACE one d
     assert.ok(result["cause"] instanceof TypeError, operation);
   }
   assert.deepEqual(sent, []);
+});
+
+function isAsyncIterable(value: unknown): value is AsyncIterable<unknown> {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    Symbol.asyncIterator in value &&
+    typeof value[Symbol.asyncIterator] === "function"
+  );
+}
+
+test("an OpenAPI 3.2 multipart stream a resolver answers as a ReadableStream of parts reaches the generated client part by part", async () => {
+  const encoder = new TextEncoder();
+  let pulls = 0;
+  const frames = new ReadableStream<Uint8Array>(
+    {
+      pull(controller) {
+        pulls += 1;
+        if (pulls === 1) {
+          controller.enqueue(encoder.encode("frame one"));
+        } else if (pulls === 2) {
+          controller.enqueue(encoder.encode("frame two"));
+        } else {
+          controller.close();
+        }
+      },
+    },
+    { highWaterMark: 0 },
+  );
+  // Safari ships no async iteration of streams, so the handler must read this one through its reader.
+  Object.defineProperty(frames, Symbol.asyncIterator, {
+    value: () => {
+      throw new TypeError("this stream cannot be async-iterated");
+    },
+  });
+  let accept: string | null = null;
+  use(
+    readFramesHandler(
+      (input: unknown) => {
+        const request = requiredRecord(input, "resolver input")["request"];
+        assert.ok(request instanceof Request);
+        accept = request.headers.get("accept");
+        const respond = requiredFunction(input, "respond");
+        return respond({
+          match: 200,
+          status: 200,
+          contentType: "multipart/mixed;boundary=declared",
+          body: frames,
+        });
+      },
+      { baseUrl: BASE },
+    ),
+  );
+
+  const result = requiredRecord(
+    await readFrames(createFramesTransport({ baseUrl: BASE })),
+    "readFrames result",
+  );
+  assert.equal(result["outcome"], 200);
+  // The client asks for the stream without the boundary it was declared under, since the server frames it under its own.
+  assert.equal(accept, "multipart/mixed");
+  const data = result["data"];
+  assert.ok(isAsyncIterable(data));
+  const parts: string[] = [];
+  const decoder = new TextDecoder();
+  for await (const part of data) {
+    assert.ok(part instanceof Uint8Array);
+    parts.push(decoder.decode(part));
+  }
+  assert.deepEqual(parts, ["frame one", "frame two"]);
+  assert.equal(pulls, 3);
 });

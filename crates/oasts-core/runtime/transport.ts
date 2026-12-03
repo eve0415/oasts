@@ -21,6 +21,7 @@ import {
   type ParamValue,
   type ParsedMediaType,
   type PositionalPartNaming,
+  type PositionalResponsePartPlan,
   type PositionalResponsePlan,
   type UrlencodedField,
   type UrlencodedStyleField,
@@ -304,6 +305,26 @@ export type SequenceResponseDecoder = {
   readonly onItem: SseEventHook | null;
 };
 
+// An OpenAPI 3.2 multipart response streamed part by part (`itemSchema`), shipped as its decoder for the reason a JSON sequence is, and told apart by the property it carries.
+// Every part decodes under `slot`, as the rest slot of a body decoded by position does, and a part body longer than `limit` bytes fails the stream.
+export type MultipartStreamPlan = {
+  readonly slot: PositionalResponsePartPlan;
+  readonly limit: number;
+};
+
+// `multipartStream` is always `decodeMultipartStream`. It takes the received media parameters because the boundary lives there, and throws before returning the iterable when they carry none.
+export type MultipartStreamResponseDecoder = {
+  readonly multipartStream: (
+    body: ReadableStream<Uint8Array>,
+    signal: AbortSignal,
+    parameters: ParsedMediaType['parameters'],
+    plan: MultipartStreamPlan,
+    onItem: SseEventHook | null,
+  ) => AsyncIterable<unknown>;
+  readonly plan: MultipartStreamPlan;
+  readonly onItem: SseEventHook | null;
+};
+
 export type RawResponseDecoder = {
   readonly raw: (
     body: ReadableStream<Uint8Array>,
@@ -334,6 +355,7 @@ export type ResponseMediaDecoder =
   | PositionalMultipartResponseDecoder
   | SseResponseDecoder
   | SequenceResponseDecoder
+  | MultipartStreamResponseDecoder
   | RawResponseDecoder;
 
 // The decoders that need the whole body in hand. Naming the complement as its own type is what lets
@@ -348,11 +370,19 @@ type BufferedResponseDecoder =
 
 function isStreamingResponseDecoder(
   decoder: ResponseMediaDecoder,
-): decoder is SseResponseDecoder | SequenceResponseDecoder | RawResponseDecoder {
+): decoder is
+  | SseResponseDecoder
+  | SequenceResponseDecoder
+  | MultipartStreamResponseDecoder
+  | RawResponseDecoder {
   return (
-    typeof decoder !== 'string' && ('sse' in decoder || 'sequence' in decoder || 'raw' in decoder)
+    typeof decoder !== 'string' &&
+    ('sse' in decoder || 'sequence' in decoder || 'multipartStream' in decoder || 'raw' in decoder)
   );
 }
+
+// Cancelling a body nothing will read can reject, and that rejection says nothing the failure being returned does not.
+const IGNORE_BODY_CANCEL_FAILURE = (): void => {};
 
 export type ResponsePlan = {
   readonly match: string;
@@ -1770,6 +1800,15 @@ async function positionalPart(
   if (element === undefined) {
     throw new TypeError(`positional multipart part ${index} is missing but part ${last} is present`);
   }
+  return positionalPartOf(plan, index, element);
+}
+
+// One element as its part, read as the element at `index` of a body encoded by position, whether the body is the caller's whole array or a stream of its parts.
+async function positionalPartOf(
+  plan: PositionalPartPlan,
+  index: number,
+  element: unknown,
+): Promise<MultipartPart> {
   if (element === null) {
     throw new TypeError(`positional multipart part ${index} cannot be null`);
   }
@@ -2038,6 +2077,103 @@ export function iterableBody(contentType: string, encode: SequenceBodyEncoder): 
     return Promise.resolve({
       body: encode(source.items),
       contentType,
+      duplex: 'half',
+      release: (): void => {
+        void source.close().catch(IGNORE_SOURCE_CLOSE_FAILURE);
+      },
+    });
+  };
+}
+
+/** Frames a stream of parts under the given boundary; `encodeMultipartStream` is the one the operation module passes. */
+export type MultipartStreamEncoder = (
+  parts: AsyncIterable<MultipartPart>,
+  boundary: string,
+) => ReadableStream<Uint8Array>;
+
+// The caller's items, each read as its part when the encoder asks for it.
+// Closing this iterator closes the caller's source at once, even while an item is still awaited, and a part the plan refuses closes the source before the refusal errors the body.
+function streamedParts(plan: PositionalPartPlan, source: ClosableItems): AsyncIterable<MultipartPart> {
+  const items = source.items[Symbol.asyncIterator]();
+  let index = 0;
+  const iterator: AsyncIterator<MultipartPart> = {
+    async next() {
+      const step = await items.next();
+      if (step.done === true) {
+        return { done: true, value: undefined };
+      }
+      const position = index;
+      index += 1;
+      try {
+        return { done: false, value: await positionalPartOf(plan, position, step.value) };
+      } catch (cause) {
+        await source.close(cause).catch(IGNORE_SOURCE_CLOSE_FAILURE);
+        throw cause;
+      }
+    },
+    async return(reason?: unknown) {
+      await source.close(reason);
+      return { done: true, value: undefined };
+    },
+  };
+  return { [Symbol.asyncIterator]: () => iterator };
+}
+
+// 128 random bits, so a part's chance of carrying the boundary by accident is negligible; the encoder still checks every part, since a part cannot be framed again once it is sent.
+function randomMultipartBoundary(): string {
+  let hex = '';
+  for (const byte of crypto.getRandomValues(new Uint8Array(16))) {
+    hex += byte.toString(16).padStart(2, '0');
+  }
+  return `oxb-${hex}`;
+}
+
+// A `ReadableStream` of parts, read through its reader rather than its async iterator, which not every browser ships.
+// Each `next` reads one chunk as one part, closing the source cancels the stream with the reason, and a stream that errors fails the `next` that reads it.
+function readableStreamParts(stream: ReadableStream<unknown>): AsyncIterable<unknown> {
+  return {
+    [Symbol.asyncIterator]: () => {
+      const reader = stream.getReader();
+      return {
+        async next() {
+          const step = await reader.read();
+          return step.done ? { done: true, value: undefined } : { done: false, value: step.value };
+        },
+        async return(reason?: unknown) {
+          await reader.cancel(reason);
+          return { done: true, value: undefined };
+        },
+      };
+    },
+  };
+}
+
+// The caller's parts: an iterable as it is, or a `ReadableStream` read one chunk per part, since its chunks are parts this encoder frames rather than bytes the caller framed.
+function multipartStreamSource(input: unknown): AsyncIterable<unknown> | Iterable<unknown> {
+  if (input instanceof ReadableStream) {
+    return readableStreamParts(input);
+  }
+  if (!isItemIterable(input)) {
+    throw new TypeError('multipart stream body must be an iterable of parts');
+  }
+  return input;
+}
+
+// Like `iterableBody`, each part is taken, read and framed only as fetch reads the body, so a failing part errors the body and surfaces as fetch's own rejection, and `release` closes the caller's source for a call that ends before fetch resolves.
+/** An OpenAPI 3.2 multipart request body streamed by `itemSchema`: one part per item of the caller's iterable, sent under its declared media type unless a content-discriminated body selects one. */
+export function multipartStreamBody(
+  mediaType: string,
+  plan: PositionalPartPlan,
+  encode: MultipartStreamEncoder,
+): BodyEncoder {
+  return (input, selected) => {
+    const parts = multipartStreamSource(input);
+    const media = multipartMediaWithoutBoundary(selected ?? mediaType);
+    const boundary = randomMultipartBoundary();
+    const source = closableItems(parts);
+    return Promise.resolve({
+      body: encode(streamedParts(plan, source), boundary),
+      contentType: `${media}; boundary=${boundary}`,
       duplex: 'half',
       release: (): void => {
         void source.close().catch(IGNORE_SOURCE_CLOSE_FAILURE);
@@ -2516,6 +2652,35 @@ async function assembleResponse(
             response,
             match,
             `streaming response branch ${plan.match} received no body`,
+          );
+        }
+        if ('multipartStream' in decoder) {
+          let parts: AsyncIterable<unknown>;
+          try {
+            parts = decoder.multipartStream(
+              response.body,
+              signal,
+              selected.actual.parameters,
+              decoder.plan,
+              decoder.onItem,
+            );
+          } catch (cause) {
+            // The boundary is checked before any byte is read, with the buffered decoder's rule, so both paths refuse the same responses; the unread body is released rather than left open.
+            void response.body.cancel().catch(IGNORE_BODY_CANCEL_FAILURE);
+            return decodeFailure(
+              provenanceUrl,
+              response,
+              match,
+              `response body decoding failed for ${selected.entry[0]}`,
+              cause,
+            );
+          }
+          return matchedResponseResult(
+            plan,
+            response.status,
+            parts,
+            selected.entry[0],
+            responseMeta(provenanceUrl, response),
           );
         }
         return matchedResponseResult(

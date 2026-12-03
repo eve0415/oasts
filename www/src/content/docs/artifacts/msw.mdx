@@ -58,6 +58,13 @@ Part headers are not delivered, and required ones are not checked.
 Fewer parts than the tuple requires, a part past a closed tuple, a part whose Content-Type its slot does not admit, other than a part whose media mix text and bytes, and an array-modelled form-data part with no form-data Content-Disposition, under another name, or with a header other than Content-Disposition and Content-Type are refused with `multipart-decode`.
 A multipart response is bytes the resolver frames itself, and `respond` sends the declared media type as its Content-Type, which carries no boundary unless the key declares one; to answer a client that decodes the parts, return your own `HttpResponse` with a Content-Type such as `multipart/mixed; boundary=part`.
 
+An OpenAPI 3.2 multipart request body [streamed by `itemSchema`](/guides/streaming#openapi-32-multipart-streams) arrives as an `AsyncIterable` of its decoded parts, each yielded as soon as the delimiter after it arrives: an upload as a `Uint8Array`, a part whose Encoding Object declares headers as `{ body, headers }` with those headers as received, and a form-data part as a one-member object such as `{ note: string }`.
+Unlike a body ordered by position, a missing required part header is refused: it, a framing error, a part over the stream's bounds and a part that does not decode reject the iteration with a `multipart-decode` handler error at `["body", n]`, after the parts before it.
+A streamed multipart response takes the parts rather than bytes: the resolver returns a synchronous or asynchronous iterable of them, or a `ReadableStream` of them, and the kernel frames them under a random boundary of its own, which the Content-Type it sends carries.
+A `ReadableStream` there is read as a source of parts, so bytes you have already framed are not accepted, unlike the `ReadableStream` of bytes a JSON Lines, JSON text sequence or server-sent events response takes; the handler type, `AsyncIterable<Part> | Iterable<Part>`, admits a `ReadableStream` of parts wherever the TypeScript `lib` declares a `ReadableStream` async-iterable, as the `dom` library of TypeScript 6 and 7 does.
+The `contentType` you name is the declared key, a declared `boundary` included, which selects the framing and is never sent as written.
+A source with no part, a part carrying the boundary and a part missing a required header error the response body after the parts before it, and an `itemSchema` that admits no part gets an `OASTS6210` warning.
+
 ## No mock data
 
 oasts emits none.

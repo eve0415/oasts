@@ -1892,6 +1892,7 @@ fn emit_operation_file(
                 response,
                 &stem,
                 &suffix,
+                projector,
                 &mut emission.diagnostics,
             ));
         }
@@ -2111,12 +2112,13 @@ fn response_body_schemas<'ir>(
     response: &'ir ResponseEntry,
     stem: &str,
     suffix: &str,
+    projector: &PrimitiveDomainProjector<'_>,
     sink: &mut crate::diag::DiagnosticSink,
 ) -> Vec<(String, &'ir SchemaNode)> {
     let json = response
         .media_types
         .iter()
-        .filter(|media| media_has_validatable_schema(media))
+        .filter(|media| media_has_validatable_schema(media, projector))
         .collect::<Vec<_>>();
     if json.is_empty() {
         return Vec::new();
@@ -4789,6 +4791,60 @@ mod tests {
             "{plain}"
         );
         assert!(!plain.contains("QuerystringLimit"), "{plain}");
+    }
+
+    #[test]
+    fn a_streamed_multipart_request_body_declares_no_request_body_schema() {
+        // OAS 3.2 §4.14.3.1.1: a multipart itemSchema request body is framed part by part from the caller's iterable, as a sequential body's items are, so it has no whole value to check, while a JSON body beside it keeps its check.
+        let (files, diagnostics) = compile_with_config(
+            json!({
+                "openapi": "3.2.0",
+                "info": { "title": "t", "version": "1" },
+                "paths": {
+                    "/notes": { "post": {
+                        "operationId": "sendNotes",
+                        "requestBody": { "required": true, "content": { "multipart/mixed": {
+                            "itemSchema": { "type": "string", "minLength": 2 }
+                        } } },
+                        "responses": { "204": { "description": "ok" } }
+                    } },
+                    "/json": { "post": {
+                        "operationId": "sendJson",
+                        "requestBody": { "required": true, "content": { "application/json": {
+                            "schema": { "type": "string", "minLength": 2 }
+                        } } },
+                        "responses": { "204": { "description": "ok" } }
+                    } }
+                }
+            }),
+            json!({
+                "schemaVersion": 1,
+                "input": { "path": "./openapi.json" },
+                "output": "./generated",
+                "artifacts": { "types": true, "client": true, "zod": true },
+                "validation": { "engine": "zod", "request": true, "response": true, "unchecked": "allow" }
+            }),
+        );
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let json = files
+            .iter()
+            .find(|file| file.relative_path == "zod/operations/sendjson.ts")
+            .expect("the JSON body's check module");
+        assert!(
+            json.content.contains(
+                "export const sendJsonRequestBodySchema = z.string().check(minLength(2));"
+            ),
+            "{}",
+            json.content
+        );
+        let paths = files
+            .iter()
+            .map(|file| file.relative_path.as_str())
+            .collect::<Vec<_>>();
+        assert!(
+            !paths.contains(&"zod/operations/sendnotes.ts"),
+            "{paths:#?}"
+        );
     }
 
     #[test]

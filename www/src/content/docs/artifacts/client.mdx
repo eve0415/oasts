@@ -172,14 +172,15 @@ OpenAPI 3.2 also reads Encoding Objects on responses, and there an unconstrained
 
 When a request body offers several media types and you select its `multipart/form-data` one, the Content-Type sent is your selected type plus the boundary the encoder used for the bytes.
 A `boundary` parameter on the selected type is dropped, so only one is ever sent, and a `multipart/form-data` key that declares one gets an `OASTS5117` warning.
-A multipart key the encoder does not frame takes bytes you have already framed, so the type you select, boundary included, is sent unchanged: a key other than `multipart/form-data` whose schema is absent or is not an array schema, such as a `multipart/mixed` key with no schema, which is not [ordered by position](#multipart-by-position), and a `multipart/*` range; before OpenAPI 3.2, such a key with an array schema is refused with `OASTS5106`.
+A multipart key the encoder does not frame takes bytes you have already framed, so the type you select, boundary included, is sent unchanged: a key other than `multipart/form-data` with no `itemSchema` whose schema is absent or is not an array schema, such as a `multipart/mixed` key with no schema, which is not [ordered by position](#multipart-by-position), and a `multipart/*` range; before OpenAPI 3.2, such a key with an array schema is refused with `OASTS5106`.
 
 ### Multipart by position
 
 OpenAPI 3.2 can describe multipart content whose parts are told apart by their order rather than by a name.
 A concrete multipart media type other than `multipart/form-data` whose schema is an array schema is ordered by position, as a request body and as a response: part `i` is item `i`, typed by `prefixItems[i]`, or past them by `items`, and encoded by `prefixEncoding[i]`, or past it by `itemEncoding`.
 A response of such a type with no schema, or one that constrains nothing, is ordered by position too.
-A media type range, a request body marked `x-oasts-streaming`, a schema that is an array only through `allOf`, `oneOf` or `anyOf`, and a multipart media type with an `itemSchema`, which is not applied (`OASTS2110`), are not; their `prefixEncoding` and `itemEncoding` describe no part and get `OASTS5116`, and as a request body with an array schema each is refused with `OASTS5106`.
+A media type range, a request body marked `x-oasts-streaming` and a schema that is an array only through `allOf`, `oneOf` or `anyOf` are not; their `prefixEncoding` and `itemEncoding` describe no part and get `OASTS5116`, and as a request body with an array schema each is refused with `OASTS5106`.
+A concrete multipart media type with an `itemSchema` [streams its parts](/guides/streaming#openapi-32-multipart-streams) instead, each decoded and encoded as an element past the fixed slots is here.
 
 The request body is a tuple with one element per part, sent in order with its Content-Type and no Content-Disposition.
 For the specification's ordered, unnamed example, a metadata object followed by an `image/*` part, the call is:

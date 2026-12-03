@@ -108,12 +108,13 @@ fn response_body_validators<'ir>(
     response: &'ir crate::ir::ResponseEntry,
     stem: &str,
     suffix: &str,
+    projector: &PrimitiveDomainProjector<'_>,
     sink: &mut crate::diag::DiagnosticSink,
 ) -> Vec<(String, &'ir SchemaNode)> {
     let json: Vec<&crate::ir::MediaType> = response
         .media_types
         .iter()
-        .filter(|media| media_has_validatable_schema(media))
+        .filter(|media| media_has_validatable_schema(media, projector))
         .collect();
     if json.is_empty() {
         return Vec::new();
@@ -4025,6 +4026,7 @@ fn emit_operation_file(
                 response,
                 &stem,
                 &suffix,
+                projector,
                 &mut emission.diagnostics,
             ));
         }
@@ -9270,6 +9272,59 @@ mod tests {
                 } } }
             } } }
         })
+    }
+
+    #[test]
+    fn a_streamed_multipart_request_body_declares_no_request_body_check() {
+        // OAS 3.2 §4.14.3.1.1: a multipart itemSchema request body is framed part by part from the caller's iterable, as a sequential body's items are, so it has no whole value to check, while a JSON body beside it keeps its check.
+        let (files, diagnostics) = compile_with_config(
+            json!({
+                "openapi": "3.2.0",
+                "info": { "title": "t", "version": "1" },
+                "paths": {
+                    "/notes": { "post": {
+                        "operationId": "sendNotes",
+                        "requestBody": { "required": true, "content": { "multipart/mixed": {
+                            "itemSchema": { "type": "string", "minLength": 2 }
+                        } } },
+                        "responses": { "204": { "description": "ok" } }
+                    } },
+                    "/json": { "post": {
+                        "operationId": "sendJson",
+                        "requestBody": { "required": true, "content": { "application/json": {
+                            "schema": { "type": "string", "minLength": 2 }
+                        } } },
+                        "responses": { "204": { "description": "ok" } }
+                    } }
+                }
+            }),
+            json!({
+                "schemaVersion": 1,
+                "input": { "path": "./openapi.json" },
+                "output": "./generated",
+                "artifacts": { "types": true, "client": true, "validators": true },
+                "validation": { "engine": "generated", "request": true, "response": true, "unchecked": "allow" }
+            }),
+        );
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let json = files
+            .iter()
+            .find(|file| file.relative_path == "validators/operations/sendjson.ts")
+            .expect("the JSON body's check module");
+        assert!(
+            json.content
+                .contains("export function validateSendJsonRequestBody("),
+            "{}",
+            json.content
+        );
+        let paths = files
+            .iter()
+            .map(|file| file.relative_path.as_str())
+            .collect::<Vec<_>>();
+        assert!(
+            !paths.contains(&"validators/operations/sendnotes.ts"),
+            "{paths:#?}"
+        );
     }
 
     #[test]

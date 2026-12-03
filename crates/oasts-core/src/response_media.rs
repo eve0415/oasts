@@ -64,6 +64,8 @@ pub enum SequenceKind {
     SseJson,
     /// Server-sent events whose `data` stays text: the schema describes the whole event object, and `typed` says whether one was declared at all.
     SseText { typed: bool },
+    /// The parts of an OpenAPI 3.2 multipart body streamed by `itemSchema` (§4.14.3.1.1, §4.15.4.8): the schema describes each part.
+    Multipart,
 }
 
 impl SequenceKind {
@@ -72,7 +74,7 @@ impl SequenceKind {
         match self {
             Self::JsonLines => Some("json-lines"),
             Self::JsonSeq => Some("json-seq"),
-            Self::SseJson | Self::SseText { .. } => None,
+            Self::SseJson | Self::SseText { .. } | Self::Multipart => None,
         }
     }
 }
@@ -93,7 +95,9 @@ impl StreamKind {
             | Self::Sequence(
                 SequenceKind::JsonLines | SequenceKind::JsonSeq | SequenceKind::SseJson,
             ) => true,
-            Self::Sequence(SequenceKind::SseText { .. }) | Self::Raw => false,
+            Self::Sequence(SequenceKind::SseText { .. } | SequenceKind::Multipart) | Self::Raw => {
+                false
+            }
         }
     }
 
@@ -105,18 +109,20 @@ impl StreamKind {
             Self::Sequence(
                 SequenceKind::JsonLines
                 | SequenceKind::JsonSeq
-                | SequenceKind::SseText { typed: true },
+                | SequenceKind::SseText { typed: true }
+                | SequenceKind::Multipart,
             )
             | Self::Raw => false,
         }
     }
 
-    /// The word a per-item pipeline and its codec pair are named with: an event for server-sent events, an item for a JSON sequence.
+    /// The word a per-item pipeline and its codec pair are named with: an event for server-sent events, a part for a multipart stream, an item for a JSON sequence.
     pub(crate) fn item_noun(self) -> &'static str {
         match self {
             Self::Sse | Self::Sequence(SequenceKind::SseJson | SequenceKind::SseText { .. }) => {
                 "Event"
             }
+            Self::Sequence(SequenceKind::Multipart) => "Part",
             Self::Sequence(SequenceKind::JsonLines | SequenceKind::JsonSeq) | Self::Raw => "Item",
         }
     }
@@ -135,10 +141,24 @@ pub(crate) fn media_carries_json_value(media: &MediaType) -> bool {
 
 /// Whether this entry declares a schema a validator can be built from.
 /// Two shapes qualify: a JSON value the client holds whole, and a stream of items, whose schema describes each event's decoded `data` or each sequence item and so is checked once per item rather than once per body.
-/// A raw stream has no schema position at all, which is what the unchecked-data policy reports.
-pub(crate) fn media_has_validatable_schema(media: &MediaType) -> bool {
+/// A multipart stream qualifies only where its parts are checked at all (`multipart_item_checked`), and a raw stream has no schema position at all, which is what the unchecked-data policy reports.
+pub(crate) fn media_has_validatable_schema(
+    media: &MediaType,
+    checks: &impl MultipartItemChecks,
+) -> bool {
     media_carries_json_value(media)
-        || media_stream_kind(media).is_some_and(StreamKind::checks_items)
+        || match media_stream_kind(media) {
+            Some(StreamKind::Sequence(SequenceKind::Multipart)) => {
+                checks.multipart_item_checked(media)
+            }
+            stream => stream.is_some_and(StreamKind::checks_items),
+        }
+}
+
+/// Answers `multipart_item_checked` for one OpenAPI 3.2 multipart stream, so the client, validators, Zod and types artifacts agree on which streams check their parts.
+pub(crate) trait MultipartItemChecks {
+    /// Whether each part of an OpenAPI 3.2 multipart stream (`itemSchema`) is checked against the item schema: only when every media type the part may carry is JSON or `text/*`, its Encoding Object's `contentType` or else the default one of its value (§4.15.1.1), since a part carried as bytes decodes to a `Uint8Array` the item schema does not describe.
+    fn multipart_item_checked(&self, media: &MediaType) -> bool;
 }
 
 /// An OpenAPI 3.2 sequential media type is decided by the framing the parser derived from its essence.
@@ -156,6 +176,7 @@ pub(crate) fn media_stream_kind(media: &MediaType) -> Option<StreamKind> {
                 typed: media.schema_present,
             }))
         }
+        Some(Sequence::Multipart) => Some(StreamKind::Sequence(SequenceKind::Multipart)),
         None => legacy_stream_kind(&media.essence, media.streaming_marked),
     }
 }
@@ -174,7 +195,12 @@ fn legacy_stream_kind(essence: &str, streaming_marked: bool) -> Option<StreamKin
 pub(crate) fn sse_envelope(media: &MediaType) -> Option<&SchemaNode> {
     match &media.sequence {
         Some(Sequence::EventStream(SseData::Json { envelope })) => Some(envelope),
-        Some(Sequence::JsonLines | Sequence::JsonSeq | Sequence::EventStream(SseData::Text))
+        Some(
+            Sequence::JsonLines
+            | Sequence::JsonSeq
+            | Sequence::EventStream(SseData::Text)
+            | Sequence::Multipart,
+        )
         | None => None,
     }
 }
@@ -190,7 +216,7 @@ pub(crate) enum ResponseSchemaProjection {
 /// How an OpenAPI 3.2 multipart response's schema lays its parts out, as decoding by position reads it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum MultipartLayout {
-    /// Decoding by position does not apply: an earlier OpenAPI version, a media type range, or an ignored `itemSchema`.
+    /// Decoding by position does not apply: an earlier OpenAPI version, a media type range, or a stream of parts (`itemSchema`).
     NotPositional,
     /// The parts are decoded by position.
     Positional,
@@ -204,6 +230,8 @@ pub(crate) trait ResponseMediaProjector {
     fn response_schema_projection(&self, schema: &SchemaNode) -> ResponseSchemaProjection;
     /// The layout of a multipart response media type, decided by the same slot rules a request body encoded by position takes.
     fn multipart_layout(&self, media: &MediaType) -> MultipartLayout;
+    /// Whether an OpenAPI 3.2 `multipart/form-data` stream's item schema names no part: it is neither an object with exactly one property nor a caller-named item, as a slot of array-modelled form data must be (§4.14.5.3).
+    fn multipart_stream_names_no_part(&self, media: &MediaType) -> bool;
 }
 
 /// `text/event-stream` is a streaming branch whether or not it carries the mark, and its schema
@@ -306,6 +334,19 @@ fn response_media_diagnostic(
 ) -> Option<Diagnostic> {
     let projection = projector.response_schema_projection(&media.schema);
     let kind = classify_response_media(media, projector);
+    if kind == ResponseMediaKind::Streaming(StreamKind::Sequence(SequenceKind::Multipart))
+        && projector.multipart_stream_names_no_part(media)
+    {
+        return Some(source_diagnostic(
+            "OASTS5202",
+            format!(
+                "OpenAPI 3.2 multipart/form-data streamed by itemSchema needs its item schema to be an object with exactly one property, since the property name of each item populates its part's Content-Disposition name (OpenAPI 3.2 §4.14.5.3); the itemSchema of response media '{}' is not, so no part of the stream can be decoded",
+                media.essence
+            ),
+            &media.source,
+            Severity::Error,
+        ));
+    }
     if kind == ResponseMediaKind::Multipart
         && let MultipartLayout::UnnamedFormDataItem { index } = projector.multipart_layout(media)
     {
@@ -536,7 +577,6 @@ mod tests {
             encodings: Vec::new(),
             prefix_encodings: Vec::new(),
             item_encoding: None,
-            item_schema_ignored: false,
             streaming_marked: false,
             sequence,
             oas_version: crate::ir::OasVersion::V3_2,
@@ -584,6 +624,10 @@ mod tests {
                 ),
                 Some(StreamKind::Sequence(SequenceKind::SseText { typed: false })),
             ),
+            (
+                media("multipart/mixed", Some(Sequence::Multipart), true),
+                Some(StreamKind::Sequence(SequenceKind::Multipart)),
+            ),
             // With no framing, as before OpenAPI 3.2, the essence decides exactly as it always did.
             (
                 media("text/event-stream", None, true),
@@ -605,6 +649,7 @@ mod tests {
             StreamKind::Sequence(SequenceKind::SseJson),
             StreamKind::Sequence(SequenceKind::SseText { typed: true }),
             StreamKind::Sequence(SequenceKind::SseText { typed: false }),
+            StreamKind::Sequence(SequenceKind::Multipart),
             StreamKind::Raw,
         ];
         // (checks items, parses JSON, names SseEvent as a response, as a request body, noun)
@@ -615,6 +660,7 @@ mod tests {
             (true, true, true, true, "Event"),
             (true, false, false, false, "Event"),
             (true, false, true, true, "Event"),
+            (true, false, false, false, "Part"),
             (false, false, false, false, "Item"),
         ];
         for (kind, expected) in kinds.into_iter().zip(expected) {
@@ -633,6 +679,7 @@ mod tests {
         assert_eq!(SequenceKind::JsonLines.json_framing(), Some("json-lines"));
         assert_eq!(SequenceKind::JsonSeq.json_framing(), Some("json-seq"));
         assert_eq!(SequenceKind::SseJson.json_framing(), None);
+        assert_eq!(SequenceKind::Multipart.json_framing(), None);
     }
 
     #[test]

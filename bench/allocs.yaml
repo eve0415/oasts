@@ -264,9 +264,9 @@ keys:
         deallocs: 30
         allocBytes: 2788
       - stage: "emit"
-        allocs: 1335
+        allocs: 1346
         reallocs: 277
-        deallocs: 1308
+        deallocs: 1319
         allocBytes: 247088
     informational:
       peakBytes: 172674
@@ -324,14 +324,14 @@ keys:
         deallocs: 30
         allocBytes: 2788
       - stage: "clientModel"
-        allocs: 131
+        allocs: 156
         reallocs: 0
-        deallocs: 24
+        deallocs: 44
         allocBytes: 18194
       - stage: "emit"
-        allocs: 1380
+        allocs: 1384
         reallocs: 353
-        deallocs: 1311
+        deallocs: 1313
         allocBytes: 335446
     informational:
       peakBytes: 308618
@@ -359,9 +359,9 @@ keys:
         deallocs: 30
         allocBytes: 2788
       - stage: "clientModel"
-        allocs: 125
+        allocs: 150
         reallocs: 0
-        deallocs: 30
+        deallocs: 50
         allocBytes: 18020
       - stage: "emit"
         allocs: 1869
@@ -424,9 +424,9 @@ keys:
         deallocs: 71
         allocBytes: 8381
       - stage: "clientModel"
-        allocs: 722
+        allocs: 758
         reallocs: 34
-        deallocs: 182
+        deallocs: 209
         allocBytes: 89003
       - stage: "emit"
         allocs: 4050
@@ -459,9 +459,9 @@ keys:
         deallocs: 54
         allocBytes: 6781
       - stage: "clientModel"
-        allocs: 427
+        allocs: 482
         reallocs: 0
-        deallocs: 189
+        deallocs: 233
         allocBytes: 45476
       - stage: "emit"
         allocs: 2964

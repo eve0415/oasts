@@ -26,28 +26,32 @@
 use foldhash::{HashSet, HashSetExt};
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::client::{parenthesize_slot, schema_array_items};
+use super::client::{
+    PartSender, collect_positional_part_import, field_payload, parenthesize_slot,
+    render_positional_part_input, schema_array_items, write_part_headers, write_positional_part,
+};
 use super::paths::relative_import;
 use super::{
     Emission, EmissionModel, Emitter as TypesEmitter, EmitterFactory, GeneratedFile,
-    ParameterGroup, Registrar, SequenceSide, TypeAxis, TypePosition, assign_import_aliases,
-    emit_in_parallel, import_clause, import_extension, merge_emission, parameter_group_name,
-    render_property_key, render_ts_string, render_ts_value,
+    NULL_EXCLUDING_GENERIC, ParameterGroup, Registrar, SequenceSide, TypeAxis, TypePosition,
+    assign_import_aliases, emit_in_parallel, import_clause, import_extension, merge_emission,
+    parameter_group_name, render_property_key, render_ts_string, render_ts_value,
     runtime_assets::rewrite_relative_ts_imports, uppercase_first, warning_diagnostic,
     write_source_metadata,
 };
 use crate::client_model::{
     BodyPlan, FieldFraming, FieldSerializationPlan, FormFieldPlan, FormPropertiesError, HelperId,
-    NestedPartsPlan, ParameterPlan, PartMediaPlan, PartNaming, PartPosition, PayloadKind,
-    PositionalPartPlan, PositionalPartsPlan, PrimitiveDomainProjector, QuerystringMediaClass,
-    body_plan_for_media, build_body_plan, classify_querystring_media, collect_form_properties,
-    encodes_by_position, form_fields, parameter_plan, reachable_api_key_names,
+    NestedPartsPlan, ParameterPlan, PartMediaPlan, PartNaming, PartPosition, PartValueType,
+    PayloadKind, PositionalPartPlan, PositionalPartsPlan, PrimitiveDomainProjector,
+    QuerystringMediaClass, body_plan_for_media, build_body_plan, classify_querystring_media,
+    collect_form_properties, encodes_by_position, form_fields, handler_stream_part, parameter_plan,
+    reachable_api_key_names,
 };
 use crate::composition::{finite_values, json_equal};
 use crate::diag::Diagnostic;
 use crate::ir::{
-    AdditionalProperties, MethodKind, Operation, Param, ParamLocation, ParamStyle, PrimitiveType,
-    ResponseStatus, SchemaNode, Segment, SegmentPart, ServerEntry, SourceRef,
+    AdditionalProperties, MethodKind, OasVersion, Operation, Param, ParamLocation, ParamStyle,
+    PrimitiveType, ResponseStatus, SchemaNode, Segment, SegmentPart, ServerEntry, SourceRef,
 };
 use crate::loader::HEX_DIGITS;
 use crate::response_media::{
@@ -85,6 +89,9 @@ const CODE_UNCONSTRAINED_FORM_BODY: &str = "OASTS6207";
 
 /// One response content type is written two different ways across an operation's statuses, and a handler frames each content type one way, so the artifact emits no handler for the operation.
 const CODE_CONFLICTING_RESPONSE_FRAMING: &str = "OASTS6209";
+
+/// An OpenAPI 3.2 multipart response streamed by an `itemSchema` that admits no part, so its handler can return no part and a multipart body carries at least one (RFC 2046 §5.1.1). The handler is still emitted.
+const CODE_EMPTY_RESPONSE_STREAM: &str = "OASTS6210";
 
 const MAX_PARAMETER_SHAPE_DEPTH: usize = 10;
 
@@ -343,14 +350,12 @@ fn emit_paths(
             }
             for response in &operation.responses {
                 for media in &response.media_types {
-                    if response_body_uses_schema(media, projector) {
-                        renderer.collect_operation_imports(
-                            &media.schema,
-                            TypePosition::Response,
-                            response_body_axis(media, projector),
-                            &mut component_imports,
-                        );
-                    }
+                    collect_response_body_imports(
+                        &renderer,
+                        media,
+                        projector,
+                        &mut component_imports,
+                    );
                 }
             }
         }
@@ -365,7 +370,7 @@ fn emit_paths(
         reserved.insert(SSE_EVENT_BINDING);
     }
     for operation in &operations {
-        reserved.extend(handler_stream_globals(operation));
+        reserved.extend(handler_stream_globals(operation, projector));
     }
     reserved.extend(super::representation_globals(&model.config.types));
     let (aliases, diagnostics) =
@@ -595,10 +600,13 @@ fn emit_operation(
         emission.diagnostics.extend(response_transform_diagnostics);
         return;
     }
-    if let Some(diagnostic) = response_framing_conflict(operation, projector) {
+    if let Some(diagnostic) = response_framing_conflict(model, operation, projector) {
         emission.diagnostics.push(diagnostic);
         return;
     }
+    emission
+        .diagnostics
+        .extend(empty_response_stream_diagnostics(operation, projector));
 
     let stem = uppercase_first(allocated_name);
     let response_name = format!("{stem}Response");
@@ -609,19 +617,7 @@ fn emit_operation(
         let renderer = factory.worker();
         for response in &operation.responses {
             for media in &response.media_types {
-                // Byte-oriented media render as `Uint8Array` or a stream of it, so the schema's
-                // components are named nowhere in the module — importing them anyway leaves an
-                // unread binding in the consumer's compile. `paths.ts` already reads the same
-                // predicate; this is the site that did not.
-                if !response_body_uses_schema(media, projector) {
-                    continue;
-                }
-                renderer.collect_operation_imports(
-                    &media.schema,
-                    TypePosition::Response,
-                    response_body_axis(media, projector),
-                    &mut component_imports,
-                );
+                collect_response_body_imports(&renderer, media, projector, &mut component_imports);
             }
         }
         for schema in operation.parameter_schemas() {
@@ -645,7 +641,7 @@ fn emit_operation(
         if responses_name_sse_event(operation, projector) {
             reserved.insert(SSE_EVENT_BINDING);
         }
-        reserved.extend(handler_stream_globals(operation));
+        reserved.extend(handler_stream_globals(operation, projector));
         reserved.extend(super::representation_globals(&model.config.types));
         reserved.extend(super::querystring_globals(model, operation));
         let (aliases, diagnostics) =
@@ -835,7 +831,7 @@ fn emit_operation(
         output.push_str(".baseUrl");
     }
     output.push_str(";\n  const responsePayloads = ");
-    output.push_str(&response_payload_map(operation, projector));
+    output.push_str(&response_payload_map(model, operation, projector));
     output.push_str(" as const;\n  const pathPattern = ");
     output.push_str(&render_ts_string(&pattern));
     output.push_str(";\n");
@@ -941,11 +937,12 @@ fn plan_projected_body(
     };
     let mut diagnostics = Vec::new();
     for media in &body.media_types {
-        // Array-modelled form data names its parts by position, not by properties.
+        // Array-modelled form data names its parts by position, not by properties, and a form-data stream names each part by its item schema.
         if matches!(
             media.essence.as_str(),
             "application/x-www-form-urlencoded" | "multipart/form-data"
-        ) && !encodes_by_position(media, projector)
+        ) && media.sequence.is_none()
+            && !encodes_by_position(media, projector)
             && let Err(error) = collect_form_properties(&media.schema, projector)
         {
             let reason = match error {
@@ -1224,6 +1221,16 @@ fn inspect_body_projection(
                 }
             }
         }
+        BodyPlan::MultipartSequence { part, .. } => {
+            if let Some(transform) = part_transform(model, &part.value) {
+                diagnostics.push(body_projection_diagnostic(
+                    &part.value.source,
+                    &format!(
+                        "every multipart part of the stream applies {transform} transform this artifact does not reproduce: MSW handlers import only the types artifact and their own kernel, so the client's codecs are out of reach"
+                    ),
+                ));
+            }
+        }
         BodyPlan::ContentTypeDiscriminated { arms, .. } => {
             for arm in arms {
                 inspect_body_projection(model, &arm.plan, diagnostics);
@@ -1344,16 +1351,56 @@ fn response_transform_diagnostics(
     let mut diagnostics = Vec::new();
     for response in &operation.responses {
         for media in &response.media_types {
+            // A multipart stream's parts are written by their own payload kinds, and a part the kernel cannot frame refuses the operation.
+            let part;
+            let schema = match handler_stream_part_of(media, projector) {
+                Err(reason) => {
+                    diagnostics.push(response_body_projection_diagnostic(
+                        &media.source,
+                        &format!(
+                            "response '{}' media '{}' is streamed by its itemSchema, but {reason}",
+                            response_status_key(&response.status),
+                            media.full
+                        ),
+                    ));
+                    continue;
+                }
+                Ok(Some(stream_part)) => {
+                    // A text part is written with `String`, which keeps a bigint's digits but writes a `Date` or a Temporal value in a form its item schema does not describe.
+                    if part_writes_text(&stream_part.value)
+                        && super::client::reaches_non_integer_transform(
+                            model,
+                            &stream_part.value.schema,
+                        )
+                    {
+                        diagnostics.push(response_body_projection_diagnostic(
+                            &media.source,
+                            &format!(
+                                "response '{}' media '{}' applies a date/time transform this artifact does not reproduce: the kernel writes each text part from its value as a string, and MSW handlers import only the types artifact and their own kernel, so the client's codecs are out of reach",
+                                response_status_key(&response.status),
+                                media.full
+                            ),
+                        ));
+                        continue;
+                    }
+                    if !part_writes_json(&stream_part.value) {
+                        continue;
+                    }
+                    part = stream_part;
+                    &part.value.schema
+                }
+                Ok(None) => &media.schema,
+            };
             // Every payload the kernel writes from a typed value: with `JSON.stringify`, which throws on a `bigint`, or as a text event, whose `retry` must be a number.
             if !matches!(
                 response_payload_kind(media, projector),
-                "json" | "json-lines" | "json-seq" | "sse-json" | "sse-text"
+                "json" | "json-lines" | "json-seq" | "sse-json" | "sse-text" | "multipart-stream"
             ) {
                 continue;
             }
             if model
                 .transform_facts()
-                .reaches_kind(&media.schema, TransformKind::IntegerBigInt)
+                .reaches_kind(schema, TransformKind::IntegerBigInt)
             {
                 diagnostics.push(response_body_projection_diagnostic(
                     &media.source,
@@ -1367,6 +1414,45 @@ fn response_transform_diagnostics(
         }
     }
     diagnostics
+}
+
+/// The part an MSW handler frames each item of an OpenAPI 3.2 multipart stream response as: `Ok(None)` for a media type that is no such stream, and the reason the kernel cannot frame it when it cannot.
+fn handler_stream_part_of(
+    media: &crate::ir::MediaType,
+    projector: &PrimitiveDomainProjector<'_>,
+) -> Result<Option<PositionalPartPlan>, &'static str> {
+    if !matches!(
+        classify_response_media(media, projector),
+        ResponseMediaKind::Streaming(StreamKind::Sequence(SequenceKind::Multipart))
+    ) {
+        return Ok(None);
+    }
+    let part =
+        handler_stream_part(media, projector).ok_or("its item names no part of the form data")?;
+    if part.value.nested.is_some() {
+        return Err(
+            "each part carries a multipart body of its own, which a handler does not frame",
+        );
+    }
+    Ok(Some(part))
+}
+
+/// Whether the kernel writes some value of a part as text: under a text media it admits, or as the text a styled primitive of form data is.
+fn part_writes_text(field: &FormFieldPlan) -> bool {
+    field_payload(field) == "text"
+        || field
+            .serialization
+            .content_media()
+            .is_some_and(|media| media.payloads.contains(&PayloadKind::Text))
+}
+
+/// Whether the kernel writes some value of a part with `JSON.stringify`: under a JSON media it admits, or as the JSON a styled part of form data is.
+fn part_writes_json(field: &FormFieldPlan) -> bool {
+    field_payload(field) == "json"
+        || field
+            .serialization
+            .content_media()
+            .is_some_and(|media| media.payloads.contains(&PayloadKind::Json))
 }
 
 /// The operation streams, so this artifact emits nothing for it. Warning severity is the whole
@@ -1436,7 +1522,8 @@ fn render_request_body_descriptor(
         | BodyPlan::Sequence { .. }
         | BodyPlan::FormUrlencoded { .. }
         | BodyPlan::Multipart { .. }
-        | BodyPlan::PositionalMultipart { .. } => {
+        | BodyPlan::PositionalMultipart { .. }
+        | BodyPlan::MultipartSequence { .. } => {
             output.push_str("    ");
             write_request_body_media_descriptor(&mut output, model, plan)?;
             output.push_str(",\n");
@@ -1455,6 +1542,7 @@ fn write_request_body_media_descriptor(
         BodyPlan::Json { media, source, .. } => (media, "json", source),
         BodyPlan::TopLevelText { media, source, .. } => (media, "text", source),
         BodyPlan::TopLevelBinary { media, source, .. } => (media, "binary", source),
+        BodyPlan::MultipartSequence { media, source, .. } => (media, "multipart-stream", source),
         BodyPlan::PositionalMultipart { media, source, .. } => {
             (media, "multipart-positional", source)
         }
@@ -1503,6 +1591,13 @@ fn write_request_body_media_descriptor(
     } else if let BodyPlan::PositionalMultipart { parts, .. } = plan {
         output.push_str(", parts: ");
         write_positional_parts_descriptor(output, model, parts)?;
+    } else if let BodyPlan::MultipartSequence { part, limit, .. } = plan {
+        output.push_str(", part: ");
+        write_positional_part_members(output, model, part)?;
+        // A streamed part's declared headers reach the handler, which requires them as the client does.
+        write_part_headers(output, &part.headers);
+        output.push_str(" }, limit: ");
+        output.push_str(&limit.to_string());
     }
     output.push_str(" }");
     Ok(())
@@ -1541,6 +1636,17 @@ fn write_positional_part_descriptor(
     model: &EmissionModel<'_>,
     part: &PositionalPartPlan,
 ) -> Result<(), (SourceRef, String)> {
+    write_positional_part_members(output, model, part)?;
+    output.push_str(" }");
+    Ok(())
+}
+
+/// A positional part descriptor up to its closing brace: its naming, its content, its filename flag and its nested parts.
+fn write_positional_part_members(
+    output: &mut String,
+    model: &EmissionModel<'_>,
+    part: &PositionalPartPlan,
+) -> Result<(), (SourceRef, String)> {
     output.push_str("{ naming: ");
     match &part.naming {
         PartNaming::Unnamed => output.push_str("{ kind: \"unnamed\" }"),
@@ -1555,9 +1661,7 @@ fn write_positional_part_descriptor(
     if part.value.wrapper.filename {
         output.push_str(", filename: true");
     }
-    write_nested_parts_descriptor(output, model, &part.value)?;
-    output.push_str(" }");
-    Ok(())
+    write_nested_parts_descriptor(output, model, &part.value)
 }
 
 /// A nested part's `nested` member: the positional parts or the fields its own body decodes by.
@@ -1874,6 +1978,11 @@ fn render_request_body_type(
         ),
         BodyPlan::TopLevelText { .. } => "string".to_owned(),
         BodyPlan::TopLevelBinary { .. } => "Uint8Array".to_owned(),
+        // The kernel decodes the parts lazily as the resolver iterates them.
+        BodyPlan::MultipartSequence { part, .. } => format!(
+            "AsyncIterable<{}>",
+            render_stream_request_part_type(renderer, model, part, indent)
+        ),
         BodyPlan::PositionalMultipart { parts, .. } => {
             render_positional_handler_type(renderer, model, parts, indent)
         }
@@ -2029,12 +2138,10 @@ fn render_positional_handler_type(
     indent: usize,
 ) -> String {
     let slot = |part: &PositionalPartPlan| {
-        let value = render_part_value_type(renderer, model, &part.value, indent);
-        match &part.naming {
-            PartNaming::Unnamed => value,
-            PartNaming::Named(name) => format!("{{ {}: {value} }}", render_property_key(name)),
-            PartNaming::Caller => format!("{{ [name: string]: {value} }}"),
-        }
+        render_named_part_type(
+            &part.naming,
+            render_part_value_type(renderer, model, &part.value, indent),
+        )
     };
     let mut slots = parts
         .prefix
@@ -2052,6 +2159,45 @@ fn render_positional_handler_type(
         slots.push(format!("...{}[]", parenthesize_slot(slot(rest))));
     }
     format!("[{}]", slots.join(", "))
+}
+
+/// A decoded part's value under its naming: the value itself for an unnamed part, and the one-member object its name keys for a part of array-modelled form data (OAS 3.2 §4.14.5.3).
+fn render_named_part_type(naming: &PartNaming, value: String) -> String {
+    match naming {
+        PartNaming::Unnamed => value,
+        PartNaming::Named(name) => format!("{{ {}: {value} }}", render_property_key(name)),
+        PartNaming::Caller => format!("{{ [name: string]: {value} }}"),
+    }
+}
+
+/// One item a handler reads from a streamed multipart request body: a part decoded as a part ordered by position is, and for an unnamed part that declares headers a `{ body, headers }` wrapper carrying each header's received text, the required ones always present.
+fn render_stream_request_part_type(
+    renderer: &TypesEmitter<'_, '_>,
+    model: &EmissionModel<'_>,
+    part: &PositionalPartPlan,
+    indent: usize,
+) -> String {
+    let value = render_named_part_type(
+        &part.naming,
+        render_part_value_type(renderer, model, &part.value, indent),
+    );
+    // A part of form data declares no header a handler reads (`PositionalPartPlan::headers`).
+    if part.headers.is_empty() {
+        return value;
+    }
+    let headers = part
+        .headers
+        .iter()
+        .map(|header| {
+            format!(
+                "{}{}: string",
+                render_property_key(&header.name),
+                if header.required { "" } else { "?" }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    format!("{{ body: {value}; headers: {{ {headers} }} }}")
 }
 
 fn collect_request_body_imports(
@@ -2094,6 +2240,9 @@ fn collect_request_body_imports(
             for part in parts.prefix.iter().chain(&parts.rest) {
                 collect_part_imports(renderer, &part.value, imports);
             }
+        }
+        BodyPlan::MultipartSequence { part, .. } => {
+            collect_part_imports(renderer, &part.value, imports);
         }
         BodyPlan::ContentTypeDiscriminated { arms, .. } => {
             for arm in arms {
@@ -2814,9 +2963,21 @@ fn response_body_type(
     if matches!(response_payload_kind(media, projector), "stream") {
         return "ReadableStream<Uint8Array>".to_owned();
     }
+    // The kernel frames a multipart stream's parts under a boundary it chooses, so the resolver returns the parts alone, never bytes it framed.
+    if let Ok(Some(part)) = handler_stream_part_of(media, projector) {
+        let item = render_positional_part_input(
+            renderer,
+            PartSender::Handler,
+            &part,
+            4,
+            TypeAxis::Application,
+        );
+        return format!("AsyncIterable<{item}> | Iterable<{item}>");
+    }
     // An OpenAPI 3.2 sequential body is either the items, which the kernel frames, or bytes the resolver already framed.
     if let ResponseMediaKind::Streaming(StreamKind::Sequence(kind)) =
         classify_response_media(media, projector)
+        && kind != SequenceKind::Multipart
     {
         let item = renderer.sequence_item_type(
             kind,
@@ -2841,19 +3002,32 @@ fn response_body_type(
 }
 
 /// The TypeScript globals this artifact names for an operation's streams, reserved in its modules so a component of the same name is aliased away from the global instead of shadowing it.
-/// A sequential response body is `ReadableStream<Uint8Array> | AsyncIterable<Item> | Iterable<Item>` and any other streaming one `ReadableStream<Uint8Array>`; a JSON Lines or JSON text sequence request body reaches the resolver as `AsyncIterable<Item>`, and every other streaming request body gets no handler.
-fn handler_stream_globals(operation: &Operation) -> BTreeSet<&'static str> {
+/// A sequential response body is `ReadableStream<Uint8Array> | AsyncIterable<Item> | Iterable<Item>`, a multipart stream's `AsyncIterable<Part> | Iterable<Part>`, whose part may name `NonNullable`, and any other streaming one `ReadableStream<Uint8Array>`; a JSON Lines, JSON text sequence or multipart stream request body reaches the resolver as `AsyncIterable<Item>`, and every other streaming request body gets no handler.
+fn handler_stream_globals(
+    operation: &Operation,
+    projector: &PrimitiveDomainProjector<'_>,
+) -> BTreeSet<&'static str> {
     let mut globals = BTreeSet::new();
-    for kind in operation
+    for media in operation
         .responses
         .iter()
         .flat_map(|response| &response.media_types)
-        .filter_map(media_stream_kind)
     {
+        let Some(kind) = media_stream_kind(media) else {
+            continue;
+        };
         globals.extend(match kind {
+            StreamKind::Sequence(SequenceKind::Multipart) => {
+                ["AsyncIterable", "Iterable"].as_slice()
+            }
             StreamKind::Sequence(_) => ["AsyncIterable", "Iterable", "ReadableStream"].as_slice(),
             StreamKind::Sse | StreamKind::Raw => ["ReadableStream"].as_slice(),
         });
+        if let Ok(Some(part)) = handler_stream_part_of(media, projector)
+            && part.value.value_type == PartValueType::WithoutNull
+        {
+            globals.insert(NULL_EXCLUDING_GENERIC);
+        }
     }
     let sequence_body = operation
         .request_body
@@ -2863,7 +3037,7 @@ fn handler_stream_globals(operation: &Operation) -> BTreeSet<&'static str> {
             matches!(
                 media_stream_kind(media),
                 Some(StreamKind::Sequence(
-                    SequenceKind::JsonLines | SequenceKind::JsonSeq
+                    SequenceKind::JsonLines | SequenceKind::JsonSeq | SequenceKind::Multipart
                 ))
             )
         });
@@ -2888,7 +3062,10 @@ fn response_body_axis(
             StreamKind::Sse
             | StreamKind::Raw
             | StreamKind::Sequence(
-                SequenceKind::JsonLines | SequenceKind::JsonSeq | SequenceKind::SseJson,
+                SequenceKind::JsonLines
+                | SequenceKind::JsonSeq
+                | SequenceKind::SseJson
+                | SequenceKind::Multipart,
             ),
         )
         | ResponseMediaKind::Json
@@ -2956,6 +3133,8 @@ fn response_payload_kind(
             SequenceKind::JsonSeq => "json-seq",
             SequenceKind::SseJson => "sse-json",
             SequenceKind::SseText { .. } => "sse-text",
+            // The kernel frames each part the resolver returns, by the part descriptor `response_payload_literal` adds.
+            SequenceKind::Multipart => "multipart-stream",
         },
         ResponseMediaKind::Xml
         | ResponseMediaKind::Multipart
@@ -2967,7 +3146,9 @@ fn response_payload_kind(
 
 /// The first response content type an operation writes two different ways, as a refusal: the handler tells the kernel one payload kind per content type, so one of the two would be framed wrongly.
 /// OpenAPI 3.2 JSON-data events under one status and text-data events under another, both `text/event-stream`, are the usual case, and a streaming-marked byte body beside a buffered one of the same content type is another.
+/// Two multipart streams of one content type conflict as well when their parts are framed by different plans, a 200 and a 206 with different `itemSchema` or `itemEncoding`, so the whole payload each is written as is compared.
 fn response_framing_conflict(
+    model: &EmissionModel<'_>,
     operation: &Operation,
     projector: &PrimitiveDomainProjector<'_>,
 ) -> Option<Diagnostic> {
@@ -2980,29 +3161,84 @@ fn response_framing_conflict(
     {
         for media in &response.media_types {
             let kind = response_payload_kind(media, projector);
-            let (first_kind, first_status) = *first
+            let payload = response_payload_literal(model, media, projector);
+            let (first_kind, first_payload, first_status) = first
                 .entry(media.full.as_str())
-                .or_insert((kind, &response.status));
-            if first_kind != kind {
-                return Some(warning_diagnostic(
-                    CODE_CONFLICTING_RESPONSE_FRAMING,
-                    format!(
-                        "response media '{}' is written as '{first_kind}' under response '{}' and as '{kind}' under response '{}', but a handler frames each content type one way, so no handler is emitted",
-                        media.full,
-                        response_status_key(first_status),
-                        response_status_key(&response.status)
-                    ),
-                    &media.source,
-                ));
+                .or_insert_with(|| (kind, payload.clone(), &response.status));
+            if *first_payload == payload {
+                continue;
             }
+            let written = if *first_kind == kind {
+                format!(
+                    "framed by one part plan under response '{}' and by another",
+                    response_status_key(first_status)
+                )
+            } else {
+                format!(
+                    "written as '{first_kind}' under response '{}' and as '{kind}'",
+                    response_status_key(first_status)
+                )
+            };
+            return Some(warning_diagnostic(
+                CODE_CONFLICTING_RESPONSE_FRAMING,
+                format!(
+                    "response media '{}' is {written} under response '{}', but a handler frames each content type one way, so no handler is emitted",
+                    media.full,
+                    response_status_key(&response.status)
+                ),
+                &media.source,
+            ));
         }
     }
     None
 }
 
+/// A warning for each OpenAPI 3.2 multipart response, on a status that carries a body, streamed by an `itemSchema` that admits no part: its handler is typed to return no part, and the kernel refuses a multipart body without one (RFC 2046 §5.1.1), as the client's request side says with OASTS5119.
+fn empty_response_stream_diagnostics(
+    operation: &Operation,
+    projector: &PrimitiveDomainProjector<'_>,
+) -> Vec<Diagnostic> {
+    operation
+        .responses
+        .iter()
+        .filter(|response| !statically_bodyless(&operation.method, &response.status))
+        .flat_map(|response| {
+            response
+                .media_types
+                .iter()
+                .map(move |media| (response, media))
+        })
+        .filter(|(_, media)| {
+            media.oas_version >= OasVersion::V3_2
+                && matches!(handler_stream_part_of(media, projector), Ok(Some(_)))
+                && matches!(
+                    projector
+                        .resolve_schema(&media.schema)
+                        .unwrap_or(&media.schema),
+                    SchemaNode::Never { .. }
+                )
+        })
+        .map(|(response, media)| {
+            warning_diagnostic(
+                CODE_EMPTY_RESPONSE_STREAM,
+                format!(
+                    "response '{}' media '{}' streams its parts by itemSchema but its item schema admits no part, and a multipart body carries at least one part (RFC 2046 §5.1.1), so every response the handler returns under this media fails",
+                    response_status_key(&response.status),
+                    media.full
+                ),
+                &media.source,
+            )
+        })
+        .collect()
+}
+
 /// The declared media-to-payload map an operation's handler passes to the kernel, so the kernel
 /// never has to classify a content type itself.
-fn response_payload_map(operation: &Operation, projector: &PrimitiveDomainProjector<'_>) -> String {
+fn response_payload_map(
+    model: &EmissionModel<'_>,
+    operation: &Operation,
+    projector: &PrimitiveDomainProjector<'_>,
+) -> String {
     let mut seen = BTreeMap::new();
     // Statuses that carry a body decide each content type's framing, which `response_framing_conflict` has already made unique; a status Fetch delivers bodyless only fills in a content type no other status declares.
     let (bodyless, bodied): (Vec<_>, Vec<_>) = operation
@@ -3012,7 +3248,7 @@ fn response_payload_map(operation: &Operation, projector: &PrimitiveDomainProjec
     for response in bodied.into_iter().chain(bodyless) {
         for media in &response.media_types {
             seen.entry(media.full.clone())
-                .or_insert_with(|| response_payload_kind(media, projector));
+                .or_insert_with(|| response_payload_literal(model, media, projector));
         }
     }
     let entries = seen
@@ -3021,10 +3257,55 @@ fn response_payload_map(operation: &Operation, projector: &PrimitiveDomainProjec
         // value position sets the prototype instead of creating an own property; a media type can
         // never spell that today (the parser requires a `/`), so this is consistency rather than a
         // live hole — and consistency is what stops it becoming one.
-        .map(|(media, kind)| format!("[{}]: \"{kind}\"", render_ts_string(&media)))
+        .map(|(media, payload)| format!("[{}]: {payload}", render_ts_string(&media)))
         .collect::<Vec<_>>()
         .join(", ");
     format!("{{ {entries} }}")
+}
+
+/// The payload the kernel is told one declared response media is written as: its kind, and for an OpenAPI 3.2 multipart stream an object that adds the media the kernel appends its boundary to and the part it frames each item as.
+fn response_payload_literal(
+    model: &EmissionModel<'_>,
+    media: &crate::ir::MediaType,
+    projector: &PrimitiveDomainProjector<'_>,
+) -> String {
+    let Ok(Some(part)) = handler_stream_part_of(media, projector) else {
+        return render_ts_string(response_payload_kind(media, projector));
+    };
+    // The kernel chooses the boundary, so a declared one is dropped here. Only a concrete `multipart/*` key streams by its `itemSchema`, which parses.
+    let sent = crate::media::canonical_without_parameter(&media.full, "boundary")
+        .expect("a multipart stream media type is well formed");
+    let mut output = String::from("{ kind: \"multipart-stream\", media: ");
+    output.push_str(&render_ts_string(&sent));
+    output.push_str(", part: ");
+    write_positional_part(&mut output, model, &part);
+    output.push_str(" }");
+    output
+}
+
+/// The response body components a handler module names: a multipart stream's through the part it sends, any other schema-typed body's through its schema, and none for bytes, which render as `Uint8Array` or a stream of it, so importing them anyway would leave an unread binding in the consumer's compile.
+fn collect_response_body_imports(
+    renderer: &TypesEmitter<'_, '_>,
+    media: &crate::ir::MediaType,
+    projector: &PrimitiveDomainProjector<'_>,
+    imports: &mut BTreeMap<String, BTreeSet<String>>,
+) {
+    if let Ok(Some(part)) = handler_stream_part_of(media, projector) {
+        collect_positional_part_import(
+            renderer,
+            PartSender::Handler,
+            &part,
+            TypeAxis::Application,
+            imports,
+        );
+    } else if response_body_uses_schema(media, projector) {
+        renderer.collect_operation_imports(
+            &media.schema,
+            TypePosition::Response,
+            response_body_axis(media, projector),
+            imports,
+        );
+    }
 }
 
 /// The union MSW is told the handler can respond with, which is what turns on its own
@@ -3671,7 +3952,7 @@ paths:
           required: true
           content:
             text/plain:
-              schema: { $ref: "#/components/schemas/NonNullable" }
+              schema: { $ref: '#/components/schemas/NonNullable' }
       responses: { "204": { description: ok } }
 "##;
         let files = generate(document, MSW_CONFIG);
@@ -4855,6 +5136,944 @@ paths:
             ),
             "{handler}"
         );
+    }
+
+    #[test]
+    fn a_multipart_response_streamed_by_item_schema_frames_each_range_with_its_headers() {
+        // OAS 3.2 §4.15.4.9: the resolver returns each range with its Content-Range, and the kernel frames them under a boundary it chooses.
+        let document = r#"
+openapi: 3.2.0
+info: { title: Byte ranges, version: 1.0.0 }
+paths:
+  /video:
+    get:
+      operationId: readVideo
+      responses:
+        "206":
+          description: ok
+          content:
+            multipart/byteranges:
+              itemSchema: { $comment: A single range of bytes from a video }
+              itemEncoding:
+                contentType: video/mp4
+                headers:
+                  Content-Range: { required: true, schema: { type: string } }
+"#;
+        let files = generate(document, MSW_CONFIG);
+        let handler = generated(&files, "msw/handlers/readvideo.ts");
+        assert!(
+            handler.contains(
+                "| { match: 206; status: 206; contentType: \"multipart/byteranges\"; body: AsyncIterable<{ body: Uint8Array; headers: { \"Content-Range\": string } }> | Iterable<{ body: Uint8Array; headers: { \"Content-Range\": string } }> };"
+            ),
+            "{handler}"
+        );
+        assert!(
+            handler.contains(
+                "const responsePayloads = { [\"multipart/byteranges\"]: { kind: \"multipart-stream\", media: \"multipart/byteranges\", part: { naming: { kind: \"unnamed\" }, payload: \"binary\", contentType: { kind: \"fixed\", value: \"video/mp4\" }, wrapper: true, headers: [{ name: \"Content-Range\", required: true }] } } } as const;"
+            ),
+            "{handler}"
+        );
+        assert!(!handler.contains("ReadableStream"), "{handler}");
+    }
+
+    #[test]
+    fn a_multipart_response_streamed_by_item_schema_takes_each_image_as_bytes() {
+        // OAS 3.2 §4.15.4.8 as a response: each image is one part, and a boundary the key declares is the kernel's to choose, so the payload drops it.
+        let document = r#"
+openapi: 3.2.0
+info: { title: Images, version: 1.0.0 }
+paths:
+  /images:
+    get:
+      operationId: readImages
+      responses:
+        "200":
+          description: ok
+          content:
+            "multipart/mixed; boundary=declared":
+              itemSchema: { $comment: A single data image from the device }
+              itemEncoding: { contentType: image/jpg }
+"#;
+        let files = generate(document, MSW_CONFIG);
+        let handler = generated(&files, "msw/handlers/readimages.ts");
+        assert!(
+            handler.contains(
+                "| { match: 200; status: 200; contentType: \"multipart/mixed;boundary=declared\"; body: AsyncIterable<Uint8Array> | Iterable<Uint8Array> };"
+            ),
+            "{handler}"
+        );
+        assert!(
+            handler.contains(
+                "const responsePayloads = { [\"multipart/mixed;boundary=declared\"]: { kind: \"multipart-stream\", media: \"multipart/mixed\", part: { naming: { kind: \"unnamed\" }, payload: \"binary\", contentType: { kind: \"fixed\", value: \"image/jpg\" }, wrapper: false } } } as const;"
+            ),
+            "{handler}"
+        );
+    }
+
+    #[test]
+    fn a_streamed_response_part_takes_its_response_type_and_imports_it() {
+        // The handler sends the part, so its JSON value is the item schema in the response position: `readOnly` members stay and `writeOnly` ones go.
+        let document = r#"
+openapi: 3.2.0
+info: { title: Events, version: 1.0.0 }
+paths:
+  /events:
+    get:
+      operationId: readEvents
+      responses:
+        "200":
+          description: ok
+          content:
+            multipart/mixed:
+              itemSchema:
+                type: object
+                required: [id, at]
+                properties:
+                  id: { type: string, readOnly: true }
+                  secret: { type: string, writeOnly: true }
+                  at: { $ref: '#/components/schemas/Stamp' }
+              itemEncoding: { contentType: application/json }
+components:
+  schemas:
+    Stamp: { type: string }
+"#;
+        let files = generate(document, MSW_CONFIG);
+        let handler = generated(&files, "msw/handlers/readevents.ts");
+        assert!(
+            handler.contains("import type { Stamp } from \"../../types/components/stamp.js\";\n"),
+            "{handler}"
+        );
+        assert!(
+            handler.contains(
+                "body: AsyncIterable<{\n      id: string;\n      at: Stamp;\n    }> | Iterable<{\n      id: string;\n      at: Stamp;\n    }> };"
+            ),
+            "{handler}"
+        );
+        assert!(
+            handler.contains(
+                "part: { naming: { kind: \"unnamed\" }, payload: \"json\", contentType: { kind: \"fixed\", value: \"application/json\" }, wrapper: false }"
+            ),
+            "{handler}"
+        );
+        let paths = generated(&files, "msw/paths.ts");
+        assert!(
+            paths.contains("import type { Stamp } from \"../types/components/stamp.js\";\n"),
+            "{paths}"
+        );
+    }
+
+    #[test]
+    fn a_streamed_form_data_response_part_is_keyed_by_its_name() {
+        // OAS 3.2 §4.14.5.3 applied to `itemSchema`: each item is the one-member object its part's name keys.
+        let document = r#"
+openapi: 3.2.0
+info: { title: Uploads, version: 1.0.0 }
+paths:
+  /photos:
+    get:
+      operationId: readPhotos
+      responses:
+        "200":
+          description: ok
+          content:
+            multipart/form-data:
+              itemSchema:
+                type: object
+                required: [photo]
+                properties:
+                  photo: {}
+              itemEncoding: { contentType: image/png }
+"#;
+        let files = generate(document, MSW_CONFIG);
+        let handler = generated(&files, "msw/handlers/readphotos.ts");
+        assert!(
+            handler.contains(
+                "body: AsyncIterable<{ photo: Uint8Array }> | Iterable<{ photo: Uint8Array }> };"
+            ),
+            "{handler}"
+        );
+        assert!(
+            handler.contains(
+                "part: { naming: { kind: \"named\", name: \"photo\" }, payload: \"binary\", contentType: { kind: \"fixed\", value: \"image/png\" }, wrapper: false, filename: true }"
+            ),
+            "{handler}"
+        );
+    }
+
+    #[test]
+    fn a_nullable_streamed_response_part_is_typed_without_null() {
+        // The part the kernel frames is planned as a sent part is, which drops `null`, and a component named after the global is imported under another name.
+        let document = r#"
+openapi: 3.2.0
+info: { title: Items, version: 1.0.0 }
+paths:
+  /items:
+    get:
+      operationId: readItems
+      responses:
+        "200":
+          description: ok
+          content:
+            multipart/mixed:
+              itemSchema: { $ref: '#/components/schemas/NonNullable' }
+components:
+  schemas:
+    NonNullable: { type: [object, "null"], properties: { id: { type: string } } }
+"#;
+        let files = generate(document, MSW_CONFIG);
+        let handler = generated(&files, "msw/handlers/readitems.ts");
+        assert!(
+            handler.contains(
+                "import type { NonNullable as NonNullableBody } from \"../../types/components/nonnullable.js\";\n"
+            ),
+            "{handler}"
+        );
+        assert!(
+            handler.contains(
+                "body: AsyncIterable<NonNullable<NonNullableBody>> | Iterable<NonNullable<NonNullableBody>> };"
+            ),
+            "{handler}"
+        );
+    }
+
+    #[test]
+    fn a_streamed_response_part_the_kernel_cannot_frame_refuses_the_handler() {
+        // A part nesting a multipart body of its own, and a JSON part reaching an int64 transform, have no handler.
+        let document = r#"
+openapi: 3.2.0
+info: { title: Unframed, version: 1.0.0 }
+paths:
+  /nested:
+    get:
+      operationId: readNested
+      responses:
+        "200":
+          description: ok
+          content:
+            multipart/mixed:
+              itemSchema: { type: array, prefixItems: [{ type: string }] }
+              itemEncoding:
+                contentType: multipart/mixed
+                prefixEncoding: [{ contentType: text/plain }]
+  /counts:
+    get:
+      operationId: readCounts
+      responses:
+        "200":
+          description: ok
+          content:
+            multipart/mixed:
+              itemSchema: { type: object, properties: { n: { type: integer, format: int64 } } }
+              itemEncoding: { contentType: application/json }
+  /texts:
+    get:
+      operationId: readTexts
+      responses:
+        "200":
+          description: ok
+          content:
+            multipart/mixed:
+              itemSchema: { type: integer, format: int64 }
+              itemEncoding: { contentType: text/plain }
+"#;
+        let (files, diagnostics) = generate_with_config(document, |config| {
+            config.types.integer = IntegerRepresentation::Bigint;
+        });
+        assert_eq!(
+            diagnostics
+                .iter()
+                .map(|diagnostic| (
+                    diagnostic.code,
+                    diagnostic.message.as_str(),
+                    diagnostic.json_pointer.as_deref()
+                ))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    "OASTS6204",
+                    "response body cannot be encoded from its declared type, so no handler is emitted: response '200' media 'multipart/mixed' applies an int64 transform this artifact does not reproduce: MSW handlers import only the types artifact and their own kernel, so the client's codecs are out of reach",
+                    Some("/paths/~1counts/get/responses/200/content/multipart~1mixed"),
+                ),
+                (
+                    "OASTS6204",
+                    "response body cannot be encoded from its declared type, so no handler is emitted: response '200' media 'multipart/mixed' is streamed by its itemSchema, but each part carries a multipart body of its own, which a handler does not frame",
+                    Some("/paths/~1nested/get/responses/200/content/multipart~1mixed"),
+                ),
+            ]
+        );
+        assert!(files.iter().all(|file| {
+            file.relative_path != "msw/handlers/readnested.ts"
+                && file.relative_path != "msw/handlers/readcounts.ts"
+        }));
+        // A text part is written as its string form, which a `bigint` has.
+        let texts = generated(&files, "msw/handlers/readtexts.ts");
+        assert!(
+            texts.contains("body: AsyncIterable<bigint> | Iterable<bigint> };"),
+            "{texts}"
+        );
+    }
+
+    #[test]
+    fn a_streamed_text_part_reaching_a_date_transform_refuses_the_handler() {
+        // The kernel writes a text part with `String`, which gives a `Date` no RFC 3339 form, while `JSON.stringify` writes a JSON part's `Date` as its ISO string.
+        let document = r#"
+openapi: 3.2.0
+info: { title: Stamps, version: 1.0.0 }
+paths:
+  /texts:
+    get:
+      operationId: readTexts
+      responses:
+        "200":
+          description: ok
+          content:
+            multipart/mixed:
+              itemSchema: { type: string, format: date-time }
+              itemEncoding: { contentType: text/plain }
+  /either:
+    get:
+      operationId: readEither
+      responses:
+        "200":
+          description: ok
+          content:
+            multipart/mixed:
+              itemSchema: { type: string, format: date-time }
+              itemEncoding: { contentType: "application/json, text/plain" }
+  /form:
+    get:
+      operationId: readForm
+      responses:
+        "200":
+          description: ok
+          content:
+            multipart/form-data:
+              itemSchema: { type: object, properties: { at: { type: string, format: date-time } } }
+  /stamps:
+    get:
+      operationId: readStamps
+      responses:
+        "200":
+          description: ok
+          content:
+            multipart/mixed:
+              itemSchema: { type: string, format: date-time }
+              itemEncoding: { contentType: application/json }
+"#;
+        let (files, diagnostics) = generate_with_config(document, |config| {
+            config.types.date_time = DateTimeRepresentation::Date;
+        });
+        let refusal = |media: &str| {
+            format!(
+                "response body cannot be encoded from its declared type, so no handler is emitted: response '200' media '{media}' applies a date/time transform this artifact does not reproduce: the kernel writes each text part from its value as a string, and MSW handlers import only the types artifact and their own kernel, so the client's codecs are out of reach"
+            )
+        };
+        assert_eq!(
+            diagnostics
+                .iter()
+                .map(|diagnostic| (
+                    diagnostic.code,
+                    diagnostic.message.clone(),
+                    diagnostic.json_pointer.as_deref()
+                ))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    "OASTS6204",
+                    refusal("multipart/form-data"),
+                    Some("/paths/~1form/get/responses/200/content/multipart~1form-data"),
+                ),
+                (
+                    "OASTS6204",
+                    refusal("multipart/mixed"),
+                    Some("/paths/~1either/get/responses/200/content/multipart~1mixed"),
+                ),
+                (
+                    "OASTS6204",
+                    refusal("multipart/mixed"),
+                    Some("/paths/~1texts/get/responses/200/content/multipart~1mixed"),
+                ),
+            ]
+        );
+        assert!(files.iter().all(|file| {
+            !matches!(
+                file.relative_path.as_str(),
+                "msw/handlers/readtexts.ts"
+                    | "msw/handlers/readeither.ts"
+                    | "msw/handlers/readform.ts"
+            )
+        }));
+        let stamps = generated(&files, "msw/handlers/readstamps.ts");
+        assert!(
+            stamps.contains("body: AsyncIterable<Date> | Iterable<Date> };"),
+            "{stamps}"
+        );
+    }
+
+    #[test]
+    fn multipart_streams_of_one_content_type_conflict_unless_their_parts_are_framed_alike() {
+        let document = r#"
+openapi: 3.2.0
+info: { title: Framing, version: 1.0.0 }
+paths:
+  /ranges:
+    get:
+      operationId: readRanges
+      responses:
+        "200":
+          description: whole images
+          content:
+            multipart/mixed:
+              itemSchema: {}
+              itemEncoding: { contentType: image/png }
+        "206":
+          description: partial images
+          content:
+            multipart/mixed:
+              itemSchema: {}
+              itemEncoding: { contentType: image/jpeg }
+  /buffered:
+    get:
+      operationId: readBuffered
+      responses:
+        "200":
+          description: buffered
+          content:
+            multipart/mixed:
+              schema: { type: array, prefixItems: [{}] }
+        "206":
+          description: streamed
+          content:
+            multipart/mixed:
+              itemSchema: {}
+              itemEncoding: { contentType: image/png }
+  /alike:
+    get:
+      operationId: readAlike
+      responses:
+        "200":
+          description: whole images
+          content:
+            multipart/mixed:
+              itemSchema: {}
+              itemEncoding: { contentType: image/png }
+        "206":
+          description: partial images
+          content:
+            multipart/mixed:
+              itemSchema: {}
+              itemEncoding: { contentType: image/png }
+"#;
+        let (files, diagnostics) = generate_with_diagnostics(document, MSW_CONFIG);
+        assert_eq!(
+            diagnostics
+                .iter()
+                .map(|diagnostic| (
+                    diagnostic.code,
+                    diagnostic.message.as_str(),
+                    diagnostic.json_pointer.as_deref()
+                ))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    "OASTS6209",
+                    "response media 'multipart/mixed' is framed by one part plan under response '200' and by another under response '206', but a handler frames each content type one way, so no handler is emitted",
+                    Some("/paths/~1ranges/get/responses/206/content/multipart~1mixed"),
+                ),
+                (
+                    "OASTS6209",
+                    "response media 'multipart/mixed' is written as 'binary' under response '200' and as 'multipart-stream' under response '206', but a handler frames each content type one way, so no handler is emitted",
+                    Some("/paths/~1buffered/get/responses/206/content/multipart~1mixed"),
+                ),
+            ]
+        );
+        assert!(files.iter().all(|file| {
+            file.relative_path != "msw/handlers/readranges.ts"
+                && file.relative_path != "msw/handlers/readbuffered.ts"
+        }));
+        let alike = generated(&files, "msw/handlers/readalike.ts");
+        assert!(
+            alike.contains(
+                "const responsePayloads = { [\"multipart/mixed\"]: { kind: \"multipart-stream\", media: \"multipart/mixed\", part: { naming: { kind: \"unnamed\" }, payload: \"binary\", contentType: { kind: \"fixed\", value: \"image/png\" }, wrapper: false } } } as const;"
+            ),
+            "{alike}"
+        );
+    }
+
+    #[test]
+    fn a_multipart_request_streamed_by_item_schema_reaches_the_handler_part_by_part() {
+        // OAS 3.2 §4.15.4.8 as a request: the kernel decodes each image as the resolver iterates the body.
+        let document = r#"
+openapi: 3.2.0
+info: { title: Images, version: 1.0.0 }
+paths:
+  /images:
+    post:
+      operationId: sendImages
+      requestBody:
+        required: true
+        content:
+          multipart/mixed:
+            itemSchema: { $comment: A single data image from the device }
+            itemEncoding: { contentType: image/jpg }
+      responses:
+        "204": { description: ok }
+"#;
+        let files = generate(document, MSW_CONFIG);
+        let handler = generated(&files, "msw/handlers/sendimages.ts");
+        assert!(
+            handler.contains("  body: AsyncIterable<Uint8Array>;\n"),
+            "{handler}"
+        );
+        assert!(
+            handler.contains(
+                "{ media: \"multipart/mixed\", kind: \"multipart-stream\", sourcePointer: { logicalSourceId: \"workspace/openapi.yaml\", jsonPointer: \"/paths/~1images/post/requestBody/content/multipart~1mixed\" }, part: { naming: { kind: \"unnamed\" }, payload: \"binary\", contentType: { kind: \"fixed\", value: \"image/jpg\" } }, limit: 67108864 },"
+            ),
+            "{handler}"
+        );
+        assert!(
+            handler.contains("projectRequestBody<AsyncIterable<Uint8Array>>(request, requestBody)"),
+            "{handler}"
+        );
+    }
+
+    #[test]
+    fn a_streamed_form_data_request_reaches_the_handler_keyed_by_each_part_name() {
+        // OAS 3.2 §4.14.5.3: each part's Content-Disposition name is its item's property, or the member name of an item that names no part of its own; the item schema is no object of named fields, so nothing warns that the handler projects none.
+        let document = r#"
+openapi: 3.2.0
+info: { title: Notes, version: 1.0.0 }
+paths:
+  /notes:
+    post:
+      operationId: sendNotes
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            itemSchema: { type: object, properties: { note: { type: string } } }
+      responses:
+        "204": { description: ok }
+  /any:
+    post:
+      operationId: sendAny
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            itemSchema: {}
+      responses:
+        "204": { description: ok }
+"#;
+        let (files, diagnostics) = generate_with_diagnostics(document, MSW_CONFIG);
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let notes = generated(&files, "msw/handlers/sendnotes.ts");
+        assert!(
+            notes.contains("  body: AsyncIterable<{ note: string }>;\n"),
+            "{notes}"
+        );
+        assert!(
+            notes.contains(
+                "{ media: \"multipart/form-data\", kind: \"multipart-stream\", sourcePointer: { logicalSourceId: \"workspace/openapi.yaml\", jsonPointer: \"/paths/~1notes/post/requestBody/content/multipart~1form-data\" }, part: { naming: { kind: \"named\", name: \"note\" }, payload: \"text\", contentType: { kind: \"fixed\", value: \"text/plain\" } }, limit: 67108864 },"
+            ),
+            "{notes}"
+        );
+        let any = generated(&files, "msw/handlers/sendany.ts");
+        assert!(
+            any.contains("  body: AsyncIterable<{ [name: string]: Uint8Array }>;\n"),
+            "{any}"
+        );
+        assert!(
+            any.contains(
+                "part: { naming: { kind: \"caller\" }, payload: \"binary\", contentType: { kind: \"fixed\", value: \"application/octet-stream\" }, filename: true }, limit: 67108864 },"
+            ),
+            "{any}"
+        );
+    }
+
+    #[test]
+    fn a_streamed_request_part_carries_its_headers_and_its_byte_bound() {
+        // OAS 3.2 §4.15.4.9 as a request: a part's declared headers reach the resolver as their text, and a byte part's `maxLength` bounds each part body (§4.14.3.2).
+        let document = r#"
+openapi: 3.2.0
+info: { title: Ranges, version: 1.0.0 }
+paths:
+  /video:
+    put:
+      operationId: sendVideo
+      requestBody:
+        required: true
+        content:
+          multipart/byteranges:
+            itemSchema: { maxLength: 10 }
+            itemEncoding:
+              contentType: video/mp4
+              headers:
+                Content-Range: { required: true, schema: { type: string } }
+                X-Part-Id: { schema: { type: integer } }
+      responses:
+        "204": { description: ok }
+  /records:
+    post:
+      operationId: sendRecords
+      requestBody:
+        required: true
+        content:
+          multipart/mixed:
+            itemSchema: { $ref: '#/components/schemas/Record' }
+            itemEncoding: { contentType: application/json }
+      responses:
+        "204": { description: ok }
+  /notes:
+    post:
+      operationId: sendNotes
+      requestBody:
+        required: true
+        content:
+          multipart/mixed:
+            itemSchema: { type: string, maxLength: 5 }
+            itemEncoding: { contentType: text/plain }
+      responses:
+        "204": { description: ok }
+components:
+  schemas:
+    Record: { type: object, properties: { id: { type: string } } }
+"#;
+        let files = generate(document, MSW_CONFIG);
+        let video = generated(&files, "msw/handlers/sendvideo.ts");
+        assert!(
+            video.contains(
+                "  body: AsyncIterable<{ body: Uint8Array; headers: { \"Content-Range\": string; \"X-Part-Id\"?: string } }>;\n"
+            ),
+            "{video}"
+        );
+        assert!(
+            video.contains(
+                "part: { naming: { kind: \"unnamed\" }, payload: \"binary\", contentType: { kind: \"fixed\", value: \"video/mp4\" }, headers: [{ name: \"Content-Range\", required: true }, { name: \"X-Part-Id\", required: false }] }, limit: 10 },"
+            ),
+            "{video}"
+        );
+        let records = generated(&files, "msw/handlers/sendrecords.ts");
+        assert!(
+            records.contains(
+                "import type { Record as RecordBody } from \"../../types/components/record.js\";\n"
+            ),
+            "{records}"
+        );
+        assert!(
+            records.contains("  body: AsyncIterable<RecordBody>;\n"),
+            "{records}"
+        );
+        assert!(
+            records.contains(
+                "part: { naming: { kind: \"unnamed\" }, payload: \"json\", contentType: { kind: \"fixed\", value: \"application/json\" } }, limit: 67108864 },"
+            ),
+            "{records}"
+        );
+        // A text part's `maxLength` counts characters, not bytes, so it keeps the default bound.
+        let notes = generated(&files, "msw/handlers/sendnotes.ts");
+        assert!(
+            notes.contains(
+                "part: { naming: { kind: \"unnamed\" }, payload: \"text\", contentType: { kind: \"fixed\", value: \"text/plain\" } }, limit: 67108864 },"
+            ),
+            "{notes}"
+        );
+    }
+
+    #[test]
+    fn a_streamed_request_part_is_bounded_by_the_smallest_max_length_among_its_all_of_branches() {
+        // Every `allOf` branch applies to the part, so the smallest `maxLength` anywhere among them bounds its bytes, not the first one found, and one above the 64 MiB default still overrides it.
+        let document = r#"
+openapi: 3.2.0
+info: { title: Clips, version: 1.0.0 }
+paths:
+  /smallest:
+    post:
+      operationId: sendSmallest
+      requestBody:
+        required: true
+        content:
+          multipart/mixed:
+            itemSchema:
+              maxLength: 100
+              allOf:
+                - $ref: '#/components/schemas/Clip'
+                - maxLength: 50
+            itemEncoding: { contentType: video/mp4 }
+      responses:
+        "204": { description: ok }
+  /nested:
+    post:
+      operationId: sendNested
+      requestBody:
+        required: true
+        content:
+          multipart/mixed:
+            itemSchema:
+              allOf:
+                - maxLength: 40
+                - allOf: [{ maxLength: 90 }, { maxLength: 30 }]
+            itemEncoding: { contentType: video/mp4 }
+      responses:
+        "204": { description: ok }
+  /above:
+    post:
+      operationId: sendAbove
+      requestBody:
+        required: true
+        content:
+          multipart/mixed:
+            itemSchema:
+              allOf: [{ maxLength: 100000000 }, { maxLength: 90000000 }]
+            itemEncoding: { contentType: video/mp4 }
+      responses:
+        "204": { description: ok }
+components:
+  schemas:
+    Clip: { maxLength: 70 }
+"#;
+        let files = generate(document, MSW_CONFIG);
+        for (handler, limit) in [
+            ("sendsmallest", "50"),
+            ("sendnested", "30"),
+            ("sendabove", "90000000"),
+        ] {
+            let content = generated(&files, &format!("msw/handlers/{handler}.ts"));
+            assert!(
+                content.contains(&format!(
+                    "part: {{ naming: {{ kind: \"unnamed\" }}, payload: \"binary\", contentType: {{ kind: \"fixed\", value: \"video/mp4\" }} }}, limit: {limit} }},"
+                )),
+                "{content}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_streamed_multipart_response_whose_item_schema_admits_no_part_warns_that_its_handler_always_fails()
+     {
+        // RFC 2046 §5.1.1: a multipart body carries at least one part, and a handler typed to return no part has none to send; a statically bodyless status frames no body, and a JSON Lines body may carry no item, so neither is reported.
+        let document = r#"
+openapi: 3.2.0
+info: { title: Parts, version: 1.0.0 }
+paths:
+  /parts:
+    get:
+      operationId: readParts
+      responses:
+        "200":
+          description: ok
+          content:
+            multipart/mixed:
+              itemSchema: false
+        "206":
+          description: partial
+          content:
+            multipart/byteranges:
+              itemSchema: { $ref: '#/components/schemas/Nothing' }
+        "204":
+          description: none
+          content:
+            multipart/related:
+              itemSchema: false
+  /texts:
+    get:
+      operationId: readTexts
+      responses:
+        "200":
+          description: ok
+          content:
+            multipart/mixed:
+              itemSchema: { type: string }
+  /lines:
+    get:
+      operationId: readLines
+      responses:
+        "200":
+          description: ok
+          content:
+            application/jsonl:
+              itemSchema: false
+components:
+  schemas:
+    Nothing: false
+"#;
+        let (files, diagnostics) = generate_with_diagnostics(document, MSW_CONFIG);
+        assert_eq!(
+            diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.code == CODE_EMPTY_RESPONSE_STREAM)
+                .map(|diagnostic| (
+                    diagnostic.severity,
+                    diagnostic.message.as_str(),
+                    diagnostic.json_pointer.as_deref()
+                ))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    Severity::Warning,
+                    "response '200' media 'multipart/mixed' streams its parts by itemSchema but its item schema admits no part, and a multipart body carries at least one part (RFC 2046 §5.1.1), so every response the handler returns under this media fails",
+                    Some("/paths/~1parts/get/responses/200/content/multipart~1mixed"),
+                ),
+                (
+                    Severity::Warning,
+                    "response '206' media 'multipart/byteranges' streams its parts by itemSchema but its item schema admits no part, and a multipart body carries at least one part (RFC 2046 §5.1.1), so every response the handler returns under this media fails",
+                    Some("/paths/~1parts/get/responses/206/content/multipart~1byteranges"),
+                ),
+            ]
+        );
+        // The handler is still emitted, typed to return no part.
+        let parts = generated(&files, "msw/handlers/readparts.ts");
+        assert!(
+            parts.contains("  | { match: 200; status: 200; contentType: \"multipart/mixed\"; body: AsyncIterable<never> | Iterable<never> }\n"),
+            "{parts}"
+        );
+        assert!(
+            files
+                .iter()
+                .any(|file| file.relative_path == "msw/handlers/readtexts.ts")
+        );
+    }
+
+    #[test]
+    fn a_multipart_stream_reserves_the_iterable_globals_it_names() {
+        // Both directions name `AsyncIterable`, and a response also `Iterable`, so components of those names are imported under other names.
+        let document = r#"
+openapi: 3.2.0
+info: { title: Globals, version: 1.0.0 }
+paths:
+  /items:
+    get:
+      operationId: readItems
+      responses:
+        "200":
+          description: ok
+          content:
+            multipart/mixed:
+              itemSchema: { $ref: '#/components/schemas/Iterable' }
+    post:
+      operationId: sendItems
+      requestBody:
+        required: true
+        content:
+          multipart/mixed:
+            itemSchema: { $ref: '#/components/schemas/AsyncIterable' }
+      responses:
+        "204": { description: ok }
+components:
+  schemas:
+    Iterable: { type: object, properties: { id: { type: string } } }
+    AsyncIterable: { type: object, properties: { id: { type: string } } }
+"#;
+        let files = generate(document, MSW_CONFIG);
+        let read = generated(&files, "msw/handlers/readitems.ts");
+        assert!(
+            read.contains(
+                "import type { Iterable as IterableBody } from \"../../types/components/iterable.js\";\n"
+            ),
+            "{read}"
+        );
+        assert!(
+            read.contains("body: AsyncIterable<IterableBody> | Iterable<IterableBody> };"),
+            "{read}"
+        );
+        let send = generated(&files, "msw/handlers/senditems.ts");
+        assert!(
+            send.contains(
+                "import type { AsyncIterable as AsyncIterableBody } from \"../../types/components/asynciterable.js\";\n"
+            ),
+            "{send}"
+        );
+        assert!(
+            send.contains("  body: AsyncIterable<AsyncIterableBody>;\n"),
+            "{send}"
+        );
+        let paths = generated(&files, "msw/paths.ts");
+        assert!(
+            paths.contains("AsyncIterable<IterableBody> | Iterable<IterableBody>;"),
+            "{paths}"
+        );
+    }
+
+    #[test]
+    fn a_streamed_request_part_reaching_a_transform_refuses_the_handler() {
+        let document = r#"
+openapi: 3.2.0
+info: { title: Stamps, version: 1.0.0 }
+paths:
+  /stamps:
+    post:
+      operationId: sendStamps
+      requestBody:
+        required: true
+        content:
+          multipart/mixed:
+            itemSchema: { type: string, format: date-time }
+            itemEncoding: { contentType: text/plain }
+      responses:
+        "204": { description: ok }
+"#;
+        let (files, diagnostics) = generate_with_config(document, |config| {
+            config.types.date_time = DateTimeRepresentation::Date;
+        });
+        assert_eq!(
+            diagnostics
+                .iter()
+                .map(|diagnostic| (diagnostic.code, diagnostic.message.as_str()))
+                .collect::<Vec<_>>(),
+            [(
+                "OASTS6204",
+                "request body cannot be projected into its declared type, so no handler is emitted: every multipart part of the stream applies a date/time transform this artifact does not reproduce: MSW handlers import only the types artifact and their own kernel, so the client's codecs are out of reach",
+            )]
+        );
+        assert!(
+            files
+                .iter()
+                .all(|file| file.relative_path != "msw/handlers/sendstamps.ts")
+        );
+    }
+
+    #[test]
+    fn an_openapi_3_1_multipart_body_stays_bytes_in_both_directions() {
+        // `itemSchema` is OpenAPI 3.2's, so a 3.1 multipart body is the bytes alone, as before.
+        let document = r#"
+openapi: 3.1.0
+info: { title: Images, version: 1.0.0 }
+paths:
+  /images:
+    post:
+      operationId: sendImages
+      requestBody:
+        required: true
+        content:
+          multipart/mixed:
+            schema: { type: string, format: binary }
+      responses:
+        "200":
+          description: ok
+          content:
+            multipart/form-data:
+              schema: { type: object, properties: { photo: { type: string, format: binary } } }
+"#;
+        let files = generate(document, MSW_CONFIG);
+        let handler = generated(&files, "msw/handlers/sendimages.ts");
+        assert!(handler.contains("  body: Uint8Array;\n"), "{handler}");
+        assert!(
+            handler.contains(
+                "| { match: 200; status: 200; contentType: \"multipart/form-data\"; body: Uint8Array };"
+            ),
+            "{handler}"
+        );
+        assert!(
+            handler.contains(
+                "const responsePayloads = { [\"multipart/form-data\"]: \"binary\" } as const;"
+            ),
+            "{handler}"
+        );
+        assert!(
+            handler.contains("{ media: \"multipart/mixed\", kind: \"binary\", sourcePointer: "),
+            "{handler}"
+        );
+        assert!(!handler.contains("AsyncIterable"), "{handler}");
     }
 
     #[test]
