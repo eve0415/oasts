@@ -322,13 +322,38 @@ function randomMultipartBoundary(): string {
   return `oxb-${hex}`;
 }
 
-// Checked before iterability, because a stream and a byte array are themselves iterable: the boundary is chosen here, so bytes the resolver framed under a boundary of its own could not be sent under this one.
+// A `ReadableStream` of parts, read through its reader rather than its async iterator, which not every browser ships, as the client reads one for a request body.
+// Each `next` reads one chunk as one part, closing the source cancels the stream with the reason, and a stream that errors fails the `next` that reads it.
+// The reader is taken when the encoder takes the source's iterator, so a stream already locked fails the `respondWith` call that returns it.
+function readableStreamParts(stream: ReadableStream<unknown>): AsyncIterable<unknown> {
+  return {
+    [Symbol.asyncIterator]: () => {
+      const reader = stream.getReader();
+      return {
+        async next() {
+          const step = await reader.read();
+          return step.done ? { done: true, value: undefined } : { done: false, value: step.value };
+        },
+        async return(reason?: unknown) {
+          await reader.cancel(reason);
+          return { done: true, value: undefined };
+        },
+      };
+    },
+  };
+}
+
+// Checked before iterability, because a stream and a byte array are themselves iterable.
+// A `ReadableStream`'s chunks are parts this encoder frames, while bytes the resolver framed under a boundary of its own could not be sent under the one chosen here.
 function multipartStreamOf(
   body: unknown,
   part: MultipartStreamPartDescriptor,
   boundary: string,
 ): ReadableStream<Uint8Array> {
-  if (body instanceof ReadableStream || ArrayBuffer.isView(body)) {
+  if (body instanceof ReadableStream) {
+    return encodeMultipartStreamResponse(readableStreamParts(body), part, boundary);
+  }
+  if (ArrayBuffer.isView(body)) {
     throw new TypeError(
       "a multipart stream response body must be an iterable of parts, not bytes already framed, since its boundary is chosen here",
     );

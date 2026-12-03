@@ -169,17 +169,12 @@ describe("respondWith a multipart stream", () => {
     assert.equal(response.status, 206);
   });
 
-  for (const [label, body] of [
-    ["a ReadableStream", new ReadableStream<Uint8Array>()],
-    ["bytes", ENCODER.encode("--x\r\n\r\na\r\n--x--")],
-  ] as const) {
-    test(`${label} is refused, since its boundary would not be the one sent`, () => {
-      assert.throws(
-        () => respondWith(200, "multipart/mixed", body, PAYLOADS),
-        /must be an iterable of parts, not bytes already framed/u,
-      );
-    });
-  }
+  test("bytes are refused, since their boundary would not be the one sent", () => {
+    assert.throws(
+      () => respondWith(200, "multipart/mixed", ENCODER.encode("--x\r\n\r\na\r\n--x--"), PAYLOADS),
+      /must be an iterable of parts, not bytes already framed/u,
+    );
+  });
 
   for (const [label, body] of [
     ["null", null],
@@ -636,5 +631,144 @@ describe("MSW multipart stream parts whose resolver selects the media", () => {
       encoded(framed, [{ body: ENCODER.encode("--in--"), contentType: "multipart/mixed" }]),
       /part 0 contentType must name the boundary of the multipart body it carries/u,
     );
+  });
+});
+
+type PulledStream = {
+  readonly stream: ReadableStream<unknown>;
+  readonly pulls: () => number;
+  readonly cancelled: () => readonly unknown[];
+};
+
+// A stream of `values` that counts its pulls and records its cancel reasons, then closes, or errors with `failure`.
+function pulled(values: readonly unknown[], failure?: Error): PulledStream {
+  let pulls = 0;
+  const cancelled: unknown[] = [];
+  const stream = new ReadableStream<unknown>(
+    {
+      pull(controller) {
+        pulls += 1;
+        if (pulls <= values.length) {
+          controller.enqueue(values[pulls - 1]);
+        } else if (failure === undefined) {
+          controller.close();
+        } else {
+          controller.error(failure);
+        }
+      },
+      cancel(reason) {
+        cancelled.push(reason);
+      },
+    },
+    { highWaterMark: 0 },
+  );
+  return { stream, pulls: () => pulls, cancelled: () => cancelled };
+}
+
+// The body a handler answers with, and the boundary its Content-Type names.
+function answered(response: Response): { body: ReadableStream<Uint8Array>; boundary: string } {
+  const match = /^multipart\/mixed; boundary=(oxb-[0-9a-f]{32})$/u.exec(
+    response.headers.get("Content-Type") ?? "",
+  );
+  assert.ok(match !== null && response.body !== null);
+  return { body: response.body, boundary: match[1] };
+}
+
+describe("a ReadableStream of parts as a streamed multipart response body", () => {
+  test("frames each chunk as one part, with the bytes the same parts give as an iterable", async () => {
+    const fromStream = answered(
+      respondWith(
+        200,
+        "multipart/mixed",
+        pulled([ENCODER.encode("a"), ENCODER.encode("b")]).stream,
+        PAYLOADS,
+      ),
+    );
+    assert.equal(
+      await textOf(fromStream.body),
+      `--${fromStream.boundary}\r\nContent-Type: image/jpeg\r\n\r\na\r\n--${fromStream.boundary}\r\nContent-Type: image/jpeg\r\n\r\nb\r\n--${fromStream.boundary}--`,
+    );
+    const fromIterable = answered(
+      respondWith(200, "multipart/mixed", [ENCODER.encode("a"), ENCODER.encode("b")], PAYLOADS),
+    );
+    assert.equal(
+      await textOf(fromIterable.body),
+      `--${fromIterable.boundary}\r\nContent-Type: image/jpeg\r\n\r\na\r\n--${fromIterable.boundary}\r\nContent-Type: image/jpeg\r\n\r\nb\r\n--${fromIterable.boundary}--`,
+    );
+  });
+
+  test("is read through its reader, so a stream that cannot be async-iterated still answers", async () => {
+    const { stream } = pulled([ENCODER.encode("a")]);
+    // A browser that ships no async iteration of streams.
+    Object.defineProperty(stream, Symbol.asyncIterator, {
+      value: () => {
+        throw new TypeError("this stream cannot be async-iterated");
+      },
+    });
+    const { body, boundary } = answered(respondWith(200, "multipart/mixed", stream, PAYLOADS));
+    assert.equal(
+      await textOf(body),
+      `--${boundary}\r\nContent-Type: image/jpeg\r\n\r\na\r\n--${boundary}--`,
+    );
+  });
+
+  test("reads no chunk before the body is read, and one per read", async () => {
+    const { stream, pulls } = pulled([ENCODER.encode("a"), ENCODER.encode("b")]);
+    const { body, boundary } = answered(respondWith(200, "multipart/mixed", stream, PAYLOADS));
+    const reader = body.getReader();
+    await Promise.resolve();
+    assert.equal(pulls(), 0);
+    const first = await reader.read();
+    assert.equal(
+      DECODER.decode(first.value),
+      `--${boundary}\r\nContent-Type: image/jpeg\r\n\r\na\r\n--${boundary}`,
+    );
+    assert.equal(pulls(), 1);
+    const second = await reader.read();
+    assert.equal(
+      DECODER.decode(second.value),
+      `\r\nContent-Type: image/jpeg\r\n\r\nb\r\n--${boundary}`,
+    );
+    assert.equal(pulls(), 2);
+  });
+
+  test("cancelling the body cancels the stream with the reason", async () => {
+    const { stream, cancelled } = pulled([ENCODER.encode("a"), ENCODER.encode("b")]);
+    const reader = answered(respondWith(200, "multipart/mixed", stream, PAYLOADS)).body.getReader();
+    await reader.read();
+    await reader.cancel("gone");
+    assert.deepEqual(cancelled(), ["gone"]);
+  });
+
+  test("a stream that errors errors the body after the parts before it", async () => {
+    const { stream } = pulled([ENCODER.encode("a")], new Error("camera gone"));
+    const { body, boundary } = answered(respondWith(200, "multipart/mixed", stream, PAYLOADS));
+    const reader = body.getReader();
+    assert.equal(
+      DECODER.decode((await reader.read()).value),
+      `--${boundary}\r\nContent-Type: image/jpeg\r\n\r\na\r\n--${boundary}`,
+    );
+    await assert.rejects(reader.read(), /camera gone/u);
+  });
+
+  test("a refused part cancels the stream with the refusal and errors the body after the parts before it", async () => {
+    const { stream, cancelled } = pulled([ENCODER.encode("a"), null, ENCODER.encode("c")]);
+    const reader = answered(respondWith(200, "multipart/mixed", stream, PAYLOADS)).body.getReader();
+    await reader.read();
+    await assert.rejects(
+      reader.read(),
+      /^TypeError: multipart stream part 1 cannot be null or undefined$/u,
+    );
+    assert.equal(cancelled().length, 1);
+    assert.match(
+      String(cancelled()[0]),
+      /^TypeError: multipart stream part 1 cannot be null or undefined$/u,
+    );
+  });
+
+  test("a stream another reader holds fails the call that returns it", () => {
+    const { stream } = pulled([ENCODER.encode("a")]);
+    stream.getReader();
+    assert.throws(() => respondWith(200, "multipart/mixed", stream, PAYLOADS), TypeError);
   });
 });
