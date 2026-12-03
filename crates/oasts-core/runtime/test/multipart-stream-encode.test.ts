@@ -402,14 +402,6 @@ describe("multipartStreamBody", () => {
     );
   });
 
-  test("a ReadableStream is refused, since its bytes would carry a boundary of the caller's", () => {
-    const stream = new ReadableStream<Uint8Array>();
-    assert.throws(
-      () => multipartStreamBody("multipart/mixed", JSON_PART, encodeMultipartStream)(stream),
-      /must be an iterable of parts, not a ReadableStream/u,
-    );
-  });
-
   for (const [label, input] of [
     ["a string", "--frame--"],
     ["null", null],
@@ -675,5 +667,97 @@ describe("a streamed multipart/form-data request body", () => {
       received.push(part);
     }
     assert.deepEqual(received, [{ note: "a" }, { note: "b" }]);
+  });
+});
+
+type PulledStream = {
+  readonly stream: ReadableStream<unknown>;
+  readonly pulls: () => number;
+  readonly cancelled: () => readonly unknown[];
+};
+
+// A stream that enqueues one of `values` per pull and none ahead of a read, then errors with `failure` if one is given, or closes.
+function pulled(values: readonly unknown[], failure?: Error): PulledStream {
+  let pulls = 0;
+  const cancelled: unknown[] = [];
+  const stream = new ReadableStream<unknown>(
+    {
+      pull(controller) {
+        pulls += 1;
+        if (pulls <= values.length) {
+          controller.enqueue(values[pulls - 1]);
+        } else if (failure === undefined) {
+          controller.close();
+        } else {
+          controller.error(failure);
+        }
+      },
+      cancel(reason) {
+        cancelled.push(reason);
+      },
+    },
+    { highWaterMark: 0 },
+  );
+  return { stream, pulls: () => pulls, cancelled: () => cancelled };
+}
+
+describe("a ReadableStream of parts as a streamed multipart request body", () => {
+  test("frames each chunk as one part, with the bytes the same parts give as an iterable", async () => {
+    const expected =
+      '--frame\r\nContent-Type: application/json\r\n\r\n{"a":1}\r\n--frame\r\nContent-Type: application/json\r\n\r\n"two"\r\n--frame--';
+    const encode = multipartStreamBody("multipart/mixed", JSON_PART, fixedBoundary("frame"));
+    const fromStream = await encode(pulled([{ a: 1 }, "two"]).stream);
+    assert.equal(await textOf(streamOf(fromStream)), expected);
+    const fromIterable = await encode([{ a: 1 }, "two"]);
+    assert.equal(await textOf(streamOf(fromIterable)), expected);
+  });
+
+  test("reads no chunk before the body is read, and one per read", async () => {
+    const { stream, pulls } = pulled([ENCODER.encode("a"), ENCODER.encode("b")]);
+    const serialized = await multipartStreamBody(
+      "multipart/mixed",
+      BINARY_PART,
+      fixedBoundary("frame"),
+    )(stream);
+    const reader = streamOf(serialized).getReader();
+    await Promise.resolve();
+    assert.equal(pulls(), 0);
+    const first = await reader.read();
+    assert.equal(
+      DECODER.decode(first.value),
+      "--frame\r\nContent-Type: image/jpeg\r\n\r\na\r\n--frame",
+    );
+    assert.equal(pulls(), 1);
+    const second = await reader.read();
+    assert.equal(DECODER.decode(second.value), "\r\nContent-Type: image/jpeg\r\n\r\nb\r\n--frame");
+    assert.equal(pulls(), 2);
+  });
+
+  test("cancelling the body cancels the stream with the reason", async () => {
+    const { stream, cancelled } = pulled([ENCODER.encode("a"), ENCODER.encode("b")]);
+    const serialized = await multipartStreamBody(
+      "multipart/mixed",
+      BINARY_PART,
+      fixedBoundary("frame"),
+    )(stream);
+    const reader = streamOf(serialized).getReader();
+    await reader.read();
+    await reader.cancel("gone");
+    assert.deepEqual(cancelled(), ["gone"]);
+  });
+
+  test("a stream that errors errors the body after the parts before it", async () => {
+    const { stream } = pulled([ENCODER.encode("a")], new Error("camera gone"));
+    const serialized = await multipartStreamBody(
+      "multipart/mixed",
+      BINARY_PART,
+      fixedBoundary("frame"),
+    )(stream);
+    const reader = streamOf(serialized).getReader();
+    assert.equal(
+      DECODER.decode((await reader.read()).value),
+      "--frame\r\nContent-Type: image/jpeg\r\n\r\na\r\n--frame",
+    );
+    await assert.rejects(reader.read(), /camera gone/u);
   });
 });

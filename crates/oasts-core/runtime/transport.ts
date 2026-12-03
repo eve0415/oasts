@@ -2128,8 +2128,38 @@ function randomMultipartBoundary(): string {
   return `oxb-${hex}`;
 }
 
+// A `ReadableStream` of parts, read through its reader rather than its async iterator, which not every browser ships.
+// Each `next` reads one chunk as one part, closing the source cancels the stream with the reason, and a stream that errors fails the `next` that reads it.
+function readableStreamParts(stream: ReadableStream<unknown>): AsyncIterable<unknown> {
+  return {
+    [Symbol.asyncIterator]: () => {
+      const reader = stream.getReader();
+      return {
+        async next() {
+          const step = await reader.read();
+          return step.done ? { done: true, value: undefined } : { done: false, value: step.value };
+        },
+        async return(reason?: unknown) {
+          await reader.cancel(reason);
+          return { done: true, value: undefined };
+        },
+      };
+    },
+  };
+}
+
+// The caller's parts: an iterable as it is, or a `ReadableStream` read one chunk per part, since its chunks are parts this encoder frames rather than bytes the caller framed.
+function multipartStreamSource(input: unknown): AsyncIterable<unknown> | Iterable<unknown> {
+  if (input instanceof ReadableStream) {
+    return readableStreamParts(input);
+  }
+  if (!isItemIterable(input)) {
+    throw new TypeError('multipart stream body must be an iterable of parts');
+  }
+  return input;
+}
+
 // Like `iterableBody`, each part is taken, read and framed only as fetch reads the body, so a failing part errors the body and surfaces as fetch's own rejection, and `release` closes the caller's source for a call that ends before fetch resolves.
-// A `ReadableStream` is refused rather than sent as bytes the caller framed, since the caller cannot put its boundary into the Content-Type this encoder sets.
 /** An OpenAPI 3.2 multipart request body streamed by `itemSchema`: one part per item of the caller's iterable, sent under its declared media type unless a content-discriminated body selects one. */
 export function multipartStreamBody(
   mediaType: string,
@@ -2137,15 +2167,10 @@ export function multipartStreamBody(
   encode: MultipartStreamEncoder,
 ): BodyEncoder {
   return (input, selected) => {
-    if (input instanceof ReadableStream) {
-      throw new TypeError('multipart stream body must be an iterable of parts, not a ReadableStream, since its boundary is chosen here');
-    }
-    if (!isItemIterable(input)) {
-      throw new TypeError('multipart stream body must be an iterable of parts');
-    }
+    const parts = multipartStreamSource(input);
     const media = multipartMediaWithoutBoundary(selected ?? mediaType);
     const boundary = randomMultipartBoundary();
-    const source = closableItems(input);
+    const source = closableItems(parts);
     return Promise.resolve({
       body: encode(streamedParts(plan, source), boundary),
       contentType: `${media}; boundary=${boundary}`,
