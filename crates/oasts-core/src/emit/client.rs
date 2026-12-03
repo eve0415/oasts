@@ -13818,6 +13818,7 @@ mod tests {
     fn a_streamed_multipart_response_keeps_its_boundary_where_another_key_already_names_the_media()
     {
         // Two keys of one response are never selected by one key: a stream keeps its declared boundary where a key declared anywhere in the response, or a stream before it, already spells the media without one.
+        // Only a stream shadowed by another stream is reported; one kept beside a buffered key of the same media is not.
         let document = json!({
             "openapi": "3.2.0",
             "info": { "title": "t", "version": "1" },
@@ -13835,7 +13836,25 @@ mod tests {
                 }
             } } }
         });
-        let content = emit_validated_operation(document, "read", false, true);
+        let (files, diagnostics) = emit_validated_files(&document, false, true);
+        assert_eq!(
+            diagnostics
+                .iter()
+                .map(|diagnostic| (
+                    diagnostic.code,
+                    diagnostic.severity,
+                    diagnostic.message.as_str(),
+                    diagnostic.json_pointer.as_deref()
+                ))
+                .collect::<Vec<_>>(),
+            [(
+                "OASTS5208",
+                Severity::Warning,
+                "response '200' media 'multipart/mixed;boundary=b' is unreachable: it streams its parts by itemSchema as 'multipart/mixed;boundary=a' does, and a boundary parameter does not distinguish media types, since the server chooses the boundary each stream is framed under, so the client decodes a 'multipart/mixed' response with 'multipart/mixed;boundary=a' unless the server happens to choose the declared boundary",
+                Some("/paths/~1read/get/responses/200/content/multipart~1mixed; boundary=b"),
+            )]
+        );
+        let content = operation_file(&files, "read");
         let stream = r#"{ multipartStream: decodeMultipartStream, plan: { slot: { naming: { kind: "unnamed" }, payload: "binary" }, limit: 67108864 }, onItem: null }"#;
         assert!(
             content.contains(&format!(
@@ -13854,6 +13873,40 @@ mod tests {
             content.contains(&format!(
                 r#"media: [["multipart/mixed;boundary=c", {stream}], ["multipart/mixed", {{ decodeParts: decodePositionalMultipartResponse, "#
             )),
+            "{content}"
+        );
+    }
+
+    #[test]
+    fn a_streamed_multipart_response_declared_with_a_boundary_is_reported_where_a_stream_declared_without_one_follows()
+     {
+        // The stream declared without a boundary is selected by its own key wherever it is declared, so the earlier stream, which declares a boundary, is the one the client never selects.
+        let document = positional_response_document(
+            json!({
+                "multipart/mixed; boundary=a": { "itemSchema": {}, "itemEncoding": { "contentType": "image/png" } },
+                "multipart/mixed": { "itemSchema": {}, "itemEncoding": { "contentType": "image/png" } }
+            }),
+            json!({}),
+        );
+        let (files, diagnostics) = emit_validated_files(&document, false, true);
+        assert_eq!(
+            diagnostics
+                .iter()
+                .map(|diagnostic| (
+                    diagnostic.code,
+                    diagnostic.message.as_str(),
+                    diagnostic.json_pointer.as_deref()
+                ))
+                .collect::<Vec<_>>(),
+            [(
+                "OASTS5208",
+                "response '200' media 'multipart/mixed;boundary=a' is unreachable: it streams its parts by itemSchema as 'multipart/mixed' does, and a boundary parameter does not distinguish media types, since the server chooses the boundary each stream is framed under, so the client decodes a 'multipart/mixed' response with 'multipart/mixed' unless the server happens to choose the declared boundary",
+                Some("/paths/~1read/get/responses/200/content/multipart~1mixed; boundary=a"),
+            )]
+        );
+        let content = operation_file(&files, "read");
+        assert!(
+            content.contains("  accept: \"multipart/mixed, multipart/mixed;boundary=a\",\n"),
             "{content}"
         );
     }

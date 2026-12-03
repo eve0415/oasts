@@ -1,7 +1,7 @@
 //! Client artifact planning over the normalized OpenAPI IR.
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use serde_json::Value;
@@ -59,6 +59,8 @@ const CODE_ARRAY_FORM_DATA_ENCODING_IGNORED: &str = "OASTS5118";
 const CODE_POSITIONAL_BODY_ADMITS_NO_PART: &str = "OASTS5119";
 /// A multipart part declaring a concrete `multipart/*` media type without the nested fields that frame its parts, which is carried as bytes instead.
 const CODE_MULTIPART_PART_UNFRAMED: &str = "OASTS5120";
+/// An OpenAPI 3.2 multipart response streamed by `itemSchema` whose key differs from another streamed key of the same response only by its `boundary` parameter, so the client selects the other entry for it.
+const CODE_STREAM_KEY_SHADOWED_BY_BOUNDARY: &str = "OASTS5208";
 const CODE_OAUTH2_EMPTY_FLOWS: &str = "OASTS5403";
 const CODE_OAUTH2_FLOW_REQUIRED_URL: &str = "OASTS5404";
 const CODE_OAUTH2_FLOW_URL: &str = "OASTS5405";
@@ -3613,15 +3615,28 @@ fn response_table(
                 .iter()
                 .map(|media| media.full.clone())
                 .collect::<BTreeSet<_>>();
+            let decoders = response
+                .media_types
+                .iter()
+                .map(|media| classify_response_media(media, projector))
+                .collect::<Vec<_>>();
+            // The streamed entry each boundary-free key selects: a stream declared without a boundary, then each stream that claims its key without one, in document order.
+            let mut stream_selectors = response
+                .media_types
+                .iter()
+                .zip(&decoders)
+                .filter(|(_, decoder)| is_multipart_stream(**decoder))
+                .map(|(media, _)| (media.full.clone(), media.full.clone()))
+                .collect::<BTreeMap<_, _>>();
             let media = response
                 .media_types
                 .iter()
-                .map(|media| {
+                .zip(decoders)
+                .map(|(media, decoder)| {
                     // The runtime discriminates response arms on the canonical full media type, so a
                     // parameter-differing key (e.g. `application/json;stream=watch`) produces a
                     // distinct arm. Decoding uses the essence plus the schema projection for the
                     // XML-family opaque-vs-structural distinction.
-                    let decoder = classify_response_media(media, projector);
                     let multipart = match decoder {
                         DecoderClass::Multipart => Some(MultipartResponsePlan::Named(Box::new(
                             multipart_response_plan(
@@ -3647,11 +3662,18 @@ fn response_table(
                         | DecoderClass::Text
                         | DecoderClass::Binary => None,
                     };
-                    let content_type = match decoder {
-                        DecoderClass::Streaming(StreamKind::Sequence(SequenceKind::Multipart)) => {
-                            stream_content_type(&media.full, &mut claimed)
-                        }
-                        _ => media.full.clone(),
+                    let content_type = if is_multipart_stream(decoder) {
+                        let content_type = stream_content_type(&media.full, &mut claimed);
+                        diagnose_stream_key_shadowed(
+                            &match_key,
+                            media,
+                            &content_type,
+                            &mut stream_selectors,
+                            sink,
+                        );
+                        content_type
+                    } else {
+                        media.full.clone()
                     };
                     ResponseMediaPlan {
                         media: media.full.clone(),
@@ -3705,6 +3727,41 @@ fn stream_content_type(full: &str, claimed: &mut BTreeSet<String>) -> String {
         unbounded
     } else {
         full.to_owned()
+    }
+}
+
+fn is_multipart_stream(decoder: DecoderClass) -> bool {
+    decoder == DecoderClass::Streaming(StreamKind::Sequence(SequenceKind::Multipart))
+}
+
+/// Warns on a streamed entry that keeps a declared `boundary` in its key because another streamed entry of the response is already selected without one: the server chooses the boundary each stream is framed under (RFC 2046 §5.1.1), so a `boundary` parameter does not tell the two media types apart.
+/// Records the entry as the selector of its boundary-free key when it claimed that key.
+fn diagnose_stream_key_shadowed(
+    match_key: &str,
+    media: &crate::ir::MediaType,
+    content_type: &str,
+    stream_selectors: &mut BTreeMap<String, String>,
+    sink: &mut DiagnosticSink,
+) {
+    let unbounded = crate::media::content_key_without_parameter(&media.full, "boundary")
+        .expect("a multipart stream media type is well formed");
+    if content_type != media.full {
+        stream_selectors.insert(unbounded, media.full.clone());
+        return;
+    }
+    if unbounded == media.full {
+        return;
+    }
+    if let Some(selector) = stream_selectors.get(&unbounded) {
+        sink.push(source_diagnostic(
+            CODE_STREAM_KEY_SHADOWED_BY_BOUNDARY,
+            format!(
+                "response '{match_key}' media '{}' is unreachable: it streams its parts by itemSchema as '{selector}' does, and a boundary parameter does not distinguish media types, since the server chooses the boundary each stream is framed under, so the client decodes a '{unbounded}' response with '{selector}' unless the server happens to choose the declared boundary",
+                media.full
+            ),
+            &media.source,
+            Severity::Warning,
+        ));
     }
 }
 
