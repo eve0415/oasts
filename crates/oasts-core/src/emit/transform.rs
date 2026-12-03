@@ -3461,6 +3461,7 @@ mod tests {
                 position: crate::client_model::PartPosition::ByName,
                 nested: None,
                 value_type: crate::client_model::PartValueType::Schema,
+                scalar: None,
                 source: source.clone(),
             },
             FormFieldRenderSchema {

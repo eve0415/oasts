@@ -28,7 +28,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::client::{
     PartSender, collect_positional_part_import, field_payload, parenthesize_slot,
-    render_positional_part_input, schema_array_items, write_part_headers, write_positional_part,
+    render_positional_part_input, schema_array_items, write_part_headers, write_part_scalar,
+    write_positional_part,
 };
 use super::paths::relative_import;
 use super::{
@@ -1657,7 +1658,7 @@ fn write_positional_part_members(
         }
         PartNaming::Caller => output.push_str("{ kind: \"caller\" }"),
     }
-    write_part_content_descriptor(output, &part.value)?;
+    write_part_content_descriptor(output, model, &part.value)?;
     if part.value.wrapper.filename {
         output.push_str(", filename: true");
     }
@@ -1804,7 +1805,7 @@ fn write_multipart_field_descriptor(
     } else {
         "false"
     });
-    write_part_content_descriptor(output, field)?;
+    write_part_content_descriptor(output, model, field)?;
     output.push_str(", filename: ");
     output.push_str(if field.wrapper.filename {
         "true"
@@ -1819,10 +1820,12 @@ fn write_multipart_field_descriptor(
 /// A part's `payload` and `contentType` members, then `payloads` where the sender selects the media; a nested part's payload is `"multipart"`.
 fn write_part_content_descriptor(
     output: &mut String,
+    model: &EmissionModel<'_>,
     field: &FormFieldPlan,
 ) -> Result<(), (SourceRef, String)> {
     output.push_str(", payload: ");
     output.push_str(&render_ts_string(part_payload_name(field)));
+    write_part_scalar(output, model, field);
     output.push_str(", contentType: ");
     match &field.serialization {
         FieldSerializationPlan::Style { .. } => output.push_str("{ kind: \"none\" }"),
@@ -6645,6 +6648,7 @@ paths:
             position: PartPosition::ByName,
             nested: None,
             value_type: crate::client_model::PartValueType::Schema,
+            scalar: None,
             source: source.clone(),
         };
         let binary_field = FormFieldPlan {
@@ -6666,6 +6670,7 @@ paths:
             position: PartPosition::ByName,
             nested: None,
             value_type: crate::client_model::PartValueType::Schema,
+            scalar: None,
             source: source.clone(),
         };
         let empty_field = FormFieldPlan {
@@ -6687,6 +6692,7 @@ paths:
             position: PartPosition::ByName,
             nested: None,
             value_type: crate::client_model::PartValueType::Schema,
+            scalar: None,
             source: source.clone(),
         };
 
@@ -6775,6 +6781,7 @@ paths:
             position: PartPosition::ByName,
             nested: None,
             value_type: crate::client_model::PartValueType::Schema,
+            scalar: None,
             source: SourceRef::default(),
         };
         let positional = FormFieldPlan {
@@ -9039,6 +9046,234 @@ paths:
                 .message
                 .contains("each item's application type applies"),
             "{refused:?}"
+        );
+    }
+
+    /// One multipart field descriptor of the `/upload` request body, as `write_multipart_field_descriptor` writes it, with `content` its members from `payload` on.
+    fn scalar_part_field(name: &str, repeated: bool, content: &str) -> String {
+        format!(
+            "{{ name: \"{name}\", required: false, sourcePointer: {{ logicalSourceId: \"workspace/openapi.yaml\", jsonPointer: \"/paths/~1upload/post/requestBody/content/multipart~1form-data/schema/properties/{name}\" }}, repeated: {repeated}, {content} }},"
+        )
+    }
+
+    #[test]
+    fn scalar_part_kinds_name_the_scalars_a_request_part_admits() {
+        let document = r#"
+openapi: 3.1.0
+info: { title: Scalar parts, version: 1.0.0 }
+paths:
+  /upload:
+    post:
+      operationId: upload
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                count: { type: integer }
+                ratio: { type: number }
+                flag: { type: boolean }
+                referenced: { $ref: '#/components/schemas/Count' }
+                conjoined: { allOf: [{ type: number }, { type: integer }] }
+                level: { type: integer, enum: [1, 2] }
+                "on": { type: boolean, const: true }
+                maybe: { type: [integer, "null"] }
+                either: { type: [number, boolean] }
+                oneOfEither: { oneOf: [{ type: integer }, { type: boolean }] }
+                counts: { type: array, items: { type: integer } }
+                label: { type: string }
+                mixed: { type: [integer, string] }
+                meta: { type: object, properties: { a: { type: integer } } }
+                file: { type: string, format: binary }
+                picked: { type: integer }
+                json: { type: integer }
+                styled: { type: boolean }
+            encoding:
+              picked: { contentType: 'application/json, text/plain' }
+              json: { contentType: application/json }
+              styled: { style: form, contentType: application/json }
+              file: { contentType: image/png }
+      responses: { "204": { description: ok } }
+components:
+  schemas:
+    Count: { type: integer }
+"#;
+        let files = generate(document, MSW_CONFIG);
+        let handler = generated(&files, "msw/handlers/upload.ts");
+        let text = "contentType: { kind: \"fixed\", value: \"text/plain\" }, filename: false";
+        for (name, repeated, content) in [
+            ("count", false, format!("payload: \"text\", scalar: \"number\", {text}")),
+            ("ratio", false, format!("payload: \"text\", scalar: \"number\", {text}")),
+            ("flag", false, format!("payload: \"text\", scalar: \"boolean\", {text}")),
+            ("conjoined", false, format!("payload: \"text\", scalar: \"number\", {text}")),
+            ("level", false, format!("payload: \"text\", scalar: \"number\", {text}")),
+            ("on", false, format!("payload: \"text\", scalar: \"boolean\", {text}")),
+            ("maybe", false, format!("payload: \"text\", scalar: \"number\", {text}")),
+            ("either", false, format!("payload: \"text\", scalar: \"number|boolean\", {text}")),
+            ("oneOfEither", false, format!("payload: \"text\", scalar: \"number|boolean\", {text}")),
+            ("counts", true, format!("payload: \"text\", scalar: \"number\", {text}")),
+            ("label", false, format!("payload: \"text\", {text}")),
+            ("mixed", false, format!("payload: \"text\", {text}")),
+            ("meta", false, "payload: \"json\", contentType: { kind: \"fixed\", value: \"application/json\" }, filename: false".to_owned()),
+            ("file", false, "payload: \"binary\", contentType: { kind: \"fixed\", value: \"image/png\" }, filename: true".to_owned()),
+            ("picked", false, "payload: \"json\", scalar: \"number\", contentType: { kind: \"selected\", admitted: [\"application/json\", \"text/plain\"] }, payloads: [\"json\", \"text\"], filename: false".to_owned()),
+            ("json", false, "payload: \"json\", contentType: { kind: \"fixed\", value: \"application/json\" }, filename: false".to_owned()),
+            ("styled", false, "payload: \"text\", scalar: \"boolean\", contentType: { kind: \"none\" }, filename: false".to_owned()),
+        ] {
+            let descriptor = scalar_part_field(name, repeated, &content);
+            assert!(handler.contains(&descriptor), "{descriptor}\n{handler}");
+        }
+        // A `$ref` part is described from the reference site.
+        assert!(
+            handler.contains("/schema/properties/referenced\" }, repeated: false, payload: \"text\", scalar: \"number\", contentType: { kind: \"fixed\", value: \"text/plain\" }, filename: false },"),
+            "{handler}"
+        );
+        // The handler's body type is unchanged: a converted part still has its schema's type.
+        assert!(
+            handler.contains("    count?: number;\n    ratio?: number;\n    flag?: boolean;\n"),
+            "{handler}"
+        );
+    }
+
+    #[test]
+    fn scalar_part_kinds_follow_openapi_3_0_nullable_on_a_request_part() {
+        let document = r#"
+openapi: 3.0.3
+info: { title: Scalar parts, version: 1.0.0 }
+paths:
+  /upload:
+    post:
+      operationId: upload
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                maybe: { type: number, nullable: true }
+                file: { type: string, format: binary }
+      responses: { "204": { description: ok } }
+"#;
+        let files = generate(document, MSW_CONFIG);
+        let handler = generated(&files, "msw/handlers/upload.ts");
+        for (name, content) in [
+            (
+                "maybe",
+                "payload: \"text\", scalar: \"number\", contentType: { kind: \"fixed\", value: \"text/plain\" }, filename: false",
+            ),
+            (
+                "file",
+                "payload: \"binary\", contentType: { kind: \"fixed\", value: \"application/octet-stream\" }, filename: true",
+            ),
+        ] {
+            let descriptor = scalar_part_field(name, false, content);
+            assert!(handler.contains(&descriptor), "{descriptor}\n{handler}");
+        }
+    }
+
+    #[test]
+    fn scalar_part_kinds_reach_openapi_3_2_request_parts_by_position_and_streamed_and_streamed_responses()
+     {
+        let document = r#"
+openapi: 3.2.0
+info: { title: Scalar parts, version: 1.0.0 }
+paths:
+  /upload:
+    post:
+      operationId: upload
+      requestBody:
+        required: true
+        content:
+          multipart/mixed:
+            schema:
+              type: array
+              prefixItems: [{ type: integer }, { type: string }]
+              items: { type: boolean }
+      responses: { "204": { description: ok } }
+  /stream:
+    post:
+      operationId: stream
+      requestBody:
+        required: true
+        content:
+          multipart/mixed:
+            itemSchema: { type: number }
+            itemEncoding:
+              headers:
+                X-Id: { schema: { type: string } }
+      responses:
+        "200":
+          description: ok
+          content:
+            multipart/mixed:
+              itemSchema: { type: boolean }
+              itemEncoding:
+                headers:
+                  X-Id: { schema: { type: string } }
+"#;
+        let (files, diagnostics) = generate_with_diagnostics(document, MSW_CONFIG);
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let upload = generated(&files, "msw/handlers/upload.ts");
+        assert!(
+            upload.contains(
+                "parts: { prefix: [{ naming: { kind: \"unnamed\" }, payload: \"text\", scalar: \"number\", contentType: { kind: \"fixed\", value: \"text/plain\" } }, { naming: { kind: \"unnamed\" }, payload: \"text\", contentType: { kind: \"fixed\", value: \"text/plain\" } }], rest: { naming: { kind: \"unnamed\" }, payload: \"text\", scalar: \"boolean\", contentType: { kind: \"fixed\", value: \"text/plain\" } }, closed: false, required: 2 } },"
+            ),
+            "{upload}"
+        );
+        let stream = generated(&files, "msw/handlers/stream.ts");
+        assert!(
+            stream.contains(
+                "part: { naming: { kind: \"unnamed\" }, payload: \"text\", scalar: \"number\", contentType: { kind: \"fixed\", value: \"text/plain\" }, headers: [{ name: \"X-Id\", required: false }] }, limit: 67108864 },"
+            ),
+            "{stream}"
+        );
+        // The kernel frames each part of the streamed response from the same descriptor the client sends a part by.
+        assert!(
+            stream.contains(
+                "const responsePayloads = { [\"multipart/mixed\"]: { kind: \"multipart-stream\", media: \"multipart/mixed\", part: { naming: { kind: \"unnamed\" }, payload: \"text\", scalar: \"boolean\", contentType: { kind: \"fixed\", value: \"text/plain\" }, wrapper: true, headers: [{ name: \"X-Id\", required: false }] } } } as const;"
+            ),
+            "{stream}"
+        );
+    }
+
+    #[test]
+    fn scalar_part_kinds_leave_the_int64_refusal_under_the_bigint_representation() {
+        let document = r#"
+openapi: 3.1.0
+info: { title: Scalar parts, version: 1.0.0 }
+paths:
+  /upload:
+    post:
+      operationId: upload
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                id: { type: integer, format: int64 }
+      responses: { "204": { description: ok } }
+"#;
+        let (files, diagnostics) = generate_with_config(document, |config| {
+            config.types.integer = crate::config::IntegerRepresentation::Bigint;
+        });
+        assert_eq!(
+            diagnostics
+                .iter()
+                .map(|diagnostic| diagnostic.code)
+                .collect::<Vec<_>>(),
+            ["OASTS6204"],
+            "{diagnostics:#?}"
+        );
+        assert!(
+            !files
+                .iter()
+                .any(|file| file.relative_path == "msw/handlers/upload.ts"),
+            "{files:#?}"
         );
     }
 }

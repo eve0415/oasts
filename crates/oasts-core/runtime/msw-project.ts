@@ -5,6 +5,7 @@ import {
   parseMediaType,
   type ApplicationPath,
   type ParsedMediaType,
+  type ScalarPartKind,
   type SourcePointer,
 } from "./msw-runtime.ts";
 
@@ -219,6 +220,8 @@ export type MultipartContentTypeDescriptor =
 export type MultipartValueDescriptor = {
   readonly payload: "json" | "text" | "binary";
   readonly payloads?: readonly ("json" | "text" | "binary")[];
+  // The scalar a text payload of this part holds, where its schema admits no string.
+  readonly scalar?: ScalarPartKind;
   readonly contentType: MultipartContentTypeDescriptor;
 };
 

@@ -264,10 +264,13 @@ function encodeMultipartFilenameValue(filename: string): string {
 // (RFC 7578 §4.4).
 export type MultipartResponsePayload = "json" | "text" | "binary" | "wire";
 
+// The scalar a multipart part carried as text holds, where its schema admits a number, a boolean or both and no string: it applies to a text payload alone, never to a JSON or byte one or to part headers.
+export type ScalarPartKind = "number" | "boolean" | "number|boolean";
+
 // How one part's body decodes: as a single value by its payload kind, or, for an OpenAPI 3.2 part whose Encoding Object declares nesting (§4.15.2), as a multipart body of its own, split at the boundary its own Content-Type carries and decoded by position or, under `multipart/form-data`, by name.
 // An OpenAPI 3.2 part that constrains nothing, decoded by position or nested, whose Encoding Object admits both text and byte media decodes by the media its own Content-Type matches: `payloads[i]` for `admitted[i]`.
 export type MultipartResponseContent =
-  | { readonly payload: MultipartResponsePayload }
+  | { readonly payload: MultipartResponsePayload; readonly scalar?: ScalarPartKind }
   | {
       readonly payload: "selected";
       readonly admitted: readonly string[];

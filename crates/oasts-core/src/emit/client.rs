@@ -5119,6 +5119,7 @@ fn write_multipart_field(output: &mut String, model: &EmissionModel<'_>, field: 
     });
     output.push_str(", payload: ");
     output.push_str(&render_ts_string(field_payload(field)));
+    write_part_scalar(output, model, field);
     write_part_content_type(output, field);
     output.push_str(", filename: ");
     output.push_str(if field.wrapper.filename {
@@ -5173,6 +5174,7 @@ pub(super) fn write_positional_part(
     write_part_naming(output, &part.naming);
     output.push_str(", payload: ");
     output.push_str(&render_ts_string(field_payload(&part.value)));
+    write_part_scalar(output, model, &part.value);
     write_part_content_type(output, &part.value);
     output.push_str(", wrapper: ");
     // The element is a wrapper when the caller selects the media or supplies part headers, each independent of the other.
@@ -5187,6 +5189,26 @@ pub(super) fn write_positional_part(
     }
     write_nested_parts(output, model, &part.value);
     output.push_str(" }");
+}
+
+/// A part descriptor's `scalar` member, written only for a part whose text carries a scalar (`ScalarPartKind`).
+/// An int64 part under the `bigint` integer representation is sent as the exact digits its value has and names no scalar, since a `number` would round it.
+pub(super) fn write_part_scalar(
+    output: &mut String,
+    model: &EmissionModel<'_>,
+    field: &FormFieldPlan,
+) {
+    let Some(scalar) = field.scalar else {
+        return;
+    };
+    if model
+        .transform_facts()
+        .reaches_kind(&field.schema, TransformKind::IntegerBigInt)
+    {
+        return;
+    }
+    output.push_str(", scalar: ");
+    output.push_str(&render_ts_string(scalar.as_str()));
 }
 
 /// The opening of a positional part descriptor, through its `naming`, the same in both directions.
@@ -5572,6 +5594,13 @@ fn render_multipart_shape(shape: &MultipartResponseShape) -> String {
 /// A part's `payload` value, followed by its `nested` plan for a nested multipart part.
 /// A part decoded by the media it arrives under follows its `payload` with the admitted media and the payload each decodes to.
 fn render_response_content(shape: &MultipartResponseShape) -> String {
+    if let Some(scalar) = shape.scalar {
+        return format!(
+            "{}, scalar: {}",
+            render_ts_string(shape.payload.as_str()),
+            render_ts_string(scalar.as_str())
+        );
+    }
     match &shape.nested {
         None if shape.payload == MultipartResponsePayload::Selected => format!(
             "{}, admitted: [{}], payloads: [{}]",
@@ -7657,6 +7686,7 @@ mod tests {
             position: PartPosition::ByName,
             nested: None,
             value_type: PartValueType::Schema,
+            scalar: None,
             source: SourceRef::default(),
         }
     }
@@ -7680,6 +7710,7 @@ mod tests {
             position: PartPosition::ByName,
             nested: None,
             value_type: PartValueType::Schema,
+            scalar: None,
             source: SourceRef::default(),
         }
     }
@@ -15199,6 +15230,310 @@ mod tests {
 "#
             ),
             "{content}"
+        );
+    }
+
+    /// The part descriptor in an emitted module that starts with `opening`, through the brace that closes it, so an assertion over it sees every member and nothing of the next part.
+    fn scalar_part_descriptor(module: &str, opening: &str) -> String {
+        let start = module
+            .find(opening)
+            .unwrap_or_else(|| panic!("no `{opening}` in {module}"));
+        let mut depth = 0usize;
+        for (offset, character) in module[start..].char_indices() {
+            match character {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return module[start..=start + offset].to_owned();
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("unterminated `{opening}` in {module}")
+    }
+
+    fn scalar_part_response_document(version: &str, schema: Value) -> Value {
+        json!({
+            "openapi": version,
+            "info": { "title": "t", "version": "1" },
+            "paths": {
+                "/bundle": {
+                    "get": {
+                        "operationId": "getbundle",
+                        "responses": {
+                            "200": { "description": "ok", "content": { "multipart/form-data": schema } }
+                        }
+                    }
+                }
+            },
+            "components": { "schemas": { "Count": { "type": "integer" } } }
+        })
+    }
+
+    fn scalar_part_request_document(version: &str, media: &str, content: Value) -> Value {
+        json!({
+            "openapi": version,
+            "info": { "title": "t", "version": "1" },
+            "paths": {
+                "/upload": {
+                    "post": {
+                        "operationId": "upload",
+                        "requestBody": { "required": true, "content": { media: content } },
+                        "responses": { "204": { "description": "ok" } }
+                    }
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn scalar_part_kinds_name_the_scalars_a_named_response_part_admits() {
+        let document = scalar_part_response_document(
+            "3.1.0",
+            json!({ "schema": {
+                "type": "object",
+                "properties": {
+                    "count": { "type": "integer" },
+                    "ratio": { "type": "number" },
+                    "flag": { "type": "boolean" },
+                    "referenced": { "$ref": "#/components/schemas/Count" },
+                    "conjoined": { "allOf": [{ "type": "number" }, { "type": "integer" }] },
+                    "level": { "type": "integer", "enum": [1, 2] },
+                    "on": { "type": "boolean", "const": true },
+                    "maybe": { "type": ["integer", "null"] },
+                    "either": { "type": ["number", "boolean"] },
+                    "oneOfEither": { "oneOf": [{ "type": "integer" }, { "type": "boolean" }] },
+                    "counts": { "type": "array", "items": { "type": "integer" } },
+                    "label": { "type": "string" },
+                    "mixed": { "type": ["integer", "string"] },
+                    "meta": { "type": "object", "properties": { "a": { "type": "integer" } } }
+                },
+                "additionalProperties": { "type": "boolean" }
+            } }),
+        );
+        let (files, diagnostics) = emit_files_with_types(document, false, json!({}));
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let module = operation_file(&files, "getbundle");
+        assert!(
+            module.contains(
+                "plan: { parts: [{ name: \"count\", payload: \"text\", scalar: \"number\", repeated: false }, { name: \"ratio\", payload: \"text\", scalar: \"number\", repeated: false }, { name: \"flag\", payload: \"text\", scalar: \"boolean\", repeated: false }, { name: \"referenced\", payload: \"text\", scalar: \"number\", repeated: false }, { name: \"conjoined\", payload: \"text\", scalar: \"number\", repeated: false }, { name: \"level\", payload: \"text\", scalar: \"number\", repeated: false }, { name: \"on\", payload: \"text\", scalar: \"boolean\", repeated: false }, { name: \"maybe\", payload: \"text\", scalar: \"number\", repeated: false }, { name: \"either\", payload: \"text\", scalar: \"number|boolean\", repeated: false }, { name: \"oneOfEither\", payload: \"text\", scalar: \"number|boolean\", repeated: false }, { name: \"counts\", payload: \"text\", scalar: \"number\", repeated: true }, { name: \"label\", payload: \"text\", repeated: false }, { name: \"mixed\", payload: \"text\", repeated: false }, { name: \"meta\", payload: \"json\", repeated: false }], additional: { payload: \"text\", scalar: \"boolean\", repeated: false } }"
+            ),
+            "{module}"
+        );
+        // The decoded type is unchanged: a converted part still has its schema's type.
+        assert!(
+            module.contains("count?: number;\n    ratio?: number;\n    flag?: boolean;"),
+            "{module}"
+        );
+    }
+
+    #[test]
+    fn scalar_part_kinds_follow_openapi_3_0_nullable_and_leave_bytes_alone() {
+        let response = scalar_part_response_document(
+            "3.0.3",
+            json!({ "schema": {
+                "type": "object",
+                "properties": {
+                    "maybe": { "type": "boolean", "nullable": true },
+                    "file": { "type": "string", "format": "binary" }
+                }
+            } }),
+        );
+        let (files, diagnostics) = emit_files_with_types(response, false, json!({}));
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        assert!(
+            operation_file(&files, "getbundle").contains(
+                "parts: [{ name: \"maybe\", payload: \"text\", scalar: \"boolean\", repeated: false }, { name: \"file\", payload: \"binary\", repeated: false }]"
+            ),
+            "{}",
+            operation_file(&files, "getbundle")
+        );
+
+        let request = scalar_part_request_document(
+            "3.0.3",
+            "multipart/form-data",
+            json!({ "schema": {
+                "type": "object",
+                "properties": {
+                    "maybe": { "type": "integer", "nullable": true },
+                    "counts": { "type": "array", "items": { "type": "number" } },
+                    "label": { "type": "string" },
+                    "file": { "type": "string", "format": "binary" }
+                }
+            } }),
+        );
+        let (files, diagnostics) = emit_files_with_types(request, false, json!({}));
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        assert!(
+            operation_file(&files, "upload").contains(
+                "{ name: \"maybe\", required: false, repeated: false, wrapper: false, payload: \"text\", scalar: \"number\", contentType: { kind: \"fixed\", value: \"text/plain\" }, filename: false },\n    { name: \"counts\", required: false, repeated: true, wrapper: false, payload: \"text\", scalar: \"number\", contentType: { kind: \"fixed\", value: \"text/plain\" }, filename: false },\n    { name: \"label\", required: false, repeated: false, wrapper: false, payload: \"text\", contentType: { kind: \"fixed\", value: \"text/plain\" }, filename: false },\n    { name: \"file\", required: false, repeated: false, wrapper: false, payload: \"binary\", contentType: { kind: \"fixed\", value: \"application/octet-stream\" }, filename: true },"
+            ),
+            "{}",
+            operation_file(&files, "upload")
+        );
+    }
+
+    #[test]
+    fn scalar_part_kinds_cover_text_entries_of_a_request_part_and_its_styled_text() {
+        let document = scalar_part_request_document(
+            "3.1.0",
+            "multipart/form-data",
+            json!({
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "picked": { "type": "integer" },
+                        "json": { "type": "integer" },
+                        "styled": { "type": "boolean" }
+                    }
+                },
+                "encoding": {
+                    "picked": { "contentType": "application/json, text/plain" },
+                    "json": { "contentType": "application/json" },
+                    "styled": { "style": "form", "contentType": "application/json" }
+                }
+            }),
+        );
+        let (files, diagnostics) = emit_files_with_types(document, false, json!({}));
+        // The styled part's `contentType` is ignored, and said to be.
+        assert_eq!(
+            diagnostics
+                .iter()
+                .map(|diagnostic| diagnostic.code)
+                .collect::<Vec<_>>(),
+            ["OASTS5109"],
+            "{diagnostics:#?}"
+        );
+        assert!(
+            operation_file(&files, "upload").contains(
+                "{ name: \"picked\", required: false, repeated: false, wrapper: true, payload: \"json\", scalar: \"number\", contentType: { kind: \"selected\", admitted: [\"application/json\", \"text/plain\"] }, payloads: [\"json\", \"text\"], filename: false },\n    { name: \"json\", required: false, repeated: false, wrapper: false, payload: \"json\", contentType: { kind: \"fixed\", value: \"application/json\" }, filename: false },\n    { name: \"styled\", required: false, repeated: false, wrapper: false, payload: \"text\", scalar: \"boolean\", contentType: { kind: \"none\" }, filename: false },"
+            ),
+            "{}",
+            operation_file(&files, "upload")
+        );
+    }
+
+    #[test]
+    fn scalar_part_kinds_reach_openapi_3_2_parts_by_position_and_streamed() {
+        let positional = json!({
+            "schema": {
+                "type": "array",
+                "prefixItems": [{ "type": "integer" }, { "type": "string" }],
+                "items": { "type": "boolean" }
+            },
+            "prefixEncoding": [
+                { "headers": { "X-Id": { "schema": { "type": "string" } } } },
+                {}
+            ]
+        });
+        let mut document =
+            scalar_part_request_document("3.2.0", "multipart/mixed", positional.clone());
+        document["paths"]["/upload"]["post"]["responses"] = json!({
+            "200": { "description": "ok", "content": { "multipart/mixed": positional } }
+        });
+        document["paths"]["/stream"] = json!({
+            "post": {
+                "operationId": "stream",
+                "requestBody": { "required": true, "content": { "multipart/mixed": { "itemSchema": { "type": "number" } } } },
+                "responses": {
+                    "200": { "description": "ok", "content": { "multipart/mixed": { "itemSchema": { "type": "boolean" } } } }
+                }
+            }
+        });
+        let (files, diagnostics) = emit_files_with_types(document, false, json!({}));
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let upload = operation_file(&files, "upload");
+        assert!(
+            upload.contains(
+                "prefix: [\n      { naming: { kind: \"unnamed\" }, payload: \"text\", scalar: \"number\", contentType: { kind: \"fixed\", value: \"text/plain\" }, wrapper: true, headers: [{ name: \"X-Id\", required: false }] },\n      { naming: { kind: \"unnamed\" }, payload: \"text\", contentType: { kind: \"fixed\", value: \"text/plain\" }, wrapper: false },\n    ],\n    rest: { naming: { kind: \"unnamed\" }, payload: \"text\", scalar: \"boolean\", contentType: { kind: \"fixed\", value: \"text/plain\" }, wrapper: false },"
+            ),
+            "{upload}"
+        );
+        assert!(
+            upload.contains(
+                "plan: { prefix: [{ naming: { kind: \"unnamed\" }, payload: \"text\", scalar: \"number\", headers: [{ name: \"X-Id\", required: false }] }, { naming: { kind: \"unnamed\" }, payload: \"text\" }], rest: { naming: { kind: \"unnamed\" }, payload: \"text\", scalar: \"boolean\" }, required: 2 }"
+            ),
+            "{upload}"
+        );
+        let stream = operation_file(&files, "stream");
+        assert_eq!(
+            scalar_part_descriptor(
+                &stream,
+                "{ naming: { kind: \"unnamed\" }, payload: \"text\", scalar: \"number\""
+            ),
+            "{ naming: { kind: \"unnamed\" }, payload: \"text\", scalar: \"number\", contentType: { kind: \"fixed\", value: \"text/plain\" }, wrapper: false }",
+            "{stream}"
+        );
+        assert!(
+            stream.contains(
+                "plan: { slot: { naming: { kind: \"unnamed\" }, payload: \"text\", scalar: \"boolean\" }, limit: 67108864 }"
+            ),
+            "{stream}"
+        );
+    }
+
+    #[test]
+    fn scalar_part_kinds_follow_the_planned_payload_of_an_openapi_3_2_response_part() {
+        let document = scalar_part_response_document(
+            "3.2.0",
+            json!({
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "styled": { "type": "integer" },
+                        "json": { "type": "integer" },
+                        "text": { "type": "number" }
+                    }
+                },
+                "encoding": {
+                    "styled": { "style": "form", "contentType": "application/json" },
+                    "json": { "contentType": "application/json" },
+                    "text": { "contentType": "text/csv" }
+                }
+            }),
+        );
+        let (files, diagnostics) = emit_files_with_types(document, false, json!({}));
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        assert!(
+            operation_file(&files, "getbundle").contains(
+                "parts: [{ name: \"styled\", payload: \"text\", scalar: \"number\", repeated: false }, { name: \"json\", payload: \"json\", repeated: false }, { name: \"text\", payload: \"text\", scalar: \"number\", repeated: false }]"
+            ),
+            "{}",
+            operation_file(&files, "getbundle")
+        );
+    }
+
+    #[test]
+    fn scalar_part_kinds_leave_an_int64_part_sent_as_a_bigint_exact() {
+        let document = scalar_part_request_document(
+            "3.1.0",
+            "multipart/form-data",
+            json!({ "schema": {
+                "type": "object",
+                "properties": { "id": { "type": "integer", "format": "int64" } }
+            } }),
+        );
+        let (files, diagnostics) =
+            emit_files_with_types(document.clone(), false, json!({ "integer": "bigint" }));
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        assert!(
+            operation_file(&files, "upload").contains(
+                "{ name: \"id\", required: false, repeated: false, wrapper: false, payload: \"text\", contentType: { kind: \"fixed\", value: \"text/plain\" }, filename: false },"
+            ),
+            "{}",
+            operation_file(&files, "upload")
+        );
+        // Without the bigint representation an int64 is a number like any other integer.
+        let (files, diagnostics) = emit_files_with_types(document, false, json!({}));
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        assert!(
+            operation_file(&files, "upload").contains(
+                "{ name: \"id\", required: false, repeated: false, wrapper: false, payload: \"text\", scalar: \"number\", contentType: { kind: \"fixed\", value: \"text/plain\" }, filename: false },"
+            ),
+            "{}",
+            operation_file(&files, "upload")
         );
     }
 }

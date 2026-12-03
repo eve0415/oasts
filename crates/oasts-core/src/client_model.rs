@@ -349,7 +349,29 @@ pub struct FormFieldPlan {
     pub nested: Option<NestedPartsPlan>,
     /// How the value's type departs from its schema's, which only an OpenAPI 3.2 part taking a payload per media (`FieldFraming::PerMedia`) does; a part by name keeps the schema's type.
     pub value_type: PartValueType,
+    /// The scalar a text payload of this multipart part carries (`ScalarPartKind`), or `None` for a part that carries no scalar text.
+    pub scalar: Option<ScalarPartKind>,
     pub source: SourceRef,
+}
+
+/// The scalar values a multipart part carried as text may hold: its schema admits a number, a boolean or both, and no string, array or object, so the part's text is the scalar's own text rather than a string value.
+/// A part takes one only where some media type it admits carries text, and the kind applies to that text alone, never to a JSON or byte payload beside it or to part headers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScalarPartKind {
+    Number,
+    Boolean,
+    NumberOrBoolean,
+}
+
+impl ScalarPartKind {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Number => "number",
+            Self::Boolean => "boolean",
+            Self::NumberOrBoolean => "number|boolean",
+        }
+    }
 }
 
 /// The type a part's value takes beside its schema's (`FormFieldPlan::value_type`).
@@ -612,6 +634,8 @@ pub struct MultipartResponseShape {
     pub nested: Option<MultipartResponsePlan>,
     /// Each media type the part's Encoding Object admits with the payload a part received under it decodes to, when `payload` is `Selected`, and empty otherwise.
     pub selected: Vec<(String, PayloadKind)>,
+    /// The scalar a part decoded as text carries (`ScalarPartKind`), or `None` for a part that does not decode as scalar text.
+    pub scalar: Option<ScalarPartKind>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -2332,6 +2356,16 @@ fn field_plan(
     } else {
         PartValueType::Schema
     };
+    // A styled part is written as the text its value is, whatever `contentType` it declares.
+    let writes_text = match &serialization {
+        FieldSerializationPlan::Style { .. } => true,
+        FieldSerializationPlan::Content { media, .. } => {
+            media.payloads.contains(&PayloadKind::Text)
+        }
+    };
+    let scalar = (multipart && nested.is_none() && writes_text)
+        .then(|| scalar_part_kind(part_schema(schema, position, projector), projector))
+        .flatten();
     FormFieldPlan {
         name: property.name.to_owned(),
         required: property.required,
@@ -2341,7 +2375,28 @@ fn field_plan(
         position,
         nested,
         value_type,
+        scalar,
         source: meta_source(schema).clone(),
+    }
+}
+
+/// The scalar a multipart part carried as text holds (`ScalarPartKind`): `part` is the schema of one part's value, an item of a repeated property, and its projection must admit a number or a boolean, perhaps `null`, and nothing else.
+fn scalar_part_kind(
+    part: &SchemaNode,
+    projector: &PrimitiveDomainProjector<'_>,
+) -> Option<ScalarPartKind> {
+    let Projection::Known(domain) = projector.project(part) else {
+        return None;
+    };
+    let scalars = Domain::NUMBER.union(Domain::BOOLEAN);
+    if !scalars.union(Domain::NULL).contains(domain) {
+        return None;
+    }
+    match domain.intersect(scalars) {
+        Domain::NUMBER => Some(ScalarPartKind::Number),
+        Domain::BOOLEAN => Some(ScalarPartKind::Boolean),
+        Domain::EMPTY => None,
+        _ => Some(ScalarPartKind::NumberOrBoolean),
     }
 }
 
@@ -2993,6 +3048,7 @@ fn multipart_response_plan(
         },
         nested: None,
         selected: Vec::new(),
+        scalar: None,
     };
     let Some(SchemaNode::Object {
         properties,
@@ -3310,12 +3366,16 @@ fn multipart_response_shape(
         label,
         sink,
     );
+    let scalar = (payload == MultipartResponsePayload::Text && nested.is_none())
+        .then(|| scalar_part_kind(part, projector))
+        .flatten();
     let shape = MultipartResponseShape {
         payload,
         repeated,
         schema: schema.clone(),
         nested,
         selected,
+        scalar,
     };
     (shape, refused)
 }
@@ -8412,6 +8472,56 @@ mod tests {
             .content_media()
             .expect("content-based field")
             .payloads
+    }
+
+    #[test]
+    fn scalar_part_kinds_are_for_multipart_parts_alone() {
+        let content = json!({
+            "schema": {
+                "type": "object",
+                "properties": { "count": { "type": "integer" }, "flag": { "type": "boolean" } }
+            }
+        });
+        let document = json!({
+            "openapi": "3.1.0",
+            "paths": {
+                "/forms": {
+                    "post": {
+                        "requestBody": { "content": {
+                            "application/x-www-form-urlencoded": content,
+                            "multipart/form-data": content
+                        } },
+                        "responses": { "204": { "description": "ok" } }
+                    }
+                }
+            }
+        });
+        let (_temp, analyzed, config) = analyzed(
+            &document,
+            json!({ "authEnforcement": "types", "baseUrl": { "source": "runtime" } }),
+        );
+        let mut sink = DiagnosticSink::new();
+        let model = build_client_model(&analyzed, &config, &mut sink);
+        let (arms, _) = model.operations[0]
+            .body_plan
+            .as_ref()
+            .and_then(BodyPlan::discriminated_arms)
+            .expect("one arm per media type");
+        let scalars = |plan: &BodyPlan| {
+            urlencoded_fields(plan)
+                .or_else(|| plan.multipart_fields())
+                .expect("a form body")
+                .iter()
+                .map(|field| field.scalar)
+                .collect::<Vec<_>>()
+        };
+        // A urlencoded field keeps its canonical text rule.
+        assert_eq!(scalars(&arms[0].plan), [None, None]);
+        assert_eq!(
+            scalars(&arms[1].plan),
+            [Some(ScalarPartKind::Number), Some(ScalarPartKind::Boolean)]
+        );
+        assert!(!sink.has_errors(), "{:#?}", sink.as_slice());
     }
 
     #[test]

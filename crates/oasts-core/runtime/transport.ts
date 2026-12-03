@@ -23,6 +23,7 @@ import {
   type PositionalPartNaming,
   type PositionalResponsePartPlan,
   type PositionalResponsePlan,
+  type ScalarPartKind,
   type UrlencodedField,
   type UrlencodedStyleField,
 } from './serialize.ts';
@@ -184,6 +185,8 @@ type MultipartValueContent = {
   // the part Content-Type and body serialization agree. Absent for style/fixed single-media fields,
   // which have exactly one payload kind (`payload`).
   readonly payloads?: readonly ('json' | 'text' | 'binary')[];
+  // The scalar a text payload of this part holds, where its schema admits no string.
+  readonly scalar?: ScalarPartKind;
   readonly contentType: MultipartContentTypePolicy;
 };
 
