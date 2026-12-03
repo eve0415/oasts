@@ -3232,12 +3232,31 @@ fn stream_request_part_limit(
 }
 
 /// The `maxLength` of a part carried as bytes, which counts octets there (§4.14.3.2), or `MULTIPART_STREAM_PART_LIMIT` when it declares none.
+/// Every `allOf` branch applies to the value, so the smallest `maxLength` among them bounds it, and a declared one above the default still overrides it.
 fn byte_part_limit(schema: &SchemaNode, projector: &PrimitiveDomainProjector<'_>) -> u64 {
-    let resolved = projector.resolve_schema(schema).unwrap_or(schema);
-    SchemaNode::meta(resolved)
-        .string_constraints()
-        .max_length
+    smallest_max_length(schema, projector, &mut HashSet::new())
         .unwrap_or(MULTIPART_STREAM_PART_LIMIT)
+}
+
+/// The smallest `maxLength` declared on `schema` or on any branch of its `allOf`s at any depth, through `$ref` chains, or `None` when none declares one.
+/// `path` holds the ref targets the walk is inside (`PrimitiveDomainProjector::walk_resolved`), so a branch referring back to one of them adds nothing.
+fn smallest_max_length(
+    schema: &SchemaNode,
+    projector: &PrimitiveDomainProjector<'_>,
+    path: &mut HashSet<usize>,
+) -> Option<u64> {
+    projector.walk_resolved(schema, path, std::convert::identity, |resolved, path| {
+        let resolved = resolved.unwrap_or(schema);
+        let own = SchemaNode::meta(resolved).string_constraints().max_length;
+        let SchemaNode::AllOf { branches, .. } = resolved else {
+            return own;
+        };
+        branches
+            .iter()
+            .filter_map(|branch| smallest_max_length(branch, projector, path))
+            .chain(own)
+            .min()
+    })
 }
 
 /// `label` names the part in a diagnostic about its nesting: its quoted name, or its index for a part decoded by position.

@@ -13954,6 +13954,50 @@ mod tests {
     }
 
     #[test]
+    fn a_streamed_byte_part_is_bounded_by_the_smallest_max_length_among_its_all_of_branches() {
+        // Every `allOf` branch applies to the part, so the smallest `maxLength` anywhere among them bounds its bytes, not the first one found.
+        let cases = [
+            (
+                json!({ "maxLength": 100, "allOf": [{ "$ref": "#/components/schemas/Clip" }, { "maxLength": 50 }] }),
+                "50",
+            ),
+            (
+                json!({ "allOf": [{ "maxLength": 40 }, { "allOf": [{ "maxLength": 90 }, { "maxLength": 30 }] }] }),
+                "30",
+            ),
+            // A declared bound above the 64 MiB default still overrides it.
+            (
+                json!({ "allOf": [{ "maxLength": 100_000_000 }, { "maxLength": 90_000_000 }] }),
+                "90000000",
+            ),
+            // A branch referring back to the schema it is inside adds nothing more.
+            (json!({ "$ref": "#/components/schemas/Loop" }), "60"),
+        ];
+        let components = json!({ "schemas": {
+            "Clip": { "maxLength": 70 },
+            "Loop": { "allOf": [{ "$ref": "#/components/schemas/Loop" }, { "maxLength": 60 }] }
+        } });
+        for (item, limit) in cases {
+            let document = positional_response_document(
+                json!({ "multipart/mixed": {
+                    "itemSchema": item,
+                    "itemEncoding": { "contentType": "video/mp4" }
+                } }),
+                components.clone(),
+            );
+            let (files, diagnostics) = emit_all_client_files(&document);
+            assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+            let content = operation_file(&files, "read");
+            assert!(
+                content.contains(&format!(
+                    r#"media: [["multipart/mixed", {{ multipartStream: decodeMultipartStream, plan: {{ slot: {{ naming: {{ kind: "unnamed" }}, payload: "binary" }}, limit: {limit} }}, onItem: null }}]]"#
+                )),
+                "{content}"
+            );
+        }
+    }
+
+    #[test]
     fn a_streamed_multipart_response_whose_item_schema_is_false_checks_its_parts_only_under_response_validation()
      {
         // An item schema of `false` admits no item, so its parts are checked and the first fails only under response validation, as a JSON Lines response's items are; without it they are yielded unchecked.

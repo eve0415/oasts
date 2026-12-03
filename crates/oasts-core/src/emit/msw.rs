@@ -5736,6 +5736,74 @@ components:
     }
 
     #[test]
+    fn a_streamed_request_part_is_bounded_by_the_smallest_max_length_among_its_all_of_branches() {
+        // Every `allOf` branch applies to the part, so the smallest `maxLength` anywhere among them bounds its bytes, not the first one found, and one above the 64 MiB default still overrides it.
+        let document = r#"
+openapi: 3.2.0
+info: { title: Clips, version: 1.0.0 }
+paths:
+  /smallest:
+    post:
+      operationId: sendSmallest
+      requestBody:
+        required: true
+        content:
+          multipart/mixed:
+            itemSchema:
+              maxLength: 100
+              allOf:
+                - $ref: '#/components/schemas/Clip'
+                - maxLength: 50
+            itemEncoding: { contentType: video/mp4 }
+      responses:
+        "204": { description: ok }
+  /nested:
+    post:
+      operationId: sendNested
+      requestBody:
+        required: true
+        content:
+          multipart/mixed:
+            itemSchema:
+              allOf:
+                - maxLength: 40
+                - allOf: [{ maxLength: 90 }, { maxLength: 30 }]
+            itemEncoding: { contentType: video/mp4 }
+      responses:
+        "204": { description: ok }
+  /above:
+    post:
+      operationId: sendAbove
+      requestBody:
+        required: true
+        content:
+          multipart/mixed:
+            itemSchema:
+              allOf: [{ maxLength: 100000000 }, { maxLength: 90000000 }]
+            itemEncoding: { contentType: video/mp4 }
+      responses:
+        "204": { description: ok }
+components:
+  schemas:
+    Clip: { maxLength: 70 }
+"#;
+        let files = generate(document, MSW_CONFIG);
+        for (handler, limit) in [
+            ("sendsmallest", "50"),
+            ("sendnested", "30"),
+            ("sendabove", "90000000"),
+        ] {
+            let content = generated(&files, &format!("msw/handlers/{handler}.ts"));
+            assert!(
+                content.contains(&format!(
+                    "part: {{ naming: {{ kind: \"unnamed\" }}, payload: \"binary\", contentType: {{ kind: \"fixed\", value: \"video/mp4\" }} }}, limit: {limit} }},"
+                )),
+                "{content}"
+            );
+        }
+    }
+
+    #[test]
     fn a_multipart_stream_reserves_the_iterable_globals_it_names() {
         // Both directions name `AsyncIterable`, and a response also `Iterable`, so components of those names are imported under other names.
         let document = r#"
