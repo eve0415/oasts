@@ -11,8 +11,18 @@ import {
   type RequestBodyDescriptor,
   type RequestBodyMediaDescriptor,
 } from "../msw-project.ts";
-import { OastsHandlerError, type ScalarPartKind } from "../msw-runtime.ts";
-import { SCALAR_RECEIVE_ACCEPTED, SCALAR_RECEIVE_REFUSED } from "./vectors-scalar-parts.ts";
+import {
+  encodeMultipartStreamResponse,
+  OastsHandlerError,
+  type MultipartStreamPartDescriptor as StreamResponsePart,
+  type ScalarPartKind,
+} from "../msw-runtime.ts";
+import {
+  SCALAR_RECEIVE_ACCEPTED,
+  SCALAR_RECEIVE_REFUSED,
+  SCALAR_SEND_ACCEPTED,
+  SCALAR_SEND_REFUSED,
+} from "./vectors-scalar-parts.ts";
 
 const ENCODER = new TextEncoder();
 const SOURCE = {
@@ -430,5 +440,144 @@ describe("a streamed MSW request body of scalar parts", () => {
       failure.cause.message,
       "multipart part 2 is not the number|boolean text its schema declares",
     );
+  });
+});
+
+const DECODER = new TextDecoder();
+
+const TEXT_RESPONSE_PART = {
+  naming: { kind: "unnamed" },
+  wrapper: false,
+  payload: "text",
+  scalar: "number",
+  contentType: { kind: "fixed", value: "text/plain" },
+} as const satisfies StreamResponsePart;
+
+async function sent(part: StreamResponsePart, items: Iterable<unknown>): Promise<string> {
+  return DECODER.decode(
+    await new Response(encodeMultipartStreamResponse(items, part, "frame")).arrayBuffer(),
+  );
+}
+
+describe("MSW multipart stream response parts against the shared scalar vectors", () => {
+  for (const vector of SCALAR_SEND_ACCEPTED) {
+    test(`a text part body ${typeof vector.value} ${String(vector.value)} is sent as ${JSON.stringify(vector.text)}`, async () => {
+      assert.equal(
+        await sent(TEXT_RESPONSE_PART, [vector.value]),
+        `--frame\r\nContent-Type: text/plain\r\n\r\n${vector.text}\r\n--frame--`,
+      );
+    });
+  }
+
+  for (const vector of SCALAR_SEND_REFUSED) {
+    test(`a text part body ${String(vector.value)} is refused`, async () => {
+      await assert.rejects(
+        sent(TEXT_RESPONSE_PART, [vector.value]),
+        new TypeError(
+          vector.value === null
+            ? "multipart stream part 0 cannot be null or undefined"
+            : "multipart stream part 0 must be a finite number",
+        ),
+      );
+    });
+  }
+});
+
+describe("MSW multipart stream response parts carrying a scalar, by shape", () => {
+  test("a text part refuses a Blob, an object and a symbol", async () => {
+    for (const body of [new Blob(["1"]), { value: 1 }, Symbol("1")]) {
+      await assert.rejects(
+        sent(TEXT_RESPONSE_PART, [body]),
+        new TypeError("multipart stream part 0 must be a string, number, boolean or bigint"),
+      );
+    }
+  });
+
+  test("a named part sends its scalar under its name", async () => {
+    const part = {
+      naming: { kind: "named", name: "ready" },
+      wrapper: false,
+      payload: "text",
+      scalar: "boolean",
+      contentType: { kind: "none" },
+    } as const satisfies StreamResponsePart;
+    assert.equal(
+      await sent(part, [{ ready: true }, { ready: false }]),
+      '--frame\r\nContent-Disposition: form-data; name="ready"\r\n\r\ntrue\r\n--frame\r\nContent-Disposition: form-data; name="ready"\r\n\r\nfalse\r\n--frame--',
+    );
+  });
+
+  test("a wrapped part sends its body and its headers as their string forms", async () => {
+    const part = {
+      naming: { kind: "unnamed" },
+      wrapper: true,
+      headers: [{ name: "X-Seq", required: true }],
+      payload: "text",
+      scalar: "number",
+      contentType: { kind: "none" },
+    } as const satisfies StreamResponsePart;
+    assert.equal(
+      await sent(part, [{ body: -0, headers: { "X-Seq": 1 } }]),
+      "--frame\r\nX-Seq: 1\r\n\r\n0\r\n--frame--",
+    );
+    await assert.rejects(
+      sent(part, [{ body: Number.POSITIVE_INFINITY, headers: { "X-Seq": 1 } }]),
+      new TypeError("multipart stream part 0 must be a finite number"),
+    );
+  });
+
+  test("a per-media part refuses a non-finite number under its text media only", async () => {
+    const part = {
+      naming: { kind: "unnamed" },
+      wrapper: true,
+      payload: "json",
+      payloads: ["json", "text"],
+      scalar: "number",
+      contentType: { kind: "selected", admitted: ["application/json", "text/plain"] },
+    } as const satisfies StreamResponsePart;
+    assert.equal(
+      await sent(part, [
+        { body: 7, contentType: "text/plain" },
+        { body: Number.NaN, contentType: "application/json" },
+      ]),
+      "--frame\r\nContent-Type: text/plain\r\n\r\n7\r\n--frame\r\nContent-Type: application/json\r\n\r\nnull\r\n--frame--",
+    );
+    await assert.rejects(
+      sent(part, [{ body: Number.NaN, contentType: "text/plain" }]),
+      new TypeError("multipart stream part 0 must be a finite number"),
+    );
+  });
+
+  test("a refused part errors the body after the parts before it and closes the source once", async () => {
+    const returned: unknown[] = [];
+    const values = [1, false, Number.NEGATIVE_INFINITY];
+    let next = 0;
+    const source: Iterable<unknown> = {
+      [Symbol.iterator]: () => ({
+        next: () => {
+          const value = values[next];
+          next += 1;
+          return { done: false, value };
+        },
+        return: (reason?: unknown) => {
+          returned.push(reason);
+          return { done: true, value: undefined };
+        },
+      }),
+    };
+    const reader = encodeMultipartStreamResponse(source, TEXT_RESPONSE_PART, "frame").getReader();
+    assert.equal(
+      DECODER.decode((await reader.read()).value),
+      "--frame\r\nContent-Type: text/plain\r\n\r\n1\r\n--frame",
+    );
+    assert.equal(
+      DECODER.decode((await reader.read()).value),
+      "\r\nContent-Type: text/plain\r\n\r\nfalse\r\n--frame",
+    );
+    await assert.rejects(
+      reader.read(),
+      new TypeError("multipart stream part 2 must be a finite number"),
+    );
+    assert.deepEqual(returned, [new TypeError("multipart stream part 2 must be a finite number")]);
   });
 });

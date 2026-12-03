@@ -721,8 +721,19 @@ async function streamPartPayload(
     throw new TypeError(`multipart stream part ${index} must be bytes`);
   }
   if (payload === "text") {
-    if (typeof body !== "string" && typeof body !== "bigint") {
-      throw new TypeError(`multipart stream part ${index} must be a string`);
+    // No receiver reads `NaN` or an infinity back as the number it was, so neither is sent.
+    if (typeof body === "number" && !Number.isFinite(body)) {
+      throw new TypeError(`multipart stream part ${index} must be a finite number`);
+    }
+    if (
+      typeof body !== "string" &&
+      typeof body !== "number" &&
+      typeof body !== "boolean" &&
+      typeof body !== "bigint"
+    ) {
+      throw new TypeError(
+        `multipart stream part ${index} must be a string, number, boolean or bigint`,
+      );
     }
     return MULTIPART_ENCODER.encode(String(body));
   }
