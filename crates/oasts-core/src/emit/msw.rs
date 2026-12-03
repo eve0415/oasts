@@ -50,8 +50,8 @@ use crate::client_model::{
 use crate::composition::{finite_values, json_equal};
 use crate::diag::Diagnostic;
 use crate::ir::{
-    AdditionalProperties, MethodKind, Operation, Param, ParamLocation, ParamStyle, PrimitiveType,
-    ResponseStatus, SchemaNode, Segment, SegmentPart, ServerEntry, SourceRef,
+    AdditionalProperties, MethodKind, OasVersion, Operation, Param, ParamLocation, ParamStyle,
+    PrimitiveType, ResponseStatus, SchemaNode, Segment, SegmentPart, ServerEntry, SourceRef,
 };
 use crate::loader::HEX_DIGITS;
 use crate::response_media::{
@@ -89,6 +89,9 @@ const CODE_UNCONSTRAINED_FORM_BODY: &str = "OASTS6207";
 
 /// One response content type is written two different ways across an operation's statuses, and a handler frames each content type one way, so the artifact emits no handler for the operation.
 const CODE_CONFLICTING_RESPONSE_FRAMING: &str = "OASTS6209";
+
+/// An OpenAPI 3.2 multipart response streamed by an `itemSchema` that admits no part, so its handler can return no part and a multipart body carries at least one (RFC 2046 §5.1.1). The handler is still emitted.
+const CODE_EMPTY_RESPONSE_STREAM: &str = "OASTS6210";
 
 const MAX_PARAMETER_SHAPE_DEPTH: usize = 10;
 
@@ -601,6 +604,9 @@ fn emit_operation(
         emission.diagnostics.push(diagnostic);
         return;
     }
+    emission
+        .diagnostics
+        .extend(empty_response_stream_diagnostics(operation, projector));
 
     let stem = uppercase_first(allocated_name);
     let response_name = format!("{stem}Response");
@@ -3185,6 +3191,45 @@ fn response_framing_conflict(
         }
     }
     None
+}
+
+/// A warning for each OpenAPI 3.2 multipart response, on a status that carries a body, streamed by an `itemSchema` that admits no part: its handler is typed to return no part, and the kernel refuses a multipart body without one (RFC 2046 §5.1.1), as the client's request side says with OASTS5119.
+fn empty_response_stream_diagnostics(
+    operation: &Operation,
+    projector: &PrimitiveDomainProjector<'_>,
+) -> Vec<Diagnostic> {
+    operation
+        .responses
+        .iter()
+        .filter(|response| !statically_bodyless(&operation.method, &response.status))
+        .flat_map(|response| {
+            response
+                .media_types
+                .iter()
+                .map(move |media| (response, media))
+        })
+        .filter(|(_, media)| {
+            media.oas_version >= OasVersion::V3_2
+                && matches!(handler_stream_part_of(media, projector), Ok(Some(_)))
+                && matches!(
+                    projector
+                        .resolve_schema(&media.schema)
+                        .unwrap_or(&media.schema),
+                    SchemaNode::Never { .. }
+                )
+        })
+        .map(|(response, media)| {
+            warning_diagnostic(
+                CODE_EMPTY_RESPONSE_STREAM,
+                format!(
+                    "response '{}' media '{}' streams its parts by itemSchema but its item schema admits no part, and a multipart body carries at least one part (RFC 2046 §5.1.1), so every response the handler returns under this media fails",
+                    response_status_key(&response.status),
+                    media.full
+                ),
+                &media.source,
+            )
+        })
+        .collect()
 }
 
 /// The declared media-to-payload map an operation's handler passes to the kernel, so the kernel
@@ -5801,6 +5846,92 @@ components:
                 "{content}"
             );
         }
+    }
+
+    #[test]
+    fn a_streamed_multipart_response_whose_item_schema_admits_no_part_warns_that_its_handler_always_fails()
+     {
+        // RFC 2046 §5.1.1: a multipart body carries at least one part, and a handler typed to return no part has none to send; a statically bodyless status frames no body, and a JSON Lines body may carry no item, so neither is reported.
+        let document = r#"
+openapi: 3.2.0
+info: { title: Parts, version: 1.0.0 }
+paths:
+  /parts:
+    get:
+      operationId: readParts
+      responses:
+        "200":
+          description: ok
+          content:
+            multipart/mixed:
+              itemSchema: false
+        "206":
+          description: partial
+          content:
+            multipart/byteranges:
+              itemSchema: { $ref: '#/components/schemas/Nothing' }
+        "204":
+          description: none
+          content:
+            multipart/related:
+              itemSchema: false
+  /texts:
+    get:
+      operationId: readTexts
+      responses:
+        "200":
+          description: ok
+          content:
+            multipart/mixed:
+              itemSchema: { type: string }
+  /lines:
+    get:
+      operationId: readLines
+      responses:
+        "200":
+          description: ok
+          content:
+            application/jsonl:
+              itemSchema: false
+components:
+  schemas:
+    Nothing: false
+"#;
+        let (files, diagnostics) = generate_with_diagnostics(document, MSW_CONFIG);
+        assert_eq!(
+            diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.code == CODE_EMPTY_RESPONSE_STREAM)
+                .map(|diagnostic| (
+                    diagnostic.severity,
+                    diagnostic.message.as_str(),
+                    diagnostic.json_pointer.as_deref()
+                ))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    Severity::Warning,
+                    "response '200' media 'multipart/mixed' streams its parts by itemSchema but its item schema admits no part, and a multipart body carries at least one part (RFC 2046 §5.1.1), so every response the handler returns under this media fails",
+                    Some("/paths/~1parts/get/responses/200/content/multipart~1mixed"),
+                ),
+                (
+                    Severity::Warning,
+                    "response '206' media 'multipart/byteranges' streams its parts by itemSchema but its item schema admits no part, and a multipart body carries at least one part (RFC 2046 §5.1.1), so every response the handler returns under this media fails",
+                    Some("/paths/~1parts/get/responses/206/content/multipart~1byteranges"),
+                ),
+            ]
+        );
+        // The handler is still emitted, typed to return no part.
+        let parts = generated(&files, "msw/handlers/readparts.ts");
+        assert!(
+            parts.contains("  | { match: 200; status: 200; contentType: \"multipart/mixed\"; body: AsyncIterable<never> | Iterable<never> }\n"),
+            "{parts}"
+        );
+        assert!(
+            files
+                .iter()
+                .any(|file| file.relative_path == "msw/handlers/readtexts.ts")
+        );
     }
 
     #[test]
