@@ -779,9 +779,9 @@ function isAsyncIterable(value: unknown): value is AsyncIterable<unknown> {
   );
 }
 
-function streamOperation(): OperationDescriptor {
+function streamOperation(key: string): OperationDescriptor {
   const media: ResponsePlan["media"] = [
-    ["multipart/mixed", { multipartStream: decodeMultipartStream, plan: PLAN, onItem: null }],
+    [key, { multipartStream: decodeMultipartStream, plan: PLAN, onItem: null }],
   ];
   return {
     operationId: "watchParts",
@@ -807,8 +807,8 @@ function streamOperation(): OperationDescriptor {
   };
 }
 
-async function callWith(response: Response): Promise<ExecutionResult> {
-  return execute(createTransport({ fetch: async () => response }), streamOperation(), {});
+async function callWith(response: Response, key = "multipart/mixed"): Promise<ExecutionResult> {
+  return execute(createTransport({ fetch: async () => response }), streamOperation(key), {});
 }
 
 describe("streamed multipart response branches", () => {
@@ -817,6 +817,33 @@ describe("streamed multipart response branches", () => {
       new Response(Uint8Array.from(TWO_PARTS), {
         headers: { "Content-Type": "multipart/mixed; boundary=b" },
       }),
+    );
+    assert.ok(isDocumented(result));
+    assert.ok(result.ok);
+    const data = result.data;
+    assert.ok(isAsyncIterable(data));
+    const items: unknown[] = [];
+    for await (const item of data) {
+      items.push(item);
+    }
+    assert.deepEqual(items, [ENCODER.encode("one"), ENCODER.encode("two")]);
+  });
+
+  test("a stream keyed without the declared boundary decodes parts framed under the server's own boundary", async () => {
+    // The key the compiler emits for `multipart/mixed; boundary=declared`, and the boundary an MSW handler frames its parts under.
+    const boundary = "oxb-0123456789abcdef0123456789abcdef";
+    const result = await callWith(
+      new Response(
+        ENCODER.encode(`--${boundary}\r\n\r\none\r\n--${boundary}\r\n\r\ntwo\r\n--${boundary}--`),
+        {
+          headers: { "Content-Type": `multipart/mixed; boundary=${boundary}` },
+        },
+      ),
+      "multipart/mixed",
+    );
+    assert.ok(
+      result.outcome !== "response-decode",
+      result.outcome === "response-decode" ? result.message : "",
     );
     assert.ok(isDocumented(result));
     assert.ok(result.ok);

@@ -1378,7 +1378,7 @@ fn response_transform_bindings(
                 for entry in entries.iter().filter(|entry| !entry.per_event) {
                     bindings.push(ResponseTransform {
                         outcome: outcome.clone(),
-                        content_type: Some(response.media[entry.index].media.clone()),
+                        content_type: Some(response.media[entry.index].content_type.clone()),
                         decoder: format!("decode{}", entry.name),
                         reviver: model
                             .transform_facts()
@@ -1907,7 +1907,7 @@ fn body_validation_checks(response: &ResponsePlan, stem: &str) -> Vec<BodyCheck>
     }
     json.into_iter()
         .map(|(_, media, validator)| BodyCheck {
-            content_type: Some(media.media.clone()),
+            content_type: Some(media.content_type.clone()),
             validator,
             body,
         })
@@ -3720,7 +3720,7 @@ fn push_response_result_arms(
                         // `contentType` discriminant, so only the discriminated form names it.
                         response
                             .content_type_discriminated
-                            .then(|| entry.media.clone()),
+                            .then(|| entry.content_type.clone()),
                         // A converting entry names the pair this module declares for it, so the arm
                         // and the codec that produces it read one declaration rather than two
                         // renderings of the same schema.
@@ -4506,17 +4506,16 @@ fn write_descriptor(
                             .iter()
                             .find(|transform| {
                                 transform.outcome == outcome
-                                    && transform
-                                        .content_type
-                                        .as_deref()
-                                        .is_none_or(|content_type| content_type == media.media)
+                                    && transform.content_type.as_deref().is_none_or(
+                                        |content_type| *content_type == media.content_type,
+                                    )
                             })
                             .and_then(|transform| transform.reviver.as_deref())
                             .expect("an int64 JSON response has a path-scoped reviver")
                     });
                     format!(
                         "[{}, {}]",
-                        render_ts_string(&media.media),
+                        render_ts_string(&media.content_type),
                         render_response_decoder(media, on_event, reviver)
                     )
                 })
@@ -7706,6 +7705,7 @@ mod tests {
     fn response_media(media: &str, decoder: DecoderClass) -> ResponseMediaPlan {
         ResponseMediaPlan {
             media: media.to_owned(),
+            content_type: media.to_owned(),
             decoder,
             multipart: None,
             schema: string_schema(None),
@@ -13749,6 +13749,98 @@ mod tests {
         ] {
             assert!(serialize.contains(export), "{export}");
         }
+    }
+
+    #[test]
+    fn a_streamed_multipart_response_is_selected_by_its_key_without_the_declared_boundary() {
+        // RFC 2046 §5.1.1: the server frames each stream under a boundary of its own, which the decoder reads from the received Content-Type, so only the declared `boundary` leaves the key; `type` stays.
+        let document = positional_response_document(
+            json!({
+                "application/json": { "schema": { "type": "string" } },
+                "multipart/mixed; boundary=declared": {
+                    "itemSchema": { "type": "object", "properties": { "id": { "type": "string" } } },
+                    "itemEncoding": { "contentType": "application/json" }
+                },
+                "multipart/related; type=\"text/html\"; boundary=x": {
+                    "itemSchema": {},
+                    "itemEncoding": { "contentType": "text/html" }
+                }
+            }),
+            json!({}),
+        );
+        let (files, diagnostics) = emit_validated_files(&document, true, true);
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let content = operation_file(&files, "read");
+        assert!(
+            content.contains(
+                r#"media: [["application/json", "json"], ["multipart/mixed", { multipartStream: decodeMultipartStream, plan: { slot: { naming: { kind: "unnamed" }, payload: "json" }, limit: 67108864 }, onItem: checkReadResponse200MultipartMixedBoundaryDeclaredPart }], ["multipart/related;type=\"text/html\"", { multipartStream: decodeMultipartStream, plan: { slot: { naming: { kind: "unnamed" }, payload: "wire" }, limit: 67108864 }, onItem: checkReadResponse200MultipartRelatedBoundaryXTypeTextHtmlPart }]], hasContentTypeDiscriminant: true"#
+            ),
+            "{content}"
+        );
+        assert!(
+            content.contains("}>; contentType: \"multipart/mixed\"; meta: ResponseMeta }\n"),
+            "{content}"
+        );
+        assert!(
+            content.contains(
+                r#"| { outcome: 200; ok: true; status: 200; data: AsyncIterable<unknown>; contentType: "multipart/related;type=\"text/html\""; meta: ResponseMeta }"#
+            ),
+            "{content}"
+        );
+        // The checks keep the names the validators artifact declares them under, which come from the declared keys.
+        assert!(
+            content.contains(
+                "import { validateReadResponse200ApplicationJson, validateReadResponse200MultipartMixedBoundaryDeclared, validateReadResponse200MultipartRelatedBoundaryXTypeTextHtml } from \"../../validators/operations/read.js\";"
+            ),
+            "{content}"
+        );
+        let validators = generated_file(&files, "validators/operations/read.ts");
+        for name in [
+            "validateReadResponse200MultipartMixedBoundaryDeclared",
+            "validateReadResponse200MultipartRelatedBoundaryXTypeTextHtml",
+        ] {
+            assert!(
+                validators.contains(&format!("export function {name}(")),
+                "{validators}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_streamed_multipart_response_keeps_its_boundary_where_another_key_already_names_the_media()
+    {
+        // Two keys of one response are never selected by one key: a stream keeps its declared boundary where a key declared anywhere in the response, or a stream before it, already spells the media without one.
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": { "/read": { "get": {
+                "operationId": "read",
+                "responses": {
+                    "200": { "description": "ok", "content": {
+                        "multipart/mixed; boundary=a": { "itemSchema": {}, "itemEncoding": { "contentType": "image/png" } },
+                        "multipart/mixed; boundary=b": { "itemSchema": {}, "itemEncoding": { "contentType": "image/png" } }
+                    } },
+                    "201": { "description": "created", "content": {
+                        "multipart/mixed; boundary=c": { "itemSchema": {}, "itemEncoding": { "contentType": "image/png" } },
+                        "multipart/mixed": { "schema": { "type": "array", "items": {} } }
+                    } }
+                }
+            } } }
+        });
+        let content = emit_validated_operation(document, "read", false, true);
+        let stream = r#"{ multipartStream: decodeMultipartStream, plan: { slot: { naming: { kind: "unnamed" }, payload: "binary" }, limit: 67108864 }, onItem: null }"#;
+        assert!(
+            content.contains(&format!(
+                r#"media: [["multipart/mixed", {stream}], ["multipart/mixed;boundary=b", {stream}]], hasContentTypeDiscriminant: true"#
+            )),
+            "{content}"
+        );
+        assert!(
+            content.contains(&format!(
+                r#"media: [["multipart/mixed;boundary=c", {stream}], ["multipart/mixed", {{ decodeParts: decodePositionalMultipartResponse, "#
+            )),
+            "{content}"
+        );
     }
 
     #[test]

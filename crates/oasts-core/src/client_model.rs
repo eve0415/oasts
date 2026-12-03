@@ -545,10 +545,10 @@ pub enum ResponseMatchKind {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResponseMediaPlan {
-    /// Canonical full media type or range (sorted parameters included). Both the emitted
-    /// `contentType` discriminant literal and the runtime's most-specific selection key on it, so
-    /// parameter-differing keys stay distinct arms.
+    /// Canonical full media type or range as the document declares it (sorted parameters included), which the entry's names are built from, as the validators and Zod artifacts build the names of the same entry.
     pub media: String,
+    /// The key the runtime's most-specific selection and the emitted `contentType` discriminant literal use, so parameter-differing keys stay distinct arms: `media`, except that an OpenAPI 3.2 multipart stream leaves out a declared `boundary` (`stream_content_type`).
+    pub content_type: String,
     pub decoder: DecoderClass,
     /// The entry's declared schema, always the IR node — an absent `schema` keyword leaves the IR's
     /// unconstrained default here rather than erasing it, so the client renders the same payload
@@ -3586,6 +3586,11 @@ fn response_table(
                 ResponseStatus::Range(value) => (value.clone(), ResponseMatchKind::Range),
                 ResponseStatus::Default => ("default".to_owned(), ResponseMatchKind::Default),
             };
+            let mut claimed = response
+                .media_types
+                .iter()
+                .map(|media| media.full.clone())
+                .collect::<BTreeSet<_>>();
             let media = response
                 .media_types
                 .iter()
@@ -3620,8 +3625,15 @@ fn response_table(
                         | DecoderClass::Text
                         | DecoderClass::Binary => None,
                     };
+                    let content_type = match decoder {
+                        DecoderClass::Streaming(StreamKind::Sequence(SequenceKind::Multipart)) => {
+                            stream_content_type(&media.full, &mut claimed)
+                        }
+                        _ => media.full.clone(),
+                    };
                     ResponseMediaPlan {
                         media: media.full.clone(),
+                        content_type,
                         decoder,
                         multipart,
                         schema: media.schema.clone(),
@@ -3658,6 +3670,19 @@ fn response_table(
             }
         })
         .collect()
+}
+
+/// The key a response entry streamed as multipart parts is selected by: its key without a declared `boundary`, since the server frames the stream under a boundary of its own and the decoder reads it from the received Content-Type (RFC 2046 §5.1.1).
+/// Where another key of the response, declared or claimed earlier in document order, already spells that, the entry keeps its declared key, so no two entries of one response are selected by one key.
+fn stream_content_type(full: &str, claimed: &mut BTreeSet<String>) -> String {
+    // Only a concrete `multipart/*` content key streams its parts, and a content key parses.
+    let unbounded = crate::media::content_key_without_parameter(full, "boundary")
+        .expect("a multipart stream media type is well formed");
+    if claimed.insert(unbounded.clone()) {
+        unbounded
+    } else {
+        full.to_owned()
+    }
 }
 
 fn plan_parameters(
