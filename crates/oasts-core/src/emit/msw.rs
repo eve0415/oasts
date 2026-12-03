@@ -9276,4 +9276,57 @@ paths:
             "{files:#?}"
         );
     }
+
+    #[test]
+    fn scalar_part_kinds_reach_the_parts_of_an_openapi_3_2_nested_part() {
+        let document = r#"
+openapi: 3.2.0
+info: { title: Scalar parts, version: 1.0.0 }
+paths:
+  /nest:
+    post:
+      operationId: nest
+      requestBody:
+        required: true
+        content:
+          multipart/form-data: &nest
+            schema:
+              type: object
+              properties:
+                inner:
+                  type: object
+                  properties:
+                    count: { type: integer }
+                    flag: { type: boolean }
+                innerPos:
+                  type: array
+                  prefixItems: [{ type: integer }]
+            encoding:
+              inner:
+                contentType: multipart/form-data
+                encoding:
+                  count: { contentType: text/plain }
+              innerPos:
+                contentType: multipart/mixed
+                prefixEncoding: [{ contentType: text/plain }]
+      responses:
+        "200":
+          description: ok
+          content:
+            multipart/form-data: *nest
+"#;
+        let files = generate(document, MSW_CONFIG);
+        let handler = generated(&files, "msw/handlers/nest.ts");
+        let pointer = "/paths/~1nest/post/requestBody/content/multipart~1form-data/schema/properties/inner/properties";
+        assert!(
+            handler.contains(&format!(
+                "nested: [{{ name: \"count\", required: false, sourcePointer: {{ logicalSourceId: \"workspace/openapi.yaml\", jsonPointer: \"{pointer}/count\" }}, repeated: false, payload: \"text\", scalar: \"number\", contentType: {{ kind: \"fixed\", value: \"text/plain\" }}, filename: false }}, {{ name: \"flag\", required: false, sourcePointer: {{ logicalSourceId: \"workspace/openapi.yaml\", jsonPointer: \"{pointer}/flag\" }}, repeated: false, payload: \"text\", scalar: \"boolean\", contentType: {{ kind: \"fixed\", value: \"text/plain\" }}, filename: false }}]"
+            )),
+            "{handler}"
+        );
+        assert!(
+            handler.contains("nested: { prefix: [{ naming: { kind: \"unnamed\" }, payload: \"text\", scalar: \"number\", contentType: { kind: \"fixed\", value: \"text/plain\" } }], rest: null, closed: true, required: 1 }"),
+            "{handler}"
+        );
+    }
 }

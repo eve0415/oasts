@@ -15233,27 +15233,6 @@ mod tests {
         );
     }
 
-    /// The part descriptor in an emitted module that starts with `opening`, through the brace that closes it, so an assertion over it sees every member and nothing of the next part.
-    fn scalar_part_descriptor(module: &str, opening: &str) -> String {
-        let start = module
-            .find(opening)
-            .unwrap_or_else(|| panic!("no `{opening}` in {module}"));
-        let mut depth = 0usize;
-        for (offset, character) in module[start..].char_indices() {
-            match character {
-                '{' => depth += 1,
-                '}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return module[start..=start + offset].to_owned();
-                    }
-                }
-                _ => {}
-            }
-        }
-        panic!("unterminated `{opening}` in {module}")
-    }
-
     fn scalar_part_response_document(version: &str, schema: Value) -> Value {
         json!({
             "openapi": version,
@@ -15458,12 +15437,10 @@ mod tests {
             "{upload}"
         );
         let stream = operation_file(&files, "stream");
-        assert_eq!(
-            scalar_part_descriptor(
-                &stream,
-                "{ naming: { kind: \"unnamed\" }, payload: \"text\", scalar: \"number\""
+        assert!(
+            stream.contains(
+                "{ naming: { kind: \"unnamed\" }, payload: \"text\", scalar: \"number\", contentType: { kind: \"fixed\", value: \"text/plain\" }, wrapper: false }"
             ),
-            "{ naming: { kind: \"unnamed\" }, payload: \"text\", scalar: \"number\", contentType: { kind: \"fixed\", value: \"text/plain\" }, wrapper: false }",
             "{stream}"
         );
         assert!(
@@ -15534,6 +15511,47 @@ mod tests {
             ),
             "{}",
             operation_file(&files, "upload")
+        );
+    }
+
+    #[test]
+    fn scalar_part_kinds_reach_the_parts_of_an_openapi_3_2_nested_part() {
+        let content = json!({
+            "schema": {
+                "type": "object",
+                "properties": {
+                    "inner": {
+                        "type": "object",
+                        "properties": { "count": { "type": "integer" }, "flag": { "type": "boolean" } }
+                    }
+                }
+            },
+            "encoding": {
+                "inner": {
+                    "contentType": "multipart/form-data",
+                    "encoding": { "count": { "contentType": "text/plain" } }
+                }
+            }
+        });
+        let mut document =
+            scalar_part_request_document("3.2.0", "multipart/form-data", content.clone());
+        document["paths"]["/upload"]["post"]["responses"] = json!({
+            "200": { "description": "ok", "content": { "multipart/form-data": content } }
+        });
+        let (files, diagnostics) = emit_files_with_types(document, false, json!({}));
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let upload = operation_file(&files, "upload");
+        assert!(
+            upload.contains(
+                "payload: \"multipart\", contentType: { kind: \"fixed\", value: \"multipart/form-data\" }, filename: false, nested: [{ name: \"count\", required: false, repeated: false, wrapper: false, payload: \"text\", scalar: \"number\", contentType: { kind: \"fixed\", value: \"text/plain\" }, filename: false }, { name: \"flag\", required: false, repeated: false, wrapper: false, payload: \"text\", scalar: \"boolean\", contentType: { kind: \"fixed\", value: \"text/plain\" }, filename: false }] },"
+            ),
+            "{upload}"
+        );
+        assert!(
+            upload.contains(
+                "{ name: \"inner\", payload: \"multipart\", nested: { parts: [{ name: \"count\", payload: \"text\", scalar: \"number\", repeated: false }, { name: \"flag\", payload: \"text\", scalar: \"boolean\", repeated: false }], additional: { payload: \"wire\", repeated: false } }, repeated: false }"
+            ),
+            "{upload}"
         );
     }
 }
