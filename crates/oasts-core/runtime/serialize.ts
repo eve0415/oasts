@@ -1392,44 +1392,55 @@ function scannedHeaderBytes(scan: MultipartHeaderScan): number {
   return scan.lineLength === 0 || scan.lineIsCr ? scan.lineStart : scan.scanned;
 }
 
-function concatStreamBytes(first: Uint8Array, second: Uint8Array): Uint8Array {
-  if (first.length === 0) {
-    return second;
-  }
-  const joined = new Uint8Array(first.length + second.length);
-  joined.set(first, 0);
-  joined.set(second, first.length);
-  return joined;
-}
+// The smallest buffer a framer allocates, so small chunks are not each given a buffer of their own.
+const MULTIPART_STREAM_MIN_BUFFER = 1024;
 
 /** A framer for one multipart body under `boundary`, failing a part whose header block passes 16384 bytes or whose body passes `limit` bytes. */
 export function createMultipartFramer(boundary: string, limit: number): MultipartFramer {
   const marker = UTF8_ENCODER.encode(`--${boundary}`);
   // `preamble` and `part` search for the next delimiter, `delimiter` reads what follows one.
   let phase: "preamble" | "part" | "delimiter" | "closed" = "preamble";
-  // Bytes that may still start a delimiter, and whether the first of them starts a line.
-  let pending: Uint8Array = new Uint8Array(0);
-  let pendingAtLineStart = true;
+  // Every byte still needed, in one buffer each chunk is copied into once; `length` bytes of it are in use.
+  let buffer = new Uint8Array(0);
+  let length = 0;
+  // Where the current segment starts in `buffer`, and whether that byte starts a line: the current encapsulation's first byte, or in the preamble the first byte that may still start a delimiter.
+  let segment = 0;
+  let segmentAtLineStart = true;
+  // No delimiter starts before `decided`, each byte there having been checked with a whole delimiter's worth of bytes after it, and no dash lies between `decided` and `searched`.
+  let decided = 0;
+  let searched = 0;
+  // The next byte the delimiter phase reads; every byte before it has been framed.
+  let cursor = 0;
   // After a delimiter's boundary: nothing read yet, one dash, or transport padding.
   let after: "start" | "dash" | "padding" = "start";
-  // The current encapsulation: its bytes so far, the first of them kept apart for the header scan, and its index.
-  let chunks: Uint8Array[] = [];
-  let length = 0;
-  // Only the first bytes can hold a header block within the bound, so only they are kept for the scan.
-  const head = new Uint8Array(MULTIPART_STREAM_HEADER_SCAN);
-  let headLength = 0;
   let scan = multipartHeaderScan();
   let index = 0;
   let failure: DecodeError | null = null;
 
+  // Makes room for `incoming` bytes; once they would not fit, or the bytes no longer needed are at least as many as the ones still needed, the needed bytes move to the front of a fresh buffer, so the buffer stays a small multiple of what is kept and each byte moves a bounded number of times.
+  const reserve = (incoming: number): void => {
+    const start = phase === "preamble" || phase === "part" ? segment : length;
+    const kept = length - start;
+    if (length + incoming <= buffer.length && (start === 0 || start < kept)) {
+      return;
+    }
+    const next = new Uint8Array(Math.max(MULTIPART_STREAM_MIN_BUFFER, incoming + 2 * kept));
+    next.set(buffer.subarray(start, length));
+    buffer = next;
+    length -= start;
+    segment -= start;
+    decided -= start;
+    searched -= start;
+    cursor -= start;
+  };
+
   const startPart = (): void => {
     phase = "part";
-    pending = new Uint8Array(0);
     // The byte after the LF that ends a delimiter line starts a line, so a delimiter right there is found, as the buffered splitter finds it.
-    pendingAtLineStart = true;
-    chunks = [];
-    length = 0;
-    headLength = 0;
+    segment = cursor;
+    segmentAtLineStart = true;
+    decided = cursor;
+    searched = cursor;
     scan = multipartHeaderScan();
   };
 
@@ -1439,33 +1450,16 @@ export function createMultipartFramer(boundary: string, limit: number): Multipar
 
   // The bounds over the bytes certainly in the current encapsulation; `certain` leaves out the bytes the delimiter could still claim.
   const checkBounds = (certain: number): DecodeError | null => {
-    scanMultipartHeaders(scan, head, Math.min(certain, headLength));
+    scanMultipartHeaders(scan, buffer.subarray(segment, length), Math.min(certain, MULTIPART_STREAM_HEADER_SCAN));
     if (scannedHeaderBytes(scan) > MULTIPART_STREAM_HEADER_LIMIT) {
       return headerBound();
     }
     return scan.bodyStart >= 0 && certain - scan.bodyStart > limit ? bodyBound() : null;
   };
 
-  const append = (bytes: Uint8Array): void => {
-    if (bytes.length === 0) {
-      return;
-    }
-    const kept = bytes.subarray(0, MULTIPART_STREAM_HEADER_SCAN - headLength);
-    head.set(kept, headLength);
-    headLength += kept.length;
-    chunks.push(bytes);
-    length += bytes.length;
-  };
-
-  // The completed encapsulation, without the line break that belongs to its delimiter, judged by the bounds once its every byte is known.
-  const complete = (): Uint8Array | DecodeError => {
-    const whole = new Uint8Array(length);
-    let offset = 0;
-    for (const chunk of chunks) {
-      whole.set(chunk, offset);
-      offset += chunk.length;
-    }
-    const encapsulation = withoutTrailingBreak(whole, 0, whole.length);
+  // The encapsulation ending at `end`, copied out of the buffer without the line break that belongs to its delimiter, judged by the bounds once its every byte is known.
+  const complete = (end: number): Uint8Array | DecodeError => {
+    const encapsulation = withoutTrailingBreak(buffer, segment, end).slice();
     const final = multipartHeaderScan();
     scanMultipartHeaders(final, encapsulation, Math.min(encapsulation.length, MULTIPART_STREAM_HEADER_SCAN));
     // No line of a completed encapsulation can still become the empty line, so without one every byte the scan saw is a header byte.
@@ -1475,29 +1469,34 @@ export function createMultipartFramer(boundary: string, limit: number): Multipar
     return final.bodyStart >= 0 && encapsulation.length - final.bodyStart > limit ? bodyBound() : encapsulation;
   };
 
-  // Searches `data` for a delimiter at a line start, keeping what follows it for the caller; bytes before it belong to the current segment, and without one every byte that cannot start one does.
-  const search = (data: Uint8Array): { readonly before: Uint8Array; readonly rest: Uint8Array } | null => {
-    // A delimiter starts with a dash, so only the dashes are candidates.
-    for (let start = data.indexOf(HYPHEN); start >= 0 && start + marker.length <= data.length; start = data.indexOf(HYPHEN, start + 1)) {
-      const atLineStart = start === 0 ? pendingAtLineStart : data[start - 1] === LINE_FEED;
-      if (atLineStart && bytesMatchAt(data, marker, start)) {
-        return { before: data.subarray(0, start), rest: data.subarray(start + marker.length) };
+  const atLineStart = (start: number): boolean =>
+    start === segment ? segmentAtLineStart : buffer[start - 1] === LINE_FEED;
+
+  // Where the first delimiter at a line start in the current segment begins, or -1; only the bytes from `searched` on are examined, so no byte is searched twice, and only a dash can start one.
+  const findDelimiter = (): number => {
+    const data = buffer.subarray(0, length);
+    for (let start = data.indexOf(HYPHEN, searched); start >= 0; start = data.indexOf(HYPHEN, start + 1)) {
+      if (start + marker.length > length) {
+        searched = start;
+        return -1;
+      }
+      if (atLineStart(start) && bytesMatchAt(data, marker, start)) {
+        return start;
       }
     }
-    return null;
+    searched = length;
+    return -1;
   };
 
-  // Frames `data` from the current phase on, pushing every completed encapsulation; returns the error that stops it, if any.
-  const consume = (data: Uint8Array, completed: Uint8Array[]): DecodeError | null => {
-    let rest = data;
-    while (rest.length > 0) {
+  // Frames the buffered bytes from `cursor` on, pushing every completed encapsulation; returns the error that stops it, if any.
+  const consume = (completed: Uint8Array[]): DecodeError | null => {
+    while (cursor < length) {
       if (phase === "closed") {
         return null;
       }
       if (phase === "delimiter") {
-        let cursor = 0;
-        while (cursor < rest.length && phase === "delimiter") {
-          const byte = rest[cursor];
+        while (cursor < length && phase === "delimiter") {
+          const byte = buffer[cursor];
           cursor += 1;
           if (after === "start" && byte === HYPHEN) {
             after = "dash";
@@ -1514,24 +1513,23 @@ export function createMultipartFramer(boundary: string, limit: number): Multipar
             return new DecodeError("multipart boundary delimiter carries trailing data");
           }
         }
-        rest = rest.subarray(cursor);
         continue;
       }
-      const window = concatStreamBytes(pending, rest);
-      const found = search(window);
-      if (found === null) {
+      const found = findDelimiter();
+      if (found < 0) {
         // Every byte that cannot start a delimiter is decided; the rest waits for the next chunk.
-        const keep = Math.max(0, window.length - marker.length + 1);
-        pendingAtLineStart = keep === 0 ? pendingAtLineStart : window[keep - 1] === LINE_FEED;
+        decided = Math.max(decided, length - marker.length + 1);
+        cursor = length;
         if (phase === "part") {
-          append(window.subarray(0, keep));
+          return checkBounds(decided - segment - MULTIPART_STREAM_TRAILING_BREAK);
         }
-        pending = window.slice(keep);
-        return phase === "part" ? checkBounds(length - MULTIPART_STREAM_TRAILING_BREAK) : null;
+        // The decided preamble is discarded.
+        segmentAtLineStart = atLineStart(decided);
+        segment = decided;
+        return null;
       }
       if (phase === "part") {
-        append(found.before);
-        const encapsulation = complete();
+        const encapsulation = complete(found);
         if (encapsulation instanceof DecodeError) {
           return encapsulation;
         }
@@ -1540,21 +1538,19 @@ export function createMultipartFramer(boundary: string, limit: number): Multipar
       }
       phase = "delimiter";
       after = "start";
-      pending = new Uint8Array(0);
-      rest = found.rest;
+      cursor = found + marker.length;
     }
     return null;
   };
 
   // Where a held-back tail that could still start a delimiter begins: the first line start from which the rest is a prefix of `--boundary`.
-  const delimiterStartIn = (held: Uint8Array): number => {
-    for (let start = 0; start < held.length; start += 1) {
-      const atLineStart = start === 0 ? pendingAtLineStart : held[start - 1] === LINE_FEED;
-      if (atLineStart && bytesMatchAt(marker.subarray(0, held.length - start), held.subarray(start), 0)) {
+  const delimiterStart = (): number => {
+    for (let start = decided; start < length; start += 1) {
+      if (atLineStart(start) && bytesMatchAt(marker.subarray(0, length - start), buffer.subarray(start, length), 0)) {
         return start;
       }
     }
-    return held.length;
+    return length;
   };
 
   const fail = (error: DecodeError | null): void => {
@@ -1567,7 +1563,12 @@ export function createMultipartFramer(boundary: string, limit: number): Multipar
         throw failure;
       }
       const completed: Uint8Array[] = [];
-      fail(consume(chunk, completed));
+      reserve(chunk.length);
+      buffer.set(chunk, length);
+      length += chunk.length;
+      fail(consume(completed));
+      // What the chunk left behind is compacted now rather than on the next chunk, which may be long in coming.
+      reserve(0);
       return completed;
     },
     finish() {
@@ -1589,9 +1590,7 @@ export function createMultipartFramer(boundary: string, limit: number): Multipar
         );
       }
       // No delimiter can follow: a held-back start of one at a line start, and the line break before it, are left out, the rest belongs to the part, and the part is judged by the bounds as if that delimiter had completed it before it is reported as cut short.
-      append(pending.subarray(0, delimiterStartIn(pending)));
-      pending = new Uint8Array(0);
-      const cut = complete();
+      const cut = complete(delimiterStart());
       throw cut instanceof DecodeError ? cut : new DecodeError("multipart body has no closing boundary delimiter");
     },
     get closed() {
