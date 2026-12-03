@@ -3881,7 +3881,7 @@ fn push_part_payload_notes(note: &mut String, parts: &[&PositionalResponsePart],
         note.push_str(" A part whose media mix text and bytes decodes under the declared media its Content-Type matches, a text media to a string and a byte media to Uint8Array, and one matching none of them to its raw bytes as Uint8Array.");
     }
     if selected(true) {
-        note.push_str(&format!(" A number or boolean part whose media mix JSON and text decodes under the declared media its Content-Type matches, a JSON media as JSON and a text media as the number or boolean its text spells, and one matching none of them fails the {failure}."));
+        note.push_str(&format!(" A number or boolean part whose media mix JSON and text decodes under the declared media its Content-Type matches, a JSON media as JSON and any other as the number or boolean its text spells, and one matching none of them fails the {failure}."));
     }
     if parts.iter().any(|part| !part.headers.is_empty()) {
         note.push_str(&format!(" A part whose Encoding Object declares headers decodes to an object of its body and those headers, as the raw strings received; a missing required header fails the {failure}."));
@@ -15537,7 +15537,7 @@ mod tests {
             "{readings}"
         );
         assert!(
-            readings.contains(" A number or boolean part whose media mix JSON and text decodes under the declared media its Content-Type matches, a JSON media as JSON and a text media as the number or boolean its text spells, and one matching none of them fails the decode."),
+            readings.contains(" A number or boolean part whose media mix JSON and text decodes under the declared media its Content-Type matches, a JSON media as JSON and any other as the number or boolean its text spells, and one matching none of them fails the decode."),
             "{readings}"
         );
         assert!(!readings.contains("mix text and bytes"), "{readings}");
