@@ -13953,6 +13953,60 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_streamed_multipart_response_whose_item_schema_is_false_checks_its_parts_only_under_response_validation()
+     {
+        // An item schema of `false` admits no item, so its parts are checked and the first fails only under response validation, as a JSON Lines response's items are; without it they are yielded unchecked.
+        let parts = positional_response_document(
+            json!({ "multipart/mixed": { "itemSchema": false } }),
+            json!({}),
+        );
+        let lines = positional_response_document(
+            json!({ "application/jsonl": { "itemSchema": false } }),
+            json!({}),
+        );
+        let (files, diagnostics) = emit_validated_files(&parts, false, true);
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let content = operation_file(&files, "read");
+        assert_eq!(read_data_type(&content), "AsyncIterable<never>");
+        assert!(
+            content.contains(
+                r#"media: [["multipart/mixed", { multipartStream: decodeMultipartStream, plan: { slot: { naming: { kind: "unnamed" }, payload: "text" }, limit: 67108864 }, onItem: checkReadResponse200Part }]]"#
+            ),
+            "{content}"
+        );
+        assert!(
+            generated_file(&files, "validators/operations/read.ts").contains(
+                "export function validateReadResponse200(_value: unknown, path: readonly (string | number)[], issues: Issue[], _evaluatedProperty?: (key: string) => void, _evaluatedItem?: (index: number) => void): void {\n  issues.push(issue(path, \"value not allowed\"));\n}\n"
+            ),
+        );
+        let (files, diagnostics) = emit_validated_files(&lines, false, true);
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        assert!(
+            operation_file(&files, "read").contains(
+                r#"media: [["application/jsonl", { sequence: decodeJsonSequence, framing: "json-lines", onItem: checkReadResponse200Item }]]"#
+            ),
+        );
+        let (files, diagnostics) = emit_all_client_files(&parts);
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let content = operation_file(&files, "read");
+        assert_eq!(read_data_type(&content), "AsyncIterable<never>");
+        assert!(
+            content.contains(
+                r#"media: [["multipart/mixed", { multipartStream: decodeMultipartStream, plan: { slot: { naming: { kind: "unnamed" }, payload: "text" }, limit: 67108864 }, onItem: null }]]"#
+            ),
+            "{content}"
+        );
+        assert!(!content.contains("checkReadResponse200Part"), "{content}");
+        let (files, diagnostics) = emit_all_client_files(&lines);
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        assert!(
+            operation_file(&files, "read").contains(
+                r#"media: [["application/jsonl", { sequence: decodeJsonSequence, framing: "json-lines", onItem: null }]]"#
+            ),
+        );
+    }
+
     /// An operation `send` whose required request body has the one media type given.
     fn streamed_request_document(version: &str, content: Value) -> Value {
         json!({
