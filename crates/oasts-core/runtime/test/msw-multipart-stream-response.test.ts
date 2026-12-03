@@ -275,14 +275,22 @@ describe("the MSW multipart stream encoder", () => {
   });
 
   test("a part goes out with the delimiter that ends it, before the source yields the next part", async () => {
-    const { source, log } = observed([ENCODER.encode("a")]);
+    let taken = 0;
+    const source: AsyncIterable<unknown> = {
+      [Symbol.asyncIterator]: () => ({
+        next: async () => {
+          taken += 1;
+          return taken === 1 ? { done: false, value: ENCODER.encode("a") } : NEVER_SETTLES;
+        },
+      }),
+    };
     const reader = encodeMultipartStreamResponse(source, BINARY_PART, "frame").getReader();
     const first = await reader.read();
     assert.equal(
       DECODER.decode(first.value),
       "--frame\r\nContent-Type: image/jpeg\r\n\r\na\r\n--frame",
     );
-    assert.equal(log.nexts, 1);
+    assert.equal(taken, 1);
     await reader.cancel();
   });
 
