@@ -302,6 +302,31 @@ describe("streamed multipart decoding", () => {
     },
   );
 
+  test(
+    "the close delimiter ends the stream even where cancelling the body never settles",
+    NEVER_HANGS,
+    async () => {
+      // One branch of a teed body, as a `fetch` wrapper that clones the response hands the client: cancelling it settles only once the other branch, never read here, is cancelled too.
+      const log: PullLog = { pulls: 0, cancelled: [] };
+      const [read, kept] = pulledBody([TWO_PARTS], "never", log).tee();
+      const items: unknown[] = [];
+      for await (const item of decodeMultipartStream(
+        read,
+        new AbortController().signal,
+        [["boundary", "b"]],
+        PLAN,
+        null,
+      )) {
+        items.push(item);
+      }
+      assert.deepEqual(items, [ENCODER.encode("one"), ENCODER.encode("two")]);
+      assert.deepEqual(log.cancelled, []);
+      // The body is cancelled once both branches are, with both reasons: the decoder's own cancel of its branch, then this one.
+      await kept.cancel("done");
+      assert.deepEqual(log.cancelled, [[undefined, "done"]]);
+    },
+  );
+
   test("a part is yielded as soon as the delimiter after it arrives", NEVER_HANGS, async () => {
     const log: PullLog = { pulls: 0, cancelled: [] };
     let resolve: (message: string) => void = GATE_NOT_SET;

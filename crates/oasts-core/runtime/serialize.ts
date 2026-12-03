@@ -1717,7 +1717,8 @@ async function* multipartStreamItems(
   } finally {
     abort.release();
     // Reached from a normal end, a failure and a `break` alike; a cancel that rejects with an upstream failure must not replace the failure being thrown.
-    await reader.cancel().catch(IGNORE_CANCEL_FAILURE);
+    // Not awaited: the close delimiter ends the stream before its body does, and the body may be one branch of a teed response (a `fetch` wrapper that clones it), whose cancel settles only once the other branch is cancelled too.
+    void reader.cancel().catch(IGNORE_CANCEL_FAILURE);
   }
 }
 
