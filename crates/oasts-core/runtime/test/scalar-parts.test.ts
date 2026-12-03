@@ -122,6 +122,11 @@ function named(name: string, body: string): WirePart {
   return { headers: [`Content-Disposition: form-data; name="${name}"`], body };
 }
 
+// A `picked` part with the given headers after its Content-Disposition.
+function picked(headers: readonly string[], body: string): WirePart {
+  return { headers: ['Content-Disposition: form-data; name="picked"', ...headers], body };
+}
+
 function decodeNamed(
   parts: readonly MultipartResponsePartPlan[],
   bytes: Uint8Array,
@@ -444,10 +449,6 @@ describe("a scalar text part received", () => {
     scalar: "number",
     repeated: false,
   } as const satisfies MultipartResponsePartPlan;
-
-  function picked(headers: readonly string[], body: string): WirePart {
-    return { headers: ['Content-Disposition: form-data; name="picked"', ...headers], body };
-  }
 
   for (const [body, value] of [
     ["5", 5],
