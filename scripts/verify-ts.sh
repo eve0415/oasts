@@ -9,7 +9,7 @@ bin=target/debug/oasts
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 pnpm exec tsc -p crates/oasts-core/runtime
-for f in petstore-3.0 tictactoe-3.1 petstore-3.2 rules-3.2 methods-3.2 params-3.2 security-3.2 streaming-3.2 document-3.2 encoding-3.2 multipart-stream-3.2; do
+for f in petstore-3.0 tictactoe-3.1 petstore-3.2 rules-3.2 methods-3.2 params-3.2 security-3.2 streaming-3.2 document-3.2 encoding-3.2 multipart-stream-3.2 scalar-parts-3.0 scalar-parts-3.1 scalar-parts-3.2; do
   cp -r "fixtures/$f" "$work/$f"
   (cd "$work/$f" && "$OLDPWD/$bin" generate)
   pnpm exec tsc --strict --noEmit --skipLibCheck false --target es2022 --module esnext --moduleResolution bundler "$work/$f"/generated/types/**/*.ts
@@ -402,7 +402,7 @@ for identity in composition-identity-3.1 composition-identity-3.0; do
   echo "compile-assert matrix ok: $identity"
 done
 
-for f in client-showcase-3.1 petstore-3.0 petstore-3.2 rules-3.2 methods-3.2 params-3.2 security-3.2 streaming-3.2 document-3.2 encoding-3.2 multipart-stream-3.2 tictactoe-3.1 auth-showcase-3.1 server-variables-enum-3.1 relative-server-3.1 wire-fidelity-3.1 media-classification-3.1 form-composition-3.1 multipart-response-3.0 streaming-3.1; do
+for f in client-showcase-3.1 petstore-3.0 petstore-3.2 rules-3.2 methods-3.2 params-3.2 security-3.2 streaming-3.2 document-3.2 encoding-3.2 multipart-stream-3.2 scalar-parts-3.0 scalar-parts-3.1 scalar-parts-3.2 tictactoe-3.1 auth-showcase-3.1 server-variables-enum-3.1 relative-server-3.1 wire-fidelity-3.1 media-classification-3.1 form-composition-3.1 multipart-response-3.0 streaming-3.1; do
   # A fixture whose client config lives in a separate file says so on disk.
   fixture_config=oasts.yaml
   if [[ -f "fixtures/$f/oasts-client.yaml" ]]; then
@@ -584,6 +584,10 @@ generate_and_verify streaming-3.2 oasts-msw-date.yaml "$work/streaming-3.2-msw-d
 generate_and_verify encoding-3.2 oasts-msw.yaml "$work/encoding-3.2-msw" msw "encoding-3.2" link
 # OpenAPI 3.2 multipart streamed by itemSchema: a resolver receives a streamed request body as an async iterable of parts and answers a streamed response with parts the kernel frames, which no row above exercises.
 generate_and_verify multipart-stream-3.2 oasts-msw.yaml "$work/multipart-stream-3.2-msw" msw "multipart-stream-3.2" link
+# Integer, number and boolean multipart parts by name in OpenAPI 3.0 and 3.1, and by position and streamed in 3.2: a resolver receives them as numbers and booleans.
+for f in scalar-parts-3.0 scalar-parts-3.1 scalar-parts-3.2; do
+  generate_and_verify "$f" oasts-msw.yaml "$work/$f-msw" msw "$f" link
+done
 
 # The tanstack artifact. Descriptors import no TanStack package, so unlike the msw and zod rows this
 # one needs no node_modules link — if it ever does, something started depending on a peer.

@@ -328,6 +328,9 @@ mod tests {
             "document-3.2",
             "encoding-3.2",
             "multipart-stream-3.2",
+            "scalar-parts-3.0",
+            "scalar-parts-3.1",
+            "scalar-parts-3.2",
         ] {
             let temp = copy_fixture(fixture);
             let output = temp.path().join("generated");
