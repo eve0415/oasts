@@ -702,10 +702,10 @@ fn unconvertible_transform_diagnostics(
                     &entry.source,
                 ));
             }
-            // A checked part stream converts each part as a JSON sequence converts each item, and an int64 is lost the same way: a JSON part is read with `JSON.parse`, and a text part is the string the int64 codec does not take.
+            // A converting part stream converts each part as a JSON sequence converts each item, and an int64 is lost the same way: a JSON part is read with `JSON.parse`, and a text part is the string the int64 codec does not take.
             if matches!(
                 entry.multipart,
-                Some(MultipartResponsePlan::Stream { checked: true, .. })
+                Some(MultipartResponsePlan::Stream { converts: true, .. })
             ) && model
                 .transform_facts()
                 .reaches_kind(&entry.schema, TransformKind::IntegerBigInt)
@@ -745,7 +745,7 @@ fn unconvertible_transform_diagnostics(
 /// `contentType`. A multipart payload is the object its parts decode to, which is not what any
 /// schema renders, so no pair names it. Binary parts render `Uint8Array` and never reach their
 /// schema, so they cannot put a wire string behind a `Date` either.
-/// A checked multipart part stream is the exception: each part is converted on its own, as an event of a stream is.
+/// A converting multipart part stream is the exception: each part is converted on its own, as an event of a stream is.
 fn multipart_response_transform_terms(
     model: &EmissionModel<'_>,
     entry: &ResponseMediaPlan,
@@ -763,8 +763,8 @@ fn multipart_response_transform_terms(
             .chain(&plan.rest)
             .map(|part| &part.shape)
             .collect(),
-        // A checked stream converts each part through its own codec, and only the int64 it cannot preserve is refused, above; an unchecked one binds no per-part hook at all.
-        MultipartResponsePlan::Stream { checked: true, .. } => return None,
+        // A converting stream converts each part through its own codec, and only the int64 it cannot preserve is refused, above; an unchecked one binds no per-part hook at all, and a part decoded otherwise than its media type writes it is no value of its item schema.
+        MultipartResponsePlan::Stream { converts: true, .. } => return None,
         MultipartResponsePlan::Stream { slot, .. } => vec![&slot.shape],
     };
     let shapes = shapes
@@ -7534,21 +7534,24 @@ mod operation_pair_tests {
                 } } }
             })
         };
-        let (_files, diagnostics, has_errors) = compile_document(
-            streamed(
-                json!({ "type": "string", "format": "date-time" }),
-                "text/plain, image/png",
-            ),
-            date_mode,
-        );
-        assert!(has_errors, "{diagnostics:#?}");
-        assert_eq!(
-            refused(&diagnostics),
-            [
-                "response '200' entry 'multipart/mixed' applies a date/time transform, but its payload is the stream of items its parts decode to rather than the shape its schema renders, and no emitted codec converts that stream of items; set the representation back to string"
-            ],
-            "{diagnostics:#?}"
-        );
+        // A string part admitting JSON and text decodes as text whichever media it arrives under, so a JSON part keeps its quotes and is no date-time a codec reads, though both media are checked.
+        for content_type in ["text/plain, image/png", "application/json, text/plain"] {
+            let (_files, diagnostics, has_errors) = compile_document(
+                streamed(
+                    json!({ "type": "string", "format": "date-time" }),
+                    content_type,
+                ),
+                date_mode,
+            );
+            assert!(has_errors, "{content_type}: {diagnostics:#?}");
+            assert_eq!(
+                refused(&diagnostics),
+                [
+                    "response '200' entry 'multipart/mixed' applies a date/time transform, but its payload is the stream of items its parts decode to rather than the shape its schema renders, and no emitted codec converts that stream of items; set the representation back to string"
+                ],
+                "{content_type}: {diagnostics:#?}"
+            );
+        }
         for content_type in ["application/json", "text/plain"] {
             let (_files, diagnostics, has_errors) = compile_document(
                 streamed(
@@ -7566,22 +7569,24 @@ mod operation_pair_tests {
                 "{content_type}: {diagnostics:#?}"
             );
         }
-        // An unchecked part keeps the refusal of a payload no codec converts, whichever conversion its item schema applies.
-        let (_files, diagnostics, has_errors) = compile_document(
-            streamed(
-                json!({ "type": "integer", "format": "int64" }),
-                "text/plain, image/png",
-            ),
-            bigint_mode,
-        );
-        assert!(has_errors, "{diagnostics:#?}");
-        assert_eq!(
-            refused(&diagnostics),
-            [
-                "response '200' entry 'multipart/mixed' applies an int64 transform, but its payload is the stream of items its parts decode to rather than the shape its schema renders, and no emitted codec converts that stream of items; set the integer representation back to number"
-            ],
-            "{diagnostics:#?}"
-        );
+        // An unchecked part, or a checked one not decoded as its media types write it, keeps the refusal of a payload no codec converts, whichever conversion its item schema applies.
+        for content_type in ["text/plain, image/png", "application/json, text/plain"] {
+            let (_files, diagnostics, has_errors) = compile_document(
+                streamed(
+                    json!({ "type": "integer", "format": "int64" }),
+                    content_type,
+                ),
+                bigint_mode,
+            );
+            assert!(has_errors, "{content_type}: {diagnostics:#?}");
+            assert_eq!(
+                refused(&diagnostics),
+                [
+                    "response '200' entry 'multipart/mixed' applies an int64 transform, but its payload is the stream of items its parts decode to rather than the shape its schema renders, and no emitted codec converts that stream of items; set the integer representation back to number"
+                ],
+                "{content_type}: {diagnostics:#?}"
+            );
+        }
     }
 
     #[test]

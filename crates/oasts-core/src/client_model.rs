@@ -631,6 +631,8 @@ pub enum MultipartResponsePlan {
         limit: u64,
         /// Whether each part is checked against the item schema (`multipart_item_checked`).
         checked: bool,
+        /// Whether a checked part is converted on its own: only where its slot decodes every admitted media type as that media is written, since a JSON part decoded as text keeps its quotes, which no codec reads as the value its item schema describes.
+        converts: bool,
     },
 }
 
@@ -3190,10 +3192,18 @@ fn stream_response_plan(
         sink,
     )?;
     let limit = stream_part_limit(&part.shape, projector);
+    let checked = projector.multipart_item_checked(media);
+    let converts = checked
+        && stream_part_media(media, projector).is_some_and(|admitted| {
+            admitted
+                .iter()
+                .all(|essence| decodes_as_written(part.shape.payload, essence))
+        });
     Some(MultipartResponsePlan::Stream {
         slot: Box::new(part),
         limit,
-        checked: projector.multipart_item_checked(media),
+        checked,
+        converts,
     })
 }
 
@@ -5552,6 +5562,20 @@ fn stream_item_checked(
     media: &MediaType,
     projector: &PrimitiveDomainProjector<'_>,
 ) -> Option<bool> {
+    let admitted = stream_part_media(media, projector)?;
+    Some(
+        admitted
+            .iter()
+            .all(|essence| is_json(essence) || essence.starts_with("text/")),
+    )
+}
+
+/// The essence of every media type a part of an OpenAPI 3.2 multipart stream may carry: its Encoding Object's declared `contentType` list, or else the default part media of its value, or `None` for a media type that is no such stream or a form-data stream whose item names no part.
+/// A declared value that does not parse admits no media type oasts can read, and is left out.
+fn stream_part_media(
+    media: &MediaType,
+    projector: &PrimitiveDomainProjector<'_>,
+) -> Option<Vec<String>> {
     let slot = stream_slot(media)?;
     // A part of `multipart/form-data` carries its item's single property, whose Encoding Object's `contentType` its RFC 6570 fields make ignored, as `positional_response_part` plans it.
     let (value, encoding) = if media.essence == "multipart/form-data" {
@@ -5563,27 +5587,40 @@ fn stream_item_checked(
     } else {
         (slot.schema, slot.encoding)
     };
-    let textual = |value: &str| {
-        crate::media::canonical_encoding_content_type(value).is_ok_and(|parsed| {
-            let essence = media_essence(&parsed.full);
-            is_json(essence) || essence.starts_with("text/")
-        })
+    let essence_of = |value: &str| {
+        crate::media::canonical_encoding_content_type(value)
+            .map(|parsed| media_essence(&parsed.full).to_owned())
     };
     Some(
         match encoding.and_then(|encoding| encoding.content_type.as_deref()) {
-            Some(declared) => declared.iter().all(|value| textual(value)),
-            None => textual(
-                default_part_media(
-                    &value,
-                    media.oas_version,
-                    PartPosition::ByPosition,
-                    projector,
-                    &mut HashSet::new(),
+            Some(declared) => declared
+                .iter()
+                .map(|value| essence_of(value).unwrap_or_default())
+                .collect(),
+            None => vec![
+                essence_of(
+                    default_part_media(
+                        &value,
+                        media.oas_version,
+                        PartPosition::ByPosition,
+                        projector,
+                        &mut HashSet::new(),
+                    )
+                    .0,
                 )
-                .0,
-            ),
+                .unwrap_or_default(),
+            ],
         },
     )
+}
+
+/// Whether a part received under `essence` decodes under `payload` as the media type writes it: a JSON part under the JSON payload and a text part under the text payload. No other payload is answered yes, since a checked part, the only one asked about, admits no byte media and so is never planned as bytes or per media, and an unconstrained item reaches no transform.
+fn decodes_as_written(payload: MultipartResponsePayload, essence: &str) -> bool {
+    if is_json(essence) {
+        payload == MultipartResponsePayload::Json
+    } else {
+        payload == MultipartResponsePayload::Text && essence.starts_with("text/")
+    }
 }
 
 impl ResponseMediaProjector for PrimitiveDomainProjector<'_> {
