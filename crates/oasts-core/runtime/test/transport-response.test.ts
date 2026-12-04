@@ -605,6 +605,55 @@ describe("response decode failures", () => {
     assert.equal(failure.cause, cause);
   });
 
+  test("a no-payload or bodyless branch given a chunk that is not bytes is a body read failure", async () => {
+    for (const plan of [responsePlan({ media: [] }), responsePlan({ bodyless: true, media: [] })]) {
+      const body = new ReadableStream<string>({
+        start(controller) {
+          controller.enqueue("x");
+          controller.close();
+        },
+      });
+      const failure = responseFailure(
+        await callWith(new Response(body), operation({ responses: [plan] })),
+      );
+
+      assert.ok(failure.outcome === "response-decode");
+      assert.equal(failure.message, "response body read failed");
+      assert.ok(failure.cause instanceof TypeError);
+    }
+  });
+
+  // Unfixed, this spins every read in a microtask and starves the event loop, so the timeout here cannot fire.
+  test(
+    "an endless body of chunks that are not bytes fails at the first chunk and is cancelled",
+    NEVER_HANGS,
+    async () => {
+      let pulls = 0;
+      const cancels: unknown[] = [];
+      const body = new ReadableStream<string>(
+        {
+          pull(controller) {
+            pulls += 1;
+            controller.enqueue("x");
+          },
+          cancel(reason: unknown) {
+            cancels.push(reason);
+          },
+        },
+        { highWaterMark: 0 },
+      );
+      const failure = responseFailure(
+        await callWith(new Response(body), operation({ responses: [responsePlan({ media: [] })] })),
+      );
+
+      assert.ok(failure.outcome === "response-decode");
+      assert.equal(failure.message, "response body read failed");
+      assert.ok(failure.cause instanceof TypeError);
+      assert.equal(pulls, 1);
+      assert.deepEqual(cancels, [undefined]);
+    },
+  );
+
   test("an abort while a no-payload branch reads its first chunk is response-stage aborted", async () => {
     const reason = { code: "read-stop" };
     const controller = new AbortController();

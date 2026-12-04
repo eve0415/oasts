@@ -2622,6 +2622,11 @@ async function bodyHasBytes(
       if (chunk.done) {
         return false;
       }
+      // A custom fetch or middleware can build a body over chunks that are not bytes, which `arrayBuffer()` rejects; reading on past one would never see a byte.
+      if (!(chunk.value instanceof Uint8Array)) {
+        void reader.cancel().catch(IGNORE_BODY_CANCEL_FAILURE);
+        throw new TypeError('response body chunk is not a Uint8Array');
+      }
       if (chunk.value.byteLength > 0) {
         void reader.cancel().catch(IGNORE_BODY_CANCEL_FAILURE);
         return true;
