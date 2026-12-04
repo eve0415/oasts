@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
 import { describe, test } from "node:test";
 
 import { decodeJsonSequence, decodeMultipartStream, decodeSseStream } from "../serialize.ts";
@@ -313,6 +314,65 @@ describe("return() on a stream decoder", () => {
       await assert.rejects(iterator.throw(error), (thrown: unknown) => thrown === error);
       assert.deepEqual(source.cancelled, [undefined]);
     });
+  }
+});
+
+type StallingServer = AsyncDisposable & { readonly url: string };
+
+/** A local HTTP server that answers every request by writing `head`, flushed, and then neither ends nor fails the response. */
+async function stallingServer(head: string): Promise<StallingServer> {
+  const server = createServer((_request, response) => {
+    response.writeHead(200);
+    response.write(head);
+  });
+  await new Promise<void>((resolve) => {
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  const address = server.address();
+  assert.ok(typeof address === "object" && address !== null);
+  return {
+    url: `http://127.0.0.1:${address.port}/`,
+    async [Symbol.asyncDispose]() {
+      // The stalled response keeps its connection open, which `close()` alone would wait on forever.
+      server.closeAllConnections();
+      await new Promise((resolve) => {
+        server.close(resolve);
+      });
+    },
+  };
+}
+
+describe("return() and an abort in the same tick on a fetch response", () => {
+  for (const decoder of DECODERS) {
+    for (const order of ["abort, then return()", "return(), then abort"] as const) {
+      test(
+        `${decoder.name}: ${order} while a read is pending settles both calls as done`,
+        NEVER_HANGS,
+        async () => {
+          // `fetch` registers its own abort listener first, so on an abort it errors the response body before the decoder's listener cancels it, and the pending read rejects rather than ending.
+          await using server = await stallingServer(decoder.head);
+          const controller = new AbortController();
+          const response = await fetch(server.url, { signal: controller.signal });
+          assert.ok(response.body !== null);
+          const iterator = decoder.decode(response.body, controller.signal)[Symbol.asyncIterator]();
+          assert.deepEqual(await iterator.next(), { done: false, value: decoder.first });
+          const pending = await parkedNext(iterator);
+          assert.ok(iterator.return !== undefined);
+          let returned: Promise<IteratorResult<unknown>>;
+          if (order === "abort, then return()") {
+            controller.abort(ABORTED);
+            returned = iterator.return();
+          } else {
+            returned = iterator.return();
+            controller.abort(ABORTED);
+          }
+          assert.deepEqual(await Promise.all([pending.result, returned]), [
+            { done: true, value: undefined },
+            { done: true, value: undefined },
+          ]);
+        },
+      );
+    }
   }
 });
 

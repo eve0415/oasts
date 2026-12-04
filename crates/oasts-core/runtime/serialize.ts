@@ -1697,6 +1697,10 @@ async function* multipartStreamItems(
       try {
         step = await reader.read();
       } catch (cause) {
+        // `return()` cancels the reader to settle this read, and a `fetch` response whose signal fired in the same tick errors its body first, rejecting the read instead; the stop wins either way.
+        if (state.stopped) {
+          return;
+        }
         // A cancel racing an in-flight read may reject it, and a caller's own cancellation must never reach them as a stream failure.
         if (signal.aborted) {
           throw signal.reason;
@@ -2242,6 +2246,10 @@ async function* sequenceItems(
       try {
         step = await reader.read();
       } catch (cause) {
+        // `return()` cancels the reader to settle this read, and a `fetch` response whose signal fired in the same tick errors its body first, rejecting the read instead; the stop wins either way.
+        if (state.stopped) {
+          return;
+        }
         // A cancel racing an in-flight read may reject it, and a caller's own cancellation must never reach them as a stream failure.
         if (signal.aborted) {
           throw signal.reason;
@@ -2598,7 +2606,11 @@ async function* sseEvents(
       try {
         step = await reader.read();
       } catch (cause) {
-        // The abort check comes first here for the same reason it does below: a cancel racing an
+        // `return()` cancels the reader to settle this read, and a `fetch` response whose signal fired in the same tick errors its body first, rejecting the read instead; the stop wins either way.
+        if (state.stopped) {
+          return;
+        }
+        // The abort check precedes the failure here for the same reason it does below: a cancel racing an
         // in-flight read settles it either way — resolved as done, or rejected with the abort
         // error, depending on the host — and a caller's cancellation must never reach them dressed
         // as a mid-stream stream failure. Which of the two happens is not something to depend on.
