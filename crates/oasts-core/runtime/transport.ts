@@ -2604,6 +2604,11 @@ async function responseBytes(
   }
 }
 
+// Bytes made in another realm (a `vm` context, an iframe, a polyfilled `fetch`) fail `instanceof Uint8Array`, while `ArrayBuffer.isView` and the built-in tag read internal slots that hold across realms.
+function isByteChunk(value: unknown): value is Uint8Array {
+  return ArrayBuffer.isView(value) && Object.prototype.toString.call(value) === "[object Uint8Array]";
+}
+
 // Reads only as far as the first byte: a branch that declares no payload fails on any byte, so the rest of the body is never needed, and an endless one would otherwise never end the read.
 // A body that ends with no bytes, or no body at all, reports `false`; a read failure maps as `responseBytes` maps it.
 async function bodyHasBytes(
@@ -2623,7 +2628,7 @@ async function bodyHasBytes(
         return false;
       }
       // A custom fetch or middleware can build a body over chunks that are not bytes, which `arrayBuffer()` rejects; reading on past one would never see a byte.
-      if (!(chunk.value instanceof Uint8Array)) {
+      if (!isByteChunk(chunk.value)) {
         void reader.cancel().catch(IGNORE_BODY_CANCEL_FAILURE);
         throw new TypeError('response body chunk is not a Uint8Array');
       }

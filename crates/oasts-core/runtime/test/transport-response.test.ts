@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
+import vm from "node:vm";
 
 import { ApiError } from "../result.ts";
 import { isDocumented, responseFailure } from "./result-narrowing.ts";
@@ -75,6 +76,43 @@ function observedBody(next: (pull: number) => Uint8Array | null | "stall"): Obse
         } else {
           controller.enqueue(chunk);
         }
+        return undefined;
+      },
+      cancel(reason: unknown) {
+        cancels.push(reason);
+      },
+    },
+    { highWaterMark: 0 },
+  );
+  return { stream, pulls: () => pulls, cancelledWith: () => cancels };
+}
+
+/** A `Uint8Array` built in a separate `vm` context, whose constructor is not this realm's, as bytes from an iframe or a polyfilled `fetch` are. */
+function foreignBytes(source: string): unknown {
+  const bytes: unknown = vm.runInNewContext(source);
+  assert.equal(bytes instanceof Uint8Array, false, "the bytes come from another realm");
+  return bytes;
+}
+
+/** A body that serves `chunks` one pull at a time and then ends, or never answers again when `after` is `"stall"`. */
+function chunkedBody(
+  chunks: readonly unknown[],
+  after: "end" | "stall",
+): Omit<ObservedBody, "stream"> & { readonly stream: ReadableStream<unknown> } {
+  let pulls = 0;
+  const cancels: unknown[] = [];
+  const stream = new ReadableStream<unknown>(
+    {
+      pull(controller) {
+        pulls += 1;
+        if (pulls <= chunks.length) {
+          controller.enqueue(chunks[pulls - 1]);
+          return undefined;
+        }
+        if (after === "stall") {
+          return new Promise<void>(() => {});
+        }
+        controller.close();
         return undefined;
       },
       cancel(reason: unknown) {
@@ -622,6 +660,67 @@ describe("response decode failures", () => {
       assert.ok(failure.cause instanceof TypeError);
     }
   });
+
+  test(
+    "a no-payload or bodyless branch fails at a byte from another realm and cancels the body",
+    NEVER_HANGS,
+    async () => {
+      for (const [plan, message] of [
+        [responsePlan({ media: [] }), "no-payload response branch 200 received body bytes"],
+        [
+          responsePlan({ bodyless: true, media: [] }),
+          "bodyless response branch 200 received body bytes",
+        ],
+      ] as const) {
+        const body = chunkedBody([foreignBytes("new Uint8Array([1])")], "stall");
+        const failure = responseFailure(
+          await callWith(new Response(body.stream), operation({ responses: [plan] })),
+        );
+
+        assert.ok(failure.outcome === "response-decode");
+        assert.equal(failure.message, message);
+        assert.equal(body.pulls(), 1);
+        assert.deepEqual(body.cancelledWith(), [undefined]);
+      }
+    },
+  );
+
+  test("a no-payload or bodyless branch accepts a body of only empty chunks from another realm", async () => {
+    for (const plan of [responsePlan({ media: [] }), responsePlan({ bodyless: true, media: [] })]) {
+      const body = chunkedBody(
+        [foreignBytes("new Uint8Array(0)"), foreignBytes("new Uint8Array(0)")],
+        "end",
+      );
+      const result = await callWith(new Response(body.stream), operation({ responses: [plan] }));
+
+      assert.ok(isDocumented(result));
+      assert.ok(result.ok);
+      assert.equal(result.data, undefined);
+      assert.equal(body.pulls(), 3);
+    }
+  });
+
+  test(
+    "a no-payload branch reads past an empty chunk from another realm to the first byte",
+    NEVER_HANGS,
+    async () => {
+      const body = chunkedBody(
+        [foreignBytes("new Uint8Array(0)"), foreignBytes("new Uint8Array([1])")],
+        "stall",
+      );
+      const failure = responseFailure(
+        await callWith(
+          new Response(body.stream),
+          operation({ responses: [responsePlan({ media: [] })] }),
+        ),
+      );
+
+      assert.ok(failure.outcome === "response-decode");
+      assert.equal(failure.message, "no-payload response branch 200 received body bytes");
+      assert.equal(body.pulls(), 2);
+      assert.deepEqual(body.cancelledWith(), [undefined]);
+    },
+  );
 
   // If a non-byte chunk were skipped, every read would settle in a microtask and starve the event loop, so this timeout could not fire.
   test(
