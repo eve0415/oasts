@@ -7,9 +7,8 @@
 // fixtures/tanstack-showcase-3.1 with the default date/time representation, and
 // OASTS_TANSTACK_DATE_GENERATED_ROOT to the same document generated under `types.dateTime: date`.
 // Both are needed because the frozen set spans both: two of its four exports describe a key built
-// from an application value that has to reach wire form before it is keyed. When either variable is
-// unset or its tree has no `tanstack/` directory, the whole suite skips with a diagnostic, so
-// `node --test` over this file stays green before the artifact is generated.
+// from an application value that has to reach wire form before it is keyed.
+// When either variable is unset or its tree has no `tanstack/` directory, the suite registers one skipped test with a diagnostic; scripts/verify-ts.sh rejects any run that skips, so a gate run cannot pass that way.
 //
 // A missing *tree* skips. A missing *operation module* does not: a vector whose descriptor module
 // is absent fails, because "the emitter stopped emitting this descriptor" is precisely the
