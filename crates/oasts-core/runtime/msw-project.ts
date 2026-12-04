@@ -1538,7 +1538,7 @@ function decodePositionalPart(
   slot: PositionalPartDescriptor,
   index: number,
 ): unknown {
-  const { headers, body } = multipartPartHeaders(encapsulation, slot.naming.kind === "unnamed");
+  const { headers, body } = multipartPartHeaders(encapsulation);
   return positionalPartValue(slot, index, headers, body);
 }
 
@@ -1653,11 +1653,8 @@ function bodyBytesMatchAt(haystack: Uint8Array, needle: Uint8Array, start: numbe
 
 // A part's header fields, by lowercased name, and its body. A part with no header fields at all starts with the blank line that ends them.
 // A line ends at an LF, with or without the CR before it, and is decoded on its own once it is known not to be the blank line, as the client's part-header reader and `multipartStreamPartHeaders` read it, so a line holding only a byte order mark is a malformed field.
-// A repeated field other than Content-Type, and in form data Content-Disposition, keeps its first value, since no other field is read.
-function multipartPartHeaders(
-  encapsulation: Uint8Array,
-  anyHeaders = false,
-): {
+// A repeated field keeps its first value, Content-Disposition included, as those readers keep it; only a repeated Content-Type is refused.
+function multipartPartHeaders(encapsulation: Uint8Array): {
   readonly headers: ReadonlyMap<string, string>;
   readonly body: Uint8Array;
 } {
@@ -1680,10 +1677,10 @@ function multipartPartHeaders(
       throw new TypeError("multipart part header is malformed");
     }
     if (headers.has(name)) {
-      if (name !== "content-type" && (anyHeaders || name !== "content-disposition")) {
-        continue;
+      if (name === "content-type") {
+        throw new TypeError("multipart part repeats header content-type");
       }
-      throw new TypeError(`multipart part repeats header ${name}`);
+      continue;
     }
     headers.set(name, line.slice(colon + 1).trim());
   }

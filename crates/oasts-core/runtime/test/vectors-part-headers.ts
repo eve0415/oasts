@@ -7,6 +7,8 @@
 //
 //   RFC 2046 section 5.1.1, as the client's buffered part-header reader applies it: a header line ends at an LF, with or without the CR before it, and the blank line that ends the header fields is an LF or a CR LF.
 //   RFC 7578 section 4.8: "The multipart/form-data media type does not support any MIME header fields in parts other than Content-Type, Content-Disposition, and (in limited circumstances) Content-Transfer-Encoding. Other header fields MUST NOT be included and MUST be ignored."
+//   RFC 7578 section 4.2: each part "MUST contain a Content-Disposition header field". Where a part carries two, the client's part-header reader keeps the first of two fields with one name, so the first decides and the second is not read.
+//   WHATWG Encoding, UTF-8 decode without fatal errors (what `new TextDecoder()` does): each malformed byte sequence in a header line decodes as one U+FFFD.
 //   RFC 7578 section 4.2: the RFC 5987 encoding, "which would add a "filename*" parameter to the Content-Disposition header field, MUST NOT be used." MSW refuses such a part; the client reads only the `name` parameter of a response part, so it ignores `filename*`.
 
 const encoder = new TextEncoder();
@@ -130,5 +132,58 @@ export const PART_HEADER_VECTORS: readonly PartHeaderVector[] = [
     ),
     outcome: { kind: "refused", message: "multipart Content-Disposition parameter is malformed" },
     client: { kind: "decoded", value: { note: "x" } },
+  },
+  {
+    cite: "RFC 7578 section 4.2",
+    description: "the first of two Content-Disposition fields names the part",
+    name: "note",
+    body: u8(
+      '--b\r\nContent-Disposition: form-data; name="note"\r\nContent-Disposition: form-data; name="other"\r\nContent-Type: text/plain\r\n\r\nx\r\n--b--',
+    ),
+    outcome: { kind: "decoded", value: { note: "x" } },
+  },
+  {
+    cite: "RFC 7578 section 4.2",
+    description: "a second Content-Disposition field that is not form-data is not read",
+    name: "note",
+    body: u8(
+      '--b\r\nContent-Disposition: form-data; name="note"\r\nContent-Type: text/plain\r\nContent-Disposition: attachment\r\n\r\nx\r\n--b--',
+    ),
+    outcome: { kind: "decoded", value: { note: "x" } },
+  },
+  {
+    cite: "WHATWG Encoding",
+    description: "a malformed byte in the name decodes as U+FFFD",
+    name: "no\uFFFDte",
+    body: u8(
+      '--b\r\nContent-Disposition: form-data; name="no',
+      [0xff],
+      'te"\r\nContent-Type: text/plain\r\n\r\nx\r\n--b--',
+    ),
+    outcome: { kind: "decoded", value: { "no\uFFFDte": "x" } },
+  },
+  {
+    cite: "WHATWG Encoding",
+    description: "a malformed byte and a truncated sequence in the filename",
+    name: "note",
+    body: u8(
+      '--b\r\nContent-Disposition: form-data; name="note"; filename="a',
+      [0xfe],
+      "b",
+      [0xe2, 0x82],
+      '"\r\nContent-Type: text/plain\r\n\r\nx\r\n--b--',
+    ),
+    outcome: { kind: "decoded", value: { note: "x" } },
+  },
+  {
+    cite: "WHATWG Encoding",
+    description: "a malformed byte at the end of an ignored field's line",
+    name: "note",
+    body: u8(
+      '--b\r\nContent-Disposition: form-data; name="note"\r\nX-Trace: ',
+      [0xc3],
+      "\r\nContent-Type: text/plain\r\n\r\nx\r\n--b--",
+    ),
+    outcome: { kind: "decoded", value: { note: "x" } },
   },
 ];
