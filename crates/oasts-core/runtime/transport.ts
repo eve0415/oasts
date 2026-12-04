@@ -2144,7 +2144,8 @@ function readableStreamParts(stream: ReadableStream<unknown>): AsyncIterable<unk
           return step.done ? { done: true, value: undefined } : { done: false, value: step.value };
         },
         async return(reason?: unknown) {
-          await reader.cancel(reason);
+          // Not awaited: the stream may be one branch of a tee the caller made, whose cancel settles only once the other branch is cancelled too, so awaiting it would hold up the cancel or refusal that closes the source.
+          void reader.cancel(reason).catch(IGNORE_SOURCE_CLOSE_FAILURE);
           return { done: true, value: undefined };
         },
       };
