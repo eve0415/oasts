@@ -89,6 +89,7 @@ try {
 
 Break out of the loop, or abort the call's signal.
 Cancelling cancels the upstream body, and the error you see is **your own abort reason** — never a synthesized `StreamFailure`.
+The loop does not wait for that cancel to finish: where the body is one branch of a tee, as when a `fetch` wrapper clones the response, the upstream is cancelled only once the other branch is cancelled too.
 A cancellation you caused and a stream that broke are therefore distinguishable at the catch site:
 
 ```ts
