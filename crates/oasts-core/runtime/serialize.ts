@@ -815,12 +815,7 @@ export async function encodeMultipart(
  * It is the parameter's value after any quoting is undone, and every boundary this client reads or sends on a caller's behalf is checked here, in a region every client carries.
  */
 export function validMultipartBoundary(boundary: string): boolean {
-  return (
-    boundary.length > 0 &&
-    boundary.length <= 70 &&
-    /^[0-9A-Za-z'()+_,\-./:=? ]+$/u.test(boundary) &&
-    !boundary.endsWith(" ")
-  );
+  return /^[\w'()+,\-./:=? ]{0,69}[\w'()+,\-./:=?]$/u.test(boundary);
 }
 //#endregion
 
