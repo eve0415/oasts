@@ -98,8 +98,9 @@ const result = await watchTicks(transport, {}, { signal: controller.signal });
 
 A `break` calls the iterator's `return()`, and calling `return()` yourself once iteration has begun does the same: it cancels the body even while a `next()` is still waiting for bytes the server has not sent, and both calls settle at once.
 Calling `throw()` does the same and then rejects with the error you passed.
-A pending `next()` still receives an item whose bytes, its terminator included, had already arrived when you called either.
-A chunk that had arrived but does not decode, or a body that fails in that tick, rejects the pending `next()` with that failure.
+A pending `next()` still receives an item that the chunk it was already reading completes, terminator included.
+Chunks still queued behind that one are discarded with the body, so an item whose bytes span them is not delivered.
+If the chunk being read does not decode, or the body fails in that tick, the pending `next()` rejects with that failure.
 After the stop the end of the body is not read, so a final record that only the end of the body completes is not delivered, and a body cut short is not reported.
 Otherwise the pending `next()` settles as done.
 Neither lets an abort reason reach the loop when the signal fired in the same tick.
