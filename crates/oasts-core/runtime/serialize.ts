@@ -1687,7 +1687,7 @@ async function* multipartStreamItems(
   const reader = body.getReader();
   state.reader = reader;
   const abort = abortCancel(signal, reader);
-  // Once `return()` or `throw()` has stopped the stream the caller's abort no longer applies, so a chunk that had already arrived is still delivered and the stream then ends at the next `yield` or read instead of rejecting with the abort reason.
+  // Once `return()` or `throw()` has stopped the stream the caller's abort no longer applies, so a chunk that had already arrived is still decoded, delivering the item it completes or rejecting with its decode failure, and the stream then ends at the next `yield` or read instead of rejecting with the abort reason.
   const aborted = (): boolean => signal.aborted && !state.stopped;
   let itemsYielded = 0;
   let index = 0;
@@ -1707,7 +1707,7 @@ async function* multipartStreamItems(
         }
         throw multipartStreamFailure(itemsYielded, cause);
       }
-      // `return()` or `throw()` cancels the reader to settle this read, so an end it reports is not the body's and must not be judged as a part cut short; a chunk that arrived first is still decoded.
+      // `return()` or `throw()` cancels the reader to settle this read, so an end it reports cannot be told from the body's own and is never judged as a part cut short, even when the body really ended there; a chunk that arrived first is still decoded.
       if (state.stopped && step.done) {
         return;
       }
@@ -2237,7 +2237,7 @@ async function* sequenceItems(
   const reader = body.getReader();
   state.reader = reader;
   const abort = abortCancel(signal, reader);
-  // Once `return()` or `throw()` has stopped the stream the caller's abort no longer applies, so a chunk that had already arrived is still delivered and the stream then ends at the next `yield` or read instead of rejecting with the abort reason.
+  // Once `return()` or `throw()` has stopped the stream the caller's abort no longer applies, so a chunk that had already arrived is still decoded, delivering the item it completes or rejecting with its decode failure, and the stream then ends at the next `yield` or read instead of rejecting with the abort reason.
   const aborted = (): boolean => signal.aborted && !state.stopped;
   let itemsYielded = 0;
   try {
@@ -2256,7 +2256,7 @@ async function* sequenceItems(
         }
         throw sequenceStreamFailure(itemsYielded, cause);
       }
-      // `return()` or `throw()` cancels the reader to settle this read, so an end it reports is not the body's and must not flush a record the cancel cut short; a chunk that arrived first is still decoded.
+      // `return()` or `throw()` cancels the reader to settle this read, so an end it reports cannot be told from the body's own and never flushes a final record, even one the body really completed by ending there; a chunk that arrived first is still decoded.
       if (state.stopped && step.done) {
         return;
       }
@@ -2597,7 +2597,7 @@ async function* sseEvents(
   const reader = body.getReader();
   state.reader = reader;
   const abort = abortCancel(signal, reader);
-  // Once `return()` or `throw()` has stopped the stream the caller's abort no longer applies, so a chunk that had already arrived is still delivered and the stream then ends at the next `yield` or read instead of rejecting with the abort reason.
+  // Once `return()` or `throw()` has stopped the stream the caller's abort no longer applies, so a chunk that had already arrived is still decoded, delivering the item it completes or rejecting with its decode failure, and the stream then ends at the next `yield` or read instead of rejecting with the abort reason.
   const aborted = (): boolean => signal.aborted && !state.stopped;
   let eventsYielded = 0;
   try {
@@ -2943,8 +2943,9 @@ const ASYNC_DISPOSE: unknown = Reflect.get(Symbol, "asyncDispose");
 
 /**
  * Wraps a stream decoder's generator so that `return()` and `throw()` settle even while a `next()` is still waiting on the body.
- * A generator queues either call behind a pending `next()`, so on a stalled body both would wait for more bytes; marking the generator `stopped` and cancelling the reader first settles the pending read, the generator ends there without judging the cancel-induced end as the body's, and the queued call then completes.
- * A read that had already returned a chunk is still decoded, so the pending `next()` receives the first item in it and the queued call lands at that `yield`.
+ * A generator queues either call behind a pending `next()`, so on a stalled body both would wait for more bytes; marking the generator `stopped` and cancelling the reader first settles the pending read, the generator ends there without judging the end that read reports, and the queued call then completes.
+ * That end cannot be told from one the body reached in the same tick, so a final record only the end of the body completes is not delivered and a body cut short is not reported.
+ * A read that had already returned a chunk is still decoded, so the pending `next()` receives the first item the chunk completes, or rejects if the chunk does not decode, and the queued call lands at that `yield`.
  * A `return()` or `throw()` before the first `next()` cancels nothing, because the generator has not taken its reader yet.
  * Like the generator it stands in for, the wrapper is its own async iterable and, where the host has `Symbol.asyncDispose`, disposes by calling `return()` and resolving `undefined`.
  */
