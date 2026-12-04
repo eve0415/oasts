@@ -815,6 +815,10 @@ export function parseMediaType(input: string): ParsedMediaType | null {
       return null;
     }
     index = consumeMediaOws(input, index + 1);
+    // RFC 9110 §5.6.6 makes the parameter in each `;` slot optional, so an empty slot, trailing or between two others, is skipped.
+    if (index === input.length || input[index] === ";") {
+      continue;
+    }
     const nameStart = index;
     index = consumeMediaToken(input, index);
     if (index === nameStart || input[index] !== "=") {

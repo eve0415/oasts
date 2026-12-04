@@ -781,11 +781,24 @@ describe("request serialization and fetch contract", () => {
     assert.equal(await captured.text(), vectorOneBody);
   });
 
-  test("a multipart body encoder refuses a malformed media type", async () => {
-    await assert.rejects(multipartBody(vectorOneFields)(vectorOneInput(), "multipart/form-data;"), {
-      name: "TypeError",
-      message: "multipart body media type must be well-formed",
-    });
+  test("a multipart body encoder drops empty parameter slots and refuses a malformed media type", async () => {
+    // RFC 9110 §5.6.6: each `;` slot's parameter is optional, so empty slots carry nothing to send.
+    const serialized = await multipartBody(vectorOneFields)(
+      vectorOneInput(),
+      "multipart/form-data; ;charset=utf-8;",
+    );
+    assert.equal(
+      serialized.contentType,
+      "multipart/form-data; charset=utf-8; boundary=oxb-2e3babebf8f4063be0a8da57",
+    );
+
+    await assert.rejects(
+      multipartBody(vectorOneFields)(vectorOneInput(), "multipart/form-data;;x"),
+      {
+        name: "TypeError",
+        message: "multipart body media type must be well-formed",
+      },
+    );
   });
 
   // Three request literals whose members are optional. A plan that declares nothing for one of

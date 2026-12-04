@@ -512,7 +512,6 @@ describe("canonical media types", () => {
       "application/",
       "application/xml ",
       "application/xml trailing",
-      "application/xml;",
       "application/xml; =x",
       "application/xml; name =x",
       "application/xml; name= utf-8",

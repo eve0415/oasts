@@ -787,6 +787,23 @@ describe("MSW malformed request bodies", () => {
     );
   });
 
+  test("a received Content-Type matches past its empty parameter slots", async () => {
+    // RFC 9110 §5.6.6: a `;` slot may hold no parameter, so these slots leave only `charset` to compare.
+    const descriptor = {
+      ...JSON_DESCRIPTOR,
+      media: [
+        { media: "application/json;charset=utf-8", kind: "json", sourcePointer: MEDIA_SOURCE },
+      ],
+    } satisfies RequestBodyDescriptor & { readonly required: true };
+    assert.deepEqual(
+      await projectRequestBody(
+        bodyRequest("application/json;;charset=UTF-8;", '{"a":1}'),
+        descriptor,
+      ),
+      { a: 1 },
+    );
+  });
+
   test("malformed declared media are ignored when another declaration matches", async () => {
     const malformed = [
       "application",
