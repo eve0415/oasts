@@ -1642,8 +1642,8 @@ function bodyBytesMatchAt(haystack: Uint8Array, needle: Uint8Array, start: numbe
 }
 
 // A part's header fields, by lowercased name, and its body. A part with no header fields at all starts with the blank line that ends them.
-// A line ends at an LF, with or without the CR before it, and is decoded on its own once it is known not to be the blank line, as the client's part-header reader and `multipartStreamPartHeaders` read it, so a line holding only a byte order mark is a malformed field.
-// A repeated field keeps its first value, Content-Disposition included, as those readers keep it; only a repeated Content-Type is refused.
+// Lines are read as the client's part-header reader and `multipartStreamPartHeaders` read them: a line ends at an LF, with or without the CR before it, and is decoded on its own once it is known not to be the blank line; a line with no colon, or one that starts with it, is malformed, so a line holding only a byte order mark is too; any other name is a field, read or ignored by its trimmed, lowercased name.
+// A repeated field keeps its first value, Content-Disposition included, as those readers keep it. The one difference is a repeated Content-Type, which is refused here and whose first value those readers keep.
 function multipartPartHeaders(encapsulation: Uint8Array): {
   readonly headers: ReadonlyMap<string, string>;
   readonly body: Uint8Array;
@@ -1662,10 +1662,10 @@ function multipartPartHeaders(encapsulation: Uint8Array): {
     }
     const line = BODY_UTF8_DECODER.decode(bytes);
     const colon = line.indexOf(":");
-    const name = line.slice(0, colon).trim().toLowerCase();
-    if (colon <= 0 || !BODY_TOKEN_PATTERN.test(name)) {
-      throw new TypeError("multipart part header is malformed");
+    if (colon <= 0) {
+      throw new TypeError("multipart part header field is malformed");
     }
+    const name = line.slice(0, colon).trim().toLowerCase();
     if (headers.has(name)) {
       if (name === "content-type") {
         throw new TypeError("multipart part repeats header content-type");

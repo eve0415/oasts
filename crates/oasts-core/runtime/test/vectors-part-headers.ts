@@ -6,6 +6,7 @@
 // Sources, with the clauses the vectors below depend on:
 //
 //   RFC 2046 section 5.1.1, as the client's buffered part-header reader applies it: a header line ends at an LF, with or without the CR before it, and the blank line that ends the header fields is an LF or a CR LF.
+//   RFC 5322 section 2.2: "Header fields are lines beginning with a field name, followed by a colon", so a line with no colon, or one that starts with it, is malformed. A field whose name is not a token is still a field, and in form data one other than those RFC 7578 section 4.8 names is ignored.
 //   RFC 7578 section 4.8: "The multipart/form-data media type does not support any MIME header fields in parts other than Content-Type, Content-Disposition, and (in limited circumstances) Content-Transfer-Encoding. Other header fields MUST NOT be included and MUST be ignored."
 //   RFC 7578 section 4.2: each part "MUST contain a Content-Disposition header field". Where a part carries two, the client's part-header reader keeps the first of two fields with one name, so the first decides and the second is not read.
 //   WHATWG Encoding, UTF-8 decode without fatal errors (what `new TextDecoder()` does): each malformed byte sequence in a header line decodes as one U+FFFD.
@@ -45,9 +46,7 @@ export const PART_HEADER_VECTORS: readonly PartHeaderVector[] = [
       [0xef, 0xbb, 0xbf],
       "\r\nX-Trace: 1\r\n\r\nx\r\n--b--",
     ),
-    // MSW's buffered and streamed readers word this refusal differently.
-    outcome: { kind: "refused", message: /^multipart part header (?:field )?is malformed$/u },
-    client: { kind: "refused", message: "multipart part header field is malformed" },
+    outcome: { kind: "refused", message: "multipart part header field is malformed" },
   },
   {
     cite: "RFC 2046 section 5.1.1",
@@ -94,6 +93,51 @@ export const PART_HEADER_VECTORS: readonly PartHeaderVector[] = [
       '--b\r\nX-Trace: 1\r\nContent-Disposition: form-data; name="note"\r\nContent-Type: text/plain\r\n\r\nx\r\n--b--',
     ),
     outcome: { kind: "decoded", value: { note: "x" } },
+  },
+  {
+    cite: "RFC 7578 section 4.8",
+    description: "an undeclared field whose name holds a space is ignored",
+    name: "note",
+    body: u8(
+      '--b\r\nContent-Disposition: form-data; name="note"\r\nX Trace: 1\r\nContent-Type: text/plain\r\n\r\nx\r\n--b--',
+    ),
+    outcome: { kind: "decoded", value: { note: "x" } },
+  },
+  {
+    cite: "RFC 7578 section 4.8",
+    description: "an undeclared field whose name is not ASCII is ignored",
+    name: "note",
+    body: u8(
+      '--b\r\nContent-Disposition: form-data; name="note"\r\n\u00DC: 1\r\nContent-Type: text/plain\r\n\r\nx\r\n--b--',
+    ),
+    outcome: { kind: "decoded", value: { note: "x" } },
+  },
+  {
+    cite: "RFC 7578 section 4.8",
+    description: "an undeclared field whose name is only whitespace is ignored",
+    name: "note",
+    body: u8(
+      '--b\r\nContent-Disposition: form-data; name="note"\r\n : 1\r\nContent-Type: text/plain\r\n\r\nx\r\n--b--',
+    ),
+    outcome: { kind: "decoded", value: { note: "x" } },
+  },
+  {
+    cite: "RFC 5322 section 2.2",
+    description: "a header line with no colon is a malformed field",
+    name: "note",
+    body: u8(
+      '--b\r\nContent-Disposition: form-data; name="note"\r\nX-Trace\r\nContent-Type: text/plain\r\n\r\nx\r\n--b--',
+    ),
+    outcome: { kind: "refused", message: "multipart part header field is malformed" },
+  },
+  {
+    cite: "RFC 5322 section 2.2",
+    description: "a header line that starts with its colon is a malformed field",
+    name: "note",
+    body: u8(
+      '--b\r\nContent-Disposition: form-data; name="note"\r\n: 1\r\nContent-Type: text/plain\r\n\r\nx\r\n--b--',
+    ),
+    outcome: { kind: "refused", message: "multipart part header field is malformed" },
   },
   {
     cite: "RFC 7578 section 4.8",
