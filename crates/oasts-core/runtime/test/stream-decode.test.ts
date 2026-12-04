@@ -315,6 +315,33 @@ describe("decodeSseStream", () => {
       assert.deepEqual(source.cancelledWith(), [undefined, "done"]);
     },
   );
+
+  test(
+    "a failure on a branch of a teed body reaches the loop, though its cancel never settles",
+    NEVER_HANGS,
+    async () => {
+      // The source stays open: a tee settles a branch's cancel once its source closes or errors, which would hide a teardown that waits on it.
+      const source = controlledSource();
+      source.push("data: 1\n\ndata: {\n\n");
+      const [read, kept] = source.stream.tee();
+      const seen: unknown[] = [];
+      const failure = await rejectionOf(
+        (async () => {
+          for await (const event of decodeSseStream(read, new AbortController().signal, null)) {
+            seen.push(event);
+          }
+        })(),
+      );
+      assert.deepEqual(seen, [{ data: 1 }]);
+      assert.ok(isStreamFailure(failure));
+      assert.ok(failure.kind === "sse");
+      assert.equal(failure.eventsYielded, 1);
+      assert.ok(failure.cause instanceof SyntaxError);
+      assert.equal(source.cancelledWith(), NOT_CANCELLED);
+      await kept.cancel("done");
+      assert.deepEqual(source.cancelledWith(), [undefined, "done"]);
+    },
+  );
 });
 
 describe("readRawStream", () => {

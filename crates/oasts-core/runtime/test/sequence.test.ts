@@ -406,6 +406,37 @@ describe("decodeJsonSequence", () => {
       assert.deepEqual(source.cancelledWith(), [undefined, "done"]);
     },
   );
+
+  test(
+    "a failure on a branch of a teed body reaches the loop, though its cancel never settles",
+    NEVER_HANGS,
+    async () => {
+      // The source stays open: a tee settles a branch's cancel once its source closes or errors, which would hide a teardown that waits on it.
+      const source = controlledSource();
+      source.push('{"a":1}\nnope\n');
+      const [read, kept] = source.stream.tee();
+      const seen: unknown[] = [];
+      const failure = await rejectionOf(
+        (async () => {
+          for await (const item of decodeJsonSequence(
+            read,
+            new AbortController().signal,
+            "json-lines",
+            null,
+          )) {
+            seen.push(item);
+          }
+        })(),
+      );
+      assert.deepEqual(seen, [{ a: 1 }]);
+      assert.ok(isSequenceFailure(failure));
+      assert.equal(failure.itemsYielded, 1);
+      assert.ok(failure.cause instanceof SyntaxError);
+      assert.equal(source.cancelledWith(), NOT_CANCELLED);
+      await kept.cancel("done");
+      assert.deepEqual(source.cancelledWith(), [undefined, "done"]);
+    },
+  );
 });
 
 async function readAll(stream: ReadableStream<Uint8Array>): Promise<string> {
