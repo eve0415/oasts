@@ -97,6 +97,7 @@ const result = await watchTicks(transport, {}, { signal: controller.signal });
 ```
 
 A `break` calls the iterator's `return()`, and calling `return()` yourself once iteration has begun does the same: it cancels the body even while a `next()` is still waiting for bytes the server has not sent, and both calls settle at once.
+A `return()` settles a pending `next()` as done even when the signal fired in the same tick, so no abort reason reaches the loop then.
 A `return()` before the first `next()` leaves the body unread and uncancelled.
 The loop does not wait for that cancel to finish: where the body is one branch of a tee, as when a `fetch` wrapper clones the response, the upstream is cancelled only once the other branch is cancelled too.
 
