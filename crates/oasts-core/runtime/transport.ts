@@ -15,6 +15,7 @@ import {
   parseMediaType,
   serializeMediaType,
   serializeQueryFormExplode,
+  validMultipartBoundary,
   type MultipartPart,
   type MultipartResponsePlan,
   type ParamPrimitive,
@@ -1347,14 +1348,17 @@ function withoutBoundary(parsed: ParsedMediaType): ParsedMediaType {
   return { ...parsed, parameters: parsed.parameters.filter(([name]) => name !== 'boundary') };
 }
 
-// The selected media of a part whose caller selects it, refusing a multipart body oasts does not frame when the caller names no boundary for it, since its parts cannot be read without one.
+// The selected media of a part whose caller selects it, refusing a multipart body oasts does not frame when the caller names no boundary for it, since its parts cannot be read without one, or names one RFC 2046 §5.1.1 does not allow, which no receiver has to read.
 function selectedPartMedia(
   selected: unknown,
   policy: { readonly admitted: readonly string[]; readonly callerBoundary?: readonly boolean[] },
 ): { readonly concrete: string; readonly index: number } {
   const chosen = selectedMediaType(selected, policy.admitted, mediaItself, policy.callerBoundary);
-  if (policy.callerBoundary?.[chosen.index] === true && !chosen.boundary) {
-    throw new TypeError('contentType must name the boundary of the multipart body it carries');
+  if (
+    policy.callerBoundary?.[chosen.index] === true &&
+    !validMultipartBoundary(chosen.boundary ?? '')
+  ) {
+    throw new TypeError('contentType must name a valid boundary of the multipart body it carries');
   }
   return chosen;
 }
@@ -2202,13 +2206,16 @@ export function discriminatedBody(
     // The selected concrete type replaces the arm's declared one, but everything else the arm
     // decided about the body — `duplex` and `release` for a streaming arm — has to survive the swap.
     // A multipart arm frames its own bytes, so it built its Content-Type from the selected type plus a boundary the selected type does not carry, and that one stands.
-    // An arm sending the caller's bytes under the caller's own boundary sends the selected type, as every other arm does.
+    // An arm sending the caller's bytes under the caller's own boundary sends the selected type, as every other arm does, refusing a multipart boundary RFC 2046 §5.1.1 does not allow, which no receiver has to read; a selected type with no boundary is sent as it is, as a byte body of one media type is.
+    const named = boundaryParameter(selected.concrete);
     const boundary = boundaryParameter(encoded.contentType);
-    const contentType =
-      boundary === undefined || boundary === boundaryParameter(selected.concrete)
-        ? selected.concrete
-        : encoded.contentType;
-    return { ...encoded, contentType };
+    if (boundary !== undefined && boundary !== named) {
+      return encoded;
+    }
+    if (named !== undefined && selected.concrete.startsWith('multipart/') && !validMultipartBoundary(named)) {
+      throw new TypeError('contentType must name a valid boundary of the multipart body it carries');
+    }
+    return { ...encoded, contentType: selected.concrete };
   };
 }
 
@@ -2712,7 +2719,7 @@ async function assembleResponse(
   }
   // Media selection happens before a single body byte is read.
   // A streaming branch has to resolve at the response headers and hand the caller a body nothing has drained.
-  // A Content-Type that selects nothing fails at once, so its body is cancelled unread rather than drained, and a read failure or an abort that draining would have met is never reached.
+  // A Content-Type that selects nothing fails at once, so its body is cancelled unread rather than drained, and a read failure or an abort that draining would have met is never reached; so does a buffered multipart body whose boundary RFC 2046 does not allow, below.
   const selected = selectedResponseMedia(rawContentType, plan.media);
   if (selected === null) {
     void response.body?.cancel().catch(IGNORE_BODY_CANCEL_FAILURE);
@@ -2785,7 +2792,17 @@ async function assembleResponse(
     );
   }
 
-  const read = await responseBytes(provenanceUrl, response, match, signal);
+  let unread: ArrayBuffer | undefined;
+  if (
+    typeof decoder !== 'string' &&
+    !('json' in decoder) &&
+    !validMultipartBoundary(selected.actual.parameters.find(([name]) => name === 'boundary')?.[1] ?? '')
+  ) {
+    // A multipart body under a boundary RFC 2046 does not allow is refused unread, as a streamed one is, and released. The decoder checks the boundary before it looks at a byte, so decoding no bytes below throws what it throws for the whole body.
+    void response.body?.cancel().catch(IGNORE_BODY_CANCEL_FAILURE);
+    unread = new ArrayBuffer(0);
+  }
+  const read = unread ?? (await responseBytes(provenanceUrl, response, match, signal));
   if (!(read instanceof ArrayBuffer)) {
     return read;
   }

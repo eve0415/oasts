@@ -7,6 +7,7 @@ import {
   type ParsedMediaType,
   type ScalarPartKind,
   type SourcePointer,
+  validMultipartBoundary,
 } from "./msw-runtime.ts";
 
 /**
@@ -212,8 +213,6 @@ export type MultipartContentTypeDescriptor =
   | {
       readonly kind: "selected";
       readonly admitted: readonly string[];
-      // Index-aligned with `admitted`: whether that media carries a multipart body its sender framed, under a boundary the sender chose.
-      readonly callerBoundary?: readonly boolean[];
     };
 
 // A part whose body is a single value, decoded by its payload kind.
@@ -296,7 +295,8 @@ type MultipartPart = {
   readonly body: Uint8Array;
 };
 
-const BODY_UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
+// A malformed byte decodes as U+FFFD, as it does in the client runtime and in Fetch's `text()` and `json()`.
+const BODY_UTF8_DECODER = new TextDecoder();
 const BODY_TOKEN_PATTERN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/u;
 
 export function projectRequestBody<T>(
@@ -458,6 +458,7 @@ function selectRequestBodyMedia(
   return { descriptor: selected, actual };
 }
 
+// RFC 9110 §12.5.1 specificity, as the client ranks a response Content-Type against its declared keys: a concrete key applies when every parameter it declares is received with the same value, whatever else is received, and outranks a range of its type, which outranks `*/*`; among concrete keys more declared parameters rank higher, and the first declared wins a tie. Parameter names and a `charset` value arrive lowercased from the parser, so the pairs compare directly.
 function requestMediaScore(
   declared: ParsedMediaType,
   actual: ParsedMediaType,
@@ -476,28 +477,17 @@ function requestMediaScore(
   if (declared.type !== actual.type || declared.subtype !== actual.subtype) {
     return -1;
   }
-  // The sender chooses a multipart boundary, so a boundary on either side takes no part in matching.
-  const withoutBoundary = (parameters: ParsedMediaType["parameters"]) =>
-    multipart ? parameters.filter(([name]) => name !== "boundary") : parameters;
-  return sameBodyParameters(
-    withoutBoundary(declared.parameters),
-    withoutBoundary(actual.parameters),
-  )
-    ? 2
-    : -1;
-}
-
-function sameBodyParameters(
-  left: readonly (readonly [string, string])[],
-  right: readonly (readonly [string, string])[],
-): boolean {
-  return (
-    left.length === right.length &&
-    left.every(([name, value], index) => {
-      const candidate = right[index];
-      return candidate !== undefined && candidate[0] === name && candidate[1] === value;
-    })
-  );
+  // The sender chooses a multipart boundary, so a declared one takes no part in matching.
+  const parameters = multipart
+    ? declared.parameters.filter(([name]) => name !== "boundary")
+    : declared.parameters;
+  for (const [name, value] of parameters) {
+    const received = actual.parameters.find(([candidate]) => candidate === name);
+    if (received === undefined || received[1] !== value) {
+      return -1;
+    }
+  }
+  return 2 + parameters.length;
 }
 
 function selectedBodyDiscriminant(selected: SelectedRequestBodyMedia): string {
@@ -550,7 +540,7 @@ async function decodeRequestBody(
 /**
  * Decodes a JSON Lines or RFC 7464 JSON text sequence request body into its JSON-decoded items, read lazily as the resolver iterates.
  *
- * The items are read after the handler has handed the resolver its input, so a failure surfaces from the iteration itself: a read, UTF-8 or framing failure, an `onSkip` that throws and a JSON Lines line that is not JSON reject it with an `OastsHandlerError` of code `body-decode`.
+ * The items are read after the handler has handed the resolver its input, so a failure surfaces from the iteration itself: a read or framing failure, an `onSkip` that throws and a JSON Lines line that is not JSON reject it with an `OastsHandlerError` of code `body-decode`.
  * A JSON text sequence record that does not parse is skipped, as RFC 7464 sections 2.1 and 2.3 recommend, and handed to `onSkip` with the parse error; `null` skips it unreported.
  * A body that is `null` is a sequence of no items.
  */
@@ -695,7 +685,7 @@ function cancelBodyOnReturn(
 
 // The framers below are this module's own copies of the client runtime's, because the MSW artifact imports nothing from it.
 // One set of frozen vectors drives both copies, which is what keeps them reading the same bytes as the same records.
-// They differ on bytes that are not UTF-8 alone: each follows its own module's buffered JSON path, so the client substitutes U+FFFD where this copy fails with `body-decode`.
+// Both substitute U+FFFD for bytes that are not UTF-8, as each module's buffered body path does.
 type SequenceBodyFramer = {
   push(chunk: Uint8Array): readonly string[];
   finish(): readonly string[];
@@ -711,9 +701,9 @@ const SEQUENCE_BODY_POSSIBLY_TRUNCATED =
   /^[ \t\n\r]*(?:-|-?[0-9][0-9.eE+-]*|t(?:r(?:ue?)?)?|f(?:a(?:l(?:se?)?)?)?|n(?:u(?:ll?)?)?)$/u;
 
 // One decoder per body, so a multi-byte character may straddle a chunk boundary.
-// It is fatal like the buffered JSON body path's, so a malformed byte is a decode failure rather than a replacement character.
+// Like the buffered body path's, it decodes a malformed byte as U+FFFD rather than failing.
 function sequenceBodyDecoder(): TextDecoder {
-  return new TextDecoder("utf-8", { fatal: true });
+  return new TextDecoder();
 }
 
 // A line that is empty or only JSON whitespace carries no item; a CR before the LF is left to JSON.parse as whitespace.
@@ -933,7 +923,7 @@ function streamedBodyPart(
 
 // The framer and the part-header reader below are this module's own copies of the client runtime's streaming multipart decoder, because the MSW artifact imports nothing from it.
 // One set of frozen vectors drives both copies, so they frame the same bytes into the same parts and read the same header fields, whatever the chunking.
-// They follow the client's buffered splitter, which takes a preamble, an epilogue, transport padding and bare LF line breaks, rather than this module's buffered multipart reader, which refuses all four.
+// They follow the client's buffered splitter, which takes a preamble, an epilogue, transport padding and bare LF line breaks, as this module's buffered splitter `splitMultipartBody` does, and its buffered part-header reader, like the one below, ends a header line at an LF.
 
 const STREAM_CARRIAGE_RETURN = 0x0d;
 const STREAM_LINE_FEED = 0x0a;
@@ -1537,7 +1527,7 @@ function decodePositionalPart(
   slot: PositionalPartDescriptor,
   index: number,
 ): unknown {
-  const { headers, body } = multipartPartHeaders(encapsulation, slot.naming.kind === "unnamed");
+  const { headers, body } = multipartPartHeaders(encapsulation);
   return positionalPartValue(slot, index, headers, body);
 }
 
@@ -1572,68 +1562,66 @@ function multipartBoundary(contentType: ParsedMediaType): string {
   return boundary;
 }
 
-function validMultipartBoundary(boundary: string): boolean {
-  return (
-    boundary.length > 0 &&
-    boundary.length <= 70 &&
-    /^[0-9A-Za-z'()+_,\-./:=? ]+$/u.test(boundary) &&
-    !boundary.endsWith(" ")
-  );
-}
-
-// The bytes of every part between the opening and the closing delimiter, headers included.
-function splitMultipartBody(bytes: Uint8Array, boundary: string): readonly Uint8Array[] {
-  const opening = new TextEncoder().encode(`--${boundary}`);
-  if (!bodyBytesMatchAt(bytes, opening, 0)) {
-    throw new TypeError("multipart body does not start with its boundary");
+/**
+ * The bytes of every part between the first delimiter and the close delimiter, headers included, split as the client runtime's buffered splitter splits a response (RFC 2046 §5.1.1).
+ * A delimiter is `--` and the boundary at the start of the body or right after an LF, so a bare LF ends a line as CRLF does; after it, `--` closes the body, and otherwise spaces, tabs and CRs up to an LF are transport padding.
+ * The preamble before the first delimiter and the epilogue after the close delimiter are discarded, and each part loses the line break before the next delimiter.
+ * A body with no delimiter, or one that stops before its close delimiter, is refused.
+ */
+export function splitMultipartBody(bytes: Uint8Array, boundary: string): readonly Uint8Array[] {
+  const marker = new TextEncoder().encode(`--${boundary}`);
+  let cursor = nextBodyDelimiter(bytes, marker, 0);
+  if (cursor < 0) {
+    throw new TypeError("multipart body has no boundary delimiter");
   }
-  let cursor = opening.length;
-  if (bodyBytesMatchAt(bytes, Uint8Array.of(45, 45), cursor)) {
-    if (cursor + 2 !== bytes.length) {
-      throw new TypeError("multipart closing boundary has trailing bytes");
-    }
-    return [];
-  }
-  cursor = consumeMultipartCrlf(bytes, cursor);
-  const delimiter = new TextEncoder().encode(`\r\n--${boundary}`);
   const encapsulations: Uint8Array[] = [];
   for (;;) {
-    const next = findBodyBytes(bytes, delimiter, cursor);
-    if (next < 0) {
-      throw new TypeError("multipart body has no closing boundary");
-    }
-    encapsulations.push(bytes.subarray(cursor, next));
-    cursor = next + delimiter.length;
-    if (bodyBytesMatchAt(bytes, Uint8Array.of(45, 45), cursor)) {
-      if (cursor + 2 !== bytes.length) {
-        throw new TypeError("multipart closing boundary has trailing bytes");
-      }
+    cursor += marker.length;
+    if (bytes[cursor] === STREAM_HYPHEN && bytes[cursor + 1] === STREAM_HYPHEN) {
       return encapsulations;
     }
-    cursor = consumeMultipartCrlf(bytes, cursor);
+    const start = bodyLineStartAfter(bytes, cursor);
+    const next = nextBodyDelimiter(bytes, marker, start);
+    if (next < 0) {
+      throw new TypeError("multipart body has no closing boundary delimiter");
+    }
+    encapsulations.push(withoutStreamBreak(bytes, start, next));
+    cursor = next;
   }
 }
 
-function consumeMultipartCrlf(bytes: Uint8Array, index: number): number {
-  if (bytes[index] !== 13 || bytes[index + 1] !== 10) {
-    throw new TypeError("multipart boundary is not followed by CRLF");
-  }
-  return index + 2;
-}
-
-function findBodyBytes(haystack: Uint8Array, needle: Uint8Array, from: number): number {
-  for (let index = from; index + needle.length <= haystack.length; index += 1) {
-    if (bodyBytesMatchAt(haystack, needle, index)) {
-      return index;
+function nextBodyDelimiter(bytes: Uint8Array, marker: Uint8Array, from: number): number {
+  for (let start = from; start + marker.length <= bytes.length; start += 1) {
+    if (
+      (start === 0 || bytes[start - 1] === STREAM_LINE_FEED) &&
+      bodyBytesMatchAt(bytes, marker, start)
+    ) {
+      return start;
     }
   }
   return -1;
 }
 
-function bodyBytesMatchAt(haystack: Uint8Array, needle: Uint8Array, start: number): boolean {
-  if (start + needle.length > haystack.length) {
-    return false;
+// Skips the transport padding after a delimiter and returns where the line after it starts.
+function bodyLineStartAfter(bytes: Uint8Array, from: number): number {
+  for (let index = from; index < bytes.length; index += 1) {
+    const byte = bytes[index];
+    if (byte === STREAM_LINE_FEED) {
+      return index + 1;
+    }
+    if (
+      byte !== STREAM_SPACE &&
+      byte !== STREAM_HORIZONTAL_TAB &&
+      byte !== STREAM_CARRIAGE_RETURN
+    ) {
+      throw new TypeError("multipart boundary delimiter carries trailing data");
+    }
   }
+  throw new TypeError("multipart body ends inside a boundary delimiter");
+}
+
+// `start + needle.length <= haystack.length` is every caller's own bound, so no length guard here.
+function bodyBytesMatchAt(haystack: Uint8Array, needle: Uint8Array, start: number): boolean {
   for (let offset = 0; offset < needle.length; offset += 1) {
     if (haystack[start + offset] !== needle[offset]) {
       return false;
@@ -1643,39 +1631,38 @@ function bodyBytesMatchAt(haystack: Uint8Array, needle: Uint8Array, start: numbe
 }
 
 // A part's header fields, by lowercased name, and its body. A part with no header fields at all starts with the blank line that ends them.
-// Where any header is accepted, a repeated one other than Content-Type keeps its first value, since only Content-Type is read.
-function multipartPartHeaders(
-  encapsulation: Uint8Array,
-  anyHeaders = false,
-): {
+// Lines are read as the client's part-header reader and `multipartStreamPartHeaders` read them: a line ends at an LF, with or without the CR before it, and is decoded on its own once it is known not to be the blank line; a line with no colon, or one that starts with it, is malformed, so a line holding only a byte order mark is too; any other name is a field, read or ignored by its trimmed, lowercased name.
+// A repeated field keeps its first value, Content-Disposition included, as those readers keep it. The one difference is a repeated Content-Type, which is refused here and whose first value those readers keep.
+function multipartPartHeaders(encapsulation: Uint8Array): {
   readonly headers: ReadonlyMap<string, string>;
   readonly body: Uint8Array;
 } {
-  const crlf = Uint8Array.of(13, 10);
-  if (bodyBytesMatchAt(encapsulation, crlf, 0)) {
-    return { headers: new Map(), body: Uint8Array.from(encapsulation.subarray(2)) };
-  }
-  const separator = findBodyBytes(encapsulation, Uint8Array.of(13, 10, 13, 10), 0);
-  if (separator < 0) {
-    throw new TypeError("multipart part has no header terminator");
-  }
-  const headerText = BODY_UTF8_DECODER.decode(encapsulation.subarray(0, separator));
   const headers = new Map<string, string>();
-  for (const line of headerText.split("\r\n")) {
-    const colon = line.indexOf(":");
-    const name = line.slice(0, colon).trim().toLowerCase();
-    if (colon <= 0 || !BODY_TOKEN_PATTERN.test(name)) {
-      throw new TypeError("multipart part header is malformed");
+  let index = 0;
+  for (;;) {
+    const end = encapsulation.indexOf(STREAM_LINE_FEED, index);
+    if (end < 0) {
+      throw new TypeError("multipart part has no header terminator");
     }
+    const bytes = withoutStreamBreak(encapsulation, index, end + 1);
+    index = end + 1;
+    if (bytes.length === 0) {
+      return { headers, body: Uint8Array.from(encapsulation.subarray(index)) };
+    }
+    const line = BODY_UTF8_DECODER.decode(bytes);
+    const colon = line.indexOf(":");
+    if (colon <= 0) {
+      throw new TypeError("multipart part header field is malformed");
+    }
+    const name = line.slice(0, colon).trim().toLowerCase();
     if (headers.has(name)) {
-      if (anyHeaders && name !== "content-type") {
-        continue;
+      if (name === "content-type") {
+        throw new TypeError("multipart part repeats header content-type");
       }
-      throw new TypeError(`multipart part repeats header ${name}`);
+      continue;
     }
     headers.set(name, line.slice(colon + 1).trim());
   }
-  return { headers, body: Uint8Array.from(encapsulation.subarray(separator + 4)) };
 }
 
 function parseMultipartPart(encapsulation: Uint8Array): MultipartPart {
@@ -1683,13 +1670,8 @@ function parseMultipartPart(encapsulation: Uint8Array): MultipartPart {
   return formDataPart(headers, body);
 }
 
-// A form-data part carries its Content-Disposition and at most a Content-Type (RFC 7578 §4.8); any other field is refused rather than ignored.
+// Only a form-data part's Content-Disposition and Content-Type are read: RFC 7578 §4.8 says any other field "MUST be ignored", as the client ignores it in a response part.
 function formDataPart(headers: ReadonlyMap<string, string>, body: Uint8Array): MultipartPart {
-  for (const name of headers.keys()) {
-    if (name !== "content-disposition" && name !== "content-type") {
-      throw new TypeError(`multipart part carries unsupported header ${name}`);
-    }
-  }
   const disposition = parseMultipartDisposition(headers.get("content-disposition"));
   return {
     name: disposition.name,
@@ -1830,12 +1812,8 @@ function decodeNestedPart(
   contentType: string | undefined,
   body: Uint8Array,
 ): unknown {
-  if (contentType === undefined) {
-    throw new TypeError(`multipart part ${label} has no Content-Type`);
-  }
-  const actual = parseMediaType(contentType);
-  const declared = parseMediaType(content.contentType.value);
-  if (actual === null || declared === null || requestMediaScore(declared, actual, true) !== 2) {
+  const actual = concretePartMedia(contentType);
+  if (actual === null || partMediaIndex(actual, [content.contentType.value]) < 0) {
     throw new TypeError(`multipart part ${label} has the wrong Content-Type`);
   }
   try {
@@ -1864,23 +1842,14 @@ function multipartPayload(
   if (content.contentType.kind === "selected" && mixesTextAndBytes(content.payloads)) {
     return mixedPartPayload(contentType, content.contentType.admitted, content.payloads);
   }
-  if (contentType === undefined) {
-    throw new TypeError(`multipart part ${label} has no Content-Type`);
-  }
   if (content.contentType.kind === "fixed") {
-    const actual = parseMediaType(contentType);
-    const declared = parseMediaType(content.contentType.value);
-    // A part declared as a multipart media type is a nested multipart body, whose sender chooses its boundary.
-    if (
-      actual === null ||
-      declared === null ||
-      requestMediaScore(declared, actual, declared.type === "multipart") !== 2
-    ) {
+    const actual = concretePartMedia(contentType);
+    if (actual === null || partMediaIndex(actual, [content.contentType.value]) < 0) {
       throw new TypeError(`multipart part ${label} has the wrong Content-Type`);
     }
     return content.payload;
   }
-  const selected = selectPartMedia(contentType, content.contentType);
+  const selected = selectPartMedia(contentType, content.contentType.admitted);
   const payload = content.payloads?.[selected];
   if (payload === undefined) {
     throw new TypeError(`multipart part ${label} has no payload decoder`);
@@ -1899,18 +1868,24 @@ function mixesTextAndBytes(
   );
 }
 
-// A part whose media mix text and bytes takes the payload of the declared media its Content-Type matches, a part with no Content-Type being `text/plain` (RFC 2046 §5.1), and arrives as its raw bytes when it matches none, which the handler's union always admits and which lose nothing the part carried.
+// A part whose media mix text and bytes takes the payload of the declared media its Content-Type matches, a part with no Content-Type being `text/plain` (RFC 7578 §4.4), and arrives as its raw bytes when it matches none, which the handler's union always admits and which lose nothing the part carried.
 function mixedPartPayload(
   contentType: string | undefined,
   admitted: readonly string[],
   payloads: readonly ("json" | "text" | "binary")[],
 ): "json" | "text" | "binary" {
   const actual = parseMediaType(contentType ?? "text/plain");
-  return (actual === null ? undefined : payloads[mixedPartMedia(actual, admitted)]) ?? "binary";
+  return (actual === null ? undefined : payloads[partMediaIndex(actual, admitted)]) ?? "binary";
 }
 
-// The declared media a part mixing text and bytes is decoded under, as the client decodes a response part of the same kind: its own type and subtype whatever the parameters, since every media of one type and subtype takes the same payload, then a range of its type, then `*/*`, the first declared winning a tie; -1 when none matches.
-function mixedPartMedia(actual: ParsedMediaType, admitted: readonly string[]): number {
+// A part's Content-Type, `text/plain` when it carries none (RFC 7578 §4.4), or `null` when it is not a media type or is a range, which no part's own Content-Type can be.
+function concretePartMedia(contentType: string | undefined): ParsedMediaType | null {
+  const actual = parseMediaType(contentType ?? "text/plain");
+  return actual === null || actual.type === "*" || actual.subtype === "*" ? null : actual;
+}
+
+// The declared media every part is decoded under, scored as the client scores a response part it decodes by its media, though over a strictly parsed Content-Type: its own type and subtype whatever the parameters on either side, since every media of one type and subtype takes the same payload and a multipart part's boundary is its sender's choice, then a range of its type, then `*/*`, the first declared winning a tie; -1 when none matches.
+function partMediaIndex(actual: ParsedMediaType, admitted: readonly string[]): number {
   let selected = -1;
   let selectedScore = -1;
   for (const [index, value] of admitted.entries()) {
@@ -1918,7 +1893,7 @@ function mixedPartMedia(actual: ParsedMediaType, admitted: readonly string[]): n
     if (declared === null) {
       continue;
     }
-    const score = mixedPartMediaScore(declared, actual);
+    const score = partMediaScore(declared, actual);
     if (score > selectedScore) {
       selected = index;
       selectedScore = score;
@@ -1927,7 +1902,7 @@ function mixedPartMedia(actual: ParsedMediaType, admitted: readonly string[]): n
   return selected;
 }
 
-function mixedPartMediaScore(declared: ParsedMediaType, actual: ParsedMediaType): number {
+function partMediaScore(declared: ParsedMediaType, actual: ParsedMediaType): number {
   if (declared.subtype !== "*") {
     return declared.type === actual.type && declared.subtype === actual.subtype ? 2 : -1;
   }
@@ -1937,39 +1912,14 @@ function mixedPartMediaScore(declared: ParsedMediaType, actual: ParsedMediaType)
   return declared.type === actual.type ? 1 : -1;
 }
 
-function selectPartMedia(
-  contentType: string,
-  policy: { readonly admitted: readonly string[]; readonly callerBoundary?: readonly boolean[] },
-): number {
-  const actual = parseMediaType(contentType);
-  if (actual === null || actual.type === "*" || actual.subtype === "*") {
+function selectPartMedia(contentType: string | undefined, admitted: readonly string[]): number {
+  const actual = concretePartMedia(contentType);
+  if (actual === null) {
     throw new TypeError("multipart part Content-Type is not concrete");
   }
-  const selected = matchPartMedia(actual, policy.admitted, policy.callerBoundary ?? []);
+  const selected = partMediaIndex(actual, admitted);
   if (selected < 0) {
     throw new TypeError("multipart part Content-Type matches no declared media type");
-  }
-  return selected;
-}
-
-// The declared media that matches a part's Content-Type most specifically, or -1 when none does; a media `callerBoundary` marks carries a multipart body whose sender chose its boundary, which takes no part in matching.
-function matchPartMedia(
-  actual: ParsedMediaType,
-  admitted: readonly string[],
-  callerBoundary: readonly boolean[],
-): number {
-  let selected = -1;
-  let selectedScore = -1;
-  for (const [index, value] of admitted.entries()) {
-    const declared = parseMediaType(value);
-    if (declared === null) {
-      continue;
-    }
-    const score = requestMediaScore(declared, actual, callerBoundary.at(index) ?? false);
-    if (score > selectedScore) {
-      selected = index;
-      selectedScore = score;
-    }
   }
   return selected;
 }

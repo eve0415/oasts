@@ -447,6 +447,31 @@ describe("response media specificity", () => {
     );
   });
 
+  test("reads a received Content-Type past its empty parameter slots", async () => {
+    // RFC 9110 §5.6.6: a `;` slot may hold no parameter, so `charset` still counts toward the more specific key.
+    const result = await callWith(
+      new Response('{"id":4}', {
+        headers: { "Content-Type": "application/json; ;charset=UTF-8;" },
+      }),
+      operation({
+        responses: [
+          responsePlan({
+            media: [
+              ["application/json", "json"],
+              ["application/json;charset=utf-8", "json"],
+            ],
+            hasContentTypeDiscriminant: true,
+          }),
+        ],
+      }),
+    );
+    assert.equal(
+      isDocumented(result) ? result.contentType : undefined,
+      "application/json;charset=utf-8",
+    );
+    assert.deepEqual(isDocumented(result) && result.ok ? result.data : undefined, { id: 4 });
+  });
+
   test("falls back to the bare arm when a parameter value differs", async () => {
     const result = await callWith(
       new Response('{"id":3}', {

@@ -773,12 +773,23 @@ describe("a part carrying a multipart body oasts does not frame", () => {
     );
   });
 
-  test("refuses a Content-Type that names no boundary, an empty one, or a parameter the media type does not declare", async () => {
+  test("refuses a Content-Type that names no boundary, an empty one, one RFC 2046 does not allow, or a parameter the media type does not declare", async () => {
     for (const [contentType, message] of [
-      ["multipart/mixed", "contentType must name the boundary of the multipart body it carries"],
+      [
+        "multipart/mixed",
+        "contentType must name a valid boundary of the multipart body it carries",
+      ],
       [
         'multipart/mixed; boundary=""',
-        "contentType must name the boundary of the multipart body it carries",
+        "contentType must name a valid boundary of the multipart body it carries",
+      ],
+      [
+        'multipart/mixed; boundary="A@b"',
+        "contentType must name a valid boundary of the multipart body it carries",
+      ],
+      [
+        'multipart/mixed; boundary="Ab "',
+        "contentType must name a valid boundary of the multipart body it carries",
       ],
       [
         'multipart/mixed; boundary="A\r\nb"',
@@ -801,7 +812,7 @@ describe("a part carrying a multipart body oasts does not frame", () => {
         { body: new Blob([framed]), contentType: "multipart/mixed; boundary=Ab" },
         { body: new Blob([framed]), contentType: "multipart/mixed" },
       ]),
-      "contentType must name the boundary of the multipart body it carries",
+      "contentType must name a valid boundary of the multipart body it carries",
     );
   });
 
@@ -833,7 +844,7 @@ describe("a part carrying a multipart body oasts does not frame", () => {
       await encodeFailure(byName, {
         archive: { body: new Blob([framed]), contentType: "multipart/mixed" },
       }),
-      "contentType must name the boundary of the multipart body it carries",
+      "contentType must name a valid boundary of the multipart body it carries",
     );
   });
 });

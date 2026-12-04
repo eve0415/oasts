@@ -555,6 +555,10 @@ export function parseMediaType(input: string): ParsedMediaType | null {
       return null;
     }
     index = consumeOws(input, index + 1);
+    // RFC 9110 §5.6.6 makes the parameter in each `;` slot optional, so an empty slot, trailing or between two others, is skipped.
+    if (index === input.length || input[index] === ";") {
+      continue;
+    }
 
     const nameStart = index;
     index = consumeToken(input, index);
@@ -804,6 +808,14 @@ export async function encodeMultipart(
     contentTypeHeader: `${mediaType}; boundary=${boundary}`,
     body: buildMultipartBody(boundary, encapsulatedParts),
   };
+}
+
+/**
+ * Whether `boundary` is one RFC 2046 §5.1.1 allows: 1 to 70 characters from `bchars` (digits, ASCII letters, space and `'()+_,-./:=?`), not ending in a space.
+ * It is the parameter's value after any quoting is undone. A multipart response's boundary, a nested part's, the boundary a caller names for a part whose listed media is a concrete multipart type, and a multipart boundary a caller names for a content-discriminated body whose arm sends the caller's bytes are checked here, in a region every client carries; a part sent under a wildcard range is not, and neither is a missing boundary on such a body.
+ */
+export function validMultipartBoundary(boundary: string): boolean {
+  return /^[\w'()+,\-./:=? ]{0,69}[\w'()+,\-./:=?]$/u.test(boundary);
 }
 //#endregion
 
@@ -1156,24 +1168,27 @@ function selectedPartPayload(
 }
 
 // A nested part's boundary is in its own Content-Type (RFC 2046 §5.1.1), never in the enclosing one, and nothing in an OpenAPI description can declare it.
+// A Content-Type that gives the `boundary` parameter twice, under names that compare case-insensitively (RFC 9110 §5.6.6), does not say which one frames the body, so the part is refused, as one whose single boundary RFC 2046 §5.1.1 does not allow is.
 function partBoundary(contentType: string | undefined, label: string): string {
-  for (const segment of splitOutsideQuotes(contentType ?? "", ";").slice(1)) {
-    const separator = segment.indexOf("=");
-    if (separator > 0 && segment.slice(0, separator).trim().toLowerCase() === "boundary") {
-      const boundary = unquoteDispositionValue(segment.slice(separator + 1).trim());
-      if (boundary.length > 0) {
-        return boundary;
-      }
-    }
+  const [boundary, ...others] = splitOutsideQuotes(contentType ?? "", ";")
+    .slice(1)
+    .flatMap((segment) => {
+      const separator = segment.indexOf("=");
+      return separator > 0 && segment.slice(0, separator).trim().toLowerCase() === "boundary"
+        ? [unquoteDispositionValue(segment.slice(separator + 1).trim())]
+        : [];
+    });
+  if (boundary === undefined || others.length > 0 || !validMultipartBoundary(boundary)) {
+    throw new DecodeError(`multipart part ${label} is nested multipart, but its Content-Type has no valid boundary parameter`);
   }
-  throw new DecodeError(`multipart part ${label} is nested multipart, but its Content-Type has no boundary parameter`);
+  return boundary;
 }
 
-// RFC 2046 §5.1.1 puts the boundary in the received Content-Type's parameters, and nothing in an OpenAPI description can declare it, so a response that arrives without one is rejected rather than guessed at.
+// RFC 2046 §5.1.1 puts the boundary in the received Content-Type's parameters, and nothing in an OpenAPI description can declare it, so a response that arrives without one, or with one that section does not allow, is rejected rather than guessed at.
 function responseBoundary(parameters: readonly (readonly [string, string])[]): string {
   const boundary = parameters.find(([name]) => name === "boundary")?.[1];
-  if (boundary === undefined || boundary.length === 0) {
-    throw new DecodeError("multipart response Content-Type has no boundary parameter");
+  if (boundary === undefined || !validMultipartBoundary(boundary)) {
+    throw new DecodeError("multipart response Content-Type has no valid boundary parameter");
   }
   return boundary;
 }
@@ -1188,8 +1203,8 @@ function responseBoundary(parameters: readonly (readonly [string, string])[]): s
  * to put them.
  *
  * The boundary is read from `parameters` — the received `Content-Type`'s own parameters, which RFC
- * 2046 §5.1.1 requires to carry it. Nothing in an OpenAPI description can declare it, so a response
- * that arrives without one is rejected rather than guessed at.
+ * 2046 §5.1.1 requires to carry it.
+ * Nothing in an OpenAPI description can declare it, so a response that arrives without one, or with one that section does not allow, is rejected rather than guessed at.
  *
  * Throws `DecodeError` on any malformed body; the transport turns that into a `response-decode`
  * failure.
@@ -1764,7 +1779,7 @@ async function* multipartStreamItems(
 /**
  * Decodes an OpenAPI 3.2 multipart response streamed part by part into its items, each part decoded under `plan.slot` as the rest slot of a body decoded by position is, as soon as the delimiter after it arrives.
  * `onItem` is the generated per-item check, which throws on failure and runs on the value `itemSchema` describes, before a declared part header wraps it; `null` means the operation checks no part.
- * The boundary is read from `parameters` before anything else, and its absence throws a `DecodeError` at once, which the transport reports as a `response-decode` failure.
+ * The boundary is read from `parameters` before anything else, and its absence, or a boundary RFC 2046 §5.1.1 does not allow, throws a `DecodeError` at once, which the transport reports as a `response-decode` failure.
  * Every read, framing, bound, part decoding, part header and `onItem` failure rejects with a `SequenceStreamFailure` after the parts before it were yielded, and caller cancellation rejects with the signal's own reason.
  * The iterable is single-consumer: the body is read once and cannot be replayed.
  */

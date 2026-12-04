@@ -173,4 +173,68 @@ export const MEDIA_VECTORS: readonly MediaVector[] = [
       "rather than encoding it, unlike the type/subtype and value-content rules elsewhere in " +
       "this file that operate entirely within ASCII.",
   },
+
+  // --- Groups "empty-slot-*": RFC 9110 §5.6.6 writes parameters as *( OWS ";" OWS [ parameter ] ), so a slot may be empty, trailing or between two parameters, and WHATWG MIME Sniffing's "parse a MIME type" skips it too.
+  // An empty slot carries no parameter, so the media canonicalizes as if it were absent. ---
+  {
+    cite: "RFC 9110 §5.6.6",
+    verdict: "canonical",
+    group: "empty-slot-bare",
+    input: "text/plain;",
+    expectedCanonical: "text/plain",
+  },
+  {
+    cite: "RFC 9110 §5.6.6",
+    verdict: "canonical",
+    group: "empty-slot-bare",
+    input: "text/plain; ",
+    expectedCanonical: "text/plain",
+  },
+  {
+    cite: "RFC 9110 §5.6.6",
+    verdict: "canonical",
+    group: "empty-slot-bare",
+    input: "Text/Plain ;\t;",
+    expectedCanonical: "text/plain",
+  },
+  {
+    cite: "RFC 9110 §5.6.6",
+    verdict: "canonical",
+    group: "empty-slot-charset",
+    input: "x/y;;charset=utf-8",
+    expectedCanonical: "x/y; charset=utf-8",
+  },
+  {
+    cite: "RFC 9110 §5.6.6",
+    verdict: "canonical",
+    group: "empty-slot-charset",
+    input: "x/y; charset=utf-8;",
+    expectedCanonical: "x/y; charset=utf-8",
+  },
+  {
+    cite: "RFC 9110 §5.6.6",
+    verdict: "canonical",
+    group: "empty-slot-charset",
+    input: "X/Y ; ; Charset=UTF-8 ; ",
+    expectedCanonical: "x/y; charset=utf-8",
+  },
+  {
+    cite: "RFC 9110 §5.6.6",
+    verdict: "reject-invalid",
+    input: "text/plain ",
+    reason: 'Whitespace is only grammatical before a ";"; with no ";" after it, it ends no slot.',
+  },
+  {
+    cite: "RFC 9110 §5.6.6",
+    verdict: "reject-invalid",
+    input: "x/y;;charset",
+    reason:
+      'An empty slot is skipped, but the slot after it holds a parameter with no "=" and no value.',
+  },
+  {
+    cite: "RFC 9110 §5.6.6",
+    verdict: "reject-duplicate",
+    input: "x/y;;charset=utf-8;;Charset=utf-8",
+    reason: 'Empty slots between them do not make two spellings of "charset" different parameters.',
+  },
 ];
