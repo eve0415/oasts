@@ -913,7 +913,7 @@ try {
     ],
   });
   assert.equal(unbounded.outcome, "request-encode", JSON.stringify(unbounded));
-  assert.equal(unbounded.message, "contentType must name the boundary of the multipart body it carries");
+  assert.equal(unbounded.message, "contentType must name a valid boundary of the multipart body it carries");
   assert.equal(received.length, 5);
   assert.equal(wire.length, 8);
 } finally {
