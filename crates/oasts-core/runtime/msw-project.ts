@@ -934,7 +934,7 @@ function streamedBodyPart(
 
 // The framer and the part-header reader below are this module's own copies of the client runtime's streaming multipart decoder, because the MSW artifact imports nothing from it.
 // One set of frozen vectors drives both copies, so they frame the same bytes into the same parts and read the same header fields, whatever the chunking.
-// They follow the client's buffered splitter, which takes a preamble, an epilogue, transport padding and bare LF line breaks, as this module's buffered splitter `splitMultipartBody` does; this module's buffered part-header reader, unlike the one below, still ends a header line only at CRLF.
+// They follow the client's buffered splitter, which takes a preamble, an epilogue, transport padding and bare LF line breaks, as this module's buffered splitter `splitMultipartBody` does, and its buffered part-header reader, like the one below, ends a header line at an LF.
 
 const STREAM_CARRIAGE_RETURN = 0x0d;
 const STREAM_LINE_FEED = 0x0a;
@@ -1641,19 +1641,8 @@ function bodyLineStartAfter(bytes: Uint8Array, from: number): number {
   throw new TypeError("multipart body ends inside a boundary delimiter");
 }
 
-function findBodyBytes(haystack: Uint8Array, needle: Uint8Array, from: number): number {
-  for (let index = from; index + needle.length <= haystack.length; index += 1) {
-    if (bodyBytesMatchAt(haystack, needle, index)) {
-      return index;
-    }
-  }
-  return -1;
-}
-
+// `start + needle.length <= haystack.length` is every caller's own bound, so no length guard here.
 function bodyBytesMatchAt(haystack: Uint8Array, needle: Uint8Array, start: number): boolean {
-  if (start + needle.length > haystack.length) {
-    return false;
-  }
   for (let offset = 0; offset < needle.length; offset += 1) {
     if (haystack[start + offset] !== needle[offset]) {
       return false;
@@ -1663,6 +1652,7 @@ function bodyBytesMatchAt(haystack: Uint8Array, needle: Uint8Array, start: numbe
 }
 
 // A part's header fields, by lowercased name, and its body. A part with no header fields at all starts with the blank line that ends them.
+// A line ends at an LF, with or without the CR before it, and is decoded on its own once it is known not to be the blank line, as the client's part-header reader and `multipartStreamPartHeaders` read it, so a line holding only a byte order mark is a malformed field.
 // Where any header is accepted, a repeated one other than Content-Type keeps its first value, since only Content-Type is read.
 function multipartPartHeaders(
   encapsulation: Uint8Array,
@@ -1671,17 +1661,19 @@ function multipartPartHeaders(
   readonly headers: ReadonlyMap<string, string>;
   readonly body: Uint8Array;
 } {
-  const crlf = Uint8Array.of(13, 10);
-  if (bodyBytesMatchAt(encapsulation, crlf, 0)) {
-    return { headers: new Map(), body: Uint8Array.from(encapsulation.subarray(2)) };
-  }
-  const separator = findBodyBytes(encapsulation, Uint8Array.of(13, 10, 13, 10), 0);
-  if (separator < 0) {
-    throw new TypeError("multipart part has no header terminator");
-  }
-  const headerText = BODY_UTF8_DECODER.decode(encapsulation.subarray(0, separator));
   const headers = new Map<string, string>();
-  for (const line of headerText.split("\r\n")) {
+  let index = 0;
+  for (;;) {
+    const end = encapsulation.indexOf(STREAM_LINE_FEED, index);
+    if (end < 0) {
+      throw new TypeError("multipart part has no header terminator");
+    }
+    const bytes = withoutStreamBreak(encapsulation, index, end + 1);
+    index = end + 1;
+    if (bytes.length === 0) {
+      return { headers, body: Uint8Array.from(encapsulation.subarray(index)) };
+    }
+    const line = BODY_UTF8_DECODER.decode(bytes);
     const colon = line.indexOf(":");
     const name = line.slice(0, colon).trim().toLowerCase();
     if (colon <= 0 || !BODY_TOKEN_PATTERN.test(name)) {
@@ -1695,7 +1687,6 @@ function multipartPartHeaders(
     }
     headers.set(name, line.slice(colon + 1).trim());
   }
-  return { headers, body: Uint8Array.from(encapsulation.subarray(separator + 4)) };
 }
 
 function parseMultipartPart(encapsulation: Uint8Array): MultipartPart {
