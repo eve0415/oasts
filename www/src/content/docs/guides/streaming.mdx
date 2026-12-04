@@ -413,7 +413,7 @@ The boundary is read from the Content-Type the response carries: the server choo
 A stream key is therefore selected without its declared `boundary`, the client's `Accept` header lists it without one, and a result type that names the `contentType` names it without one, while the MSW handler type and the TSDoc keep the declared key.
 Of two streamed keys of one response that differ only by their `boundary`, only one can be selected, and the other gets an `OASTS5208` warning.
 A response whose Content-Type has no `boundary` parameter, or `boundary=""`, is a `response-decode` failure and its body is cancelled unread.
-A Content-Type that does not parse, such as `boundary=` with no value, a bare `boundary` or an unterminated quoted value, matches no declared key, and the body is then read to its end before the `response-decode` failure is reported, as for any other Content-Type that matches no declared key.
+A Content-Type that does not parse, such as `boundary=` with no value, a bare `boundary` or an unterminated quoted value, matches no declared key, so the `response-decode` failure is reported at once and the body is cancelled unread, as for any other Content-Type that matches no declared key.
 
 ### Bounds and failures
 
