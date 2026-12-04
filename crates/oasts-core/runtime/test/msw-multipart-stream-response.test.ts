@@ -17,6 +17,8 @@ import {
 const ENCODER = new TextEncoder();
 const DECODER = new TextDecoder();
 const NEVER_SETTLES = new Promise<never>(() => {});
+// A teardown that waits on a cancel which never settles fails on this bound instead of hanging the run.
+const NEVER_HANGS = { timeout: 10_000 } as const;
 
 const BINARY_PART = {
   naming: { kind: "unnamed" },
@@ -772,6 +774,51 @@ describe("a ReadableStream of parts as a streamed multipart response body", () =
       /^TypeError: multipart stream part 1 cannot be null or undefined$/u,
     );
   });
+
+  test("cancelling the body of a stream that already errored settles without a stray rejection", async () => {
+    const stream = new ReadableStream<unknown>({
+      start(controller) {
+        controller.error(new Error("camera gone"));
+      },
+    });
+    const { body } = answered(respondWith(200, "multipart/mixed", stream, PAYLOADS));
+    assert.equal(await body.cancel("stop"), undefined);
+    // Cancelling an errored stream rejects with its error, which nothing waits on, so it would surface as an unhandled rejection by the next macrotask.
+    await new Promise((resolve) => setImmediate(resolve));
+  });
+
+  test(
+    "a refused part errors the body even where cancelling a teed stream's branch never settles",
+    NEVER_HANGS,
+    async () => {
+      // A resolver that keeps a branch of its own stream and answers with the other: cancelling the answered branch settles only once the kept one, never read here, is cancelled too.
+      const { stream, cancelled } = pulled([
+        ENCODER.encode("a"),
+        null,
+        ENCODER.encode("c"),
+        ENCODER.encode("d"),
+      ]);
+      const [answeredWith, kept] = stream.tee();
+      const { body, boundary } = answered(
+        respondWith(200, "multipart/mixed", answeredWith, PAYLOADS),
+      );
+      const reader = body.getReader();
+      assert.equal(
+        DECODER.decode((await reader.read()).value),
+        `--${boundary}\r\nContent-Type: image/jpeg\r\n\r\na\r\n--${boundary}`,
+      );
+      await assert.rejects(
+        reader.read(),
+        /^TypeError: multipart stream part 1 cannot be null or undefined$/u,
+      );
+      assert.deepEqual(cancelled(), []);
+      // The stream is cancelled once both branches are, with both reasons: the refusal for the answered branch, then this one.
+      await kept.cancel("done");
+      assert.deepEqual(cancelled(), [
+        [new TypeError("multipart stream part 1 cannot be null or undefined"), "done"],
+      ]);
+    },
+  );
 
   test("a stream another reader holds fails the call that returns it", () => {
     const { stream } = pulled([ENCODER.encode("a")]);

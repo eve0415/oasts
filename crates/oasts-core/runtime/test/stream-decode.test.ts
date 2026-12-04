@@ -28,6 +28,9 @@ import {
 
 const ENCODER = new TextEncoder();
 
+// A teardown that waits on a cancel which never settles fails on this bound instead of hanging the run.
+const NEVER_HANGS = { timeout: 10_000 } as const;
+
 // The seam: the frozen framing vectors pin the accumulated data string BEFORE JSON decoding, and
 // `decodeSseStream` only ever yields decoded events, so most vector payloads ("hello", "a\nb") would
 // have to be rewritten as JSON to survive it. `createSseFramer` is that pre-JSON stage exported on
@@ -291,6 +294,54 @@ describe("decodeSseStream", () => {
 
     assert.equal(source.cancelledWith(), undefined);
   });
+
+  test(
+    "breaking out of a branch of a teed body ends the iteration, though its cancel never settles",
+    NEVER_HANGS,
+    async () => {
+      // One branch of a teed body, as a `fetch` wrapper that clones the response hands the client: cancelling it settles only once the other branch, never read here, is cancelled too.
+      const source = controlledSource();
+      source.push("data: 1\n\ndata: 2\n\n");
+      const [read, kept] = source.stream.tee();
+      const seen: unknown[] = [];
+      for await (const event of decodeSseStream(read, new AbortController().signal, null)) {
+        seen.push(event);
+        break;
+      }
+      assert.deepEqual(seen, [{ data: 1 }]);
+      assert.equal(source.cancelledWith(), NOT_CANCELLED);
+      // The body is cancelled once both branches are, with both reasons: the decoder's own cancel of its branch, then this one.
+      await kept.cancel("done");
+      assert.deepEqual(source.cancelledWith(), [undefined, "done"]);
+    },
+  );
+
+  test(
+    "a failure on a branch of a teed body reaches the loop, though its cancel never settles",
+    NEVER_HANGS,
+    async () => {
+      // The source stays open: a tee settles a branch's cancel once its source closes or errors, which would hide a teardown that waits on it.
+      const source = controlledSource();
+      source.push("data: 1\n\ndata: {\n\n");
+      const [read, kept] = source.stream.tee();
+      const seen: unknown[] = [];
+      const failure = await rejectionOf(
+        (async () => {
+          for await (const event of decodeSseStream(read, new AbortController().signal, null)) {
+            seen.push(event);
+          }
+        })(),
+      );
+      assert.deepEqual(seen, [{ data: 1 }]);
+      assert.ok(isStreamFailure(failure));
+      assert.ok(failure.kind === "sse");
+      assert.equal(failure.eventsYielded, 1);
+      assert.ok(failure.cause instanceof SyntaxError);
+      assert.equal(source.cancelledWith(), NOT_CANCELLED);
+      await kept.cancel("done");
+      assert.deepEqual(source.cancelledWith(), [undefined, "done"]);
+    },
+  );
 });
 
 describe("readRawStream", () => {
@@ -353,6 +404,24 @@ describe("readRawStream", () => {
 
     assert.equal(source.cancelledWith(), "consumer is done");
   });
+
+  test(
+    "cancelling the returned stream settles even where cancelling a teed body's branch never does",
+    NEVER_HANGS,
+    async () => {
+      // One branch of a teed body, as a `fetch` wrapper that clones the response hands the client: cancelling it settles only once the other branch, never read here, is cancelled too.
+      const source = controlledSource();
+      source.push("one");
+      const [read, kept] = source.stream.tee();
+      const reader = readRawStream(read, new AbortController().signal).getReader();
+      assert.equal(new TextDecoder().decode((await reader.read()).value), "one");
+      await reader.cancel("consumer is done");
+      assert.equal(source.cancelledWith(), NOT_CANCELLED);
+      // The body is cancelled once both branches are, with both reasons: the consumer's cancel passed on to its branch, then this one.
+      await kept.cancel("done");
+      assert.deepEqual(source.cancelledWith(), ["consumer is done", "done"]);
+    },
+  );
 });
 
 function responsePlan(overrides: Partial<ResponsePlan> = {}): ResponsePlan {
@@ -386,6 +455,31 @@ function operation(overrides: Partial<OperationDescriptor> = {}): OperationDescr
 
 async function callWith(response: Response, descriptor = operation()): Promise<ExecutionResult> {
   return execute(createTransport({ fetch: async () => response }), descriptor, {});
+}
+
+type StalledBody = {
+  readonly stream: ReadableStream<Uint8Array>;
+  readonly pulls: () => number;
+  readonly cancelledWith: () => readonly unknown[];
+};
+
+/** A body whose server never sends a byte and never ends: any read of it waits forever. */
+function stalledBody(): StalledBody {
+  let pulls = 0;
+  const cancels: unknown[] = [];
+  const stream = new ReadableStream<Uint8Array>(
+    {
+      pull() {
+        pulls += 1;
+        return new Promise<void>(() => {});
+      },
+      cancel(reason: unknown) {
+        cancels.push(reason);
+      },
+    },
+    { highWaterMark: 0 },
+  );
+  return { stream, pulls: () => pulls, cancelledWith: () => cancels };
 }
 
 function sseResponse(body: string, init: ResponseInit = {}): Response {
@@ -496,15 +590,32 @@ describe("streaming response branches", () => {
     assert.match(failure.message, /streaming response branch 200 received no body/u);
   });
 
-  test("a Content-Type matching no declared entry still fails after the body is read", async () => {
-    const result = await callWith(
-      sseResponse("data: 1\n\n", { headers: { "Content-Type": "text/plain" } }),
-    );
+  for (const [label, headers, message] of [
+    [
+      "a Content-Type matching no declared entry",
+      { "Content-Type": "text/plain" },
+      "response Content-Type text/plain does not match declared content",
+    ],
+    [
+      "a Content-Type that does not parse",
+      { "Content-Type": "text/event-stream; charset" },
+      "response Content-Type text/event-stream; charset does not match declared content",
+    ],
+    ["a missing Content-Type", {}, "response Content-Type is missing for a declared payload"],
+  ] as const) {
+    test(`${label} fails at once and cancels the body unread`, NEVER_HANGS, async () => {
+      const body = stalledBody();
+      const response = new Response(body.stream, { status: 200, headers });
 
-    const failure = responseFailure(result);
-    assert.ok(failure.outcome === "response-decode");
-    assert.match(failure.message, /does not match declared content/u);
-  });
+      const failure = responseFailure(await callWith(response));
+      await settle();
+
+      assert.ok(failure.outcome === "response-decode");
+      assert.equal(failure.message, message);
+      assert.equal(body.pulls(), 0);
+      assert.deepEqual(body.cancelledWith(), [undefined]);
+    });
+  }
 
   test("a carried decoder that is neither sse nor raw still takes the buffered path", async () => {
     const result = await callWith(

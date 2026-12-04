@@ -25,6 +25,8 @@ const ENCODER = new TextEncoder();
 const DECODER = new TextDecoder();
 const NOT_YET_ASSIGNED = (): void => {};
 const NEVER_SETTLES = new Promise<never>(() => {});
+// A teardown that waits on a cancel which never settles fails on this bound instead of hanging the run.
+const NEVER_HANGS = { timeout: 10_000 } as const;
 
 const BINARY_PART = {
   naming: { kind: "unnamed" },
@@ -760,4 +762,55 @@ describe("a ReadableStream of parts as a streamed multipart request body", () =>
     );
     await assert.rejects(reader.read(), /camera gone/u);
   });
+
+  test("cancelling the body of a stream that already errored settles without a stray rejection", async () => {
+    const stream = new ReadableStream<unknown>({
+      start(controller) {
+        controller.error(new Error("camera gone"));
+      },
+    });
+    const serialized = await multipartStreamBody(
+      "multipart/mixed",
+      BINARY_PART,
+      fixedBoundary("frame"),
+    )(stream);
+    assert.equal(await streamOf(serialized).cancel("stop"), undefined);
+    // Cancelling an errored stream rejects with its error, which nothing waits on, so it would surface as an unhandled rejection by the next macrotask.
+    await new Promise((resolve) => setImmediate(resolve));
+  });
+
+  test(
+    "a refused part errors the body even where cancelling a teed stream's branch never settles",
+    NEVER_HANGS,
+    async () => {
+      // A caller that keeps a branch of its own stream and passes the other: cancelling the passed branch settles only once the kept one, never read here, is cancelled too.
+      const { stream, cancelled } = pulled([
+        ENCODER.encode("a"),
+        null,
+        ENCODER.encode("c"),
+        ENCODER.encode("d"),
+      ]);
+      const [passed, kept] = stream.tee();
+      const serialized = await multipartStreamBody(
+        "multipart/mixed",
+        BINARY_PART,
+        fixedBoundary("frame"),
+      )(passed);
+      const reader = streamOf(serialized).getReader();
+      assert.equal(
+        DECODER.decode((await reader.read()).value),
+        "--frame\r\nContent-Type: image/jpeg\r\n\r\na\r\n--frame",
+      );
+      await assert.rejects(
+        reader.read(),
+        /^TypeError: positional multipart part 1 cannot be null$/u,
+      );
+      assert.deepEqual(cancelled(), []);
+      // The stream is cancelled once both branches are, with both reasons: the refusal for the passed branch, then this one.
+      await kept.cancel("done");
+      assert.deepEqual(cancelled(), [
+        [new TypeError("positional multipart part 1 cannot be null"), "done"],
+      ]);
+    },
+  );
 });

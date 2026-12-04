@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
+import vm from "node:vm";
 
 import { ApiError } from "../result.ts";
 import { isDocumented, responseFailure } from "./result-narrowing.ts";
@@ -47,6 +48,80 @@ function operation(overrides: Partial<OperationDescriptor> = {}): OperationDescr
 
 async function callWith(response: Response, descriptor = operation()): Promise<ExecutionResult> {
   return execute(createTransport({ fetch: async () => response }), descriptor, {});
+}
+
+// A body whose next read never settles fails the test on this bound instead of hanging the run.
+const NEVER_HANGS = { timeout: 10_000 } as const;
+
+type ObservedBody = {
+  readonly stream: ReadableStream<Uint8Array>;
+  readonly pulls: () => number;
+  readonly cancelledWith: () => readonly unknown[];
+};
+
+/** A body served one pull at a time: `next` gives the chunk for a pull, `null` to end the body, or `"stall"` to never answer. */
+function observedBody(next: (pull: number) => Uint8Array | null | "stall"): ObservedBody {
+  let pulls = 0;
+  const cancels: unknown[] = [];
+  const stream = new ReadableStream<Uint8Array>(
+    {
+      pull(controller) {
+        pulls += 1;
+        const chunk = next(pulls);
+        if (chunk === "stall") {
+          return new Promise<void>(() => {});
+        }
+        if (chunk === null) {
+          controller.close();
+        } else {
+          controller.enqueue(chunk);
+        }
+        return undefined;
+      },
+      cancel(reason: unknown) {
+        cancels.push(reason);
+      },
+    },
+    { highWaterMark: 0 },
+  );
+  return { stream, pulls: () => pulls, cancelledWith: () => cancels };
+}
+
+/** A `Uint8Array` built in a separate `vm` context, whose constructor is not this realm's, as bytes from an iframe or a polyfilled `fetch` are. */
+function foreignBytes(source: string): unknown {
+  const bytes: unknown = vm.runInNewContext(source);
+  assert.equal(bytes instanceof Uint8Array, false, "the bytes come from another realm");
+  return bytes;
+}
+
+/** A body that serves `chunks` one pull at a time and then ends, or never answers again when `after` is `"stall"`. */
+function chunkedBody(
+  chunks: readonly unknown[],
+  after: "end" | "stall",
+): Omit<ObservedBody, "stream"> & { readonly stream: ReadableStream<unknown> } {
+  let pulls = 0;
+  const cancels: unknown[] = [];
+  const stream = new ReadableStream<unknown>(
+    {
+      pull(controller) {
+        pulls += 1;
+        if (pulls <= chunks.length) {
+          controller.enqueue(chunks[pulls - 1]);
+          return undefined;
+        }
+        if (after === "stall") {
+          return new Promise<void>(() => {});
+        }
+        controller.close();
+        return undefined;
+      },
+      cancel(reason: unknown) {
+        cancels.push(reason);
+      },
+    },
+    { highWaterMark: 0 },
+  );
+  return { stream, pulls: () => pulls, cancelledWith: () => cancels };
 }
 
 describe("response matching and decoding", () => {
@@ -485,6 +560,235 @@ describe("response decode failures", () => {
     assert.equal(noPayload.outcome, "response-decode");
   });
 
+  test("a no-payload branch fails at the first byte and cancels the rest of the body", async () => {
+    const body = observedBody((pull) => (pull <= 1000 ? Uint8Array.of(1) : null));
+    const failure = responseFailure(
+      await callWith(
+        new Response(body.stream),
+        operation({ responses: [responsePlan({ media: [] })] }),
+      ),
+    );
+
+    assert.ok(failure.outcome === "response-decode");
+    assert.equal(failure.message, "no-payload response branch 200 received body bytes");
+    assert.equal(body.pulls(), 1);
+    assert.deepEqual(body.cancelledWith(), [undefined]);
+  });
+
+  test(
+    "an endless bodyless branch fails at the first byte and cancels the body",
+    NEVER_HANGS,
+    async () => {
+      const body = observedBody((pull) => (pull === 1 ? Uint8Array.of(1) : "stall"));
+      const failure = responseFailure(
+        await callWith(
+          new Response(body.stream),
+          operation({ responses: [responsePlan({ bodyless: true, media: [] })] }),
+        ),
+      );
+
+      assert.ok(failure.outcome === "response-decode");
+      assert.equal(failure.message, "bodyless response branch 200 received body bytes");
+      assert.equal(body.pulls(), 1);
+      assert.deepEqual(body.cancelledWith(), [undefined]);
+    },
+  );
+
+  test("a no-payload branch reads past empty chunks to the first byte", NEVER_HANGS, async () => {
+    const body = observedBody((pull) =>
+      pull === 1 ? new Uint8Array(0) : pull === 2 ? Uint8Array.of(1) : "stall",
+    );
+    const failure = responseFailure(
+      await callWith(
+        new Response(body.stream),
+        operation({ responses: [responsePlan({ media: [] })] }),
+      ),
+    );
+
+    assert.ok(failure.outcome === "response-decode");
+    assert.equal(failure.message, "no-payload response branch 200 received body bytes");
+    assert.equal(body.pulls(), 2);
+    assert.deepEqual(body.cancelledWith(), [undefined]);
+  });
+
+  test("a no-payload branch accepts a body of only empty chunks", async () => {
+    const body = observedBody((pull) => (pull === 1 ? new Uint8Array(0) : null));
+    const result = await callWith(
+      new Response(body.stream),
+      operation({ responses: [responsePlan({ media: [] })] }),
+    );
+
+    assert.ok(isDocumented(result));
+    assert.ok(result.ok);
+    assert.equal(result.data, undefined);
+    assert.equal(body.pulls(), 2);
+  });
+
+  test("a no-payload branch whose first read fails is a body read failure", async () => {
+    const cause = new Error("first read failed");
+    const body = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          controller.error(cause);
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const failure = responseFailure(
+      await callWith(new Response(body), operation({ responses: [responsePlan({ media: [] })] })),
+    );
+
+    assert.ok(failure.outcome === "response-decode");
+    assert.equal(failure.message, "response body read failed");
+    assert.equal(failure.cause, cause);
+  });
+
+  test("a no-payload or bodyless branch given a chunk that is not bytes is a body read failure", async () => {
+    for (const plan of [responsePlan({ media: [] }), responsePlan({ bodyless: true, media: [] })]) {
+      const body = new ReadableStream<string>({
+        start(controller) {
+          controller.enqueue("x");
+          controller.close();
+        },
+      });
+      const failure = responseFailure(
+        await callWith(new Response(body), operation({ responses: [plan] })),
+      );
+
+      assert.ok(failure.outcome === "response-decode");
+      assert.equal(failure.message, "response body read failed");
+      assert.ok(failure.cause instanceof TypeError);
+    }
+  });
+
+  test(
+    "a no-payload or bodyless branch fails at a byte from another realm and cancels the body",
+    NEVER_HANGS,
+    async () => {
+      for (const [plan, message] of [
+        [responsePlan({ media: [] }), "no-payload response branch 200 received body bytes"],
+        [
+          responsePlan({ bodyless: true, media: [] }),
+          "bodyless response branch 200 received body bytes",
+        ],
+      ] as const) {
+        const body = chunkedBody([foreignBytes("new Uint8Array([1])")], "stall");
+        const failure = responseFailure(
+          await callWith(new Response(body.stream), operation({ responses: [plan] })),
+        );
+
+        assert.ok(failure.outcome === "response-decode");
+        assert.equal(failure.message, message);
+        assert.equal(body.pulls(), 1);
+        assert.deepEqual(body.cancelledWith(), [undefined]);
+      }
+    },
+  );
+
+  test("a no-payload or bodyless branch accepts a body of only empty chunks from another realm", async () => {
+    for (const plan of [responsePlan({ media: [] }), responsePlan({ bodyless: true, media: [] })]) {
+      const body = chunkedBody(
+        [foreignBytes("new Uint8Array(0)"), foreignBytes("new Uint8Array(0)")],
+        "end",
+      );
+      const result = await callWith(new Response(body.stream), operation({ responses: [plan] }));
+
+      assert.ok(isDocumented(result));
+      assert.ok(result.ok);
+      assert.equal(result.data, undefined);
+      assert.equal(body.pulls(), 3);
+    }
+  });
+
+  test(
+    "a no-payload branch reads past an empty chunk from another realm to the first byte",
+    NEVER_HANGS,
+    async () => {
+      const body = chunkedBody(
+        [foreignBytes("new Uint8Array(0)"), foreignBytes("new Uint8Array([1])")],
+        "stall",
+      );
+      const failure = responseFailure(
+        await callWith(
+          new Response(body.stream),
+          operation({ responses: [responsePlan({ media: [] })] }),
+        ),
+      );
+
+      assert.ok(failure.outcome === "response-decode");
+      assert.equal(failure.message, "no-payload response branch 200 received body bytes");
+      assert.equal(body.pulls(), 2);
+      assert.deepEqual(body.cancelledWith(), [undefined]);
+    },
+  );
+
+  // If a non-byte chunk were skipped, every read would settle in a microtask and starve the event loop, so this timeout could not fire.
+  test(
+    "an endless body of chunks that are not bytes fails at the first chunk and is cancelled",
+    NEVER_HANGS,
+    async () => {
+      let pulls = 0;
+      const cancels: unknown[] = [];
+      const body = new ReadableStream<string>(
+        {
+          pull(controller) {
+            pulls += 1;
+            controller.enqueue("x");
+          },
+          cancel(reason: unknown) {
+            cancels.push(reason);
+          },
+        },
+        { highWaterMark: 0 },
+      );
+      const failure = responseFailure(
+        await callWith(new Response(body), operation({ responses: [responsePlan({ media: [] })] })),
+      );
+
+      assert.ok(failure.outcome === "response-decode");
+      assert.equal(failure.message, "response body read failed");
+      assert.ok(failure.cause instanceof TypeError);
+      assert.equal(pulls, 1);
+      assert.deepEqual(cancels, [undefined]);
+    },
+  );
+
+  test("an abort while a no-payload branch reads its first chunk is response-stage aborted", async () => {
+    const reason = { code: "read-stop" };
+    const controller = new AbortController();
+    const result = await execute(
+      createTransport({
+        middleware: [
+          {
+            onResponse() {
+              controller.abort(reason);
+            },
+          },
+        ],
+        fetch: async (request) => {
+          const body = new ReadableStream<Uint8Array>({
+            start(streamController) {
+              request.signal.addEventListener(
+                "abort",
+                () => streamController.error(request.signal.reason),
+                { once: true },
+              );
+            },
+          });
+          return new Response(body);
+        },
+      }),
+      operation({ responses: [responsePlan({ media: [] })] }),
+      {},
+      { signal: controller.signal },
+    );
+
+    const failure = responseFailure(result);
+    assert.ok(failure.outcome === "response-aborted");
+    assert.equal(failure.reason, reason);
+    assert.equal(failure.match, 200);
+  });
+
   test("rejects dynamic bodyless status with declared content and names status and key", async () => {
     for (const status of [204, 205, 304]) {
       const result = responseFailure(
@@ -512,13 +816,50 @@ describe("response decode failures", () => {
   });
 
   test("does not guess declared media when Content-Type is missing or unmatched", async () => {
-    for (const response of [
-      new Response('{"ok":true}'),
-      new Response('{"ok":true}', { headers: { "Content-Type": "text/plain" } }),
-    ]) {
+    // A string body would bring its own `text/plain;charset=UTF-8`, so the missing cases send bytes or nothing.
+    for (const [response, message] of [
+      [
+        new Response(new TextEncoder().encode('{"ok":true}')),
+        "response Content-Type is missing for a declared payload",
+      ],
+      [new Response(null), "response Content-Type is missing for a declared payload"],
+      [
+        new Response('{"ok":true}', { headers: { "Content-Type": "text/plain" } }),
+        "response Content-Type text/plain does not match declared content",
+      ],
+    ] as const) {
       const result = responseFailure(await callWith(response));
-      assert.equal(result.outcome, "response-decode");
+      assert.ok(result.outcome === "response-decode");
+      assert.equal(result.message, message);
     }
+  });
+
+  test("reports a body that would fail to read under an unmatched Content-Type as the mismatch", async () => {
+    let pulls = 0;
+    const cancels: unknown[] = [];
+    const body = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          pulls += 1;
+          controller.error(new Error("body read failed"));
+        },
+        cancel(reason: unknown) {
+          cancels.push(reason);
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const failure = responseFailure(
+      await callWith(new Response(body, { headers: { "Content-Type": "text/plain" } })),
+    );
+
+    assert.ok(failure.outcome === "response-decode");
+    assert.equal(
+      failure.message,
+      "response Content-Type text/plain does not match declared content",
+    );
+    assert.equal(pulls, 0);
+    assert.deepEqual(cancels, [undefined]);
   });
 
   test("maps an abort during body read to response-stage aborted", async () => {

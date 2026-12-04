@@ -327,6 +327,45 @@ describe("streamed multipart decoding", () => {
     },
   );
 
+  test(
+    "a framing error on a branch of a teed body reaches the loop, though its cancel never settles",
+    NEVER_HANGS,
+    async () => {
+      // The body stays open: a tee settles a branch's cancel once its source closes or errors, which would hide a teardown that waits on it.
+      const log: PullLog = { pulls: 0, cancelled: [] };
+      const [read, kept] = pulledBody(
+        [[...ENCODER.encode("--b\r\n\r\none\r\n--b")], [...ENCODER.encode("x")]],
+        "never",
+        log,
+      ).tee();
+      const items: unknown[] = [];
+      const rejection = await rejectionOf(
+        (async () => {
+          for await (const item of decodeMultipartStream(
+            read,
+            new AbortController().signal,
+            [["boundary", "b"]],
+            PLAN,
+            null,
+          )) {
+            items.push(item);
+          }
+        })(),
+      );
+      assert.deepEqual(items, [ENCODER.encode("one")]);
+      assert.ok(isSequenceFailure(rejection));
+      assert.equal(rejection.itemsYielded, 1);
+      assertMessage(
+        rejection.cause,
+        "multipart boundary delimiter carries trailing data",
+        "teed body",
+      );
+      assert.deepEqual(log.cancelled, []);
+      await kept.cancel("done");
+      assert.deepEqual(log.cancelled, [[undefined, "done"]]);
+    },
+  );
+
   test("a part is yielded as soon as the delimiter after it arrives", NEVER_HANGS, async () => {
     const log: PullLog = { pulls: 0, cancelled: [] };
     let resolve: (message: string) => void = GATE_NOT_SET;

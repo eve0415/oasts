@@ -1344,7 +1344,7 @@ export function decodePositionalMultipartResponse(
 //#region oxs:helper:multipart-stream
 
 // The incremental decoder of an OpenAPI 3.2 multipart response streamed part by part (`itemSchema`, §4.14.3.1.1), reached only through the response descriptor, so a client that declares no such response carries none of it.
-// `oxs:helper:multipart-response` and `oxs:helper:stream-raw` are always selected alongside this region, so their part reader, part decoder, `DecodeError`, `saturatingAdd`, `abortCancel` and `IGNORE_CANCEL_FAILURE` are used from there rather than restated here.
+// `oxs:helper:multipart-response` and `oxs:helper:stream-raw` are always selected alongside this region, so their part reader, part decoder, `DecodeError`, `saturatingAdd`, `abortCancel`, `cancelOnReturn` and `IGNORE_CANCEL_FAILURE` are used from there rather than restated here.
 // `SequenceStreamFailure` arrives under a local alias because `oxs:helper:sequence-decode` imports the same name, and a client may select both regions.
 import type { SequenceStreamFailure as MultipartStreamFailure } from "./result.ts";
 
@@ -1681,10 +1681,14 @@ async function* multipartStreamItems(
   boundary: string,
   plan: { readonly slot: PositionalResponsePartPlan; readonly limit: number },
   onItem: ((item: unknown) => unknown) | null,
+  state: StreamReturnState,
 ): AsyncGenerator {
   const framer = createMultipartFramer(boundary, plan.limit);
   const reader = body.getReader();
+  state.reader = reader;
   const abort = abortCancel(signal, reader);
+  // Once `return()` or `throw()` has stopped the stream the caller's abort no longer applies, so a chunk that had already arrived is still decoded, delivering the item it completes or rejecting with its decode failure, and the stream then ends at the next `yield` or read instead of rejecting with the abort reason.
+  const aborted = (): boolean => signal.aborted && !state.stopped;
   let itemsYielded = 0;
   let index = 0;
   try {
@@ -1693,14 +1697,22 @@ async function* multipartStreamItems(
       try {
         step = await reader.read();
       } catch (cause) {
+        // The cancel by `return()` or `throw()` settles this read as done and never rejects it, but a `fetch` response whose signal fired in the same tick errors its body first, rejecting the read instead; the stop wins over the caller's own abort, and a read the body itself failed is still reported unless the signal has fired too.
+        if (state.stopped && signal.aborted) {
+          return;
+        }
         // A cancel racing an in-flight read may reject it, and a caller's own cancellation must never reach them as a stream failure.
         if (signal.aborted) {
           throw signal.reason;
         }
         throw multipartStreamFailure(itemsYielded, cause);
       }
+      // `return()` or `throw()` cancels the reader to settle this read, so an end it reports cannot be told from the body's own and is never judged as a part cut short, even when the body really ended there; a chunk that arrived first is still decoded.
+      if (state.stopped && step.done) {
+        return;
+      }
       // Cancelling on abort is what settles the read, so an aborted stream arrives here as a completed one.
-      if (signal.aborted) {
+      if (aborted()) {
         throw signal.reason;
       }
       let encapsulations: readonly Uint8Array[];
@@ -1711,7 +1723,7 @@ async function* multipartStreamItems(
       }
       for (const encapsulation of encapsulations) {
         // Re-checked per part, so a consumer that aborts while handling one part does not receive the rest of the same chunk.
-        if (signal.aborted) {
+        if (aborted()) {
           throw signal.reason;
         }
         let item: unknown;
@@ -1726,7 +1738,7 @@ async function* multipartStreamItems(
         itemsYielded = saturatingAdd(itemsYielded, 1);
       }
       // A consumer that aborted while handling the last part of a chunk is told so whatever follows that part in the chunk.
-      if (signal.aborted) {
+      if (aborted()) {
         throw signal.reason;
       }
       // The epilogue after the close delimiter is never read, and a pending framing error is raised without waiting for another chunk.
@@ -1771,7 +1783,9 @@ export function decodeMultipartStream(
         throw new TypeError("a streamed multipart response body can only be consumed once");
       }
       consumed = true;
-      return multipartStreamItems(body, signal, boundary, plan, onItem);
+      return cancelOnReturn((state) =>
+        multipartStreamItems(body, signal, boundary, plan, onItem, state),
+      );
     },
   };
 }
@@ -2067,7 +2081,7 @@ export function serializeQuerySpaceDelimitedObject(
 //#region oxs:helper:sequence-decode
 // The response-side decoder for JSON Lines (`application/jsonl`, `application/x-ndjson`) and JSON text sequences (RFC 7464: `application/json-seq` and every `+json-seq` subtype).
 // It is reached only through the response descriptor, so a client that declares no sequential response carries none of it.
-// `oxs:helper:stream-raw` is always selected alongside this region, so `saturatingAdd`, `abortCancel` and `IGNORE_CANCEL_FAILURE` are used from there rather than restated here.
+// `oxs:helper:stream-raw` is always selected alongside this region, so `saturatingAdd`, `abortCancel`, `cancelOnReturn` and `IGNORE_CANCEL_FAILURE` are used from there rather than restated here.
 // The import sits inside the region because a top-level import nothing uses fails a consumer's `noUnusedLocals`.
 import type { SequenceStreamFailure } from "./result.ts";
 
@@ -2217,10 +2231,14 @@ async function* sequenceItems(
   framing: "json-lines" | "json-seq",
   onItem: ((item: unknown) => unknown) | null,
   onSkip: ((record: string, cause: unknown) => void) | null,
+  state: StreamReturnState,
 ): AsyncGenerator {
   const framer = framing === "json-lines" ? createJsonLinesFramer() : createJsonSeqFramer();
   const reader = body.getReader();
+  state.reader = reader;
   const abort = abortCancel(signal, reader);
+  // Once `return()` or `throw()` has stopped the stream the caller's abort no longer applies, so a chunk that had already arrived is still decoded, delivering the item it completes or rejecting with its decode failure, and the stream then ends at the next `yield` or read instead of rejecting with the abort reason.
+  const aborted = (): boolean => signal.aborted && !state.stopped;
   let itemsYielded = 0;
   try {
     for (;;) {
@@ -2228,14 +2246,22 @@ async function* sequenceItems(
       try {
         step = await reader.read();
       } catch (cause) {
+        // The cancel by `return()` or `throw()` settles this read as done and never rejects it, but a `fetch` response whose signal fired in the same tick errors its body first, rejecting the read instead; the stop wins over the caller's own abort, and a read the body itself failed is still reported unless the signal has fired too.
+        if (state.stopped && signal.aborted) {
+          return;
+        }
         // A cancel racing an in-flight read may reject it, and a caller's own cancellation must never reach them as a stream failure.
         if (signal.aborted) {
           throw signal.reason;
         }
         throw sequenceStreamFailure(itemsYielded, cause);
       }
+      // `return()` or `throw()` cancels the reader to settle this read, so an end it reports cannot be told from the body's own and never flushes a final record, even one the body really completed by ending there; a chunk that arrived first is still decoded.
+      if (state.stopped && step.done) {
+        return;
+      }
       // Cancelling on abort is what settles the read, so an aborted stream arrives here as a completed one.
-      if (signal.aborted) {
+      if (aborted()) {
         throw signal.reason;
       }
       let records: readonly string[];
@@ -2246,7 +2272,7 @@ async function* sequenceItems(
       }
       for (const record of records) {
         // Re-checked per record, so a consumer that aborts while handling one item does not receive the rest of the same chunk.
-        if (signal.aborted) {
+        if (aborted()) {
           throw signal.reason;
         }
         let item: unknown;
@@ -2272,7 +2298,8 @@ async function* sequenceItems(
   } finally {
     abort.release();
     // Reached from a normal end, a failure and a `break` alike; a cancel that rejects with an upstream failure must not replace the failure being thrown.
-    await reader.cancel().catch(IGNORE_CANCEL_FAILURE);
+    // Not awaited: the body may be one branch of a teed response (a `fetch` wrapper that clones it), whose cancel settles only once the other branch is cancelled too.
+    void reader.cancel().catch(IGNORE_CANCEL_FAILURE);
   }
 }
 
@@ -2297,7 +2324,7 @@ export function decodeJsonSequence(
         throw new TypeError("a sequential response body can only be consumed once");
       }
       consumed = true;
-      return sequenceItems(body, signal, framing, onItem, onSkip);
+      return cancelOnReturn((state) => sequenceItems(body, signal, framing, onItem, onSkip, state));
     },
   };
 }
@@ -2371,8 +2398,7 @@ export function encodeJsonSeq(
 // descriptor — never through a static transport import — so a client whose operations declare no
 // event-stream response carries none of this, in the emitted file or in a bundle.
 //
-// `oxs:helper:stream-raw` is always selected alongside this region, so `saturatingAdd`, `abortCancel`
-// and that region's `StreamFailure` import are used from there rather than restated here.
+// `oxs:helper:stream-raw` is always selected alongside this region, so `saturatingAdd`, `abortCancel`, `cancelOnReturn` and that region's `StreamFailure` import are used from there rather than restated here.
 //
 // `SseEvent` arrives under a local alias because `oxs:helper:sse-encode` binds the same name and is
 // NOT guaranteed to be co-selected — a client selecting both regions would otherwise carry two
@@ -2565,10 +2591,14 @@ async function* sseEvents(
   onEvent: ((data: unknown) => unknown) | null,
   dataMode: "json" | "text",
   onFrame: ((event: StreamedSseEvent<string>) => void) | null,
+  state: StreamReturnState,
 ): AsyncGenerator {
   const framer = createSseFramer();
   const reader = body.getReader();
+  state.reader = reader;
   const abort = abortCancel(signal, reader);
+  // Once `return()` or `throw()` has stopped the stream the caller's abort no longer applies, so a chunk that had already arrived is still decoded, delivering the item it completes or rejecting with its decode failure, and the stream then ends at the next `yield` or read instead of rejecting with the abort reason.
+  const aborted = (): boolean => signal.aborted && !state.stopped;
   let eventsYielded = 0;
   try {
     for (;;) {
@@ -2576,10 +2606,12 @@ async function* sseEvents(
       try {
         step = await reader.read();
       } catch (cause) {
-        // The abort check comes first here for the same reason it does below: a cancel racing an
-        // in-flight read settles it either way — resolved as done, or rejected with the abort
-        // error, depending on the host — and a caller's cancellation must never reach them dressed
-        // as a mid-stream stream failure. Which of the two happens is not something to depend on.
+        // The cancel by `return()` or `throw()` settles this read as done and never rejects it, but a `fetch` response whose signal fired in the same tick errors its body first, rejecting the read instead; the stop wins over the caller's own abort, and a read the body itself failed is still reported unless the signal has fired too.
+        if (state.stopped && signal.aborted) {
+          return;
+        }
+        // The abort check precedes the failure here for the same reason it does below: a cancel racing an in-flight read settles it either way — resolved as done, or rejected with the abort error, depending on the host — and a caller's cancellation must never reach them dressed as a mid-stream stream failure.
+        // Which of the two happens is not something to depend on.
         if (signal.aborted) {
           throw signal.reason;
         }
@@ -2587,9 +2619,10 @@ async function* sseEvents(
       }
       // Before the done check: cancelling on abort is what settles the read, so an aborted stream
       // arrives here as a completed one and must reject with the caller's own reason.
-      if (signal.aborted) {
+      if (aborted()) {
         throw signal.reason;
       }
+      // This is also how the end that `return()` or `throw()` causes by cancelling the reader ends the stream: an event stream flushes nothing at its end, so that end needs no check of its own.
       if (step.done) {
         return;
       }
@@ -2597,7 +2630,7 @@ async function* sseEvents(
         // One chunk can carry several complete frames, and the caller may abort while its loop body
         // is handling the first. Re-checked per frame, not per read, so a cancelled consumer's body
         // does not run again for events that happened to arrive in the same chunk.
-        if (signal.aborted) {
+        if (aborted()) {
           throw signal.reason;
         }
         let event: unknown;
@@ -2618,10 +2651,10 @@ async function* sseEvents(
     }
   } finally {
     abort.release();
-    // Reached from a normal end, from a failure, and from a `break` out of a `for await` alike. An
-    // upstream failure makes the cancel itself reject with that same error, which must not replace
-    // the failure being thrown.
-    await reader.cancel().catch(IGNORE_CANCEL_FAILURE);
+    // Reached from a normal end, from a failure, and from a `break` out of a `for await` alike.
+    // An upstream failure makes the cancel itself reject with that same error, which must not replace the failure being thrown.
+    // Not awaited: the body may be one branch of a teed response (a `fetch` wrapper that clones it), whose cancel settles only once the other branch is cancelled too.
+    void reader.cancel().catch(IGNORE_CANCEL_FAILURE);
   }
 }
 
@@ -2665,7 +2698,7 @@ export function decodeSseStream(
         throw new TypeError("an event stream response body can only be consumed once");
       }
       consumed = true;
-      return sseEvents(body, signal, onEvent, data, onFrame);
+      return cancelOnReturn((state) => sseEvents(body, signal, onEvent, data, onFrame, state));
     },
   };
 }
@@ -2899,6 +2932,58 @@ function abortCancel(
   };
 }
 
+// What a stream decoder's generator shares with the iterator wrapping it: the reader once the generator has taken it, and whether `return()` or `throw()` has asked it to stop.
+type StreamReturnState = {
+  reader: ReadableStreamDefaultReader<Uint8Array> | null;
+  stopped: boolean;
+};
+
+/**
+ * Wraps a stream decoder's generator so that `return()` and `throw()` settle even while a `next()` is still waiting on the body.
+ * A generator queues either call behind a pending `next()`, so on a stalled body both would wait for more bytes; marking the generator `stopped` and cancelling the reader first settles the pending read, the generator ends there without judging the end that read reports, and the queued call then completes.
+ * That end cannot be told from one the body reached in the same tick, so a final record only the end of the body completes is not delivered and a body cut short is not reported.
+ * A read that had already returned a chunk is still decoded, so the pending `next()` receives the first item the chunk completes, or rejects if the chunk does not decode, and the queued call lands at that `yield`.
+ * A `return()` or `throw()` before the first `next()` cancels nothing, because the generator has not taken its reader yet.
+ * Like the generator it stands in for, the wrapper is its own async iterable and, where the host has `Symbol.asyncDispose`, disposes by calling `return()` and resolving `undefined`.
+ */
+function cancelOnReturn(
+  start: (state: StreamReturnState) => AsyncGenerator,
+): AsyncIterator<unknown> & AsyncIterable<unknown> {
+  const state: StreamReturnState = { reader: null, stopped: false };
+  const generator = start(state);
+  // The host's `Symbol.asyncDispose`, or `undefined` on a host without explicit resource management; read by name so the module compiles against a lib that does not declare it, and here rather than at module level so a bundle that never wraps a stream drops the lookup.
+  const asyncDispose: unknown = Reflect.get(Symbol, "asyncDispose");
+  const halt = (): void => {
+    state.stopped = true;
+    if (state.reader !== null) {
+      void state.reader.cancel().catch(IGNORE_CANCEL_FAILURE);
+    }
+  };
+  const stop = (value?: unknown): Promise<IteratorResult<unknown>> => {
+    halt();
+    return generator.return(value);
+  };
+  const iterator: AsyncIterator<unknown> & AsyncIterable<unknown> = {
+    next: () => generator.next(),
+    return: stop,
+    throw: (error?: unknown): Promise<IteratorResult<unknown>> => {
+      halt();
+      return generator.throw(error);
+    },
+    [Symbol.asyncIterator]: () => iterator,
+  };
+  if (typeof asyncDispose === "symbol") {
+    Object.defineProperty(iterator, asyncDispose, {
+      value: async (): Promise<void> => {
+        await stop();
+      },
+      writable: true,
+      configurable: true,
+    });
+  }
+  return iterator;
+}
+
 /**
  * Passes an upstream response body through chunk for chunk, counting the bytes successfully read so
  * a mid-stream failure can report how far the caller got. An upstream read failure errors the
@@ -2946,14 +3031,12 @@ export function readRawStream(
       bytesRead = saturatingAdd(bytesRead, step.value.byteLength);
       controller.enqueue(step.value);
     },
-    async cancel(reason: unknown) {
+    cancel(reason: unknown) {
       abort.release();
-      // Cancelling an already-errored stream rejects with its stored error, and this cancel runs on
-      // the ordinary teardown path — a `break` out of a `for await`, a `pipeTo` without
-      // `preventCancel`. Without the catch, stopping a stream that had already failed throws the
-      // bare upstream cause at the consumer instead of the failure envelope this module exists to
-      // provide. The SSE teardown swallows it for the same reason.
-      await reader.cancel(reason).catch(IGNORE_CANCEL_FAILURE);
+      // Cancelling an already-errored stream rejects with its stored error, and this cancel runs on the ordinary teardown path — a `break` out of a `for await`, a `pipeTo` without `preventCancel`.
+      // That rejection is the bare upstream cause rather than the failure envelope this module exists to provide, so it is swallowed, as the SSE teardown swallows it.
+      // Not awaited: the body may be one branch of a teed response (a `fetch` wrapper that clones it), whose cancel settles only once the other branch is cancelled too, and the consumer's cancel would wait on it.
+      void reader.cancel(reason).catch(IGNORE_CANCEL_FAILURE);
     },
     // No read-ahead: upstream is read only for a read the consumer has asked for. With the default
     // of 1 the stream pulls again as soon as a chunk is handed over, and an upstream failure on that
