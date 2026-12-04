@@ -1344,7 +1344,7 @@ export function decodePositionalMultipartResponse(
 //#region oxs:helper:multipart-stream
 
 // The incremental decoder of an OpenAPI 3.2 multipart response streamed part by part (`itemSchema`, §4.14.3.1.1), reached only through the response descriptor, so a client that declares no such response carries none of it.
-// `oxs:helper:multipart-response` and `oxs:helper:stream-raw` are always selected alongside this region, so their part reader, part decoder, `DecodeError`, `saturatingAdd`, `abortCancel` and `IGNORE_CANCEL_FAILURE` are used from there rather than restated here.
+// `oxs:helper:multipart-response` and `oxs:helper:stream-raw` are always selected alongside this region, so their part reader, part decoder, `DecodeError`, `saturatingAdd`, `abortCancel`, `cancelOnReturn` and `IGNORE_CANCEL_FAILURE` are used from there rather than restated here.
 // `SequenceStreamFailure` arrives under a local alias because `oxs:helper:sequence-decode` imports the same name, and a client may select both regions.
 import type { SequenceStreamFailure as MultipartStreamFailure } from "./result.ts";
 
@@ -1681,9 +1681,11 @@ async function* multipartStreamItems(
   boundary: string,
   plan: { readonly slot: PositionalResponsePartPlan; readonly limit: number },
   onItem: ((item: unknown) => unknown) | null,
+  state: StreamReturnState,
 ): AsyncGenerator {
   const framer = createMultipartFramer(boundary, plan.limit);
   const reader = body.getReader();
+  state.reader = reader;
   const abort = abortCancel(signal, reader);
   let itemsYielded = 0;
   let index = 0;
@@ -1698,6 +1700,10 @@ async function* multipartStreamItems(
           throw signal.reason;
         }
         throw multipartStreamFailure(itemsYielded, cause);
+      }
+      // `return()` cancels the reader to settle this read, so the end it reports is not the body's and must not be judged as a part cut short.
+      if (state.stopped) {
+        return;
       }
       // Cancelling on abort is what settles the read, so an aborted stream arrives here as a completed one.
       if (signal.aborted) {
@@ -1771,7 +1777,9 @@ export function decodeMultipartStream(
         throw new TypeError("a streamed multipart response body can only be consumed once");
       }
       consumed = true;
-      return multipartStreamItems(body, signal, boundary, plan, onItem);
+      return cancelOnReturn((state) =>
+        multipartStreamItems(body, signal, boundary, plan, onItem, state),
+      );
     },
   };
 }
@@ -2067,7 +2075,7 @@ export function serializeQuerySpaceDelimitedObject(
 //#region oxs:helper:sequence-decode
 // The response-side decoder for JSON Lines (`application/jsonl`, `application/x-ndjson`) and JSON text sequences (RFC 7464: `application/json-seq` and every `+json-seq` subtype).
 // It is reached only through the response descriptor, so a client that declares no sequential response carries none of it.
-// `oxs:helper:stream-raw` is always selected alongside this region, so `saturatingAdd`, `abortCancel` and `IGNORE_CANCEL_FAILURE` are used from there rather than restated here.
+// `oxs:helper:stream-raw` is always selected alongside this region, so `saturatingAdd`, `abortCancel`, `cancelOnReturn` and `IGNORE_CANCEL_FAILURE` are used from there rather than restated here.
 // The import sits inside the region because a top-level import nothing uses fails a consumer's `noUnusedLocals`.
 import type { SequenceStreamFailure } from "./result.ts";
 
@@ -2217,9 +2225,11 @@ async function* sequenceItems(
   framing: "json-lines" | "json-seq",
   onItem: ((item: unknown) => unknown) | null,
   onSkip: ((record: string, cause: unknown) => void) | null,
+  state: StreamReturnState,
 ): AsyncGenerator {
   const framer = framing === "json-lines" ? createJsonLinesFramer() : createJsonSeqFramer();
   const reader = body.getReader();
+  state.reader = reader;
   const abort = abortCancel(signal, reader);
   let itemsYielded = 0;
   try {
@@ -2233,6 +2243,10 @@ async function* sequenceItems(
           throw signal.reason;
         }
         throw sequenceStreamFailure(itemsYielded, cause);
+      }
+      // `return()` cancels the reader to settle this read, so the end it reports is not the body's and must not flush a record the cancel cut short.
+      if (state.stopped) {
+        return;
       }
       // Cancelling on abort is what settles the read, so an aborted stream arrives here as a completed one.
       if (signal.aborted) {
@@ -2298,7 +2312,7 @@ export function decodeJsonSequence(
         throw new TypeError("a sequential response body can only be consumed once");
       }
       consumed = true;
-      return sequenceItems(body, signal, framing, onItem, onSkip);
+      return cancelOnReturn((state) => sequenceItems(body, signal, framing, onItem, onSkip, state));
     },
   };
 }
@@ -2372,8 +2386,7 @@ export function encodeJsonSeq(
 // descriptor — never through a static transport import — so a client whose operations declare no
 // event-stream response carries none of this, in the emitted file or in a bundle.
 //
-// `oxs:helper:stream-raw` is always selected alongside this region, so `saturatingAdd`, `abortCancel`
-// and that region's `StreamFailure` import are used from there rather than restated here.
+// `oxs:helper:stream-raw` is always selected alongside this region, so `saturatingAdd`, `abortCancel`, `cancelOnReturn` and that region's `StreamFailure` import are used from there rather than restated here.
 //
 // `SseEvent` arrives under a local alias because `oxs:helper:sse-encode` binds the same name and is
 // NOT guaranteed to be co-selected — a client selecting both regions would otherwise carry two
@@ -2566,9 +2579,11 @@ async function* sseEvents(
   onEvent: ((data: unknown) => unknown) | null,
   dataMode: "json" | "text",
   onFrame: ((event: StreamedSseEvent<string>) => void) | null,
+  state: StreamReturnState,
 ): AsyncGenerator {
   const framer = createSseFramer();
   const reader = body.getReader();
+  state.reader = reader;
   const abort = abortCancel(signal, reader);
   let eventsYielded = 0;
   try {
@@ -2585,6 +2600,10 @@ async function* sseEvents(
           throw signal.reason;
         }
         throw sseStreamFailure(eventsYielded, cause);
+      }
+      // `return()` cancels the reader to settle this read, so the end it reports is not the body's.
+      if (state.stopped) {
+        return;
       }
       // Before the done check: cancelling on abort is what settles the read, so an aborted stream
       // arrives here as a completed one and must reject with the caller's own reason.
@@ -2666,7 +2685,7 @@ export function decodeSseStream(
         throw new TypeError("an event stream response body can only be consumed once");
       }
       consumed = true;
-      return sseEvents(body, signal, onEvent, data, onFrame);
+      return cancelOnReturn((state) => sseEvents(body, signal, onEvent, data, onFrame, state));
     },
   };
 }
@@ -2897,6 +2916,35 @@ function abortCancel(
     release: (): void => {
       signal.removeEventListener("abort", onAbort);
     },
+  };
+}
+
+// What a stream decoder's generator shares with the iterator wrapping it: the reader once the generator has taken it, and whether `return()` has asked it to stop.
+type StreamReturnState = {
+  reader: ReadableStreamDefaultReader<Uint8Array> | null;
+  stopped: boolean;
+};
+
+/**
+ * Wraps a stream decoder's generator so that `return()` settles even while a `next()` is still waiting on the body.
+ * A generator queues `return()` behind a pending `next()`, so on a stalled body both would wait for more bytes; cancelling the reader first resolves the pending read as done, the generator sees `stopped` and ends, and the queued `return()` then completes.
+ * A `return()` before the first `next()` cancels nothing, because the generator has not taken its reader yet.
+ */
+export function cancelOnReturn(
+  start: (state: StreamReturnState) => AsyncGenerator,
+): AsyncIterator<unknown> {
+  const state: StreamReturnState = { reader: null, stopped: false };
+  const generator = start(state);
+  return {
+    next: () => generator.next(),
+    return(value?: unknown) {
+      state.stopped = true;
+      if (state.reader !== null) {
+        void state.reader.cancel().catch(IGNORE_CANCEL_FAILURE);
+      }
+      return generator.return(value);
+    },
+    throw: (error?: unknown) => generator.throw(error),
   };
 }
 
