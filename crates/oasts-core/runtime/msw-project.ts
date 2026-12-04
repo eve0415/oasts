@@ -560,7 +560,9 @@ export function decodeSequenceBody(
   sourcePointer: SourcePointer,
   onSkip: ((record: string, cause: unknown) => void) | null = null,
 ): AsyncIterable<unknown> {
-  return sequenceBodyItems(body, framing, sourcePointer, onSkip);
+  return cancelBodyOnReturn((state) =>
+    sequenceBodyItems(body, framing, sourcePointer, onSkip, state),
+  );
 }
 
 // Distinct from every value `JSON.parse` returns, so a skipped record cannot be mistaken for an item.
@@ -588,6 +590,7 @@ async function* sequenceBodyItems(
   framing: "json-lines" | "json-seq",
   sourcePointer: SourcePointer,
   onSkip: ((record: string, cause: unknown) => void) | null,
+  state: BodyReturnState,
 ): AsyncGenerator {
   if (body === null) {
     return;
@@ -599,12 +602,17 @@ async function* sequenceBodyItems(
   } catch (cause) {
     throw bodyError("body-decode", sourcePointer, ["body"], cause);
   }
+  state.reader = reader;
   try {
     for (;;) {
       let records: readonly string[];
       let done: boolean;
       try {
         const step = await reader.read();
+        // `return()` cancels the reader to settle this read, so the end it reports is not the body's and must not flush a record the cancel cut short.
+        if (state.stopped) {
+          return;
+        }
         done = step.done;
         records = step.done ? framer.finish() : framer.push(step.value);
       } catch (cause) {
@@ -635,6 +643,35 @@ async function* sequenceBodyItems(
 }
 
 const IGNORE_BODY_CANCEL_FAILURE = (): void => {};
+
+// What a body decoder's generator shares with the iterator wrapping it: the reader once the generator has taken it, and whether `return()` has asked it to stop.
+type BodyReturnState = {
+  reader: ReadableStreamDefaultReader<Uint8Array> | null;
+  stopped: boolean;
+};
+
+// A generator queues `return()` behind a pending `next()`, so a resolver that stops iterating while a read waits on a stalled body would wait for more bytes; cancelling the reader first resolves that read as done, the generator sees `stopped` and ends, and the queued `return()` then completes.
+// A `return()` before the first `next()` cancels nothing, because the generator has not taken its reader yet.
+// The wrapper is its own iterable, as the generator it stands in for is.
+function cancelBodyOnReturn(
+  start: (state: BodyReturnState) => AsyncGenerator,
+): AsyncIterator<unknown> & AsyncIterable<unknown> {
+  const state: BodyReturnState = { reader: null, stopped: false };
+  const generator = start(state);
+  const iterator: AsyncIterator<unknown> & AsyncIterable<unknown> = {
+    next: () => generator.next(),
+    return(value?: unknown) {
+      state.stopped = true;
+      if (state.reader !== null) {
+        void state.reader.cancel().catch(IGNORE_BODY_CANCEL_FAILURE);
+      }
+      return generator.return(value);
+    },
+    throw: (error?: unknown) => generator.throw(error),
+    [Symbol.asyncIterator]: () => iterator,
+  };
+  return iterator;
+}
 
 // The framers below are this module's own copies of the client runtime's, because the MSW artifact imports nothing from it.
 // One set of frozen vectors drives both copies, which is what keeps them reading the same bytes as the same records.
@@ -780,7 +817,9 @@ export function decodeMultipartStreamBody(
         throw new TypeError("a streamed multipart request body can only be consumed once");
       }
       consumed = true;
-      return multipartStreamBodyItems(body, boundary, plan, sourcePointer);
+      return cancelBodyOnReturn((state) =>
+        multipartStreamBodyItems(body, boundary, plan, sourcePointer, state),
+      );
     },
   };
 }
@@ -790,6 +829,7 @@ async function* multipartStreamBodyItems(
   boundary: string,
   plan: MultipartStreamBodyPlan,
   sourcePointer: SourcePointer,
+  state: BodyReturnState,
 ): AsyncGenerator {
   const framer = createMultipartBodyFramer(boundary, plan.limit);
   let index = 0;
@@ -801,11 +841,16 @@ async function* multipartStreamBodyItems(
   } catch (cause) {
     throw failure(cause);
   }
+  state.reader = reader;
   try {
     for (;;) {
       let encapsulations: readonly Uint8Array[];
       try {
         const step = await reader.read();
+        // `return()` cancels the reader to settle this read, so the end it reports is not the body's and must not be judged as a part cut short.
+        if (state.stopped) {
+          return;
+        }
         encapsulations = step.done ? framer.finish() : framer.push(step.value);
       } catch (cause) {
         throw failure(cause);
