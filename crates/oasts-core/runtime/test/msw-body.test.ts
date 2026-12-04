@@ -20,6 +20,12 @@ import {
   urlencodedBody,
 } from "../transport.ts";
 import { MULTIPART_BOUNDARY_VECTORS } from "./vectors-multipart-boundary.ts";
+import {
+  PART_MATRIX_CELLS,
+  PART_MATRIX_POLICIES,
+  partMatrixBody,
+  partMatrixCellName,
+} from "./vectors-part-media-matrix.ts";
 
 const BODY_SOURCE = {
   logicalSourceId: "$single",
@@ -1246,10 +1252,6 @@ describe("MSW malformed request bodies", () => {
       },
       {
         field: multipartField({ contentType: { kind: "fixed", value: "text/plain" } }),
-        part: { name: "value", payload: new TextEncoder().encode("x") },
-      },
-      {
-        field: multipartField({ contentType: { kind: "fixed", value: "text/plain" } }),
         part: {
           name: "value",
           contentType: "application/json",
@@ -1269,7 +1271,7 @@ describe("MSW malformed request bodies", () => {
     }
   });
 
-  test("multipart matches a part declared as a multipart media type whatever boundary it carries", async () => {
+  test("multipart matches a part declared as a multipart media type whatever parameters it carries", async () => {
     // A nested multipart part arrives with the boundary its sender chose, which no declared media type names.
     const nested = multipartField({
       payload: "binary",
@@ -1288,12 +1290,12 @@ describe("MSW malformed request bodies", () => {
     assert.deepEqual(await projectRequestBody(accepted.request, accepted.descriptor), {
       value: new Uint8Array([0x2d]),
     });
-    // Its other parameters still have to match.
+    // Nor do its other parameters take part in matching, as on the client.
     const related = multipartField({
       payload: "binary",
       contentType: { kind: "fixed", value: "multipart/related; type=page" },
     });
-    const refused = await multipartRequest(
+    const other = await multipartRequest(
       [related],
       [
         {
@@ -1303,8 +1305,78 @@ describe("MSW malformed request bodies", () => {
         },
       ],
     );
-    await expectBlocked("multipart-decode", () =>
-      projectRequestBody(refused.request, refused.descriptor),
+    assert.deepEqual(await projectRequestBody(other.request, other.descriptor), {
+      value: new Uint8Array([0x2d]),
+    });
+  });
+
+  // RFC 7578 §4.4 makes a part's Content-Type default to text/plain, and a part's media are matched by type and subtype alone, as the client matches a response part.
+  test("multipart reads a part with no Content-Type as text/plain and matches a part's media whatever their parameters", async () => {
+    const fixed = multipartField({ contentType: { kind: "fixed", value: "text/plain" } });
+    const selected = multipartField({
+      payload: "json",
+      scalar: "number",
+      contentType: { kind: "selected", admitted: ["application/json", "text/plain"] },
+      payloads: ["json", "text"],
+    });
+    const charset = multipartField({
+      payload: "json",
+      scalar: "number",
+      contentType: {
+        kind: "selected",
+        admitted: ["application/json; charset=utf-8", "text/plain"],
+      },
+      payloads: ["json", "text"],
+    });
+    const anything = multipartField({
+      payload: "json",
+      scalar: "number",
+      contentType: { kind: "selected", admitted: ["application/json", "*/*"] },
+      payloads: ["json", "text"],
+    });
+    // A JSON string body tells the two payloads apart: the JSON one reads `"5"` as a string, and the text one refuses it as no number.
+    const cases = [
+      [fixed, undefined, "x", "x"],
+      [fixed, "text/plain; charset=latin1", "x", "x"],
+      [fixed, "TEXT/PLAIN;", "x", "x"],
+      [selected, undefined, "5", 5],
+      [selected, "application/json; charset=utf-8", '"5"', "5"],
+      [selected, "text/plain; charset=utf-8", "5", 5],
+      [charset, "application/json", '"5"', "5"],
+      [anything, "application/json; charset=utf-8", '"5"', "5"],
+    ] as const;
+    for (const [field, contentType, body, expected] of cases) {
+      const header = contentType === undefined ? "" : `Content-Type: ${contentType}\r\n`;
+      assert.deepEqual(
+        await projectRequestBody(
+          bodyRequest(
+            "multipart/form-data; boundary=b",
+            `--b\r\nContent-Disposition: form-data; name=value\r\n${header}\r\n${body}\r\n--b--`,
+          ),
+          multipartDescriptor([field]),
+        ),
+        { value: expected },
+        `${contentType ?? "no Content-Type"} ${body}`,
+      );
+    }
+    await assert.rejects(
+      projectRequestBody(
+        bodyRequest(
+          "multipart/form-data; boundary=b",
+          '--b\r\nContent-Disposition: form-data; name=value\r\n\r\n"5"\r\n--b--',
+        ),
+        multipartDescriptor([selected]),
+      ),
+      (error: unknown) => {
+        assert.ok(error instanceof OastsHandlerError);
+        assert.equal(error.code, "multipart-decode");
+        assert.ok(error.cause instanceof TypeError);
+        assert.equal(
+          error.cause.message,
+          "multipart part value is not the number text its schema declares",
+        );
+        return true;
+      },
     );
   });
 
@@ -1314,7 +1386,6 @@ describe("MSW malformed request bodies", () => {
       payloads: ["text"],
     });
     const cases = [
-      { field: selected, contentType: undefined },
       { field: selected, contentType: "*/*" },
       { field: selected, contentType: "application/json" },
       {
@@ -1349,4 +1420,95 @@ describe("MSW malformed request bodies", () => {
       value: "text",
     });
   });
+});
+
+function isAsyncIterable(value: unknown): value is AsyncIterable<unknown> {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    Symbol.asyncIterator in value &&
+    typeof value[Symbol.asyncIterator] === "function"
+  );
+}
+
+// The MSW half of the shared part media matrix: the one part named `n` read as a request under the descriptor the compiler emits for each policy, by name, by position and streamed, which must all give the cell's MSW outcome, since every one of those paths decodes a part through the same matcher.
+function mswPartMatrixValues(
+  policy: (typeof PART_MATRIX_POLICIES)[keyof typeof PART_MATRIX_POLICIES],
+  received: string | undefined,
+): readonly (readonly [string, () => Promise<unknown>])[] {
+  const slot = { naming: { kind: "named", name: "n" }, filename: true, ...policy.msw } as const;
+  const media = (
+    kind: "multipart" | "multipart-positional" | "multipart-stream",
+  ): RequestBodyDescriptor & { readonly required: true } => ({
+    required: true,
+    discriminated: false,
+    sourcePointer: BODY_SOURCE,
+    media: [
+      {
+        media: "multipart/form-data",
+        kind,
+        sourcePointer: MEDIA_SOURCE,
+        ...(kind === "multipart"
+          ? {
+              fields: [
+                {
+                  name: "n",
+                  required: false,
+                  sourcePointer: MEDIA_SOURCE,
+                  repeated: false,
+                  filename: false,
+                  ...policy.msw,
+                },
+              ],
+            }
+          : kind === "multipart-positional"
+            ? { parts: { prefix: [slot], rest: null, closed: true, required: 1 } }
+            : { part: slot, limit: 100 }),
+      },
+    ],
+  });
+  const project = (kind: "multipart" | "multipart-positional" | "multipart-stream") =>
+    projectRequestBody(
+      bodyRequest("multipart/form-data; boundary=b", byteBody(partMatrixBody(received))),
+      media(kind),
+    );
+  return [
+    ["by name", () => project("multipart")],
+    ["by position", () => project("multipart-positional")],
+    [
+      "streamed",
+      async () => {
+        const items: unknown = await project("multipart-stream");
+        assert.ok(isAsyncIterable(items));
+        const values: unknown[] = [];
+        for await (const item of items) {
+          values.push(item);
+        }
+        return values;
+      },
+    ],
+  ];
+}
+
+describe("MSW against the shared part media matrix", () => {
+  for (const cell of PART_MATRIX_CELLS) {
+    test(partMatrixCellName(cell), async () => {
+      const expected = cell.msw;
+      for (const [path, result] of mswPartMatrixValues(
+        PART_MATRIX_POLICIES[cell.policy],
+        cell.received,
+      )) {
+        if (expected.kind === "refused") {
+          await assert.rejects(result, (error: unknown) => {
+            assert.ok(error instanceof OastsHandlerError, path);
+            assert.equal(error.code, "multipart-decode", path);
+            return true;
+          });
+          continue;
+        }
+        const value = expected.kind === "bytes" ? Uint8Array.from(expected.value) : expected.value;
+        assert.deepEqual(await result(), path === "by name" ? { n: value } : [{ n: value }], path);
+      }
+    });
+  }
 });

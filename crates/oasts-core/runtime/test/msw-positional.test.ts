@@ -262,7 +262,7 @@ describe("MSW request bodies ordered by position", () => {
     );
   });
 
-  test("still refuses an unadmitted or missing Content-Type on a part whose media all take text", async () => {
+  test("still refuses an unadmitted Content-Type on a part whose media all take text, a missing one reading as text/plain", async () => {
     const styles = {
       naming: { kind: "unnamed" },
       payload: "text",
@@ -275,7 +275,11 @@ describe("MSW request bodies ordered by position", () => {
       body,
       /^multipart part Content-Type matches no declared media type$/u,
     );
-    await refused(framed(["\r\n", "f()"]), body, /^multipart part 0 has no Content-Type$/u);
+    await refused(
+      framed(["\r\n", "f()"]),
+      body,
+      /^multipart part Content-Type matches no declared media type$/u,
+    );
   });
 
   test("matches a declared boundary key whatever boundary the client encoder sends", async () => {
@@ -516,6 +520,38 @@ describe("MSW request bodies ordered by position", () => {
     ]);
   });
 
+  test("decodes a nested part whatever parameters its Content-Type carries besides its boundary, and in any case", async () => {
+    const parts = {
+      prefix: [
+        {
+          naming: { kind: "unnamed" },
+          payload: "multipart",
+          contentType: { kind: "fixed", value: "multipart/mixed" },
+          nested: { prefix: [TEXT_SLOT], rest: null, closed: true, required: 1 },
+        },
+      ],
+      rest: null,
+      closed: true,
+      required: 1,
+    } as const satisfies PositionalPartsDescriptor;
+    for (const contentType of [
+      "multipart/mixed; boundary=in; charset=utf-8",
+      "MULTIPART/MIXED; boundary=in",
+    ]) {
+      assert.deepEqual(
+        await projectRequestBody(
+          framed([
+            `Content-Type: ${contentType}\r\n\r\n`,
+            "--in\r\nContent-Type: text/plain\r\n\r\na\r\n--in--",
+          ]),
+          descriptor(parts),
+        ),
+        [["a"]],
+        contentType,
+      );
+    }
+  });
+
   test("decodes a nested part of a body decoded by name into the object its nested fields make up", async () => {
     const nested = [
       {
@@ -628,7 +664,7 @@ describe("MSW request bodies ordered by position", () => {
     assert.deepEqual(await projectRequestBody(request, descriptor(parts)), [bytes("--in--")]);
   });
 
-  test("decodes a part whose sender names the boundary of its multipart body as its bytes, whatever that boundary is", async () => {
+  test("decodes a part whose sender names the boundary of its multipart body as its bytes, whatever its parameters are", async () => {
     const plan = {
       prefix: [
         {
@@ -684,16 +720,18 @@ describe("MSW request bodies ordered by position", () => {
       bytes("--in--"),
       bytes("--x--"),
     ]);
-    // A parameter other than the boundary still has to match.
-    await refused(
-      framed(
-        ["Content-Type: multipart/mixed; boundary=in\r\n\r\n", "--in--"],
-        ['Content-Type: multipart/related; boundary=x; type="text/plain"\r\n\r\n', "--x--"],
+    // A parameter other than the boundary takes no part in matching either, as on the client.
+    assert.deepEqual(
+      await projectRequestBody(
+        framed(
+          ["Content-Type: multipart/mixed; boundary=in\r\n\r\n", "--in--"],
+          ['Content-Type: multipart/related; boundary=x; type="text/plain"\r\n\r\n', "--x--"],
+        ),
+        descriptor(parts),
       ),
-      descriptor(parts),
-      /^multipart part Content-Type matches no declared media type$/u,
+      [bytes("--in--"), bytes("--x--")],
     );
-    // A selected multipart media its sender does not frame, such as one declared before OpenAPI 3.2, still matches as declared.
+    // Nor does it for a selected multipart media its sender does not frame, such as one declared before OpenAPI 3.2.
     const declared = {
       prefix: [
         {
@@ -707,18 +745,16 @@ describe("MSW request bodies ordered by position", () => {
       closed: true,
       required: 1,
     } as const satisfies PositionalPartsDescriptor;
-    await refused(
-      framed(["Content-Type: multipart/mixed; boundary=in\r\n\r\n", "--in--"]),
-      descriptor(declared),
-      /^multipart part Content-Type matches no declared media type$/u,
-    );
-    assert.deepEqual(
-      await projectRequestBody(
-        framed(["Content-Type: multipart/mixed\r\n\r\n", "--in--"]),
-        descriptor(declared),
-      ),
-      [bytes("--in--")],
-    );
+    for (const contentType of ["multipart/mixed; boundary=in", "multipart/mixed"]) {
+      assert.deepEqual(
+        await projectRequestBody(
+          framed([`Content-Type: ${contentType}\r\n\r\n`, "--in--"]),
+          descriptor(declared),
+        ),
+        [bytes("--in--")],
+        contentType,
+      );
+    }
   });
 
   test("an empty body is absent, since a multipart body has no closing delimiter to parse", async () => {
@@ -827,17 +863,23 @@ describe("MSW request bodies ordered by position refuse", () => {
   } as const satisfies PositionalPartDescriptor;
   const nestedBody = descriptor({ prefix: [nestedSlot], rest: null, closed: true, required: 1 });
 
-  test("a nested part without the Content-Type its Encoding Object declares", async () => {
+  test("a nested part without the Content-Type its Encoding Object declares, a missing one reading as text/plain", async () => {
     await refused(
       framed(["\r\n", "--in--"]),
       nestedBody,
-      /^multipart part 0 has no Content-Type$/u,
-    );
-    await refused(
-      framed(["Content-Type: multipart/related; boundary=in\r\n\r\n", "--in--"]),
-      nestedBody,
       /^multipart part 0 has the wrong Content-Type$/u,
     );
+    for (const contentType of [
+      "multipart/related; boundary=in",
+      "multipart/*; boundary=in",
+      "multipart/; boundary=in",
+    ]) {
+      await refused(
+        framed([`Content-Type: ${contentType}\r\n\r\n`, "--in--"]),
+        nestedBody,
+        /^multipart part 0 has the wrong Content-Type$/u,
+      );
+    }
     await refused(
       framed(["Content-Type: multipart/mixed\r\n\r\n", "--in--"]),
       nestedBody,

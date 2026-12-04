@@ -1833,12 +1833,8 @@ function decodeNestedPart(
   contentType: string | undefined,
   body: Uint8Array,
 ): unknown {
-  if (contentType === undefined) {
-    throw new TypeError(`multipart part ${label} has no Content-Type`);
-  }
-  const actual = parseMediaType(contentType);
-  const declared = parseMediaType(content.contentType.value);
-  if (actual === null || declared === null || requestMediaScore(declared, actual, true) !== 2) {
+  const actual = concretePartMedia(contentType);
+  if (actual === null || partMediaIndex(actual, [content.contentType.value]) < 0) {
     throw new TypeError(`multipart part ${label} has the wrong Content-Type`);
   }
   try {
@@ -1867,23 +1863,14 @@ function multipartPayload(
   if (content.contentType.kind === "selected" && mixesTextAndBytes(content.payloads)) {
     return mixedPartPayload(contentType, content.contentType.admitted, content.payloads);
   }
-  if (contentType === undefined) {
-    throw new TypeError(`multipart part ${label} has no Content-Type`);
-  }
   if (content.contentType.kind === "fixed") {
-    const actual = parseMediaType(contentType);
-    const declared = parseMediaType(content.contentType.value);
-    // A part declared as a multipart media type is a nested multipart body, whose sender chooses its boundary.
-    if (
-      actual === null ||
-      declared === null ||
-      requestMediaScore(declared, actual, declared.type === "multipart") !== 2
-    ) {
+    const actual = concretePartMedia(contentType);
+    if (actual === null || partMediaIndex(actual, [content.contentType.value]) < 0) {
       throw new TypeError(`multipart part ${label} has the wrong Content-Type`);
     }
     return content.payload;
   }
-  const selected = selectPartMedia(contentType, content.contentType);
+  const selected = selectPartMedia(contentType, content.contentType.admitted);
   const payload = content.payloads?.[selected];
   if (payload === undefined) {
     throw new TypeError(`multipart part ${label} has no payload decoder`);
@@ -1902,18 +1889,24 @@ function mixesTextAndBytes(
   );
 }
 
-// A part whose media mix text and bytes takes the payload of the declared media its Content-Type matches, a part with no Content-Type being `text/plain` (RFC 2046 §5.1), and arrives as its raw bytes when it matches none, which the handler's union always admits and which lose nothing the part carried.
+// A part whose media mix text and bytes takes the payload of the declared media its Content-Type matches, a part with no Content-Type being `text/plain` (RFC 7578 §4.4), and arrives as its raw bytes when it matches none, which the handler's union always admits and which lose nothing the part carried.
 function mixedPartPayload(
   contentType: string | undefined,
   admitted: readonly string[],
   payloads: readonly ("json" | "text" | "binary")[],
 ): "json" | "text" | "binary" {
   const actual = parseMediaType(contentType ?? "text/plain");
-  return (actual === null ? undefined : payloads[mixedPartMedia(actual, admitted)]) ?? "binary";
+  return (actual === null ? undefined : payloads[partMediaIndex(actual, admitted)]) ?? "binary";
 }
 
-// The declared media a part mixing text and bytes is decoded under, as the client decodes a response part of the same kind: its own type and subtype whatever the parameters, since every media of one type and subtype takes the same payload, then a range of its type, then `*/*`, the first declared winning a tie; -1 when none matches.
-function mixedPartMedia(actual: ParsedMediaType, admitted: readonly string[]): number {
+// A part's Content-Type, `text/plain` when it carries none (RFC 7578 §4.4), or `null` when it is not a media type or is a range, which no part's own Content-Type can be.
+function concretePartMedia(contentType: string | undefined): ParsedMediaType | null {
+  const actual = parseMediaType(contentType ?? "text/plain");
+  return actual === null || actual.type === "*" || actual.subtype === "*" ? null : actual;
+}
+
+// The declared media every part is decoded under, as the client decodes a response part: its own type and subtype whatever the parameters on either side, since every media of one type and subtype takes the same payload and a multipart part's boundary is its sender's choice, then a range of its type, then `*/*`, the first declared winning a tie; -1 when none matches.
+function partMediaIndex(actual: ParsedMediaType, admitted: readonly string[]): number {
   let selected = -1;
   let selectedScore = -1;
   for (const [index, value] of admitted.entries()) {
@@ -1921,7 +1914,7 @@ function mixedPartMedia(actual: ParsedMediaType, admitted: readonly string[]): n
     if (declared === null) {
       continue;
     }
-    const score = mixedPartMediaScore(declared, actual);
+    const score = partMediaScore(declared, actual);
     if (score > selectedScore) {
       selected = index;
       selectedScore = score;
@@ -1930,7 +1923,7 @@ function mixedPartMedia(actual: ParsedMediaType, admitted: readonly string[]): n
   return selected;
 }
 
-function mixedPartMediaScore(declared: ParsedMediaType, actual: ParsedMediaType): number {
+function partMediaScore(declared: ParsedMediaType, actual: ParsedMediaType): number {
   if (declared.subtype !== "*") {
     return declared.type === actual.type && declared.subtype === actual.subtype ? 2 : -1;
   }
@@ -1940,39 +1933,14 @@ function mixedPartMediaScore(declared: ParsedMediaType, actual: ParsedMediaType)
   return declared.type === actual.type ? 1 : -1;
 }
 
-function selectPartMedia(
-  contentType: string,
-  policy: { readonly admitted: readonly string[]; readonly callerBoundary?: readonly boolean[] },
-): number {
-  const actual = parseMediaType(contentType);
-  if (actual === null || actual.type === "*" || actual.subtype === "*") {
+function selectPartMedia(contentType: string | undefined, admitted: readonly string[]): number {
+  const actual = concretePartMedia(contentType);
+  if (actual === null) {
     throw new TypeError("multipart part Content-Type is not concrete");
   }
-  const selected = matchPartMedia(actual, policy.admitted, policy.callerBoundary ?? []);
+  const selected = partMediaIndex(actual, admitted);
   if (selected < 0) {
     throw new TypeError("multipart part Content-Type matches no declared media type");
-  }
-  return selected;
-}
-
-// The declared media that matches a part's Content-Type most specifically, or -1 when none does; a media `callerBoundary` marks carries a multipart body whose sender chose its boundary, which takes no part in matching.
-function matchPartMedia(
-  actual: ParsedMediaType,
-  admitted: readonly string[],
-  callerBoundary: readonly boolean[],
-): number {
-  let selected = -1;
-  let selectedScore = -1;
-  for (const [index, value] of admitted.entries()) {
-    const declared = parseMediaType(value);
-    if (declared === null) {
-      continue;
-    }
-    const score = requestMediaScore(declared, actual, callerBoundary.at(index) ?? false);
-    if (score > selectedScore) {
-      selected = index;
-      selectedScore = score;
-    }
   }
   return selected;
 }
