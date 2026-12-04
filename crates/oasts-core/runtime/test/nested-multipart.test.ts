@@ -392,6 +392,16 @@ describe("nested multipart response part", () => {
       "no boundary",
     ],
     ["an empty boundary", 'Content-Type: multipart/mixed; boundary=""', "an empty boundary"],
+    [
+      "a boundary outside RFC 2046 bchars",
+      'Content-Type: multipart/mixed; boundary="i@n"',
+      "a commercial at is not a bchar",
+    ],
+    [
+      "a refused boundary before an allowed one",
+      'Content-Type: multipart/mixed; boundary=""; boundary=in',
+      "the first boundary parameter decides",
+    ],
   ] as const) {
     test(`refuses a nested part with ${label}`, () => {
       assert.throws(
@@ -402,7 +412,7 @@ describe("nested multipart response part", () => {
             readBundle,
           ),
         new DecodeError(
-          "multipart part 1 is nested multipart, but its Content-Type has no boundary parameter",
+          "multipart part 1 is nested multipart, but its Content-Type has no valid boundary parameter",
         ),
         reason,
       );
@@ -447,7 +457,7 @@ describe("nested multipart response part", () => {
     assert.ok(result.cause instanceof DecodeError);
     assert.equal(
       result.cause.message,
-      "multipart part 1 is nested multipart, but its Content-Type has no boundary parameter",
+      "multipart part 1 is nested multipart, but its Content-Type has no valid boundary parameter",
     );
   });
 });

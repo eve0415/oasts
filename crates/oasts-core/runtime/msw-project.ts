@@ -1573,7 +1573,8 @@ function multipartBoundary(contentType: ParsedMediaType): string {
   return boundary;
 }
 
-function validMultipartBoundary(boundary: string): boolean {
+/** Whether `boundary` is one RFC 2046 §5.1.1 allows: 1 to 70 characters from `bchars` (digits, ASCII letters, space and `'()+_,-./:=?`), not ending in a space, read after any quoting is undone. */
+export function validMultipartBoundary(boundary: string): boolean {
   return (
     boundary.length > 0 &&
     boundary.length <= 70 &&

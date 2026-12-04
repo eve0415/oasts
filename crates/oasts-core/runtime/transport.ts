@@ -15,6 +15,7 @@ import {
   parseMediaType,
   serializeMediaType,
   serializeQueryFormExplode,
+  validMultipartBoundary,
   type MultipartPart,
   type MultipartResponsePlan,
   type ParamPrimitive,
@@ -1347,14 +1348,17 @@ function withoutBoundary(parsed: ParsedMediaType): ParsedMediaType {
   return { ...parsed, parameters: parsed.parameters.filter(([name]) => name !== 'boundary') };
 }
 
-// The selected media of a part whose caller selects it, refusing a multipart body oasts does not frame when the caller names no boundary for it, since its parts cannot be read without one.
+// The selected media of a part whose caller selects it, refusing a multipart body oasts does not frame when the caller names no boundary for it, since its parts cannot be read without one, or names one RFC 2046 §5.1.1 does not allow, which no receiver has to read.
 function selectedPartMedia(
   selected: unknown,
   policy: { readonly admitted: readonly string[]; readonly callerBoundary?: readonly boolean[] },
 ): { readonly concrete: string; readonly index: number } {
   const chosen = selectedMediaType(selected, policy.admitted, mediaItself, policy.callerBoundary);
-  if (policy.callerBoundary?.[chosen.index] === true && !chosen.boundary) {
-    throw new TypeError('contentType must name the boundary of the multipart body it carries');
+  if (
+    policy.callerBoundary?.[chosen.index] === true &&
+    !validMultipartBoundary(chosen.boundary ?? '')
+  ) {
+    throw new TypeError('contentType must name a valid boundary of the multipart body it carries');
   }
   return chosen;
 }

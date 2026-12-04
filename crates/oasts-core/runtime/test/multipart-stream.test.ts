@@ -814,7 +814,7 @@ describe("streamed multipart decoding", () => {
         (error: unknown) => {
           assertMessage(
             error,
-            "multipart response Content-Type has no boundary parameter",
+            "multipart response Content-Type has no valid boundary parameter",
             "boundary",
           );
           return true;
@@ -932,7 +932,25 @@ describe("streamed multipart response branches", () => {
     assert.equal(result.message, "response body decoding failed for multipart/mixed");
     assertMessage(
       result.cause,
-      "multipart response Content-Type has no boundary parameter",
+      "multipart response Content-Type has no valid boundary parameter",
+      "transport",
+    );
+    assert.equal(log.pulls, 0);
+    assert.equal(log.cancelled.length, 1);
+  });
+
+  test("a response whose boundary is outside RFC 2046 bchars is a response-decode failure and its body is cancelled unread", async () => {
+    const log: PullLog = { pulls: 0, cancelled: [] };
+    const result = await callWith(
+      new Response(pulledBody([TWO_PARTS], "close", log), {
+        headers: { "Content-Type": 'multipart/mixed; boundary="fr@me"' },
+      }),
+    );
+    assert.ok(result.outcome === "response-decode");
+    assert.equal(result.message, "response body decoding failed for multipart/mixed");
+    assertMessage(
+      result.cause,
+      "multipart response Content-Type has no valid boundary parameter",
       "transport",
     );
     assert.equal(log.pulls, 0);
@@ -951,7 +969,7 @@ describe("streamed multipart response branches", () => {
     assert.ok(result.outcome === "response-decode");
     assertMessage(
       result.cause,
-      "multipart response Content-Type has no boundary parameter",
+      "multipart response Content-Type has no valid boundary parameter",
       "cancel rejects",
     );
   });

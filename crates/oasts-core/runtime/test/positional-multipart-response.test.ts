@@ -247,7 +247,14 @@ describe("positional multipart response", () => {
       () => decodePositionalMultipartResponse(bytes("--b--"), [], READ_DOCUMENT),
       (error) =>
         error instanceof DecodeError &&
-        error.message === "multipart response Content-Type has no boundary parameter",
+        error.message === "multipart response Content-Type has no valid boundary parameter",
+    );
+  });
+
+  test("refuses a body whose boundary ends in a space, which RFC 2046 does not allow", () => {
+    assert.throws(
+      () => decodePositionalMultipartResponse(bytes("--b --"), [["boundary", "b "]], READ_DOCUMENT),
+      new DecodeError("multipart response Content-Type has no valid boundary parameter"),
     );
   });
 });

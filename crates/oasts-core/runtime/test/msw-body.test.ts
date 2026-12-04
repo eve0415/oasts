@@ -4,6 +4,7 @@ import { describe, test } from "node:test";
 import {
   projectParameter,
   projectRequestBody,
+  validMultipartBoundary,
   type MultipartFieldDescriptor,
   type RequestBodyDescriptor,
   type UrlencodedFieldDescriptor,
@@ -18,6 +19,7 @@ import {
   textBody,
   urlencodedBody,
 } from "../transport.ts";
+import { MULTIPART_BOUNDARY_VECTORS } from "./vectors-multipart-boundary.ts";
 
 const BODY_SOURCE = {
   logicalSourceId: "$single",
@@ -1038,6 +1040,25 @@ describe("MSW malformed request bodies", () => {
     assert.deepEqual(
       await projectRequestBody(bodyRequest("multipart/form-data;boundary=b", "--b--"), optional),
       {},
+    );
+  });
+
+  test("multipart boundary vectors", () => {
+    for (const vector of MULTIPART_BOUNDARY_VECTORS) {
+      assert.equal(validMultipartBoundary(vector.boundary), vector.valid, vector.description);
+    }
+  });
+
+  test("multipart reads a quoted boundary as its unquoted value, an inner space included", async () => {
+    assert.deepEqual(
+      await projectRequestBody(
+        bodyRequest(
+          'multipart/form-data; boundary="simple boundary"',
+          '--simple boundary\r\nContent-Disposition: form-data; name="value"\r\n\r\nhello\r\n--simple boundary--',
+        ),
+        multipartDescriptor([multipartField()]),
+      ),
+      { value: "hello" },
     );
   });
 
