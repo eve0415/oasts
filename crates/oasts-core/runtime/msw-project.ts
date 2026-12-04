@@ -934,7 +934,7 @@ function streamedBodyPart(
 
 // The framer and the part-header reader below are this module's own copies of the client runtime's streaming multipart decoder, because the MSW artifact imports nothing from it.
 // One set of frozen vectors drives both copies, so they frame the same bytes into the same parts and read the same header fields, whatever the chunking.
-// They follow the client's buffered splitter, which takes a preamble, an epilogue, transport padding and bare LF line breaks, rather than this module's buffered multipart reader, which refuses all four.
+// They follow the client's buffered splitter, which takes a preamble, an epilogue, transport padding and bare LF line breaks, as this module's buffered splitter `splitMultipartBody` does; this module's buffered part-header reader, unlike the one below, still ends a header line only at CRLF.
 
 const STREAM_CARRIAGE_RETURN = 0x0d;
 const STREAM_LINE_FEED = 0x0a;
@@ -1583,44 +1583,62 @@ export function validMultipartBoundary(boundary: string): boolean {
   );
 }
 
-// The bytes of every part between the opening and the closing delimiter, headers included.
-function splitMultipartBody(bytes: Uint8Array, boundary: string): readonly Uint8Array[] {
-  const opening = new TextEncoder().encode(`--${boundary}`);
-  if (!bodyBytesMatchAt(bytes, opening, 0)) {
-    throw new TypeError("multipart body does not start with its boundary");
+/**
+ * The bytes of every part between the first delimiter and the close delimiter, headers included, split as the client runtime's buffered splitter splits a response (RFC 2046 §5.1.1).
+ * A delimiter is `--` and the boundary at the start of the body or right after an LF, so a bare LF ends a line as CRLF does; after it, `--` closes the body, and otherwise spaces, tabs and CRs up to an LF are transport padding.
+ * The preamble before the first delimiter and the epilogue after the close delimiter are discarded, and each part loses the line break before the next delimiter.
+ * A body with no delimiter, or one that stops before its close delimiter, is refused.
+ */
+export function splitMultipartBody(bytes: Uint8Array, boundary: string): readonly Uint8Array[] {
+  const marker = new TextEncoder().encode(`--${boundary}`);
+  let cursor = nextBodyDelimiter(bytes, marker, 0);
+  if (cursor < 0) {
+    throw new TypeError("multipart body has no boundary delimiter");
   }
-  let cursor = opening.length;
-  if (bodyBytesMatchAt(bytes, Uint8Array.of(45, 45), cursor)) {
-    if (cursor + 2 !== bytes.length) {
-      throw new TypeError("multipart closing boundary has trailing bytes");
-    }
-    return [];
-  }
-  cursor = consumeMultipartCrlf(bytes, cursor);
-  const delimiter = new TextEncoder().encode(`\r\n--${boundary}`);
   const encapsulations: Uint8Array[] = [];
   for (;;) {
-    const next = findBodyBytes(bytes, delimiter, cursor);
-    if (next < 0) {
-      throw new TypeError("multipart body has no closing boundary");
-    }
-    encapsulations.push(bytes.subarray(cursor, next));
-    cursor = next + delimiter.length;
-    if (bodyBytesMatchAt(bytes, Uint8Array.of(45, 45), cursor)) {
-      if (cursor + 2 !== bytes.length) {
-        throw new TypeError("multipart closing boundary has trailing bytes");
-      }
+    cursor += marker.length;
+    if (bytes[cursor] === STREAM_HYPHEN && bytes[cursor + 1] === STREAM_HYPHEN) {
       return encapsulations;
     }
-    cursor = consumeMultipartCrlf(bytes, cursor);
+    const start = bodyLineStartAfter(bytes, cursor);
+    const next = nextBodyDelimiter(bytes, marker, start);
+    if (next < 0) {
+      throw new TypeError("multipart body has no closing boundary delimiter");
+    }
+    encapsulations.push(withoutStreamBreak(bytes, start, next));
+    cursor = next;
   }
 }
 
-function consumeMultipartCrlf(bytes: Uint8Array, index: number): number {
-  if (bytes[index] !== 13 || bytes[index + 1] !== 10) {
-    throw new TypeError("multipart boundary is not followed by CRLF");
+function nextBodyDelimiter(bytes: Uint8Array, marker: Uint8Array, from: number): number {
+  for (let start = from; start + marker.length <= bytes.length; start += 1) {
+    if (
+      (start === 0 || bytes[start - 1] === STREAM_LINE_FEED) &&
+      bodyBytesMatchAt(bytes, marker, start)
+    ) {
+      return start;
+    }
   }
-  return index + 2;
+  return -1;
+}
+
+// Skips the transport padding after a delimiter and returns where the line after it starts.
+function bodyLineStartAfter(bytes: Uint8Array, from: number): number {
+  for (let index = from; index < bytes.length; index += 1) {
+    const byte = bytes[index];
+    if (byte === STREAM_LINE_FEED) {
+      return index + 1;
+    }
+    if (
+      byte !== STREAM_SPACE &&
+      byte !== STREAM_HORIZONTAL_TAB &&
+      byte !== STREAM_CARRIAGE_RETURN
+    ) {
+      throw new TypeError("multipart boundary delimiter carries trailing data");
+    }
+  }
+  throw new TypeError("multipart body ends inside a boundary delimiter");
 }
 
 function findBodyBytes(haystack: Uint8Array, needle: Uint8Array, from: number): number {

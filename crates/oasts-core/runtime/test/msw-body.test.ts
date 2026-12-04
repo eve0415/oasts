@@ -1071,17 +1071,100 @@ describe("MSW malformed request bodies", () => {
       ['multipart/form-data;boundary="bad["', "--bad[--"],
       ['multipart/form-data;boundary="bad "', "--bad --"],
       ["multipart/form-data;boundary=boundary", "-"],
-      ["multipart/form-data;boundary=b", "--b--trailing"],
       ["multipart/form-data;boundary=b", "--b\n"],
       ["multipart/form-data;boundary=b", "--b\r\npart"],
-      ["multipart/form-data;boundary=b", "--b\r\n\r\n\r\n--b--trailing"],
       ["multipart/form-data;boundary=b", "--b\r\n\r\n\r\n--bnext"],
+      ["multipart/form-data;boundary=b", "--b-"],
+      ["multipart/form-data;boundary=b", "--b\r\n\r\n--b--"],
+      ["multipart/form-data;boundary=b", "--b \t"],
     ] as const;
     for (const [contentType, body] of cases) {
       await expectBlocked("multipart-decode", () =>
         projectRequestBody(bodyRequest(contentType, body), descriptor),
       );
     }
+  });
+
+  // RFC 2046 §5.1.1 makes the preamble and the epilogue ignorable and allows transport padding after a delimiter, and a delimiter line may end in a bare LF, as the client's buffered splitter reads a response.
+  test("multipart skips a preamble and an epilogue and takes transport padding and bare LF delimiter lines", async () => {
+    const descriptor = multipartDescriptor([multipartField()]);
+    const cases = [
+      ["--b--trailing", {}, multipartDescriptor([])],
+      [
+        "--b\r\nContent-Disposition: form-data; name=value\r\n\r\nx\r\n--b--trailing",
+        { value: "x" },
+      ],
+      [
+        "preamble\r\n--b\r\nContent-Disposition: form-data; name=value\r\n\r\nx\r\n--b--\r\nepilogue\r\n",
+        { value: "x" },
+      ],
+      [
+        "--b \t\r\nContent-Disposition: form-data; name=value\r\n\r\nx\r\n--b--\r\n",
+        { value: "x" },
+      ],
+      ["--b\nContent-Disposition: form-data; name=value\r\n\r\nx\n--b--", { value: "x" }],
+      ["--b\r\nContent-Disposition: form-data; name=value\r\n\r\n\r\n--b--", { value: "" }],
+    ] as const;
+    for (const [body, expected, override] of cases) {
+      assert.deepEqual(
+        await projectRequestBody(
+          bodyRequest("multipart/form-data;boundary=b", body),
+          override ?? descriptor,
+        ),
+        expected,
+        JSON.stringify(body),
+      );
+    }
+  });
+
+  test("multipart frames a part with no header fields and an empty body", async () => {
+    const descriptor = {
+      required: true,
+      discriminated: false,
+      sourcePointer: BODY_SOURCE,
+      media: [
+        {
+          media: "multipart/mixed",
+          kind: "multipart-positional",
+          sourcePointer: MEDIA_SOURCE,
+          parts: {
+            prefix: [],
+            required: 0,
+            rest: { naming: { kind: "unnamed" }, payload: "text", contentType: { kind: "none" } },
+            closed: false,
+          },
+        },
+      ],
+    } as const satisfies RequestBodyDescriptor;
+    assert.deepEqual(
+      await projectRequestBody(
+        bodyRequest("multipart/mixed;boundary=b", "--b\r\n\r\n\r\n--b--trailing"),
+        descriptor,
+      ),
+      [""],
+    );
+  });
+
+  test("multipart decodes a FormData body as Fetch serializes it", async () => {
+    const form = new FormData();
+    form.append("value", "hello");
+    form.append("file", new Blob([Uint8Array.of(1, 2, 3)]), "a.bin");
+    const request = new Request("https://api.test/items", { method: "POST", body: form });
+    assert.deepEqual(
+      await projectRequestBody(
+        request,
+        multipartDescriptor([
+          multipartField(),
+          multipartField({
+            name: "file",
+            payload: "binary",
+            filename: true,
+            contentType: { kind: "fixed", value: "application/octet-stream" },
+          }),
+        ]),
+      ),
+      { value: "hello", file: Uint8Array.of(1, 2, 3) },
+    );
   });
 
   test("multipart validates declared names and repetitions", async () => {
@@ -1102,16 +1185,6 @@ describe("MSW malformed request bodies", () => {
     await expectBlocked("multipart-decode", () =>
       projectRequestBody(
         bodyRequest(repeated.contentTypeHeader, byteBody(repeated.body)),
-        multipartDescriptor([multipartField()]),
-      ),
-    );
-
-    await expectBlocked("multipart-decode", () =>
-      projectRequestBody(
-        bodyRequest(
-          "multipart/form-data;boundary=b",
-          "--b\r\nContent-Disposition: form-data; name=value\r\n\r\nx\r\n--b--trailing",
-        ),
         multipartDescriptor([multipartField()]),
       ),
     );

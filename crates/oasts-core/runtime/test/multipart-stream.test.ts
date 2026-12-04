@@ -203,6 +203,19 @@ describe("streamed multipart vectors in every chunking", () => {
           assertMessage(cause.cause, outcome.cause, label);
         }
       }
+      // The buffered splitter refuses a body the streamed framer refuses, with the same message; it has no bounds, so a vector refused only by a bound is the streamed framer's alone.
+      if (outcome.kind === "framing-error" && typeof outcome.message === "string") {
+        assert.throws(
+          () =>
+            decodePositionalMultipartResponse(
+              Uint8Array.from(bytesOf([...vector.chunks, ...(vector.unread ?? [])])),
+              [["boundary", vector.boundary]],
+              { prefix: [], rest: DEFAULT_SLOT, required: 0 },
+            ),
+          new DecodeError(outcome.message),
+          "buffered splitter",
+        );
+      }
       if (outcome.kind !== "parts") {
         return;
       }

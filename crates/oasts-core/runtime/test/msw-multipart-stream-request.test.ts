@@ -6,6 +6,7 @@ import {
   decodeMultipartStreamBody,
   multipartStreamPartHeaders,
   projectRequestBody,
+  splitMultipartBody,
   type MultipartStreamPartDescriptor,
   type RequestBodyDescriptor,
 } from "../msw-project.ts";
@@ -136,15 +137,25 @@ describe("the MSW streamed multipart framer and part-header reader against the s
         const label = `chunks ${JSON.stringify(chunks.map((chunk) => chunk.length))}`;
         assert.deepEqual(frame(vector, chunks), reference, label);
       }
+      // The buffered splitter takes the whole body and frames it as the client's buffered splitter does; it has no bounds, so a vector refused only by a bound is the streamed framer's alone.
+      const split = () => splitMultipartBody(Uint8Array.from(bytesOf(own)), vector.boundary);
       if (outcome.kind === "parts") {
         assert.equal(reference.error, COMPLETED);
         assert.equal(reference.closed, true);
         assert.deepEqual(reference.encapsulations.map(headersOf), outcome.parts);
+        assert.deepEqual(split().map(headersOf), outcome.parts, "buffered splitter");
         return;
       }
       if (outcome.kind === "framing-error") {
         assert.equal(reference.encapsulations.length, outcome.partsYielded);
         assertMessage(reference.error, outcome.message, "framing error");
+        if (typeof outcome.message === "string") {
+          assert.throws(
+            split,
+            { name: "TypeError", message: outcome.message },
+            "buffered splitter",
+          );
+        }
         return;
       }
       // A part that fails to decode is framed whole; only a part-header failure is the reader's.
