@@ -650,9 +650,6 @@ type BodyReturnState = {
   stopped: boolean;
 };
 
-// The host's `Symbol.asyncDispose`, or `undefined` on a host without explicit resource management; read by name so the module compiles against a lib that does not declare it.
-const ASYNC_DISPOSE: unknown = Reflect.get(Symbol, "asyncDispose");
-
 // A generator queues `return()` and `throw()` behind a pending `next()`, so a resolver that stops iterating while a read waits on a stalled body would wait for more bytes; marking the generator `stopped` and cancelling the reader first settles that read, the generator ends there without judging the end that read reports, and the queued call then completes.
 // That end cannot be told from one the body reached in the same tick, so a final record only the end of the body completes is not delivered and a body cut short is not reported.
 // A read that had already returned a chunk is still decoded, so the pending `next()` receives the first item the chunk completes, or rejects if the chunk does not decode, and the queued call lands at that `yield`.
@@ -663,6 +660,8 @@ function cancelBodyOnReturn(
 ): AsyncIterator<unknown> & AsyncIterable<unknown> {
   const state: BodyReturnState = { reader: null, stopped: false };
   const generator = start(state);
+  // The host's `Symbol.asyncDispose`, or `undefined` on a host without explicit resource management; read by name so the module compiles against a lib that does not declare it, and here rather than at module level so a bundle that never wraps a stream drops the lookup.
+  const asyncDispose: unknown = Reflect.get(Symbol, "asyncDispose");
   const halt = (): void => {
     state.stopped = true;
     if (state.reader !== null) {
@@ -682,8 +681,8 @@ function cancelBodyOnReturn(
     },
     [Symbol.asyncIterator]: () => iterator,
   };
-  if (typeof ASYNC_DISPOSE === "symbol") {
-    Object.defineProperty(iterator, ASYNC_DISPOSE, {
+  if (typeof asyncDispose === "symbol") {
+    Object.defineProperty(iterator, asyncDispose, {
       value: async (): Promise<void> => {
         await stop();
       },

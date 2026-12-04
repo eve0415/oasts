@@ -2938,9 +2938,6 @@ type StreamReturnState = {
   stopped: boolean;
 };
 
-// The host's `Symbol.asyncDispose`, or `undefined` on a host without explicit resource management; read by name so the module compiles against a lib that does not declare it.
-const ASYNC_DISPOSE: unknown = Reflect.get(Symbol, "asyncDispose");
-
 /**
  * Wraps a stream decoder's generator so that `return()` and `throw()` settle even while a `next()` is still waiting on the body.
  * A generator queues either call behind a pending `next()`, so on a stalled body both would wait for more bytes; marking the generator `stopped` and cancelling the reader first settles the pending read, the generator ends there without judging the end that read reports, and the queued call then completes.
@@ -2954,6 +2951,8 @@ export function cancelOnReturn(
 ): AsyncIterator<unknown> & AsyncIterable<unknown> {
   const state: StreamReturnState = { reader: null, stopped: false };
   const generator = start(state);
+  // The host's `Symbol.asyncDispose`, or `undefined` on a host without explicit resource management; read by name so the module compiles against a lib that does not declare it, and here rather than at module level so a bundle that never wraps a stream drops the lookup.
+  const asyncDispose: unknown = Reflect.get(Symbol, "asyncDispose");
   const halt = (): void => {
     state.stopped = true;
     if (state.reader !== null) {
@@ -2973,8 +2972,8 @@ export function cancelOnReturn(
     },
     [Symbol.asyncIterator]: () => iterator,
   };
-  if (typeof ASYNC_DISPOSE === "symbol") {
-    Object.defineProperty(iterator, ASYNC_DISPOSE, {
+  if (typeof asyncDispose === "symbol") {
+    Object.defineProperty(iterator, asyncDispose, {
       value: async (): Promise<void> => {
         await stop();
       },
