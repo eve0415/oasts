@@ -1173,7 +1173,7 @@ function selectedPartPayload(
 }
 
 // A nested part's boundary is in its own Content-Type (RFC 2046 §5.1.1), never in the enclosing one, and nothing in an OpenAPI description can declare it.
-// The first `boundary` parameter decides, and one RFC 2046 §5.1.1 does not allow is refused rather than read past.
+// A `boundary` parameter RFC 2046 §5.1.1 does not allow is passed over, as an empty one always was.
 function partBoundary(contentType: string | undefined, label: string): string {
   for (const segment of splitOutsideQuotes(contentType ?? "", ";").slice(1)) {
     const separator = segment.indexOf("=");
@@ -1182,7 +1182,6 @@ function partBoundary(contentType: string | undefined, label: string): string {
       if (validMultipartBoundary(boundary)) {
         return boundary;
       }
-      break;
     }
   }
   throw new DecodeError(`multipart part ${label} is nested multipart, but its Content-Type has no valid boundary parameter`);

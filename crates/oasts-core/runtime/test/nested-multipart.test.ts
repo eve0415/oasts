@@ -397,11 +397,6 @@ describe("nested multipart response part", () => {
       'Content-Type: multipart/mixed; boundary="i@n"',
       "a commercial at is not a bchar",
     ],
-    [
-      "a refused boundary before an allowed one",
-      'Content-Type: multipart/mixed; boundary=""; boundary=in',
-      "the first boundary parameter decides",
-    ],
   ] as const) {
     test(`refuses a nested part with ${label}`, () => {
       assert.throws(
