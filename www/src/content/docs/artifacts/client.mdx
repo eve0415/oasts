@@ -182,7 +182,7 @@ Earlier releases refused a number or boolean for such a part with `outcome: "req
 When a request body offers several media types and you select its `multipart/form-data` one, the Content-Type sent is your selected type plus the boundary the encoder used for the bytes.
 A `boundary` parameter on the selected type is dropped, so only one is ever sent, and a `multipart/form-data` key that declares one gets an `OASTS5117` warning.
 A multipart key the encoder does not frame takes bytes you have already framed, so the type you select, boundary included, is sent unchanged: a key other than `multipart/form-data` with no `itemSchema` whose schema is absent or is not an array schema, such as a `multipart/mixed` key with no schema, which is not [ordered by position](#multipart-by-position), and a `multipart/*` range; before OpenAPI 3.2, such a key with an array schema is refused with `OASTS5106`.
-A boundary you name there must be one RFC 2046 §5.1.1 allows, or the call fails with `outcome: "request-encode"`; a selected type with no boundary, which is all a concrete key without a declared boundary such as `multipart/mixed` accepts, is sent as it is.
+A `multipart/*` boundary you name there, or under a `*/*` key, must be one RFC 2046 §5.1.1 allows, or the call fails with `outcome: "request-encode"`; a selected type with no boundary, which is all a concrete key without a declared boundary such as `multipart/mixed` accepts, is sent as it is.
 
 ### Multipart by position
 
