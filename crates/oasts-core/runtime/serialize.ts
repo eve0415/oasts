@@ -1687,7 +1687,7 @@ async function* multipartStreamItems(
   const reader = body.getReader();
   state.reader = reader;
   const abort = abortCancel(signal, reader);
-  // Once `return()` has stopped the stream the caller's abort no longer applies, so a chunk that had already arrived is still delivered and the stream then ends at the next `yield` or read instead of rejecting with the abort reason.
+  // Once `return()` or `throw()` has stopped the stream the caller's abort no longer applies, so a chunk that had already arrived is still delivered and the stream then ends at the next `yield` or read instead of rejecting with the abort reason.
   const aborted = (): boolean => signal.aborted && !state.stopped;
   let itemsYielded = 0;
   let index = 0;
@@ -1697,7 +1697,7 @@ async function* multipartStreamItems(
       try {
         step = await reader.read();
       } catch (cause) {
-        // `return()` cancels the reader to settle this read, and a `fetch` response whose signal fired in the same tick errors its body first, rejecting the read instead; the stop wins either way.
+        // `return()` or `throw()` cancels the reader to settle this read, and a `fetch` response whose signal fired in the same tick errors its body first, rejecting the read instead; the stop wins either way.
         if (state.stopped) {
           return;
         }
@@ -1707,7 +1707,7 @@ async function* multipartStreamItems(
         }
         throw multipartStreamFailure(itemsYielded, cause);
       }
-      // `return()` cancels the reader to settle this read, so an end it reports is not the body's and must not be judged as a part cut short; a chunk that arrived first is still decoded.
+      // `return()` or `throw()` cancels the reader to settle this read, so an end it reports is not the body's and must not be judged as a part cut short; a chunk that arrived first is still decoded.
       if (state.stopped && step.done) {
         return;
       }
@@ -2237,7 +2237,7 @@ async function* sequenceItems(
   const reader = body.getReader();
   state.reader = reader;
   const abort = abortCancel(signal, reader);
-  // Once `return()` has stopped the stream the caller's abort no longer applies, so a chunk that had already arrived is still delivered and the stream then ends at the next `yield` or read instead of rejecting with the abort reason.
+  // Once `return()` or `throw()` has stopped the stream the caller's abort no longer applies, so a chunk that had already arrived is still delivered and the stream then ends at the next `yield` or read instead of rejecting with the abort reason.
   const aborted = (): boolean => signal.aborted && !state.stopped;
   let itemsYielded = 0;
   try {
@@ -2246,7 +2246,7 @@ async function* sequenceItems(
       try {
         step = await reader.read();
       } catch (cause) {
-        // `return()` cancels the reader to settle this read, and a `fetch` response whose signal fired in the same tick errors its body first, rejecting the read instead; the stop wins either way.
+        // `return()` or `throw()` cancels the reader to settle this read, and a `fetch` response whose signal fired in the same tick errors its body first, rejecting the read instead; the stop wins either way.
         if (state.stopped) {
           return;
         }
@@ -2256,7 +2256,7 @@ async function* sequenceItems(
         }
         throw sequenceStreamFailure(itemsYielded, cause);
       }
-      // `return()` cancels the reader to settle this read, so an end it reports is not the body's and must not flush a record the cancel cut short; a chunk that arrived first is still decoded.
+      // `return()` or `throw()` cancels the reader to settle this read, so an end it reports is not the body's and must not flush a record the cancel cut short; a chunk that arrived first is still decoded.
       if (state.stopped && step.done) {
         return;
       }
@@ -2597,7 +2597,7 @@ async function* sseEvents(
   const reader = body.getReader();
   state.reader = reader;
   const abort = abortCancel(signal, reader);
-  // Once `return()` has stopped the stream the caller's abort no longer applies, so a chunk that had already arrived is still delivered and the stream then ends at the next `yield` or read instead of rejecting with the abort reason.
+  // Once `return()` or `throw()` has stopped the stream the caller's abort no longer applies, so a chunk that had already arrived is still delivered and the stream then ends at the next `yield` or read instead of rejecting with the abort reason.
   const aborted = (): boolean => signal.aborted && !state.stopped;
   let eventsYielded = 0;
   try {
@@ -2606,7 +2606,7 @@ async function* sseEvents(
       try {
         step = await reader.read();
       } catch (cause) {
-        // `return()` cancels the reader to settle this read, and a `fetch` response whose signal fired in the same tick errors its body first, rejecting the read instead; the stop wins either way.
+        // `return()` or `throw()` cancels the reader to settle this read, and a `fetch` response whose signal fired in the same tick errors its body first, rejecting the read instead; the stop wins either way.
         if (state.stopped) {
           return;
         }
@@ -2624,7 +2624,7 @@ async function* sseEvents(
       if (aborted()) {
         throw signal.reason;
       }
-      // This is also how the end that `return()` causes by cancelling the reader ends the stream: an event stream flushes nothing at its end, so that end needs no check of its own.
+      // This is also how the end that `return()` or `throw()` causes by cancelling the reader ends the stream: an event stream flushes nothing at its end, so that end needs no check of its own.
       if (step.done) {
         return;
       }
@@ -2934,7 +2934,7 @@ function abortCancel(
   };
 }
 
-// What a stream decoder's generator shares with the iterator wrapping it: the reader once the generator has taken it, and whether `return()` has asked it to stop.
+// What a stream decoder's generator shares with the iterator wrapping it: the reader once the generator has taken it, and whether `return()` or `throw()` has asked it to stop.
 type StreamReturnState = {
   reader: ReadableStreamDefaultReader<Uint8Array> | null;
   stopped: boolean;
@@ -2944,9 +2944,10 @@ type StreamReturnState = {
 const ASYNC_DISPOSE: unknown = Reflect.get(Symbol, "asyncDispose");
 
 /**
- * Wraps a stream decoder's generator so that `return()` settles even while a `next()` is still waiting on the body.
- * A generator queues `return()` behind a pending `next()`, so on a stalled body both would wait for more bytes; cancelling the reader first resolves the pending read as done, the generator sees `stopped` and ends, and the queued `return()` then completes.
- * A `return()` before the first `next()` cancels nothing, because the generator has not taken its reader yet.
+ * Wraps a stream decoder's generator so that `return()` and `throw()` settle even while a `next()` is still waiting on the body.
+ * A generator queues either call behind a pending `next()`, so on a stalled body both would wait for more bytes; marking the generator `stopped` and cancelling the reader first settles the pending read, the generator ends there without judging the cancel-induced end as the body's, and the queued call then completes.
+ * A read that had already returned a chunk is still decoded, so the pending `next()` receives the first item in it and the queued call lands at that `yield`.
+ * A `return()` or `throw()` before the first `next()` cancels nothing, because the generator has not taken its reader yet.
  * Like the generator it stands in for, the wrapper is its own async iterable and, where the host has `Symbol.asyncDispose`, disposes by calling `return()` and resolving `undefined`.
  */
 export function cancelOnReturn(
@@ -2954,17 +2955,23 @@ export function cancelOnReturn(
 ): AsyncIterator<unknown> & AsyncIterable<unknown> {
   const state: StreamReturnState = { reader: null, stopped: false };
   const generator = start(state);
-  const stop = (value?: unknown): Promise<IteratorResult<unknown>> => {
+  const halt = (): void => {
     state.stopped = true;
     if (state.reader !== null) {
       void state.reader.cancel().catch(IGNORE_CANCEL_FAILURE);
     }
+  };
+  const stop = (value?: unknown): Promise<IteratorResult<unknown>> => {
+    halt();
     return generator.return(value);
   };
   const iterator: AsyncIterator<unknown> & AsyncIterable<unknown> = {
     next: () => generator.next(),
     return: stop,
-    throw: (error?: unknown) => generator.throw(error),
+    throw: (error?: unknown): Promise<IteratorResult<unknown>> => {
+      halt();
+      return generator.throw(error);
+    },
     [Symbol.asyncIterator]: () => iterator,
   };
   if (typeof ASYNC_DISPOSE === "symbol") {

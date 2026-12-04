@@ -314,6 +314,51 @@ describe("return() on a stream decoder", () => {
       await assert.rejects(iterator.throw(error), (thrown: unknown) => thrown === error);
       assert.deepEqual(source.cancelled, [undefined]);
     });
+
+    test(
+      `${decoder.name}: throw() while a read is pending cancels the body, settles the pending next() as done and rejects with its error`,
+      NEVER_HANGS,
+      async () => {
+        const source = stalledSource(decoder.chunk);
+        const iterator = decoder.decode(source.stream)[Symbol.asyncIterator]();
+        assert.deepEqual(await iterator.next(), { done: false, value: decoder.first });
+        const pending = await parkedNext(iterator);
+        const error = new Error("consumer failed");
+        assert.ok(iterator.throw !== undefined);
+        const thrown = iterator.throw(error);
+        assert.deepEqual(await pending.result, { done: true, value: undefined });
+        await assert.rejects(thrown, (reason: unknown) => reason === error);
+        assert.deepEqual(source.cancelled, [undefined]);
+      },
+    );
+
+    test(
+      `${decoder.name}: throw() with a chunk already read yields its item and rejects at that item`,
+      NEVER_HANGS,
+      async () => {
+        const source = stalledSource(decoder.head, decoder.tail);
+        const iterator = decoder.decode(source.stream)[Symbol.asyncIterator]();
+        assert.deepEqual(await iterator.next(), { done: false, value: decoder.first });
+        const pending = iterator.next();
+        const error = new Error("consumer failed");
+        assert.ok(iterator.throw !== undefined);
+        const thrown = iterator.throw(error);
+        assert.deepEqual(await pending, { done: false, value: decoder.second });
+        await assert.rejects(thrown, (reason: unknown) => reason === error);
+        assert.deepEqual(source.cancelled, [undefined]);
+        assert.deepEqual(await iterator.next(), { done: true, value: undefined });
+      },
+    );
+
+    test(`${decoder.name}: throw() before the first next() rejects with its error and leaves the body untouched`, async () => {
+      const source = stalledSource(decoder.chunk);
+      const iterator = decoder.decode(source.stream)[Symbol.asyncIterator]();
+      const error = new Error("consumer failed");
+      assert.ok(iterator.throw !== undefined);
+      await assert.rejects(iterator.throw(error), (reason: unknown) => reason === error);
+      assert.equal(source.stream.locked, false);
+      assert.deepEqual(source.cancelled, []);
+    });
   }
 });
 

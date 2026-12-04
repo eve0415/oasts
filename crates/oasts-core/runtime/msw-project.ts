@@ -609,7 +609,7 @@ async function* sequenceBodyItems(
       let done: boolean;
       try {
         const step = await reader.read();
-        // `return()` cancels the reader to settle this read, so an end it reports is not the body's and must not flush a record the cancel cut short; a chunk that arrived first is still decoded.
+        // `return()` or `throw()` cancels the reader to settle this read, so an end it reports is not the body's and must not flush a record the cancel cut short; a chunk that arrived first is still decoded.
         if (state.stopped && step.done) {
           return;
         }
@@ -644,7 +644,7 @@ async function* sequenceBodyItems(
 
 const IGNORE_BODY_CANCEL_FAILURE = (): void => {};
 
-// What a body decoder's generator shares with the iterator wrapping it: the reader once the generator has taken it, and whether `return()` has asked it to stop.
+// What a body decoder's generator shares with the iterator wrapping it: the reader once the generator has taken it, and whether `return()` or `throw()` has asked it to stop.
 type BodyReturnState = {
   reader: ReadableStreamDefaultReader<Uint8Array> | null;
   stopped: boolean;
@@ -653,25 +653,32 @@ type BodyReturnState = {
 // The host's `Symbol.asyncDispose`, or `undefined` on a host without explicit resource management; read by name so the module compiles against a lib that does not declare it.
 const ASYNC_DISPOSE: unknown = Reflect.get(Symbol, "asyncDispose");
 
-// A generator queues `return()` behind a pending `next()`, so a resolver that stops iterating while a read waits on a stalled body would wait for more bytes; cancelling the reader first resolves that read as done, the generator sees `stopped` and ends, and the queued `return()` then completes.
-// A `return()` before the first `next()` cancels nothing, because the generator has not taken its reader yet.
+// A generator queues `return()` and `throw()` behind a pending `next()`, so a resolver that stops iterating while a read waits on a stalled body would wait for more bytes; marking the generator `stopped` and cancelling the reader first settles that read, the generator ends there without judging the cancel-induced end as the body's, and the queued call then completes.
+// A read that had already returned a chunk is still decoded, so the pending `next()` receives the first item in it and the queued call lands at that `yield`.
+// A `return()` or `throw()` before the first `next()` cancels nothing, because the generator has not taken its reader yet.
 // Like the generator it stands in for, the wrapper is its own async iterable and, where the host has `Symbol.asyncDispose`, disposes by calling `return()` and resolving `undefined`.
 function cancelBodyOnReturn(
   start: (state: BodyReturnState) => AsyncGenerator,
 ): AsyncIterator<unknown> & AsyncIterable<unknown> {
   const state: BodyReturnState = { reader: null, stopped: false };
   const generator = start(state);
-  const stop = (value?: unknown): Promise<IteratorResult<unknown>> => {
+  const halt = (): void => {
     state.stopped = true;
     if (state.reader !== null) {
       void state.reader.cancel().catch(IGNORE_BODY_CANCEL_FAILURE);
     }
+  };
+  const stop = (value?: unknown): Promise<IteratorResult<unknown>> => {
+    halt();
     return generator.return(value);
   };
   const iterator: AsyncIterator<unknown> & AsyncIterable<unknown> = {
     next: () => generator.next(),
     return: stop,
-    throw: (error?: unknown) => generator.throw(error),
+    throw: (error?: unknown): Promise<IteratorResult<unknown>> => {
+      halt();
+      return generator.throw(error);
+    },
     [Symbol.asyncIterator]: () => iterator,
   };
   if (typeof ASYNC_DISPOSE === "symbol") {
@@ -860,7 +867,7 @@ async function* multipartStreamBodyItems(
       let encapsulations: readonly Uint8Array[];
       try {
         const step = await reader.read();
-        // `return()` cancels the reader to settle this read, so an end it reports is not the body's and must not be judged as a part cut short; a chunk that arrived first is still decoded.
+        // `return()` or `throw()` cancels the reader to settle this read, so an end it reports is not the body's and must not be judged as a part cut short; a chunk that arrived first is still decoded.
         if (state.stopped && step.done) {
           return;
         }
