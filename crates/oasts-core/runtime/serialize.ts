@@ -2610,10 +2610,8 @@ async function* sseEvents(
         if (state.stopped) {
           return;
         }
-        // The abort check precedes the failure here for the same reason it does below: a cancel racing an
-        // in-flight read settles it either way — resolved as done, or rejected with the abort
-        // error, depending on the host — and a caller's cancellation must never reach them dressed
-        // as a mid-stream stream failure. Which of the two happens is not something to depend on.
+        // The abort check precedes the failure here for the same reason it does below: a cancel racing an in-flight read settles it either way — resolved as done, or rejected with the abort error, depending on the host — and a caller's cancellation must never reach them dressed as a mid-stream stream failure.
+        // Which of the two happens is not something to depend on.
         if (signal.aborted) {
           throw signal.reason;
         }
