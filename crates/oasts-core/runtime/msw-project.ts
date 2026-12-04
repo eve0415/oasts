@@ -650,26 +650,39 @@ type BodyReturnState = {
   stopped: boolean;
 };
 
+// The host's `Symbol.asyncDispose`, or `undefined` on a host without explicit resource management; read by name so the module compiles against a lib that does not declare it.
+const ASYNC_DISPOSE: unknown = Reflect.get(Symbol, "asyncDispose");
+
 // A generator queues `return()` behind a pending `next()`, so a resolver that stops iterating while a read waits on a stalled body would wait for more bytes; cancelling the reader first resolves that read as done, the generator sees `stopped` and ends, and the queued `return()` then completes.
 // A `return()` before the first `next()` cancels nothing, because the generator has not taken its reader yet.
-// The wrapper is its own iterable, as the generator it stands in for is.
+// Like the generator it stands in for, the wrapper is its own async iterable and, where the host has `Symbol.asyncDispose`, disposes by calling `return()` and resolving `undefined`.
 function cancelBodyOnReturn(
   start: (state: BodyReturnState) => AsyncGenerator,
 ): AsyncIterator<unknown> & AsyncIterable<unknown> {
   const state: BodyReturnState = { reader: null, stopped: false };
   const generator = start(state);
+  const stop = (value?: unknown): Promise<IteratorResult<unknown>> => {
+    state.stopped = true;
+    if (state.reader !== null) {
+      void state.reader.cancel().catch(IGNORE_BODY_CANCEL_FAILURE);
+    }
+    return generator.return(value);
+  };
   const iterator: AsyncIterator<unknown> & AsyncIterable<unknown> = {
     next: () => generator.next(),
-    return(value?: unknown) {
-      state.stopped = true;
-      if (state.reader !== null) {
-        void state.reader.cancel().catch(IGNORE_BODY_CANCEL_FAILURE);
-      }
-      return generator.return(value);
-    },
+    return: stop,
     throw: (error?: unknown) => generator.throw(error),
     [Symbol.asyncIterator]: () => iterator,
   };
+  if (typeof ASYNC_DISPOSE === "symbol") {
+    Object.defineProperty(iterator, ASYNC_DISPOSE, {
+      value: async (): Promise<void> => {
+        await stop();
+      },
+      writable: true,
+      configurable: true,
+    });
+  }
   return iterator;
 }
 
