@@ -358,16 +358,6 @@ export type ResponseMediaDecoder =
   | MultipartStreamResponseDecoder
   | RawResponseDecoder;
 
-// The decoders that need the whole body in hand. Naming the complement as its own type is what lets
-// the streaming check narrow in both directions, so the buffered path below stays exactly as it was.
-type BufferedResponseDecoder =
-  | 'json'
-  | 'text'
-  | 'binary'
-  | LosslessJsonResponseDecoder
-  | MultipartResponseDecoder
-  | PositionalMultipartResponseDecoder;
-
 function isStreamingResponseDecoder(
   decoder: ResponseMediaDecoder,
 ): decoder is
@@ -2614,14 +2604,36 @@ async function responseBytes(
   }
 }
 
-// What the pre-read media selection carries forward to the buffered decode: the declared media key
-// the result reports, the received media parameters (the multipart boundary lives only there), and
-// the decoder itself, already narrowed to the ones that need the whole body.
-type BufferedSelection = {
-  readonly media: string;
-  readonly parameters: ParsedMediaType['parameters'];
-  readonly decoder: BufferedResponseDecoder;
-};
+// Reads only as far as the first byte: a branch that declares no payload fails on any byte, so the rest of the body is never needed, and an endless one would otherwise never end the read.
+// A body that ends with no bytes, or no body at all, reports `false`; a read failure maps as `responseBytes` maps it.
+async function bodyHasBytes(
+  provenanceUrl: string,
+  response: Response,
+  match: number | ResponseRangeKey | null,
+  signal: AbortSignal,
+): Promise<boolean | ExecutionResult> {
+  if (response.body === null) {
+    return false;
+  }
+  try {
+    const reader = response.body.getReader();
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) {
+        return false;
+      }
+      if (chunk.value.byteLength > 0) {
+        void reader.cancel().catch(IGNORE_BODY_CANCEL_FAILURE);
+        return true;
+      }
+    }
+  } catch (cause) {
+    if (signal.aborted) {
+      return responseAbortFailure(provenanceUrl, response, match, signal.reason);
+    }
+    return decodeFailure(provenanceUrl, response, match, 'response body read failed', cause);
+  }
+}
 
 async function assembleResponse(
   provenanceUrl: string,
@@ -2631,94 +2643,11 @@ async function assembleResponse(
 ): Promise<ExecutionResult> {
   const match = plan === null ? null : responseOutcome(plan);
   const rawContentType = response.headers.get('Content-Type');
-  // Media selection happens here, before a single body byte is read: a streaming branch has to
-  // resolve at the response headers and hand the caller a body nothing has drained. Selection is
-  // pure, so hoisting it changes no failure ordering — the buffered path below consumes what this
-  // decided instead of deciding again, and every one of its failures still fires where it did.
-  let buffered: BufferedSelection | null = null;
-  if (plan !== null && !plan.bodyless && plan.media.length !== 0) {
-    if (response.status === 204 || response.status === 205 || response.status === 304) {
-      return decodeFailure(
-        provenanceUrl,
-        response,
-        match,
-        `bodyless status ${String(response.status)} cannot satisfy declared content for ${plan.match}`,
-      );
-    }
-    const selected = selectedResponseMedia(rawContentType, plan.media);
-    if (selected !== null) {
-      const decoder = selected.entry[1];
-      if (isStreamingResponseDecoder(decoder)) {
-        if (response.body === null) {
-          // A declared stream that carries no body at all is the same contract violation as a
-          // declared payload with no bytes.
-          return decodeFailure(
-            provenanceUrl,
-            response,
-            match,
-            `streaming response branch ${plan.match} received no body`,
-          );
-        }
-        if ('multipartStream' in decoder) {
-          let parts: AsyncIterable<unknown>;
-          try {
-            parts = decoder.multipartStream(
-              response.body,
-              signal,
-              selected.actual.parameters,
-              decoder.plan,
-              decoder.onItem,
-            );
-          } catch (cause) {
-            // The boundary is checked before any byte is read, with the buffered decoder's rule, so both paths refuse the same responses; the unread body is released rather than left open.
-            void response.body.cancel().catch(IGNORE_BODY_CANCEL_FAILURE);
-            return decodeFailure(
-              provenanceUrl,
-              response,
-              match,
-              `response body decoding failed for ${selected.entry[0]}`,
-              cause,
-            );
-          }
-          return matchedResponseResult(
-            plan,
-            response.status,
-            parts,
-            selected.entry[0],
-            responseMeta(provenanceUrl, response),
-          );
-        }
-        return matchedResponseResult(
-          plan,
-          response.status,
-          'sse' in decoder
-            ? decoder.sse(
-                response.body,
-                signal,
-                decoder.onEvent,
-                decoder.data ?? 'json',
-                decoder.onFrame ?? null,
-              )
-            : 'sequence' in decoder
-              ? decoder.sequence(response.body, signal, decoder.framing, decoder.onItem)
-              : decoder.raw(response.body, signal),
-          selected.entry[0],
-          responseMeta(provenanceUrl, response),
-        );
-      }
-      buffered = {
-        media: selected.entry[0],
-        parameters: selected.actual.parameters,
-        decoder,
-      };
-    }
-  }
-
-  const read = await responseBytes(provenanceUrl, response, match, signal);
-  if (!(read instanceof ArrayBuffer)) {
-    return read;
-  }
   if (plan === null) {
+    const read = await responseBytes(provenanceUrl, response, match, signal);
+    if (!(read instanceof ArrayBuffer)) {
+      return read;
+    }
     try {
       const error = await unknownHttpError(read, rawContentType);
       return {
@@ -2739,30 +2668,19 @@ async function assembleResponse(
     }
   }
 
-  if (plan.bodyless) {
-    if (read.byteLength !== 0) {
-      return decodeFailure(
-        provenanceUrl,
-        response,
-        match,
-        `bodyless response branch ${plan.match} received body bytes`,
-      );
+  if (plan.bodyless || plan.media.length === 0) {
+    const hasBytes = await bodyHasBytes(provenanceUrl, response, match, signal);
+    if (typeof hasBytes !== 'boolean') {
+      return hasBytes;
     }
-    return matchedResponseResult(
-      plan,
-      response.status,
-      undefined,
-      null,
-      responseMeta(provenanceUrl, response),
-    );
-  }
-  if (plan.media.length === 0) {
-    if (read.byteLength !== 0) {
+    if (hasBytes) {
       return decodeFailure(
         provenanceUrl,
         response,
         match,
-        `no-payload response branch ${plan.match} received body bytes`,
+        plan.bodyless
+          ? `bodyless response branch ${plan.match} received body bytes`
+          : `no-payload response branch ${plan.match} received body bytes`,
       );
     }
     return matchedResponseResult(
@@ -2774,7 +2692,20 @@ async function assembleResponse(
     );
   }
 
-  if (buffered === null) {
+  if (response.status === 204 || response.status === 205 || response.status === 304) {
+    return decodeFailure(
+      provenanceUrl,
+      response,
+      match,
+      `bodyless status ${String(response.status)} cannot satisfy declared content for ${plan.match}`,
+    );
+  }
+  // Media selection happens before a single body byte is read.
+  // A streaming branch has to resolve at the response headers and hand the caller a body nothing has drained.
+  // A Content-Type that selects nothing fails at once, so its body is cancelled unread rather than drained, and a read failure or an abort that draining would have met is never reached.
+  const selected = selectedResponseMedia(rawContentType, plan.media);
+  if (selected === null) {
+    void response.body?.cancel().catch(IGNORE_BODY_CANCEL_FAILURE);
     return decodeFailure(
       provenanceUrl,
       response,
@@ -2784,21 +2715,84 @@ async function assembleResponse(
         : `response Content-Type ${rawContentType} does not match declared content`,
     );
   }
+  const media = selected.entry[0];
+  const decoder = selected.entry[1];
+  if (isStreamingResponseDecoder(decoder)) {
+    if (response.body === null) {
+      // A declared stream that carries no body at all is the same contract violation as a declared payload with no bytes.
+      return decodeFailure(
+        provenanceUrl,
+        response,
+        match,
+        `streaming response branch ${plan.match} received no body`,
+      );
+    }
+    if ('multipartStream' in decoder) {
+      let parts: AsyncIterable<unknown>;
+      try {
+        parts = decoder.multipartStream(
+          response.body,
+          signal,
+          selected.actual.parameters,
+          decoder.plan,
+          decoder.onItem,
+        );
+      } catch (cause) {
+        // The boundary is checked before any byte is read, with the buffered decoder's rule, so both paths refuse the same responses; the unread body is released rather than left open.
+        void response.body.cancel().catch(IGNORE_BODY_CANCEL_FAILURE);
+        return decodeFailure(
+          provenanceUrl,
+          response,
+          match,
+          `response body decoding failed for ${media}`,
+          cause,
+        );
+      }
+      return matchedResponseResult(
+        plan,
+        response.status,
+        parts,
+        media,
+        responseMeta(provenanceUrl, response),
+      );
+    }
+    return matchedResponseResult(
+      plan,
+      response.status,
+      'sse' in decoder
+        ? decoder.sse(
+            response.body,
+            signal,
+            decoder.onEvent,
+            decoder.data ?? 'json',
+            decoder.onFrame ?? null,
+          )
+        : 'sequence' in decoder
+          ? decoder.sequence(response.body, signal, decoder.framing, decoder.onItem)
+          : decoder.raw(response.body, signal),
+      media,
+      responseMeta(provenanceUrl, response),
+    );
+  }
+
+  const read = await responseBytes(provenanceUrl, response, match, signal);
+  if (!(read instanceof ArrayBuffer)) {
+    return read;
+  }
   try {
     // The multipart decoder is reached only through the descriptor, so a client with no multipart
     // response never links it. It takes the received media parameters because the boundary lives
     // there and nowhere else.
-    const decoder = buffered.decoder;
     const payload = typeof decoder === 'string' || 'json' in decoder
       ? await decodedBody(read, decoder)
       : 'decodeParts' in decoder
-        ? decoder.decodeParts(new Uint8Array(read), buffered.parameters, decoder.plan)
-        : decoder.decode(new Uint8Array(read), buffered.parameters, decoder.plan);
+        ? decoder.decodeParts(new Uint8Array(read), selected.actual.parameters, decoder.plan)
+        : decoder.decode(new Uint8Array(read), selected.actual.parameters, decoder.plan);
     return matchedResponseResult(
       plan,
       response.status,
       payload,
-      buffered.media,
+      media,
       responseMeta(provenanceUrl, response),
     );
   } catch (cause) {
@@ -2806,7 +2800,7 @@ async function assembleResponse(
       provenanceUrl,
       response,
       match,
-      `response body decoding failed for ${buffered.media}`,
+      `response body decoding failed for ${media}`,
       cause,
     );
   }

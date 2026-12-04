@@ -430,6 +430,31 @@ async function callWith(response: Response, descriptor = operation()): Promise<E
   return execute(createTransport({ fetch: async () => response }), descriptor, {});
 }
 
+type StalledBody = {
+  readonly stream: ReadableStream<Uint8Array>;
+  readonly pulls: () => number;
+  readonly cancelledWith: () => readonly unknown[];
+};
+
+/** A body whose server never sends a byte and never ends: any read of it waits forever. */
+function stalledBody(): StalledBody {
+  let pulls = 0;
+  const cancels: unknown[] = [];
+  const stream = new ReadableStream<Uint8Array>(
+    {
+      pull() {
+        pulls += 1;
+        return new Promise<void>(() => {});
+      },
+      cancel(reason: unknown) {
+        cancels.push(reason);
+      },
+    },
+    { highWaterMark: 0 },
+  );
+  return { stream, pulls: () => pulls, cancelledWith: () => cancels };
+}
+
 function sseResponse(body: string, init: ResponseInit = {}): Response {
   return new Response(body, {
     status: 200,
@@ -538,15 +563,32 @@ describe("streaming response branches", () => {
     assert.match(failure.message, /streaming response branch 200 received no body/u);
   });
 
-  test("a Content-Type matching no declared entry still fails after the body is read", async () => {
-    const result = await callWith(
-      sseResponse("data: 1\n\n", { headers: { "Content-Type": "text/plain" } }),
-    );
+  for (const [label, headers, message] of [
+    [
+      "a Content-Type matching no declared entry",
+      { "Content-Type": "text/plain" },
+      "response Content-Type text/plain does not match declared content",
+    ],
+    [
+      "a Content-Type that does not parse",
+      { "Content-Type": "text/event-stream; charset" },
+      "response Content-Type text/event-stream; charset does not match declared content",
+    ],
+    ["a missing Content-Type", {}, "response Content-Type is missing for a declared payload"],
+  ] as const) {
+    test(`${label} fails at once and cancels the body unread`, NEVER_HANGS, async () => {
+      const body = stalledBody();
+      const response = new Response(body.stream, { status: 200, headers });
 
-    const failure = responseFailure(result);
-    assert.ok(failure.outcome === "response-decode");
-    assert.match(failure.message, /does not match declared content/u);
-  });
+      const failure = responseFailure(await callWith(response));
+      await settle();
+
+      assert.ok(failure.outcome === "response-decode");
+      assert.equal(failure.message, message);
+      assert.equal(body.pulls(), 0);
+      assert.deepEqual(body.cancelledWith(), [undefined]);
+    });
+  }
 
   test("a carried decoder that is neither sse nor raw still takes the buffered path", async () => {
     const result = await callWith(
