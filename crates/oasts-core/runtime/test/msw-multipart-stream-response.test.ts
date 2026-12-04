@@ -638,7 +638,9 @@ describe("MSW multipart stream parts whose resolver selects the media", () => {
     );
     await assert.rejects(
       encoded(framed, [{ body: ENCODER.encode("--in--"), contentType: "multipart/mixed" }]),
-      /part 0 contentType must name the boundary of the multipart body it carries/u,
+      new TypeError(
+        "multipart stream part 0 contentType must name a valid boundary of the multipart body it carries",
+      ),
     );
   });
 });

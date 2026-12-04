@@ -661,7 +661,7 @@ function selectedStreamMedia(
         !actual.parameters.some(([parameter]) => parameter === "boundary")
       ) {
         throw new TypeError(
-          `multipart stream part ${index} contentType must name the boundary of the multipart body it carries`,
+          `multipart stream part ${index} contentType must name a valid boundary of the multipart body it carries`,
         );
       }
       return { concrete: serializeWireMediaType(actual), index: position };
