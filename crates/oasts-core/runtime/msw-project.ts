@@ -1895,7 +1895,7 @@ function concretePartMedia(contentType: string | undefined): ParsedMediaType | n
   return actual === null || actual.type === "*" || actual.subtype === "*" ? null : actual;
 }
 
-// The declared media every part is decoded under, as the client decodes a response part: its own type and subtype whatever the parameters on either side, since every media of one type and subtype takes the same payload and a multipart part's boundary is its sender's choice, then a range of its type, then `*/*`, the first declared winning a tie; -1 when none matches.
+// The declared media every part is decoded under, scored as the client scores a response part it decodes by its media, though over a strictly parsed Content-Type: its own type and subtype whatever the parameters on either side, since every media of one type and subtype takes the same payload and a multipart part's boundary is its sender's choice, then a range of its type, then `*/*`, the first declared winning a tie; -1 when none matches.
 function partMediaIndex(actual: ParsedMediaType, admitted: readonly string[]): number {
   let selected = -1;
   let selectedScore = -1;
