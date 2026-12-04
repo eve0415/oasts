@@ -812,7 +812,7 @@ export async function encodeMultipart(
 
 /**
  * Whether `boundary` is one RFC 2046 §5.1.1 allows: 1 to 70 characters from `bchars` (digits, ASCII letters, space and `'()+_,-./:=?`), not ending in a space.
- * It is the parameter's value after any quoting is undone. A multipart response's boundary, a nested part's, and the boundary a caller names for a part whose listed media is a concrete multipart type are checked here, in a region every client carries; a part sent under a wildcard range is not.
+ * It is the parameter's value after any quoting is undone. A multipart response's boundary, a nested part's, the boundary a caller names for a part whose listed media is a concrete multipart type, and a multipart boundary a caller names for a content-discriminated body whose arm sends the caller's bytes are checked here, in a region every client carries; a part sent under a wildcard range is not, and neither is a missing boundary on such a body.
  */
 export function validMultipartBoundary(boundary: string): boolean {
   return /^[\w'()+,\-./:=? ]{0,69}[\w'()+,\-./:=?]$/u.test(boundary);

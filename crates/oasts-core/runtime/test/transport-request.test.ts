@@ -24,6 +24,7 @@ import {
   serializePathSimple,
   serializeQueryFormExplode,
 } from "../serialize.ts";
+import { MULTIPART_BOUNDARY_VECTORS } from "./vectors-multipart-boundary.ts";
 
 function operation(overrides: Partial<OperationDescriptor> = {}): OperationDescriptor {
   return {
@@ -726,6 +727,74 @@ describe("request serialization and fetch contract", () => {
     assert.deepEqual(
       requests.map((request) => request.headers.get("content-type")),
       ["multipart/mixed; boundary=abc", "multipart/related; boundary=abc"],
+    );
+  });
+
+  test("a byte arm of a content-discriminated body takes only a boundary RFC 2046 allows, against the shared boundary vectors", async () => {
+    const requests: Request[] = [];
+    const transport = createTransport({
+      fetch: async (request) => {
+        requests.push(request);
+        return new Response();
+      },
+    });
+    const body = new TextEncoder().encode("--a\r\n\r\nx\r\n--a--");
+    const descriptor = operation({
+      method: "POST",
+      body: discriminatedBody([
+        ["application/json", jsonBody("application/json")],
+        ["multipart/mixed", binaryBody("multipart/mixed")],
+        ["multipart/*", binaryBody("multipart/*")],
+        ["*/*", binaryBody("*/*")],
+      ]),
+    });
+    const send = (contentType: string) =>
+      execute(transport, descriptor, { body: { contentType, body } });
+
+    for (const vector of MULTIPART_BOUNDARY_VECTORS) {
+      // Quoted, so the media-type parser reads every vector's boundary, an inner space included; a value it still cannot read is refused before the boundary rule sees it.
+      const quoted = vector.boundary.replaceAll(/["\\]/gu, "\\$&");
+      const before = requests.length;
+      const result = await send(`multipart/related; boundary="${quoted}"`);
+      if (vector.valid) {
+        assert.equal(requests.length, before + 1, vector.description);
+        continue;
+      }
+      assert.equal(requests.length, before, vector.description);
+      const failure = requestFailure(result);
+      assert.equal(failure.outcome, "request-encode", vector.description);
+      assert.ok(
+        [
+          "contentType must name a valid boundary of the multipart body it carries",
+          "contentType must be a well-formed concrete media type",
+        ].includes(failure.outcome === "request-encode" ? failure.message : ""),
+        vector.description,
+      );
+    }
+    // A missing boundary still sends, under the concrete arm that cannot carry one, as a single-media byte body does.
+    const before = requests.length;
+    await send("multipart/mixed");
+    assert.equal(requests.length, before + 1);
+    assert.equal(requests.at(-1)?.headers.get("content-type"), "multipart/mixed");
+    // A `boundary` parameter on a type that is not multipart frames nothing, so the rule does not reach it.
+    await send('application/octet-stream; boundary="a@b"');
+    assert.equal(requests.length, before + 2);
+    assert.equal(
+      requests.at(-1)?.headers.get("content-type"),
+      'application/octet-stream; boundary="a@b"',
+    );
+    // A boundary on the selected type of an arm that frames its own bytes is dropped, so it is not checked.
+    await execute(
+      transport,
+      operation({
+        method: "POST",
+        body: discriminatedBody([["multipart/*", multipartBody(vectorOneFields)]]),
+      }),
+      { body: { contentType: 'multipart/form-data; boundary="a@b"', body: vectorOneInput() } },
+    );
+    assert.equal(
+      requests.at(-1)?.headers.get("content-type"),
+      "multipart/form-data; boundary=oxb-2e3babebf8f4063be0a8da57",
     );
   });
 

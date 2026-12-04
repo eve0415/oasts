@@ -2206,13 +2206,16 @@ export function discriminatedBody(
     // The selected concrete type replaces the arm's declared one, but everything else the arm
     // decided about the body — `duplex` and `release` for a streaming arm — has to survive the swap.
     // A multipart arm frames its own bytes, so it built its Content-Type from the selected type plus a boundary the selected type does not carry, and that one stands.
-    // An arm sending the caller's bytes under the caller's own boundary sends the selected type, as every other arm does.
+    // An arm sending the caller's bytes under the caller's own boundary sends the selected type, as every other arm does, refusing a multipart boundary RFC 2046 §5.1.1 does not allow, which no receiver has to read; a selected type with no boundary is sent as it is, as a byte body of one media type is.
+    const named = boundaryParameter(selected.concrete);
     const boundary = boundaryParameter(encoded.contentType);
-    const contentType =
-      boundary === undefined || boundary === boundaryParameter(selected.concrete)
-        ? selected.concrete
-        : encoded.contentType;
-    return { ...encoded, contentType };
+    if (boundary !== undefined && boundary !== named) {
+      return encoded;
+    }
+    if (named !== undefined && selected.concrete.startsWith('multipart/') && !validMultipartBoundary(named)) {
+      throw new TypeError('contentType must name a valid boundary of the multipart body it carries');
+    }
+    return { ...encoded, contentType: selected.concrete };
   };
 }
 
