@@ -9,13 +9,23 @@ const ENCODER = new TextEncoder();
 // A `return()` queued behind a read that never settles fails on this bound instead of hanging the run.
 const NEVER_HANGS = { timeout: 10_000 } as const;
 const RETURNED = "stopped by the consumer";
+const ABORTED = "aborted by the caller";
 
 type Decoder = {
   readonly name: string;
-  readonly decode: (body: ReadableStream<Uint8Array>) => AsyncIterable<unknown>;
+  readonly decode: (
+    body: ReadableStream<Uint8Array>,
+    signal?: AbortSignal,
+  ) => AsyncIterable<unknown>;
   // One complete item followed by the start of another, which only more bytes or the end of the body would complete.
   readonly chunk: string;
   readonly first: unknown;
+  // A chunk that completes exactly the first item, and chunks that, after it, complete exactly the second item, the second and third items, and no item at all.
+  readonly head: string;
+  readonly tail: string;
+  readonly pair: string;
+  readonly partial: string;
+  readonly second: unknown;
   // A whole body of two items, ended as the decoder expects, and the items it decodes to.
   readonly complete: string;
   readonly items: readonly unknown[];
@@ -26,59 +36,96 @@ type Decoder = {
 const DECODERS: readonly Decoder[] = [
   {
     name: "decodeJsonSequence (JSON Lines)",
-    decode: (body) => decodeJsonSequence(body, new AbortController().signal, "json-lines", null),
+    decode: (body, signal = new AbortController().signal) =>
+      decodeJsonSequence(body, signal, "json-lines", null),
     chunk: '{"a":1}\n{"b"',
     first: { a: 1 },
+    head: '{"a":1}\n',
+    tail: '{"b":2}\n',
+    pair: '{"b":2}\n{"c":3}\n',
+    partial: '{"b"',
+    second: { b: 2 },
     complete: '{"a":1}\n{"b":2}\n',
     items: [{ a: 1 }, { b: 2 }],
   },
   {
     name: "decodeJsonSequence (JSON text sequence)",
-    decode: (body) => decodeJsonSequence(body, new AbortController().signal, "json-seq", null),
+    decode: (body, signal = new AbortController().signal) =>
+      decodeJsonSequence(body, signal, "json-seq", null),
     chunk: '\u001e{"a":1}\n\u001e{"b":2}',
     first: { a: 1 },
+    // A record ends at the record separator that starts the next one.
+    head: '\u001e{"a":1}\n\u001e',
+    tail: '{"b":2}\n\u001e',
+    pair: '{"b":2}\n\u001e{"c":3}\n\u001e',
+    partial: '{"b":2}\n',
+    second: { b: 2 },
     complete: '\u001e{"a":1}\n\u001e{"b":2}\n',
     items: [{ a: 1 }, { b: 2 }],
   },
   {
     name: "decodeSseStream",
-    decode: (body) => decodeSseStream(body, new AbortController().signal, null),
+    decode: (body, signal = new AbortController().signal) => decodeSseStream(body, signal, null),
     chunk: "data: 1\n\ndata: 2",
     first: { data: 1 },
+    head: "data: 1\n\n",
+    tail: "data: 2\n\n",
+    pair: "data: 2\n\ndata: 3\n\n",
+    partial: "data: 2",
+    second: { data: 2 },
     complete: "data: 1\n\ndata: 2\n\n",
     items: [{ data: 1 }, { data: 2 }],
   },
   {
     name: "decodeMultipartStream",
-    decode: (body) =>
+    decode: (body, signal = new AbortController().signal) =>
       decodeMultipartStream(
         body,
-        new AbortController().signal,
+        signal,
         [["boundary", "b"]],
         { slot: DEFAULT_SLOT, limit: MULTIPART_STREAM_DEFAULT_LIMIT },
         null,
       ),
     chunk: "--b\r\n\r\none\r\n--b\r\n\r\ntw",
     first: ENCODER.encode("one"),
+    // A part ends at the delimiter after it, and each of these parts has an empty header block.
+    head: "--b\r\n\r\none\r\n--b\r\n",
+    tail: "\r\ntwo\r\n--b\r\n",
+    pair: "\r\ntwo\r\n--b\r\n\r\nthree\r\n--b\r\n",
+    partial: "\r\ntw",
+    second: ENCODER.encode("two"),
     complete: "--b\r\n\r\none\r\n--b\r\n\r\ntwo\r\n--b--\r\n",
     items: [ENCODER.encode("one"), ENCODER.encode("two")],
   },
 ];
 
-type StalledSource = { readonly stream: ReadableStream<Uint8Array>; readonly cancelled: unknown[] };
+type StalledSource = {
+  readonly stream: ReadableStream<Uint8Array>;
+  readonly cancelled: unknown[];
+  // Delivers one more chunk, settling a read that is waiting for it.
+  readonly enqueue: (chunk: string) => void;
+};
 
-/** A body that delivers one chunk and then neither ends nor fails, logging every cancel reason it receives. */
-function stalledSource(chunk: string): StalledSource {
+/** A body that delivers its chunks and then neither ends nor fails unless more are enqueued, logging every cancel reason it receives. */
+function stalledSource(...chunks: string[]): StalledSource {
   const cancelled: unknown[] = [];
+  let source: ReadableStreamDefaultController<Uint8Array> | null = null;
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
-      controller.enqueue(ENCODER.encode(chunk));
+      source = controller;
+      for (const chunk of chunks) {
+        controller.enqueue(ENCODER.encode(chunk));
+      }
     },
     cancel(reason: unknown) {
       cancelled.push(reason);
     },
   });
-  return { stream, cancelled };
+  const enqueue = (chunk: string): void => {
+    assert.ok(source !== null);
+    source.enqueue(ENCODER.encode(chunk));
+  };
+  return { stream, cancelled, enqueue };
 }
 
 /** A body that delivers one chunk and then ends. */
@@ -149,6 +196,103 @@ describe("return() on a stream decoder", () => {
         assert.deepEqual(source.cancelled, [[undefined, "done"]]);
       },
     );
+
+    test(
+      `${decoder.name}: a chunk already read when return() is called still yields its item`,
+      NEVER_HANGS,
+      async () => {
+        // The second chunk is queued, so the second read takes it at once and has it before return() cancels the body.
+        const source = stalledSource(decoder.head, decoder.tail);
+        const iterator = decoder.decode(source.stream)[Symbol.asyncIterator]();
+        assert.deepEqual(await iterator.next(), { done: false, value: decoder.first });
+        const pending = iterator.next();
+        assert.ok(iterator.return !== undefined);
+        const returned = iterator.return();
+        assert.deepEqual(await Promise.all([pending, returned]), [
+          { done: false, value: decoder.second },
+          { done: true, value: undefined },
+        ]);
+        assert.deepEqual(source.cancelled, [undefined]);
+        assert.deepEqual(await iterator.next(), { done: true, value: undefined });
+      },
+    );
+
+    test(
+      `${decoder.name}: a chunk of two items arriving under a pending next() yields the first, and return() ends the stream there`,
+      NEVER_HANGS,
+      async () => {
+        const source = stalledSource(decoder.head);
+        const iterator = decoder.decode(source.stream)[Symbol.asyncIterator]();
+        assert.deepEqual(await iterator.next(), { done: false, value: decoder.first });
+        const pending = await parkedNext(iterator);
+        source.enqueue(decoder.pair);
+        assert.ok(iterator.return !== undefined);
+        const returned = iterator.return(RETURNED);
+        assert.deepEqual(await Promise.all([pending.result, returned]), [
+          { done: false, value: decoder.second },
+          { done: true, value: RETURNED },
+        ]);
+        assert.deepEqual(source.cancelled, [undefined]);
+        assert.deepEqual(await iterator.next(), { done: true, value: undefined });
+      },
+    );
+
+    for (const order of ["abort, then return()", "return(), then abort"] as const) {
+      // The cancel reason the body receives is that of whichever came first.
+      const cancelledWith = order === "abort, then return()" ? ABORTED : undefined;
+      const stopBoth = (
+        controller: AbortController,
+        iterator: AsyncIterator<unknown>,
+      ): Promise<IteratorResult<unknown>> => {
+        assert.ok(iterator.return !== undefined);
+        if (order === "abort, then return()") {
+          controller.abort(ABORTED);
+          return iterator.return(RETURNED);
+        }
+        const returned = iterator.return(RETURNED);
+        controller.abort(ABORTED);
+        return returned;
+      };
+
+      test(
+        `${decoder.name}: ${order} in the tick a chunk of two items arrives yields the first, never the abort reason`,
+        NEVER_HANGS,
+        async () => {
+          const controller = new AbortController();
+          const source = stalledSource(decoder.head);
+          const iterator = decoder.decode(source.stream, controller.signal)[Symbol.asyncIterator]();
+          assert.deepEqual(await iterator.next(), { done: false, value: decoder.first });
+          const pending = await parkedNext(iterator);
+          source.enqueue(decoder.pair);
+          const returned = stopBoth(controller, iterator);
+          assert.deepEqual(await Promise.all([pending.result, returned]), [
+            { done: false, value: decoder.second },
+            { done: true, value: RETURNED },
+          ]);
+          assert.deepEqual(source.cancelled, [cancelledWith]);
+          assert.deepEqual(await iterator.next(), { done: true, value: undefined });
+        },
+      );
+
+      test(
+        `${decoder.name}: ${order} in the tick a chunk completing no item arrives settles as done, never the abort reason`,
+        NEVER_HANGS,
+        async () => {
+          const controller = new AbortController();
+          const source = stalledSource(decoder.head);
+          const iterator = decoder.decode(source.stream, controller.signal)[Symbol.asyncIterator]();
+          assert.deepEqual(await iterator.next(), { done: false, value: decoder.first });
+          const pending = await parkedNext(iterator);
+          source.enqueue(decoder.partial);
+          const returned = stopBoth(controller, iterator);
+          assert.deepEqual(await Promise.all([pending.result, returned]), [
+            { done: true, value: undefined },
+            { done: true, value: RETURNED },
+          ]);
+          assert.deepEqual(source.cancelled, [cancelledWith]);
+        },
+      );
+    }
 
     test(`${decoder.name}: before the first next(), leaves the body untouched`, async () => {
       const source = stalledSource(decoder.chunk);

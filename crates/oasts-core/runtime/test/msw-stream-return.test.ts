@@ -20,6 +20,11 @@ type Decoder = {
   // One complete item followed by the start of another, which only more bytes or the end of the body would complete.
   readonly chunk: string;
   readonly first: unknown;
+  // A chunk that completes exactly the first item, and chunks that, after it, complete exactly the second item and the second and third items.
+  readonly head: string;
+  readonly tail: string;
+  readonly pair: string;
+  readonly second: unknown;
   // A whole body of two items, ended as the decoder expects, and the items it decodes to.
   readonly complete: string;
   readonly items: readonly unknown[];
@@ -32,6 +37,10 @@ const DECODERS: readonly Decoder[] = [
     decode: (body) => decodeSequenceBody(body, "json-lines", BODY_SOURCE),
     chunk: '{"a":1}\n{"b"',
     first: { a: 1 },
+    head: '{"a":1}\n',
+    tail: '{"b":2}\n',
+    pair: '{"b":2}\n{"c":3}\n',
+    second: { b: 2 },
     complete: '{"a":1}\n{"b":2}\n',
     items: [{ a: 1 }, { b: 2 }],
   },
@@ -40,6 +49,11 @@ const DECODERS: readonly Decoder[] = [
     decode: (body) => decodeSequenceBody(body, "json-seq", BODY_SOURCE),
     chunk: '\u001e{"a":1}\n\u001e{"b":2}',
     first: { a: 1 },
+    // A record ends at the record separator that starts the next one.
+    head: '\u001e{"a":1}\n\u001e',
+    tail: '{"b":2}\n\u001e',
+    pair: '{"b":2}\n\u001e{"c":3}\n\u001e',
+    second: { b: 2 },
     complete: '\u001e{"a":1}\n\u001e{"b":2}\n',
     items: [{ a: 1 }, { b: 2 }],
   },
@@ -62,26 +76,44 @@ const DECODERS: readonly Decoder[] = [
     chunk:
       "--frame\r\nContent-Type: image/jpeg\r\n\r\na\r\n--frame\r\nContent-Type: image/jpeg\r\n\r\nb",
     first: ENCODER.encode("a"),
+    // A part ends at the delimiter after it.
+    head: "--frame\r\nContent-Type: image/jpeg\r\n\r\na\r\n--frame\r\n",
+    tail: "Content-Type: image/jpeg\r\n\r\nb\r\n--frame\r\n",
+    pair: "Content-Type: image/jpeg\r\n\r\nb\r\n--frame\r\nContent-Type: image/jpeg\r\n\r\nc\r\n--frame\r\n",
+    second: ENCODER.encode("b"),
     complete:
       "--frame\r\nContent-Type: image/jpeg\r\n\r\na\r\n--frame\r\nContent-Type: image/jpeg\r\n\r\nb\r\n--frame--\r\n",
     items: [ENCODER.encode("a"), ENCODER.encode("b")],
   },
 ];
 
-type StalledSource = { readonly stream: ReadableStream<Uint8Array>; readonly cancelled: unknown[] };
+type StalledSource = {
+  readonly stream: ReadableStream<Uint8Array>;
+  readonly cancelled: unknown[];
+  // Delivers one more chunk, settling a read that is waiting for it.
+  readonly enqueue: (chunk: string) => void;
+};
 
-/** A body that delivers one chunk and then neither ends nor fails, logging every cancel reason it receives. */
-function stalledSource(chunk: string): StalledSource {
+/** A body that delivers its chunks and then neither ends nor fails unless more are enqueued, logging every cancel reason it receives. */
+function stalledSource(...chunks: string[]): StalledSource {
   const cancelled: unknown[] = [];
+  let source: ReadableStreamDefaultController<Uint8Array> | null = null;
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
-      controller.enqueue(ENCODER.encode(chunk));
+      source = controller;
+      for (const chunk of chunks) {
+        controller.enqueue(ENCODER.encode(chunk));
+      }
     },
     cancel(reason: unknown) {
       cancelled.push(reason);
     },
   });
-  return { stream, cancelled };
+  const enqueue = (chunk: string): void => {
+    assert.ok(source !== null);
+    source.enqueue(ENCODER.encode(chunk));
+  };
+  return { stream, cancelled, enqueue };
 }
 
 /** A body that delivers one chunk and then ends. */
@@ -150,6 +182,46 @@ describe("return() on an MSW request body decoder", () => {
         // The body is cancelled once both branches are, with both reasons: the decoder's cancel of its branch, then this one.
         await kept.cancel("done");
         assert.deepEqual(source.cancelled, [[undefined, "done"]]);
+      },
+    );
+
+    test(
+      `${decoder.name}: a chunk already read when return() is called still yields its item`,
+      NEVER_HANGS,
+      async () => {
+        // The second chunk is queued, so the second read takes it at once and has it before return() cancels the body.
+        const source = stalledSource(decoder.head, decoder.tail);
+        const iterator = decoder.decode(source.stream)[Symbol.asyncIterator]();
+        assert.deepEqual(await iterator.next(), { done: false, value: decoder.first });
+        const pending = iterator.next();
+        assert.ok(iterator.return !== undefined);
+        const returned = iterator.return();
+        assert.deepEqual(await Promise.all([pending, returned]), [
+          { done: false, value: decoder.second },
+          { done: true, value: undefined },
+        ]);
+        assert.deepEqual(source.cancelled, [undefined]);
+        assert.deepEqual(await iterator.next(), { done: true, value: undefined });
+      },
+    );
+
+    test(
+      `${decoder.name}: a chunk of two items arriving under a pending next() yields the first, and return() ends the stream there`,
+      NEVER_HANGS,
+      async () => {
+        const source = stalledSource(decoder.head);
+        const iterator = decoder.decode(source.stream)[Symbol.asyncIterator]();
+        assert.deepEqual(await iterator.next(), { done: false, value: decoder.first });
+        const pending = await parkedNext(iterator);
+        source.enqueue(decoder.pair);
+        assert.ok(iterator.return !== undefined);
+        const returned = iterator.return(RETURNED);
+        assert.deepEqual(await Promise.all([pending.result, returned]), [
+          { done: false, value: decoder.second },
+          { done: true, value: RETURNED },
+        ]);
+        assert.deepEqual(source.cancelled, [undefined]);
+        assert.deepEqual(await iterator.next(), { done: true, value: undefined });
       },
     );
 

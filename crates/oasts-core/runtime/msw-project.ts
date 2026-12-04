@@ -609,8 +609,8 @@ async function* sequenceBodyItems(
       let done: boolean;
       try {
         const step = await reader.read();
-        // `return()` cancels the reader to settle this read, so the end it reports is not the body's and must not flush a record the cancel cut short.
-        if (state.stopped) {
+        // `return()` cancels the reader to settle this read, so an end it reports is not the body's and must not flush a record the cancel cut short; a chunk that arrived first is still decoded.
+        if (state.stopped && step.done) {
           return;
         }
         done = step.done;
@@ -860,8 +860,8 @@ async function* multipartStreamBodyItems(
       let encapsulations: readonly Uint8Array[];
       try {
         const step = await reader.read();
-        // `return()` cancels the reader to settle this read, so the end it reports is not the body's and must not be judged as a part cut short.
-        if (state.stopped) {
+        // `return()` cancels the reader to settle this read, so an end it reports is not the body's and must not be judged as a part cut short; a chunk that arrived first is still decoded.
+        if (state.stopped && step.done) {
           return;
         }
         encapsulations = step.done ? framer.finish() : framer.push(step.value);

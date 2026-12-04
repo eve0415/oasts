@@ -1687,6 +1687,8 @@ async function* multipartStreamItems(
   const reader = body.getReader();
   state.reader = reader;
   const abort = abortCancel(signal, reader);
+  // Once `return()` has stopped the stream the caller's abort no longer applies, so a chunk that had already arrived is still delivered and the stream then ends at the next `yield` or read instead of rejecting with the abort reason.
+  const aborted = (): boolean => signal.aborted && !state.stopped;
   let itemsYielded = 0;
   let index = 0;
   try {
@@ -1701,12 +1703,12 @@ async function* multipartStreamItems(
         }
         throw multipartStreamFailure(itemsYielded, cause);
       }
-      // `return()` cancels the reader to settle this read, so the end it reports is not the body's and must not be judged as a part cut short.
-      if (state.stopped) {
+      // `return()` cancels the reader to settle this read, so an end it reports is not the body's and must not be judged as a part cut short; a chunk that arrived first is still decoded.
+      if (state.stopped && step.done) {
         return;
       }
       // Cancelling on abort is what settles the read, so an aborted stream arrives here as a completed one.
-      if (signal.aborted) {
+      if (aborted()) {
         throw signal.reason;
       }
       let encapsulations: readonly Uint8Array[];
@@ -1717,7 +1719,7 @@ async function* multipartStreamItems(
       }
       for (const encapsulation of encapsulations) {
         // Re-checked per part, so a consumer that aborts while handling one part does not receive the rest of the same chunk.
-        if (signal.aborted) {
+        if (aborted()) {
           throw signal.reason;
         }
         let item: unknown;
@@ -1732,7 +1734,7 @@ async function* multipartStreamItems(
         itemsYielded = saturatingAdd(itemsYielded, 1);
       }
       // A consumer that aborted while handling the last part of a chunk is told so whatever follows that part in the chunk.
-      if (signal.aborted) {
+      if (aborted()) {
         throw signal.reason;
       }
       // The epilogue after the close delimiter is never read, and a pending framing error is raised without waiting for another chunk.
@@ -2231,6 +2233,8 @@ async function* sequenceItems(
   const reader = body.getReader();
   state.reader = reader;
   const abort = abortCancel(signal, reader);
+  // Once `return()` has stopped the stream the caller's abort no longer applies, so a chunk that had already arrived is still delivered and the stream then ends at the next `yield` or read instead of rejecting with the abort reason.
+  const aborted = (): boolean => signal.aborted && !state.stopped;
   let itemsYielded = 0;
   try {
     for (;;) {
@@ -2244,12 +2248,12 @@ async function* sequenceItems(
         }
         throw sequenceStreamFailure(itemsYielded, cause);
       }
-      // `return()` cancels the reader to settle this read, so the end it reports is not the body's and must not flush a record the cancel cut short.
-      if (state.stopped) {
+      // `return()` cancels the reader to settle this read, so an end it reports is not the body's and must not flush a record the cancel cut short; a chunk that arrived first is still decoded.
+      if (state.stopped && step.done) {
         return;
       }
       // Cancelling on abort is what settles the read, so an aborted stream arrives here as a completed one.
-      if (signal.aborted) {
+      if (aborted()) {
         throw signal.reason;
       }
       let records: readonly string[];
@@ -2260,7 +2264,7 @@ async function* sequenceItems(
       }
       for (const record of records) {
         // Re-checked per record, so a consumer that aborts while handling one item does not receive the rest of the same chunk.
-        if (signal.aborted) {
+        if (aborted()) {
           throw signal.reason;
         }
         let item: unknown;
@@ -2585,6 +2589,8 @@ async function* sseEvents(
   const reader = body.getReader();
   state.reader = reader;
   const abort = abortCancel(signal, reader);
+  // Once `return()` has stopped the stream the caller's abort no longer applies, so a chunk that had already arrived is still delivered and the stream then ends at the next `yield` or read instead of rejecting with the abort reason.
+  const aborted = (): boolean => signal.aborted && !state.stopped;
   let eventsYielded = 0;
   try {
     for (;;) {
@@ -2601,15 +2607,12 @@ async function* sseEvents(
         }
         throw sseStreamFailure(eventsYielded, cause);
       }
-      // `return()` cancels the reader to settle this read, so the end it reports is not the body's.
-      if (state.stopped) {
-        return;
-      }
       // Before the done check: cancelling on abort is what settles the read, so an aborted stream
       // arrives here as a completed one and must reject with the caller's own reason.
-      if (signal.aborted) {
+      if (aborted()) {
         throw signal.reason;
       }
+      // This is also how the end that `return()` causes by cancelling the reader ends the stream: an event stream flushes nothing at its end, so that end needs no check of its own.
       if (step.done) {
         return;
       }
@@ -2617,7 +2620,7 @@ async function* sseEvents(
         // One chunk can carry several complete frames, and the caller may abort while its loop body
         // is handling the first. Re-checked per frame, not per read, so a cancelled consumer's body
         // does not run again for events that happened to arrive in the same chunk.
-        if (signal.aborted) {
+        if (aborted()) {
           throw signal.reason;
         }
         let event: unknown;
