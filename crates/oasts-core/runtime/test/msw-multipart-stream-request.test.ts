@@ -589,6 +589,41 @@ describe("MSW streamed multipart request body reading", () => {
     },
   );
 
+  test(
+    "a part the header reader refuses on a branch of a teed body reaches the resolver, though its cancel never settles",
+    NEVER_HANGS,
+    async () => {
+      // The body stays open: a tee settles a branch's cancel once its source closes or errors, which would hide a teardown that waits on it.
+      const log: PullLog = { pulls: 0, cancelled: [] };
+      const [read, kept] = pulledBody(
+        [u8("--frame\r\nContent-Type image/jpeg\r\n\r\na\r\n--frame--")],
+        "never",
+        log,
+      ).tee();
+      const items: unknown[] = [];
+      await assert.rejects(
+        (async () => {
+          for await (const item of decodeMultipartStreamBody(
+            read,
+            "frame",
+            { part: IMAGE_PART, limit: MULTIPART_STREAM_DEFAULT_LIMIT },
+            BODY_SOURCE,
+          )) {
+            items.push(item);
+          }
+        })(),
+        (error: unknown) => {
+          assertHandlerError(error, 0, "multipart part header field is malformed", "teed");
+          return true;
+        },
+      );
+      assert.deepEqual(items, []);
+      assert.deepEqual(log.cancelled, []);
+      await kept.cancel("done");
+      assert.deepEqual(log.cancelled, [[undefined, "done"]]);
+    },
+  );
+
   test("a read failure fails the stream at the part it interrupted", async () => {
     const log: PullLog = { pulls: 0, cancelled: [] };
     const items: unknown[] = [];
