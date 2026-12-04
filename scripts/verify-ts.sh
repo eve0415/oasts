@@ -495,7 +495,7 @@ pnpm exec tsc --strict --noEmit --skipLibCheck false --target es2022 --module es
 echo "compile-assert matrix ok: validators-readonly-3.1"
 
 # Runs one conformance runner and fails unless every test it registered ran and passed.
-# A zero exit from `node --test` cannot tell a full run from one that checked nothing: it exits 0 when its arguments match no file, and a runner whose generated root is missing registers one skipped test.
+# A zero exit from `node --test` cannot tell a full run from one that checked nothing: it exits 0 when its arguments match no file, a runner whose generated root is missing registers one skipped test, and a file that reports no test of its own (it registered none, or its process exited before reporting) shows up as one passing test named after the file.
 #
 # Args: slug message runner — the environment pointing the runner at its trees comes as prefix assignments on the call, which bash exports to the node process.
 run_conformance() {
@@ -507,6 +507,10 @@ run_conformance() {
   pass=$(awk '/^# pass [0-9]+$/ { n = $3 } END { print n + 0 }' "$tap")
   if ((tests == 0 || pass != tests)); then
     echo "verify-ts: $message passed $pass of $tests registered tests; every registered test has to run and pass" >&2
+    exit 1
+  fi
+  if grep -qxF "# Subtest: $runner" "$tap"; then
+    echo "verify-ts: $message reported no test of its own; $runner registered none or exited before reporting" >&2
     exit 1
   fi
   echo "$message ok ($pass tests)"
