@@ -2,11 +2,8 @@
 // harness that drives the frozen vectors in ./vectors-validators-conformance.ts against a freshly
 // generated showcase output tree, and it may be adjusted as the emitter lands.
 //
-// Locating the output: set OASTS_VALIDATORS_GENERATED_ROOT to the generated root (the directory that
-// contains `validators/` and `types/`) produced by generating fixtures/validators-showcase-3.1 with
-// a validators-enabled config. When the variable is unset or that tree has no `validators/`
-// directory yet, every conformance test is skipped with a diagnostic, so `node --test` over this
-// directory stays green before the emitter exists.
+// Locating the output: set OASTS_VALIDATORS_GENERATED_ROOT to the generated root (the directory that contains `validators/` and `types/`) produced by generating fixtures/validators-showcase-3.1 with a validators-enabled config.
+// When the variable is unset or that tree has no `validators/` directory, the suite registers one skipped test with a diagnostic; scripts/verify-ts.sh rejects any run that skips, so a gate run cannot pass that way.
 //
 // The generated validators import their siblings with `.js` specifiers over on-disk `.ts` files, so
 // this runner reuses ../test-e2e/resolve-generated.mjs to retry a failing `.js` resolution at the
@@ -231,9 +228,13 @@ if (generatedRoot === undefined || validatorsDir === undefined || !existsSync(va
         ? (await import("./vectors-validators-webhooks-conformance.ts")).cases
         : (await import("./vectors-validators-conformance.ts")).cases;
 
+  // A suite that registers no tests passes, so the cases are counted as they run and the count is asserted last.
+  let ran = 0;
+
   for (const testCase of cases) {
     test(testCase.id, () => {
       runCase(testCase, validators);
+      ran += 1;
     });
   }
 
@@ -274,4 +275,10 @@ if (generatedRoot === undefined || validatorsDir === undefined || !existsSync(va
       );
     });
   }
+
+  // Registered last, so every case above has run by the time this executes.
+  test(`the ${fixture} vector set ran in full`, () => {
+    assert.ok(cases.length > 0, `the ${fixture} vector set must not be empty`);
+    assert.strictEqual(ran, cases.length, `only ${ran} of ${cases.length} ${fixture} vectors ran`);
+  });
 }
