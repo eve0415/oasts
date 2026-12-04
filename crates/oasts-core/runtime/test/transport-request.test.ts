@@ -783,6 +783,30 @@ describe("request serialization and fetch contract", () => {
       requests.at(-1)?.headers.get("content-type"),
       'application/octet-stream; boundary="a@b"',
     );
+    // A `*/*` arm takes the caller's bytes under whatever multipart type the caller selects, so its boundary is checked too.
+    const anyType = operation({
+      method: "POST",
+      body: discriminatedBody([
+        ["text/plain", textBody("text/plain")],
+        ["*/*", binaryBody("*/*")],
+      ]),
+    });
+    const anyFailure = requestFailure(
+      await execute(transport, anyType, {
+        body: { contentType: 'multipart/mixed; boundary="a@b"', body },
+      }),
+    );
+    assert.equal(anyFailure.outcome, "request-encode");
+    assert.equal(
+      anyFailure.outcome === "request-encode" ? anyFailure.message : "",
+      "contentType must name a valid boundary of the multipart body it carries",
+    );
+    const beforeAny = requests.length;
+    await execute(transport, anyType, {
+      body: { contentType: "multipart/mixed; boundary=ab", body },
+    });
+    assert.equal(requests.length, beforeAny + 1);
+    assert.equal(requests.at(-1)?.headers.get("content-type"), "multipart/mixed; boundary=ab");
     // A boundary on the selected type of an arm that frames its own bytes is dropped, so it is not checked.
     await execute(
       transport,
