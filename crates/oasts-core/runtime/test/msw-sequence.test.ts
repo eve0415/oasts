@@ -421,6 +421,31 @@ describe("decodeSequenceBody", () => {
       assert.deepEqual(cancelled, [[undefined, "done"]]);
     },
   );
+
+  test(
+    "a failure on a branch of a teed body reaches the resolver, though its cancel never settles",
+    NEVER_HANGS,
+    async () => {
+      // The source stays open: a tee settles a branch's cancel once its source closes or errors, which would hide a teardown that waits on it.
+      const cancelled: unknown[] = [];
+      const [read, kept] = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(ENCODER.encode('{"a":1}\nnope\n'));
+        },
+        cancel(reason) {
+          cancelled.push(reason);
+        },
+      }).tee();
+      const { seen, failure } = await collectUntilFailure(
+        decodeSequenceBody(read, "json-lines", MEDIA_SOURCE),
+      );
+      assert.deepEqual(seen, [{ a: 1 }]);
+      assertBodyDecodeFailure(failure);
+      assert.deepEqual(cancelled, []);
+      await kept.cancel("done");
+      assert.deepEqual(cancelled, [[undefined, "done"]]);
+    },
+  );
 });
 
 function sequenceDescriptor(
@@ -569,6 +594,49 @@ describe("a JSON Lines request body over setupServer", () => {
       const result = await execute(transport, UPLOAD_ITEMS, { body });
       assert.equal(handlerFailure, null);
       assert.deepEqual(received, [{ a: 1 }]);
+      assert.ok(isDocumented(result));
+      assert.ok(result.ok);
+      assert.equal(result.status, 204);
+    },
+  );
+
+  test(
+    "a resolver whose body fails after the first item answers while the body is still open",
+    NEVER_HANGS,
+    async (t) => {
+      // A good line and a bad one, then a body that ends only when the test is torn down, since a body that closed or errored would settle the cancel of MSW's teed branch.
+      let end = END_NOT_SET;
+      const ended = new Promise<void>((resolve) => {
+        end = resolve;
+      });
+      t.after(() => {
+        end();
+      });
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(ENCODER.encode('{"a":1}\nnope\n'));
+        },
+        async pull(controller) {
+          await ended;
+          controller.close();
+        },
+      });
+      let received: unknown[] = [];
+      let handlerFailure: unknown = null;
+      server.use(
+        http.post("https://api.test/items", async ({ request }) => {
+          const items = await projectRequestBody(
+            request,
+            sequenceDescriptor("json-lines", "application/jsonl"),
+          );
+          assertItems(items);
+          ({ seen: received, failure: handlerFailure } = await collectUntilFailure(items));
+          return new HttpResponse(null, { status: 204 });
+        }),
+      );
+      const result = await execute(transport, UPLOAD_ITEMS, { body });
+      assert.deepEqual(received, [{ a: 1 }]);
+      assertBodyDecodeFailure(handlerFailure);
       assert.ok(isDocumented(result));
       assert.ok(result.ok);
       assert.equal(result.status, 204);
