@@ -623,7 +623,7 @@ describe("response decode failures", () => {
     }
   });
 
-  // Unfixed, this spins every read in a microtask and starves the event loop, so the timeout here cannot fire.
+  // If a non-byte chunk were skipped, every read would settle in a microtask and starve the event loop, so this timeout could not fire.
   test(
     "an endless body of chunks that are not bytes fails at the first chunk and is cancelled",
     NEVER_HANGS,
