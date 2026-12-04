@@ -296,7 +296,8 @@ type MultipartPart = {
   readonly body: Uint8Array;
 };
 
-const BODY_UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
+// A malformed byte decodes as U+FFFD, as it does in the client runtime and in Fetch's `text()` and `json()`.
+const BODY_UTF8_DECODER = new TextDecoder();
 const BODY_TOKEN_PATTERN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/u;
 
 export function projectRequestBody<T>(
@@ -550,7 +551,7 @@ async function decodeRequestBody(
 /**
  * Decodes a JSON Lines or RFC 7464 JSON text sequence request body into its JSON-decoded items, read lazily as the resolver iterates.
  *
- * The items are read after the handler has handed the resolver its input, so a failure surfaces from the iteration itself: a read, UTF-8 or framing failure, an `onSkip` that throws and a JSON Lines line that is not JSON reject it with an `OastsHandlerError` of code `body-decode`.
+ * The items are read after the handler has handed the resolver its input, so a failure surfaces from the iteration itself: a read or framing failure, an `onSkip` that throws and a JSON Lines line that is not JSON reject it with an `OastsHandlerError` of code `body-decode`.
  * A JSON text sequence record that does not parse is skipped, as RFC 7464 sections 2.1 and 2.3 recommend, and handed to `onSkip` with the parse error; `null` skips it unreported.
  * A body that is `null` is a sequence of no items.
  */
@@ -695,7 +696,7 @@ function cancelBodyOnReturn(
 
 // The framers below are this module's own copies of the client runtime's, because the MSW artifact imports nothing from it.
 // One set of frozen vectors drives both copies, which is what keeps them reading the same bytes as the same records.
-// They differ on bytes that are not UTF-8 alone: each follows its own module's buffered JSON path, so the client substitutes U+FFFD where this copy fails with `body-decode`.
+// Both substitute U+FFFD for bytes that are not UTF-8, as each module's buffered body path does.
 type SequenceBodyFramer = {
   push(chunk: Uint8Array): readonly string[];
   finish(): readonly string[];
@@ -711,9 +712,9 @@ const SEQUENCE_BODY_POSSIBLY_TRUNCATED =
   /^[ \t\n\r]*(?:-|-?[0-9][0-9.eE+-]*|t(?:r(?:ue?)?)?|f(?:a(?:l(?:se?)?)?)?|n(?:u(?:ll?)?)?)$/u;
 
 // One decoder per body, so a multi-byte character may straddle a chunk boundary.
-// It is fatal like the buffered JSON body path's, so a malformed byte is a decode failure rather than a replacement character.
+// Like the buffered body path's, it decodes a malformed byte as U+FFFD rather than failing.
 function sequenceBodyDecoder(): TextDecoder {
-  return new TextDecoder("utf-8", { fatal: true });
+  return new TextDecoder();
 }
 
 // A line that is empty or only JSON whitespace carries no item; a CR before the LF is left to JSON.parse as whitespace.

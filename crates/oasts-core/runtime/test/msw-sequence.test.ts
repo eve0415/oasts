@@ -371,11 +371,17 @@ describe("decodeSequenceBody", () => {
     assertBodyDecodeFailure(failure, cause);
   });
 
-  test("bytes that are not UTF-8 are a body-decode failure", async () => {
-    const { failure } = await collectUntilFailure(
-      decodeSequenceBody(chunkedBody([[0x22, 0xff, 0x22, 0x0a]]), "json-lines", MEDIA_SOURCE),
-    );
-    assertBodyDecodeFailure(failure, TypeError);
+  test("bytes that are not UTF-8 decode as U+FFFD, a character split across chunks intact", async () => {
+    // `"<FF>"`, then `"é"` with its two UTF-8 bytes (C3 A9) in separate chunks, then `"<C3>"` with no continuation byte.
+    const body = chunkedBody([
+      [0x22, 0xff, 0x22, 0x0a, 0x22, 0xc3],
+      [0xa9, 0x22, 0x0a, 0x22, 0xc3, 0x22, 0x0a],
+    ]);
+    assert.deepEqual(await collect(decodeSequenceBody(body, "json-lines", MEDIA_SOURCE)), [
+      "\ufffd",
+      "\u00e9",
+      "\ufffd",
+    ]);
   });
 
   test("breaking out of the iteration cancels the body", async () => {

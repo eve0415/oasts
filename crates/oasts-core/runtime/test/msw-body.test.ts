@@ -735,18 +735,50 @@ describe("MSW malformed request bodies", () => {
     );
   });
 
-  test("malformed UTF-8 and a consumed binary body are body-decode errors", async () => {
-    await expectBlocked("body-decode", () =>
-      projectRequestBody(
-        new Request("https://api.test/items", {
-          method: "POST",
-          headers: { "Content-Type": "text/plain" },
-          body: Uint8Array.of(0xff),
-        }),
+  test("bytes that are not UTF-8 decode as U+FFFD, as Fetch's text() and json() decode them", async () => {
+    assert.equal(
+      await projectRequestBody(
+        bodyRequest("text/plain", byteBody(Uint8Array.of(0x61, 0xff, 0x62))),
         TEXT_DESCRIPTOR,
       ),
+      "a\ufffdb",
     );
+    // `{"a":"<C3>"}`: a lead byte with no continuation byte after it.
+    assert.deepEqual(
+      await projectRequestBody(
+        bodyRequest(
+          "application/json",
+          byteBody(Uint8Array.of(0x7b, 0x22, 0x61, 0x22, 0x3a, 0x22, 0xc3, 0x22, 0x7d)),
+        ),
+        JSON_DESCRIPTOR,
+      ),
+      { a: "\ufffd" },
+    );
+  });
 
+  test("a buffered multipart part decodes bytes that are not UTF-8 as U+FFFD, in its headers and its text", async () => {
+    const encoder = new TextEncoder();
+    const body = Uint8Array.from([
+      ...encoder.encode(
+        '--b\r\nContent-Disposition: form-data; name="meta"\r\nContent-Type: application/json\r\n\r\n{"n":"',
+      ),
+      0xff,
+      ...encoder.encode('"}\r\n--b\r\nContent-Disposition: form-data; name="file"; filename="'),
+      0xfe,
+      ...encoder.encode('.bin"\r\nContent-Type: application/octet-stream\r\n\r\n'),
+      0x01,
+      ...encoder.encode("\r\n--b--"),
+    ]);
+    assert.deepEqual(
+      await projectRequestBody(
+        bodyRequest("multipart/form-data; boundary=b", byteBody(body)),
+        MULTIPART_DESCRIPTOR,
+      ),
+      { meta: { n: "\ufffd" }, file: Uint8Array.of(0x01) },
+    );
+  });
+
+  test("a consumed binary body is a body-decode error", async () => {
     const consumed = new Request("https://api.test/items", {
       method: "POST",
       headers: { "Content-Type": "application/octet-stream" },
