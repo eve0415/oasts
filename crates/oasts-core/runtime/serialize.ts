@@ -2272,7 +2272,8 @@ async function* sequenceItems(
   } finally {
     abort.release();
     // Reached from a normal end, a failure and a `break` alike; a cancel that rejects with an upstream failure must not replace the failure being thrown.
-    await reader.cancel().catch(IGNORE_CANCEL_FAILURE);
+    // Not awaited: the body may be one branch of a teed response (a `fetch` wrapper that clones it), whose cancel settles only once the other branch is cancelled too.
+    void reader.cancel().catch(IGNORE_CANCEL_FAILURE);
   }
 }
 
@@ -2618,10 +2619,10 @@ async function* sseEvents(
     }
   } finally {
     abort.release();
-    // Reached from a normal end, from a failure, and from a `break` out of a `for await` alike. An
-    // upstream failure makes the cancel itself reject with that same error, which must not replace
-    // the failure being thrown.
-    await reader.cancel().catch(IGNORE_CANCEL_FAILURE);
+    // Reached from a normal end, from a failure, and from a `break` out of a `for await` alike.
+    // An upstream failure makes the cancel itself reject with that same error, which must not replace the failure being thrown.
+    // Not awaited: the body may be one branch of a teed response (a `fetch` wrapper that clones it), whose cancel settles only once the other branch is cancelled too.
+    void reader.cancel().catch(IGNORE_CANCEL_FAILURE);
   }
 }
 
@@ -2946,14 +2947,12 @@ export function readRawStream(
       bytesRead = saturatingAdd(bytesRead, step.value.byteLength);
       controller.enqueue(step.value);
     },
-    async cancel(reason: unknown) {
+    cancel(reason: unknown) {
       abort.release();
-      // Cancelling an already-errored stream rejects with its stored error, and this cancel runs on
-      // the ordinary teardown path — a `break` out of a `for await`, a `pipeTo` without
-      // `preventCancel`. Without the catch, stopping a stream that had already failed throws the
-      // bare upstream cause at the consumer instead of the failure envelope this module exists to
-      // provide. The SSE teardown swallows it for the same reason.
-      await reader.cancel(reason).catch(IGNORE_CANCEL_FAILURE);
+      // Cancelling an already-errored stream rejects with its stored error, and this cancel runs on the ordinary teardown path — a `break` out of a `for await`, a `pipeTo` without `preventCancel`.
+      // That rejection is the bare upstream cause rather than the failure envelope this module exists to provide, so it is swallowed, as the SSE teardown swallows it.
+      // Not awaited: the body may be one branch of a teed response (a `fetch` wrapper that clones it), whose cancel settles only once the other branch is cancelled too, and the consumer's cancel would wait on it.
+      void reader.cancel(reason).catch(IGNORE_CANCEL_FAILURE);
     },
     // No read-ahead: upstream is read only for a read the consumer has asked for. With the default
     // of 1 the stream pulls again as soon as a chunk is handed over, and an upstream failure on that

@@ -28,6 +28,9 @@ import {
 
 const ENCODER = new TextEncoder();
 
+// A teardown that waits on a cancel which never settles fails on this bound instead of hanging the run.
+const NEVER_HANGS = { timeout: 10_000 } as const;
+
 // The seam: the frozen framing vectors pin the accumulated data string BEFORE JSON decoding, and
 // `decodeSseStream` only ever yields decoded events, so most vector payloads ("hello", "a\nb") would
 // have to be rewritten as JSON to survive it. `createSseFramer` is that pre-JSON stage exported on
@@ -291,6 +294,27 @@ describe("decodeSseStream", () => {
 
     assert.equal(source.cancelledWith(), undefined);
   });
+
+  test(
+    "breaking out of a branch of a teed body ends the iteration, though its cancel never settles",
+    NEVER_HANGS,
+    async () => {
+      // One branch of a teed body, as a `fetch` wrapper that clones the response hands the client: cancelling it settles only once the other branch, never read here, is cancelled too.
+      const source = controlledSource();
+      source.push("data: 1\n\ndata: 2\n\n");
+      const [read, kept] = source.stream.tee();
+      const seen: unknown[] = [];
+      for await (const event of decodeSseStream(read, new AbortController().signal, null)) {
+        seen.push(event);
+        break;
+      }
+      assert.deepEqual(seen, [{ data: 1 }]);
+      assert.equal(source.cancelledWith(), NOT_CANCELLED);
+      // The body is cancelled once both branches are, with both reasons: the decoder's own cancel of its branch, then this one.
+      await kept.cancel("done");
+      assert.deepEqual(source.cancelledWith(), [undefined, "done"]);
+    },
+  );
 });
 
 describe("readRawStream", () => {
@@ -353,6 +377,24 @@ describe("readRawStream", () => {
 
     assert.equal(source.cancelledWith(), "consumer is done");
   });
+
+  test(
+    "cancelling the returned stream settles even where cancelling a teed body's branch never does",
+    NEVER_HANGS,
+    async () => {
+      // One branch of a teed body, as a `fetch` wrapper that clones the response hands the client: cancelling it settles only once the other branch, never read here, is cancelled too.
+      const source = controlledSource();
+      source.push("one");
+      const [read, kept] = source.stream.tee();
+      const reader = readRawStream(read, new AbortController().signal).getReader();
+      assert.equal(new TextDecoder().decode((await reader.read()).value), "one");
+      await reader.cancel("consumer is done");
+      assert.equal(source.cancelledWith(), NOT_CANCELLED);
+      // The body is cancelled once both branches are, with both reasons: the consumer's cancel passed on to its branch, then this one.
+      await kept.cancel("done");
+      assert.deepEqual(source.cancelledWith(), ["consumer is done", "done"]);
+    },
+  );
 });
 
 function responsePlan(overrides: Partial<ResponsePlan> = {}): ResponsePlan {

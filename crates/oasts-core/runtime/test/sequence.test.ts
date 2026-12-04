@@ -38,6 +38,9 @@ const NOT_YET_ASSIGNED = (): void => {};
 
 const IGNORE_REJECTION = (): void => {};
 
+// A teardown that waits on a cancel which never settles fails on this bound instead of hanging the run.
+const NEVER_HANGS = { timeout: 10_000 } as const;
+
 function framerFor(framing: SequenceFraming): SequenceFramer {
   return framing === "json-lines" ? createJsonLinesFramer() : createJsonSeqFramer();
 }
@@ -377,6 +380,32 @@ describe("decodeJsonSequence", () => {
 
     assert.equal(source.cancelledWith(), undefined);
   });
+
+  test(
+    "breaking out of a branch of a teed body ends the iteration, though its cancel never settles",
+    NEVER_HANGS,
+    async () => {
+      // One branch of a teed body, as a `fetch` wrapper that clones the response hands the client: cancelling it settles only once the other branch, never read here, is cancelled too.
+      const source = controlledSource();
+      source.push("1\n2\n");
+      const [read, kept] = source.stream.tee();
+      const seen: unknown[] = [];
+      for await (const item of decodeJsonSequence(
+        read,
+        new AbortController().signal,
+        "json-lines",
+        null,
+      )) {
+        seen.push(item);
+        break;
+      }
+      assert.deepEqual(seen, [1]);
+      assert.equal(source.cancelledWith(), NOT_CANCELLED);
+      // The body is cancelled once both branches are, with both reasons: the decoder's own cancel of its branch, then this one.
+      await kept.cancel("done");
+      assert.deepEqual(source.cancelledWith(), [undefined, "done"]);
+    },
+  );
 });
 
 async function readAll(stream: ReadableStream<Uint8Array>): Promise<string> {
