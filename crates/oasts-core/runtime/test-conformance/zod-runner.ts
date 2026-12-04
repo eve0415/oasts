@@ -2,10 +2,8 @@
 // the frozen vectors in ./vectors-zod-conformance.ts against a freshly generated showcase output
 // tree, and it may be adjusted as the emitter lands.
 //
-// Locating the output: set OASTS_ZOD_GENERATED_ROOT to the generated root (the directory that
-// contains `zod/`) produced by generating fixtures/validators-showcase-3.1 with a zod-enabled
-// config. When the variable is unset or that tree has no `zod/` directory, every test is skipped
-// with a diagnostic, so `node --test` over this directory stays green before the emitter exists.
+// Locating the output: set OASTS_ZOD_GENERATED_ROOT to the generated root (the directory that contains `zod/`) produced by generating fixtures/validators-showcase-3.1 with a zod-enabled config.
+// When the variable is unset or that tree has no `zod/` directory, the suite registers one skipped test with a diagnostic; scripts/verify-ts.sh rejects any run that skips, so a gate run cannot pass that way.
 //
 // Setting OASTS_VALIDATORS_GENERATED_ROOT as well turns on the dual-engine suite, which is the
 // point of the whole exercise: the two engines must produce identical verdicts and

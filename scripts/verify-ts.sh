@@ -494,18 +494,45 @@ echo "compile-assert matrix ok: validators-showcase-3.1"
 pnpm exec tsc --strict --noEmit --skipLibCheck false --target es2022 --module esnext --moduleResolution bundler "$work/validators-validators-readonly-3.1-oasts/compile-assert/cases.ts"
 echo "compile-assert matrix ok: validators-readonly-3.1"
 
-OASTS_VALIDATORS_GENERATED_ROOT="$work/validators-validators-showcase-3.1-oasts/generated" node --test crates/oasts-core/runtime/test-conformance/
-echo "validators conformance ok: validators-showcase-3.1"
+# Runs one conformance runner and fails unless every test it registered ran and passed.
+# A zero exit from `node --test` cannot tell a full run from one that checked nothing: it exits 0 when its arguments match no file, a runner whose generated root is missing registers one skipped test, and a file that reports no test of its own (it registered none, or its process exited before reporting) shows up as one passing test named after the file.
+#
+# Args: slug message runner — the environment pointing the runner at its trees comes as prefix assignments on the call, which bash exports to the node process.
+run_conformance() {
+  local slug=$1 message=$2 runner=$3
+  local tap="$work/conformance-$slug.tap" tests pass
+  node --test --test-reporter=spec --test-reporter-destination=stdout \
+    --test-reporter=tap --test-reporter-destination="$tap" "$runner"
+  tests=$(awk '/^# tests [0-9]+$/ { n = $3 } END { print n + 0 }' "$tap")
+  pass=$(awk '/^# pass [0-9]+$/ { n = $3 } END { print n + 0 }' "$tap")
+  if ((tests == 0 || pass != tests)); then
+    echo "verify-ts: $message passed $pass of $tests registered tests; every registered test has to run and pass" >&2
+    exit 1
+  fi
+  if grep -qxF "# Subtest: $runner" "$tap"; then
+    echo "verify-ts: $message reported no test of its own; $runner registered none or exited before reporting" >&2
+    exit 1
+  fi
+  echo "$message ok ($pass tests)"
+}
+
+OASTS_VALIDATORS_GENERATED_ROOT="$work/validators-validators-showcase-3.1-oasts/generated" \
+  run_conformance validators-showcase "validators conformance: validators-showcase-3.1" \
+  crates/oasts-core/runtime/test-conformance/runner.ts
 
 # The showcase schemas carry no readOnly/writeOnly, so its vectors never execute the
 # request/response position-variant validators. Run the same harness against validators-readonly-3.1
 # with the readonly vector set to exercise them (the request variant accepting a body that the
 # neutral validator rejects is the exact bug this guards).
-OASTS_VALIDATORS_GENERATED_ROOT="$work/validators-validators-readonly-3.1-oasts/generated" OASTS_VALIDATORS_CONFORMANCE_FIXTURE=readonly node --test crates/oasts-core/runtime/test-conformance/
-echo "validators conformance ok: validators-readonly-3.1"
+OASTS_VALIDATORS_GENERATED_ROOT="$work/validators-validators-readonly-3.1-oasts/generated" \
+  OASTS_VALIDATORS_CONFORMANCE_FIXTURE=readonly \
+  run_conformance validators-readonly "validators conformance: validators-readonly-3.1" \
+  crates/oasts-core/runtime/test-conformance/runner.ts
 
-OASTS_VALIDATORS_GENERATED_ROOT="$work/validators-webhooks-showcase-3.1-oasts-validators/generated-validators" OASTS_VALIDATORS_CONFORMANCE_FIXTURE=webhooks node --test crates/oasts-core/runtime/test-conformance/
-echo "validators conformance ok: webhooks-showcase-3.1"
+OASTS_VALIDATORS_GENERATED_ROOT="$work/validators-webhooks-showcase-3.1-oasts-validators/generated-validators" \
+  OASTS_VALIDATORS_CONFORMANCE_FIXTURE=webhooks \
+  run_conformance validators-webhooks "validators conformance: webhooks-showcase-3.1" \
+  crates/oasts-core/runtime/test-conformance/runner.ts
 
 # Zod rows go through the shared helper like everything else, with the node_modules link turned on:
 # emitted zod schemas import `zod`, both tsc and node need to resolve it, and the package lives in
@@ -719,8 +746,8 @@ generate_and_verify msw-showcase-3.1 oasts-directories.yaml "$work/directories-m
 # cache entry the string-mode run produced.
 OASTS_TANSTACK_GENERATED_ROOT="$work/tanstack-showcase/generated-tanstack" \
   OASTS_TANSTACK_DATE_GENERATED_ROOT="$work/tanstack-showcase-date/generated-tanstack-date" \
-  node --test crates/oasts-core/runtime/test-conformance/tanstack-keys-runner.ts
-echo "tanstack key vectors ok: tanstack-showcase-3.1"
+  run_conformance tanstack-keys "tanstack key vectors: tanstack-showcase-3.1" \
+  crates/oasts-core/runtime/test-conformance/tanstack-keys-runner.ts
 
 OASTS_TANSTACK_GENERATED_ROOT="$work/tanstack-showcase/generated-tanstack" \
   node --test crates/oasts-core/runtime/test-e2e/tanstack.test.ts
@@ -765,8 +792,8 @@ grep -rq 'z.custom<' "$work/zod-petstore-mini/generated-zod-mini/zod/operations"
 for flavor in zod-showcase/generated-zod zod-showcase-mini/generated-zod-mini; do
   OASTS_ZOD_GENERATED_ROOT="$work/$flavor" \
     OASTS_VALIDATORS_GENERATED_ROOT="$work/validators-validators-showcase-3.1-oasts/generated" \
-    node --test crates/oasts-core/runtime/test-conformance/zod-runner.ts
-  echo "zod + dual-engine conformance ok: validators-showcase-3.1 ($flavor)"
+    run_conformance "${flavor%%/*}" "zod + dual-engine conformance: validators-showcase-3.1 ($flavor)" \
+    crates/oasts-core/runtime/test-conformance/zod-runner.ts
 done
 
 # The two fixtures authored for the flag matrix. strict-flags-3.1 carries one document under every
