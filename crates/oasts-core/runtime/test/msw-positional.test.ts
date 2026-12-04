@@ -17,6 +17,7 @@ import {
   type PositionalMultipartPlan,
 } from "../transport.ts";
 import { PART_MEDIA_VECTORS } from "./vectors-part-media.ts";
+import { NESTED_BOUNDARY_VECTORS } from "./vectors-nested-boundary.ts";
 
 const SOURCE = {
   logicalSourceId: "$single",
@@ -551,6 +552,37 @@ describe("MSW request bodies ordered by position", () => {
       );
     }
   });
+
+  for (const vector of NESTED_BOUNDARY_VECTORS) {
+    test(`${vector.decoded ? "decodes" : "refuses"} a nested part with ${vector.description}, against the shared vector`, async () => {
+      const parts = {
+        prefix: [
+          {
+            naming: { kind: "unnamed" },
+            payload: "multipart",
+            contentType: { kind: "fixed", value: "multipart/mixed" },
+            nested: { prefix: [TEXT_SLOT], rest: null, closed: true, required: 1 },
+          },
+        ],
+        rest: null,
+        closed: true,
+        required: 1,
+      } as const satisfies PositionalPartsDescriptor;
+      const request = framed([
+        `Content-Type: ${vector.contentType}\r\n\r\n`,
+        `--${vector.frame}\r\nContent-Type: text/plain\r\n\r\na\r\n--${vector.frame}--`,
+      ]);
+      if (vector.decoded) {
+        assert.deepEqual(await projectRequestBody(request, descriptor(parts)), [["a"]]);
+        return;
+      }
+      await refused(
+        request,
+        descriptor(parts),
+        /^multipart part 0 (?:has the wrong Content-Type|is not the nested multipart body its Encoding Object declares)$/u,
+      );
+    });
+  }
 
   test("decodes a nested part of a body decoded by name into the object its nested fields make up", async () => {
     const nested = [

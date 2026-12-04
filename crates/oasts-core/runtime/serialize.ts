@@ -1168,18 +1168,20 @@ function selectedPartPayload(
 }
 
 // A nested part's boundary is in its own Content-Type (RFC 2046 §5.1.1), never in the enclosing one, and nothing in an OpenAPI description can declare it.
-// A `boundary` parameter RFC 2046 §5.1.1 does not allow is passed over, as an empty one always was.
+// A Content-Type that gives the `boundary` parameter twice, under names that compare case-insensitively (RFC 9110 §5.6.6), does not say which one frames the body, so the part is refused, as one whose single boundary RFC 2046 §5.1.1 does not allow is.
 function partBoundary(contentType: string | undefined, label: string): string {
-  for (const segment of splitOutsideQuotes(contentType ?? "", ";").slice(1)) {
-    const separator = segment.indexOf("=");
-    if (separator > 0 && segment.slice(0, separator).trim().toLowerCase() === "boundary") {
-      const boundary = unquoteDispositionValue(segment.slice(separator + 1).trim());
-      if (validMultipartBoundary(boundary)) {
-        return boundary;
-      }
-    }
+  const [boundary, ...others] = splitOutsideQuotes(contentType ?? "", ";")
+    .slice(1)
+    .flatMap((segment) => {
+      const separator = segment.indexOf("=");
+      return separator > 0 && segment.slice(0, separator).trim().toLowerCase() === "boundary"
+        ? [unquoteDispositionValue(segment.slice(separator + 1).trim())]
+        : [];
+    });
+  if (boundary === undefined || others.length > 0 || !validMultipartBoundary(boundary)) {
+    throw new DecodeError(`multipart part ${label} is nested multipart, but its Content-Type has no valid boundary parameter`);
   }
-  throw new DecodeError(`multipart part ${label} is nested multipart, but its Content-Type has no valid boundary parameter`);
+  return boundary;
 }
 
 // RFC 2046 §5.1.1 puts the boundary in the received Content-Type's parameters, and nothing in an OpenAPI description can declare it, so a response that arrives without one, or with one that section does not allow, is rejected rather than guessed at.

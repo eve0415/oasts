@@ -22,6 +22,7 @@ import {
   type PositionalMultipartPlan,
   type PositionalPartPlan,
 } from "../transport.ts";
+import { NESTED_BOUNDARY_VECTORS } from "./vectors-nested-boundary.ts";
 
 const ENCODER = new TextEncoder();
 const PNG = [0x89, 0x50, 0x4e, 0x47];
@@ -410,6 +411,38 @@ describe("nested multipart response part", () => {
           "multipart part 1 is nested multipart, but its Content-Type has no valid boundary parameter",
         ),
         reason,
+      );
+    });
+  }
+
+  // One nested part holding one text part, decoded by position.
+  const readOne: PositionalResponsePlan = {
+    prefix: [
+      {
+        naming: unnamed,
+        payload: "multipart",
+        nested: { prefix: [unnamedSlot("text")], rest: null, required: 1 },
+      },
+    ],
+    rest: null,
+    required: 1,
+  };
+  for (const vector of NESTED_BOUNDARY_VECTORS) {
+    test(`${vector.decoded ? "decodes" : "refuses"} a nested part with ${vector.description}, against the shared vector`, () => {
+      const body = bytes(
+        `--out\r\nContent-Type: ${vector.contentType}\r\n\r\n`,
+        `--${vector.frame}\r\nContent-Type: text/plain\r\n\r\na\r\n--${vector.frame}--\r\n--out--`,
+      );
+      const decode = () => decodePositionalMultipartResponse(body, [["boundary", "out"]], readOne);
+      if (vector.decoded) {
+        assert.deepEqual(decode(), [["a"]]);
+        return;
+      }
+      assert.throws(
+        decode,
+        new DecodeError(
+          "multipart part 0 is nested multipart, but its Content-Type has no valid boundary parameter",
+        ),
       );
     });
   }
