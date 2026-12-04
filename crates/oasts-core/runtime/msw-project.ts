@@ -459,6 +459,7 @@ function selectRequestBodyMedia(
   return { descriptor: selected, actual };
 }
 
+// RFC 9110 §12.5.1 specificity, as the client ranks a response Content-Type against its declared keys: a concrete key applies when every parameter it declares is received with the same value, whatever else is received, and outranks a range of its type, which outranks `*/*`; among concrete keys more declared parameters rank higher, and the first declared wins a tie. Parameter names and a `charset` value arrive lowercased from the parser, so the pairs compare directly.
 function requestMediaScore(
   declared: ParsedMediaType,
   actual: ParsedMediaType,
@@ -477,28 +478,17 @@ function requestMediaScore(
   if (declared.type !== actual.type || declared.subtype !== actual.subtype) {
     return -1;
   }
-  // The sender chooses a multipart boundary, so a boundary on either side takes no part in matching.
-  const withoutBoundary = (parameters: ParsedMediaType["parameters"]) =>
-    multipart ? parameters.filter(([name]) => name !== "boundary") : parameters;
-  return sameBodyParameters(
-    withoutBoundary(declared.parameters),
-    withoutBoundary(actual.parameters),
-  )
-    ? 2
-    : -1;
-}
-
-function sameBodyParameters(
-  left: readonly (readonly [string, string])[],
-  right: readonly (readonly [string, string])[],
-): boolean {
-  return (
-    left.length === right.length &&
-    left.every(([name, value], index) => {
-      const candidate = right[index];
-      return candidate !== undefined && candidate[0] === name && candidate[1] === value;
-    })
-  );
+  // The sender chooses a multipart boundary, so a declared one takes no part in matching.
+  const parameters = multipart
+    ? declared.parameters.filter(([name]) => name !== "boundary")
+    : declared.parameters;
+  for (const [name, value] of parameters) {
+    const received = actual.parameters.find(([candidate]) => candidate === name);
+    if (received === undefined || received[1] !== value) {
+      return -1;
+    }
+  }
+  return 2 + parameters.length;
 }
 
 function selectedBodyDiscriminant(selected: SelectedRequestBodyMedia): string {

@@ -814,17 +814,118 @@ describe("MSW malformed request bodies", () => {
         projectRequestBody(bodyRequest(contentType, "{}"), JSON_DESCRIPTOR),
       );
     }
-    await expectBlocked("content-type-mismatch", () =>
-      projectRequestBody(bodyRequest("application/json;profile=actual", "{}"), {
-        ...JSON_DESCRIPTOR,
-        media: [
-          {
-            ...JSON_DESCRIPTOR.media[0],
-            media: "application/json;profile=declared",
-          },
-        ],
-      }),
+    // A declared parameter received with another value, a value in another case, or not at all, still matches nothing.
+    for (const contentType of [
+      "application/json;profile=actual",
+      "application/json;profile=Declared",
+      "application/json;charset=utf-8",
+    ]) {
+      await expectBlocked("content-type-mismatch", () =>
+        projectRequestBody(bodyRequest(contentType, "{}"), {
+          ...JSON_DESCRIPTOR,
+          media: [
+            {
+              ...JSON_DESCRIPTOR.media[0],
+              media: "application/json;profile=declared",
+            },
+          ],
+        }),
+      );
+    }
+  });
+
+  // RFC 9110 §12.5.1, as the client ranks a response Content-Type: a declared key applies when every parameter it declares is received with the same value, and the key declaring more of them wins.
+  test("a received Content-Type matches a declared key whose parameters it carries, whatever else it carries", async () => {
+    for (const contentType of [
+      "application/json; charset=utf-8",
+      "application/json; profile=x; charset=utf-8",
+    ]) {
+      assert.deepEqual(
+        await projectRequestBody(bodyRequest(contentType, '{"a":1}'), JSON_DESCRIPTOR),
+        { a: 1 },
+        contentType,
+      );
+    }
+    const profiled = {
+      ...JSON_DESCRIPTOR,
+      media: [
+        { media: "application/json;profile=declared", kind: "json", sourcePointer: MEDIA_SOURCE },
+      ],
+    } satisfies RequestBodyDescriptor & { readonly required: true };
+    // Parameter names compare in any case and a charset value is case-insensitive, as the parser lowercases both.
+    for (const contentType of [
+      "application/json; PROFILE=declared; charset=utf-8",
+      'application/json; charset="UTF-8"; profile="declared"',
+    ]) {
+      assert.deepEqual(
+        await projectRequestBody(bodyRequest(contentType, '{"a":1}'), profiled),
+        { a: 1 },
+        contentType,
+      );
+    }
+    const multipart = {
+      required: true,
+      discriminated: false,
+      sourcePointer: BODY_SOURCE,
+      media: [
+        {
+          media: "multipart/form-data;boundary=declared;charset=utf-8",
+          kind: "multipart",
+          sourcePointer: MEDIA_SOURCE,
+          fields: [multipartField()],
+        },
+      ],
+    } satisfies RequestBodyDescriptor & { readonly required: true };
+    assert.deepEqual(
+      await projectRequestBody(
+        bodyRequest(
+          "multipart/form-data; charset=utf-8; boundary=b; x=1",
+          "--b\r\nContent-Disposition: form-data; name=value\r\n\r\nx\r\n--b--",
+        ),
+        multipart,
+      ),
+      { value: "x" },
     );
+    await expectBlocked("content-type-mismatch", () =>
+      projectRequestBody(
+        bodyRequest(
+          "multipart/form-data; boundary=b",
+          "--b\r\nContent-Disposition: form-data; name=value\r\n\r\nx\r\n--b--",
+        ),
+        multipart,
+      ),
+    );
+  });
+
+  test("the declared key with the most parameters a received Content-Type carries wins, the first declared winning a tie", async () => {
+    const descriptor = {
+      required: true,
+      discriminated: true,
+      sourcePointer: BODY_SOURCE,
+      media: [
+        { media: "application/json", kind: "json", sourcePointer: MEDIA_SOURCE },
+        { media: "application/json;a=1", kind: "text", sourcePointer: MEDIA_SOURCE },
+        { media: "application/json;a=1;b=1", kind: "text", sourcePointer: MEDIA_SOURCE },
+        { media: "application/json;b=1", kind: "json", sourcePointer: MEDIA_SOURCE },
+        { media: "application/json;c=1", kind: "text", sourcePointer: MEDIA_SOURCE },
+      ],
+    } satisfies RequestBodyDescriptor & { readonly required: true };
+    const cases = [
+      ["application/json; charset=utf-8", { contentType: "application/json", body: { n: 1 } }],
+      ["application/json; a=1; x=2", { contentType: "application/json;a=1", body: '{"n":1}' }],
+      [
+        "application/json; b=1; a=1; c=1",
+        { contentType: "application/json;a=1;b=1", body: '{"n":1}' },
+      ],
+      ["application/json; c=1; b=1", { contentType: "application/json;b=1", body: { n: 1 } }],
+    ] as const;
+    for (const [contentType, expected] of cases) {
+      assert.deepEqual(
+        await projectRequestBody(bodyRequest(contentType, '{"n":1}'), descriptor),
+        expected,
+        contentType,
+      );
+    }
   });
 
   test("a received Content-Type matches past its empty parameter slots", async () => {
