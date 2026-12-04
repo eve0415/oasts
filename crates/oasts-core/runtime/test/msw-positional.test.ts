@@ -808,17 +808,6 @@ describe("MSW request bodies ordered by position refuse", () => {
     );
   });
 
-  test("a part of array-modelled form data carrying a header other than Content-Disposition and Content-Type", async () => {
-    await refused(
-      framedAs("multipart/form-data", [
-        'Content-Disposition: form-data; name="meta"\r\nContent-Location: /x\r\n\r\n',
-        "x",
-      ]),
-      form(named),
-      /^multipart part carries unsupported header content-location$/u,
-    );
-  });
-
   test("a filename on a part of array-modelled form data that takes none", async () => {
     await refused(
       framedAs("multipart/form-data", [

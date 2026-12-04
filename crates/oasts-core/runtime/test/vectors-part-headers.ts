@@ -6,6 +6,8 @@
 // Sources, with the clauses the vectors below depend on:
 //
 //   RFC 2046 section 5.1.1, as the client's buffered part-header reader applies it: a header line ends at an LF, with or without the CR before it, and the blank line that ends the header fields is an LF or a CR LF.
+//   RFC 7578 section 4.8: "The multipart/form-data media type does not support any MIME header fields in parts other than Content-Type, Content-Disposition, and (in limited circumstances) Content-Transfer-Encoding. Other header fields MUST NOT be included and MUST be ignored."
+//   RFC 7578 section 4.2: the RFC 5987 encoding, "which would add a "filename*" parameter to the Content-Disposition header field, MUST NOT be used." MSW refuses such a part; the client reads only the `name` parameter of a response part, so it ignores `filename*`.
 
 const encoder = new TextEncoder();
 
@@ -72,5 +74,61 @@ export const PART_HEADER_VECTORS: readonly PartHeaderVector[] = [
       '--b\r\nContent-Disposition: form-data; name="note"\nContent-Type: text/plain\n\r\nx\r\n--b--',
     ),
     outcome: { kind: "decoded", value: { note: "x" } },
+  },
+  {
+    cite: "RFC 7578 section 4.8",
+    description: "an undeclared X-Trace field after Content-Type is ignored",
+    name: "note",
+    body: u8(
+      '--b\r\nContent-Disposition: form-data; name="note"\r\nContent-Type: text/plain\r\nX-Trace: 1\r\n\r\nx\r\n--b--',
+    ),
+    outcome: { kind: "decoded", value: { note: "x" } },
+  },
+  {
+    cite: "RFC 7578 section 4.8",
+    description: "an undeclared field before Content-Disposition is ignored",
+    name: "note",
+    body: u8(
+      '--b\r\nX-Trace: 1\r\nContent-Disposition: form-data; name="note"\r\nContent-Type: text/plain\r\n\r\nx\r\n--b--',
+    ),
+    outcome: { kind: "decoded", value: { note: "x" } },
+  },
+  {
+    cite: "RFC 7578 section 4.8",
+    description: "a Content-Transfer-Encoding field is ignored",
+    name: "note",
+    body: u8(
+      '--b\r\nContent-Disposition: form-data; name="note"\r\nContent-Type: text/plain\r\nContent-Transfer-Encoding: binary\r\n\r\nx\r\n--b--',
+    ),
+    outcome: { kind: "decoded", value: { note: "x" } },
+  },
+  {
+    cite: "RFC 7578 section 4.8",
+    description: "an undeclared field given twice is ignored both times",
+    name: "note",
+    body: u8(
+      '--b\r\nContent-Disposition: form-data; name="note"\r\nX-Trace: 1\r\nX-Trace: 2\r\nContent-Type: text/plain\r\n\r\nx\r\n--b--',
+    ),
+    outcome: { kind: "decoded", value: { note: "x" } },
+  },
+  {
+    cite: "RFC 7578 section 4.2",
+    description: "a filename* parameter",
+    name: "note",
+    body: u8(
+      "--b\r\nContent-Disposition: form-data; name=\"note\"; filename*=UTF-8''a.txt\r\nContent-Type: text/plain\r\n\r\nx\r\n--b--",
+    ),
+    outcome: { kind: "refused", message: "multipart Content-Disposition parameter is malformed" },
+    client: { kind: "decoded", value: { note: "x" } },
+  },
+  {
+    cite: "RFC 7578 section 4.2",
+    description: "a filename* parameter after a filename parameter",
+    name: "note",
+    body: u8(
+      '--b\r\nContent-Disposition: form-data; name="note"; filename="a.txt"; filename*=UTF-8\'\'a.txt\r\nContent-Type: text/plain\r\n\r\nx\r\n--b--',
+    ),
+    outcome: { kind: "refused", message: "multipart Content-Disposition parameter is malformed" },
+    client: { kind: "decoded", value: { note: "x" } },
   },
 ];

@@ -1202,7 +1202,6 @@ describe("MSW malformed request bodies", () => {
       "Broken",
       ": value",
       "Content-Disposition: form-data; name=value\r\nContent-Disposition: form-data; name=value",
-      "Content-Disposition: form-data; name=value\r\nX-Test: no",
       "Content-Type: text/plain",
       "Content-Disposition: attachment; name=value",
       "Content-Disposition: form-data; bad=value",

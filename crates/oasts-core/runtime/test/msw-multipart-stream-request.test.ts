@@ -298,15 +298,15 @@ const DECODE_CASES: readonly DecodeCase[] = [
     failure: { index: 1, message: 'multipart part 1 is not named "note"' },
   },
   {
-    description: "a form-data part with a header form data does not carry fails the stream",
+    description:
+      "a form-data part ignores a header field form data does not carry (RFC 7578 section 4.8)",
     chunks: [
       u8(
         '--frame\r\nContent-Disposition: form-data; name="note"\r\nContent-Type: text/plain\r\nX-Extra: 1\r\n\r\na\r\n--frame--',
       ),
     ],
     part: NOTE_PART,
-    items: [],
-    failure: { index: 0, message: "multipart part carries unsupported header x-extra" },
+    items: [{ note: "a" }],
   },
   {
     description: "a form-data part with a filename its slot does not take fails the stream",

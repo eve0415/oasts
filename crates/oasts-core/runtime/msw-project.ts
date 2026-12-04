@@ -1653,7 +1653,7 @@ function bodyBytesMatchAt(haystack: Uint8Array, needle: Uint8Array, start: numbe
 
 // A part's header fields, by lowercased name, and its body. A part with no header fields at all starts with the blank line that ends them.
 // A line ends at an LF, with or without the CR before it, and is decoded on its own once it is known not to be the blank line, as the client's part-header reader and `multipartStreamPartHeaders` read it, so a line holding only a byte order mark is a malformed field.
-// Where any header is accepted, a repeated one other than Content-Type keeps its first value, since only Content-Type is read.
+// A repeated field other than Content-Type, and in form data Content-Disposition, keeps its first value, since no other field is read.
 function multipartPartHeaders(
   encapsulation: Uint8Array,
   anyHeaders = false,
@@ -1680,7 +1680,7 @@ function multipartPartHeaders(
       throw new TypeError("multipart part header is malformed");
     }
     if (headers.has(name)) {
-      if (anyHeaders && name !== "content-type") {
+      if (name !== "content-type" && (anyHeaders || name !== "content-disposition")) {
         continue;
       }
       throw new TypeError(`multipart part repeats header ${name}`);
@@ -1694,13 +1694,8 @@ function parseMultipartPart(encapsulation: Uint8Array): MultipartPart {
   return formDataPart(headers, body);
 }
 
-// A form-data part carries its Content-Disposition and at most a Content-Type (RFC 7578 §4.8); any other field is refused rather than ignored.
+// Only a form-data part's Content-Disposition and Content-Type are read: RFC 7578 §4.8 says any other field "MUST be ignored", as the client ignores it in a response part.
 function formDataPart(headers: ReadonlyMap<string, string>, body: Uint8Array): MultipartPart {
-  for (const name of headers.keys()) {
-    if (name !== "content-disposition" && name !== "content-type") {
-      throw new TypeError(`multipart part carries unsupported header ${name}`);
-    }
-  }
   const disposition = parseMultipartDisposition(headers.get("content-disposition"));
   return {
     name: disposition.name,
