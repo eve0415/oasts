@@ -2946,7 +2946,7 @@ type StreamReturnState = {
  * A `return()` or `throw()` before the first `next()` cancels nothing, because the generator has not taken its reader yet.
  * Like the generator it stands in for, the wrapper is its own async iterable and, where the host has `Symbol.asyncDispose`, disposes by calling `return()` and resolving `undefined`.
  */
-export function cancelOnReturn(
+function cancelOnReturn(
   start: (state: StreamReturnState) => AsyncGenerator,
 ): AsyncIterator<unknown> & AsyncIterable<unknown> {
   const state: StreamReturnState = { reader: null, stopped: false };
