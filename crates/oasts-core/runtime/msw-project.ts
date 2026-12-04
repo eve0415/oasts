@@ -7,6 +7,7 @@ import {
   type ParsedMediaType,
   type ScalarPartKind,
   type SourcePointer,
+  validMultipartBoundary,
 } from "./msw-runtime.ts";
 
 /**
@@ -1561,16 +1562,6 @@ function multipartBoundary(contentType: ParsedMediaType): string {
     throw new TypeError("multipart Content-Type has no valid boundary");
   }
   return boundary;
-}
-
-/** Whether `boundary` is one RFC 2046 §5.1.1 allows: 1 to 70 characters from `bchars` (digits, ASCII letters, space and `'()+_,-./:=?`), not ending in a space, read after any quoting is undone. */
-export function validMultipartBoundary(boundary: string): boolean {
-  return (
-    boundary.length > 0 &&
-    boundary.length <= 70 &&
-    /^[0-9A-Za-z'()+_,\-./:=? ]+$/u.test(boundary) &&
-    !boundary.endsWith(" ")
-  );
 }
 
 /**

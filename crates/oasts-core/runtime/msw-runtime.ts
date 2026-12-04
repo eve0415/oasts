@@ -794,6 +794,16 @@ const MEDIA_QUOTED_PAIR_PATTERN = /^[\t\x20-\x7e\x80-\xff]$/u;
 const MEDIA_QDTEXT_PATTERN = /^[\t\x20-!#-[\]-~\x80-\xff]$/u;
 const MEDIA_SAFE_PARAMETER_VALUE_PATTERN = /^[\t\x20-\x7e]*$/u;
 
+/** Whether `boundary` is one RFC 2046 §5.1.1 allows: 1 to 70 characters from `bchars` (digits, ASCII letters, space and `'()+_,-./:=?`), not ending in a space, read after any quoting is undone. */
+export function validMultipartBoundary(boundary: string): boolean {
+  return (
+    boundary.length > 0 &&
+    boundary.length <= 70 &&
+    /^[0-9A-Za-z'()+_,\-./:=? ]+$/u.test(boundary) &&
+    !boundary.endsWith(" ")
+  );
+}
+
 /** Parses a media type as RFC 9110 §8.3.1 writes one, or returns `null` for anything else, a repeated parameter or a value with a control character included. */
 export function parseMediaType(input: string): ParsedMediaType | null {
   const typeEnd = consumeMediaToken(input, 0);

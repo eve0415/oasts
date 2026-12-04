@@ -1,6 +1,6 @@
 // Frozen multipart boundary vectors. NEVER regenerate these from implementation output: every verdict is read off the grammar below by hand.
 //
-// One set of vectors drives both runtimes: the client's `validMultipartBoundary` (`serialize.ts`), through the buffered response decoder, and the MSW runtime's (`msw-project.ts`), called directly, since the MSW media-type parser refuses some of these values in a quoted parameter before the boundary rule sees them.
+// One set of vectors drives both runtimes: the client's `validMultipartBoundary` (`serialize.ts`), through the buffered response decoder, and the MSW runtime's (`msw-runtime.ts`), called directly, since the MSW media-type parser refuses some of these values in a quoted parameter before the boundary rule sees them.
 //
 // RFC 2046 section 5.1.1:
 //   boundary := 0*69<bchars> bcharsnospace

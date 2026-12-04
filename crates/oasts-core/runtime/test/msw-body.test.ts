@@ -4,12 +4,11 @@ import { describe, test } from "node:test";
 import {
   projectParameter,
   projectRequestBody,
-  validMultipartBoundary,
   type MultipartFieldDescriptor,
   type RequestBodyDescriptor,
   type UrlencodedFieldDescriptor,
 } from "../msw-project.ts";
-import { OastsHandlerError } from "../msw-runtime.ts";
+import { OastsHandlerError, validMultipartBoundary } from "../msw-runtime.ts";
 import { encodeMultipart } from "../serialize.ts";
 import {
   binaryBody,
