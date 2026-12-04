@@ -1697,7 +1697,7 @@ async function* multipartStreamItems(
       try {
         step = await reader.read();
       } catch (cause) {
-        // The cancel by `return()` or `throw()` settles this read as done and never rejects it, but a `fetch` response whose signal fired in the same tick errors its body first, rejecting the read instead; the stop wins over the caller's own abort, while a read the body itself failed is still reported.
+        // The cancel by `return()` or `throw()` settles this read as done and never rejects it, but a `fetch` response whose signal fired in the same tick errors its body first, rejecting the read instead; the stop wins over the caller's own abort, and a read the body itself failed is still reported unless the signal has fired too.
         if (state.stopped && signal.aborted) {
           return;
         }
@@ -2246,7 +2246,7 @@ async function* sequenceItems(
       try {
         step = await reader.read();
       } catch (cause) {
-        // The cancel by `return()` or `throw()` settles this read as done and never rejects it, but a `fetch` response whose signal fired in the same tick errors its body first, rejecting the read instead; the stop wins over the caller's own abort, while a read the body itself failed is still reported.
+        // The cancel by `return()` or `throw()` settles this read as done and never rejects it, but a `fetch` response whose signal fired in the same tick errors its body first, rejecting the read instead; the stop wins over the caller's own abort, and a read the body itself failed is still reported unless the signal has fired too.
         if (state.stopped && signal.aborted) {
           return;
         }
@@ -2606,7 +2606,7 @@ async function* sseEvents(
       try {
         step = await reader.read();
       } catch (cause) {
-        // The cancel by `return()` or `throw()` settles this read as done and never rejects it, but a `fetch` response whose signal fired in the same tick errors its body first, rejecting the read instead; the stop wins over the caller's own abort, while a read the body itself failed is still reported.
+        // The cancel by `return()` or `throw()` settles this read as done and never rejects it, but a `fetch` response whose signal fired in the same tick errors its body first, rejecting the read instead; the stop wins over the caller's own abort, and a read the body itself failed is still reported unless the signal has fired too.
         if (state.stopped && signal.aborted) {
           return;
         }
