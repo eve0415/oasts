@@ -469,7 +469,8 @@ describe("return() and an abort in the same tick on a fetch response", () => {
         `${decoder.name}: ${order} while a read is pending settles both calls as done`,
         NEVER_HANGS,
         async () => {
-          // `fetch` registers its own abort listener first, so on an abort it errors the response body before the decoder's listener cancels it, and the pending read rejects rather than ending.
+          // Abort first: `fetch` registered its own abort listener before the decoder's, so it errors the response body before the decoder's listener cancels it, the pending read rejects, and the guard on a rejected read lets the stop win over the abort.
+          // `return()` first: its cancel closes the body before the abort lands, so the pending read resolves as done, and the stop is checked before the abort, so the stream ends there rather than rejecting with the abort reason.
           await using server = await stallingServer(decoder.head);
           const controller = new AbortController();
           const response = await fetch(server.url, { signal: controller.signal });
