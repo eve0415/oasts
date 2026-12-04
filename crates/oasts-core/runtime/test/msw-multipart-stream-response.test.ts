@@ -13,6 +13,7 @@ import {
   MULTIPART_STREAM_DEFAULT_LIMIT,
   MULTIPART_STREAM_ENCODE_VECTORS,
 } from "./vectors-multipart-stream.ts";
+import { MULTIPART_BOUNDARY_VECTORS } from "./vectors-multipart-boundary.ts";
 
 const ENCODER = new TextEncoder();
 const DECODER = new TextDecoder();
@@ -642,6 +643,40 @@ describe("MSW multipart stream parts whose resolver selects the media", () => {
         "multipart stream part 0 contentType must name a valid boundary of the multipart body it carries",
       ),
     );
+  });
+
+  test("a media whose resolver frames a multipart body of its own takes only a boundary RFC 2046 allows, against the shared boundary vectors", async () => {
+    const framed = {
+      naming: { kind: "unnamed" },
+      wrapper: true,
+      payload: "binary",
+      payloads: ["binary"],
+      contentType: { kind: "selected", admitted: ["multipart/mixed"], callerBoundary: [true] },
+    } as const satisfies MultipartStreamPartDescriptor;
+    for (const vector of MULTIPART_BOUNDARY_VECTORS) {
+      // Quoted, so the media-type parser reads every vector's boundary, an inner space included; a value it still cannot read is refused before the boundary rule sees it.
+      const quoted = vector.boundary.replaceAll(/["\\]/gu, "\\$&");
+      const contentType = `multipart/mixed; boundary="${quoted}"`;
+      const sent = encoded(framed, [{ body: ENCODER.encode("x"), contentType }]);
+      if (vector.valid) {
+        assert.match(
+          await sent,
+          /^--frame\r\nContent-Type: multipart\/mixed; boundary=/u,
+          vector.description,
+        );
+        continue;
+      }
+      await assert.rejects(
+        sent,
+        (error: unknown) =>
+          error instanceof TypeError &&
+          [
+            "multipart stream part 0 contentType must name a valid boundary of the multipart body it carries",
+            "multipart stream part 0 contentType must be a well-formed concrete media type",
+          ].includes(error.message),
+        vector.description,
+      );
+    }
   });
 });
 

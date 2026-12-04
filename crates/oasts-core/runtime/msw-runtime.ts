@@ -632,6 +632,7 @@ function streamPartMedia(
 }
 
 // The admitted media a resolver's `contentType` names, matched as the client matches a caller's: an admitted media of the same type, subtype and parameters, then a range of its type, then `*/*`, the first admitted winning within each.
+// A media whose resolver frames a multipart body of its own needs the boundary of that body, one RFC 2046 §5.1.1 allows, as the client needs it of a caller's part.
 function selectedStreamMedia(
   selected: unknown,
   policy: { readonly admitted: readonly string[]; readonly callerBoundary?: readonly boolean[] },
@@ -658,7 +659,9 @@ function selectedStreamMedia(
       }
       if (
         callerBoundary.at(position) === true &&
-        !actual.parameters.some(([parameter]) => parameter === "boundary")
+        !validMultipartBoundary(
+          actual.parameters.find(([parameter]) => parameter === "boundary")?.[1] ?? "",
+        )
       ) {
         throw new TypeError(
           `multipart stream part ${index} contentType must name a valid boundary of the multipart body it carries`,
