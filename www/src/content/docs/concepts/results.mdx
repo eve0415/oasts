@@ -130,7 +130,7 @@ Each carries `match` (the response key it had matched, or `null`), `status`, and
 | `response-middleware` | `cause` | Your `onResponse` middleware threw |
 
 When the response key declares content, a Content-Type that is missing, does not parse, or matches none of the media it declares is a `response-decode` failure reported without reading the body.
-The body is cancelled unread, so a body that would have failed to read, or a signal that would have fired while it was read, still reports that failure.
+The body is cancelled unread, so a body that would have failed to read, or a signal that would have fired while it was read, reports this `response-decode` failure instead.
 A response key that declares no content, or a bodyless one (`HEAD`, or an exact `204`, `205` or `304`), is read only up to its first byte: any byte is a `response-decode` failure and the rest of the body is cancelled, so an endless body cannot hold the call open.
 
 ## Handling the whole union
