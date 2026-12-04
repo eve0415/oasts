@@ -775,6 +775,18 @@ describe("a ReadableStream of parts as a streamed multipart response body", () =
     );
   });
 
+  test("cancelling the body of a stream that already errored settles without a stray rejection", async () => {
+    const stream = new ReadableStream<unknown>({
+      start(controller) {
+        controller.error(new Error("camera gone"));
+      },
+    });
+    const { body } = answered(respondWith(200, "multipart/mixed", stream, PAYLOADS));
+    assert.equal(await body.cancel("stop"), undefined);
+    // Cancelling an errored stream rejects with its error, which nothing waits on, so it would surface as an unhandled rejection by the next macrotask.
+    await new Promise((resolve) => setImmediate(resolve));
+  });
+
   test(
     "a refused part errors the body even where cancelling a teed stream's branch never settles",
     NEVER_HANGS,
