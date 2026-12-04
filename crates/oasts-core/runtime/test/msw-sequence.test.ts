@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
-import { describe, test } from "node:test";
+import { after, before, describe, test } from "node:test";
+
+import { http, HttpResponse } from "msw";
+import { setupServer } from "msw/node";
 
 import {
   decodeSequenceBody,
@@ -7,6 +10,9 @@ import {
   type RequestBodyDescriptor,
 } from "../msw-project.ts";
 import { OastsHandlerError, respondWith } from "../msw-runtime.ts";
+import { encodeJsonLines } from "../serialize.ts";
+import { createTransport, execute, iterableBody, type OperationDescriptor } from "../transport.ts";
+import { isDocumented } from "./result-narrowing.ts";
 import {
   SEQUENCE_DECODE_VECTORS,
   SEQUENCE_ENCODE_VECTORS,
@@ -14,6 +20,8 @@ import {
 } from "./vectors-sequential.ts";
 
 const ENCODER = new TextEncoder();
+// A teardown that waits on a cancel which never settles fails on this bound instead of hanging the run.
+const NEVER_HANGS = { timeout: 10_000 } as const;
 
 const PAYLOADS = {
   "application/jsonl": "json-lines",
@@ -386,6 +394,33 @@ describe("decodeSequenceBody", () => {
     }
     assert.equal(cancelled, true);
   });
+
+  test(
+    "breaking out of a branch of a teed body ends the iteration, though its cancel never settles",
+    NEVER_HANGS,
+    async () => {
+      // MSW hands a resolver one branch of a teed request body, and the other branch nobody reads keeps the cancel from settling.
+      const cancelled: unknown[] = [];
+      const [read, kept] = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(ENCODER.encode("1\n2\n"));
+        },
+        cancel(reason) {
+          cancelled.push(reason);
+        },
+      }).tee();
+      const seen: unknown[] = [];
+      for await (const item of decodeSequenceBody(read, "json-lines", MEDIA_SOURCE)) {
+        seen.push(item);
+        break;
+      }
+      assert.deepEqual(seen, [1]);
+      assert.deepEqual(cancelled, []);
+      // The body is cancelled once both branches are, with both reasons: the decoder's own cancel of its branch, then this one.
+      await kept.cancel("done");
+      assert.deepEqual(cancelled, [[undefined, "done"]]);
+    },
+  );
 });
 
 function sequenceDescriptor(
@@ -450,4 +485,93 @@ describe("projectRequestBody with a sequential body", () => {
     assert.deepEqual(seen, [1]);
     assertBodyDecodeFailure(failure);
   });
+});
+
+const UPLOAD_ITEMS: OperationDescriptor = {
+  operationId: "uploadItems",
+  method: "POST",
+  path: [[{ kind: "literal", text: "/items" }]],
+  params: [],
+  body: iterableBody("application/jsonl", encodeJsonLines),
+  accept: null,
+  credentialHeaders: [],
+  security: null,
+  responses: [
+    {
+      match: "204",
+      kind: "exact",
+      status: 204,
+      bodyless: true,
+      media: [],
+      hasContentTypeDiscriminant: false,
+    },
+  ],
+  baseUrl: { kind: "literal", value: "https://api.test" },
+  fetchDefaults: {},
+};
+
+const END_NOT_SET = (): void => {};
+
+describe("a JSON Lines request body over setupServer", () => {
+  // No `fetch` is passed, so the transport reaches the global one MSW patches at call time.
+  const transport = createTransport({});
+  const server = setupServer();
+
+  before(() => {
+    server.listen({ onUnhandledFrame: "error" });
+  });
+
+  after(() => {
+    server.close();
+  });
+
+  test(
+    "a resolver that breaks after the first item answers while the body is still open",
+    NEVER_HANGS,
+    async (t) => {
+      // One complete line, then a body that ends only when the test is torn down.
+      let end = END_NOT_SET;
+      const ended = new Promise<void>((resolve) => {
+        end = resolve;
+      });
+      t.after(() => {
+        end();
+      });
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(ENCODER.encode('{"a":1}\n'));
+        },
+        async pull(controller) {
+          await ended;
+          controller.close();
+        },
+      });
+      const received: unknown[] = [];
+      let handlerFailure: unknown = null;
+      server.use(
+        http.post("https://api.test/items", async ({ request }) => {
+          try {
+            const items = await projectRequestBody(
+              request,
+              sequenceDescriptor("json-lines", "application/jsonl"),
+            );
+            assertItems(items);
+            for await (const item of items) {
+              received.push(item);
+              break;
+            }
+          } catch (error: unknown) {
+            handlerFailure = error;
+          }
+          return new HttpResponse(null, { status: 204 });
+        }),
+      );
+      const result = await execute(transport, UPLOAD_ITEMS, { body });
+      assert.equal(handlerFailure, null);
+      assert.deepEqual(received, [{ a: 1 }]);
+      assert.ok(isDocumented(result));
+      assert.ok(result.ok);
+      assert.equal(result.status, 204);
+    },
+  );
 });
