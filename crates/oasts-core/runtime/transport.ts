@@ -2716,7 +2716,7 @@ async function assembleResponse(
   }
   // Media selection happens before a single body byte is read.
   // A streaming branch has to resolve at the response headers and hand the caller a body nothing has drained.
-  // A Content-Type that selects nothing fails at once, so its body is cancelled unread rather than drained, and a read failure or an abort that draining would have met is never reached.
+  // A Content-Type that selects nothing fails at once, so its body is cancelled unread rather than drained, and a read failure or an abort that draining would have met is never reached; so does a buffered multipart body whose boundary RFC 2046 does not allow, below.
   const selected = selectedResponseMedia(rawContentType, plan.media);
   if (selected === null) {
     void response.body?.cancel().catch(IGNORE_BODY_CANCEL_FAILURE);
@@ -2789,7 +2789,17 @@ async function assembleResponse(
     );
   }
 
-  const read = await responseBytes(provenanceUrl, response, match, signal);
+  let unread: ArrayBuffer | undefined;
+  if (
+    typeof decoder !== 'string' &&
+    !('json' in decoder) &&
+    !validMultipartBoundary(selected.actual.parameters.find(([name]) => name === 'boundary')?.[1] ?? '')
+  ) {
+    // A multipart body under a boundary RFC 2046 does not allow is refused unread, as a streamed one is, and released. The decoder checks the boundary before it looks at a byte, so decoding no bytes below throws what it throws for the whole body.
+    void response.body?.cancel().catch(IGNORE_BODY_CANCEL_FAILURE);
+    unread = new ArrayBuffer(0);
+  }
+  const read = unread ?? (await responseBytes(provenanceUrl, response, match, signal));
   if (!(read instanceof ArrayBuffer)) {
     return read;
   }
