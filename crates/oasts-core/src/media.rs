@@ -157,8 +157,9 @@ fn parse_media(input: &str) -> Result<ParsedMedia, ()> {
     let mut parameters = BTreeMap::new();
     for segment in &segments[1..] {
         let segment = segment.trim_matches([' ', '\t']);
+        // RFC 9110 §5.6.6 makes the parameter in each `;` slot optional, so an empty slot, trailing or between two others, carries nothing.
         if segment.is_empty() {
-            return Err(());
+            continue;
         }
         let (name, raw_value) = segment.split_once('=').ok_or(())?;
         if name != name.trim_matches([' ', '\t'])
@@ -437,7 +438,7 @@ mod tests {
         for invalid in [
             "",
             "*/json",
-            "text/plain;",
+            "text/plain;;name",
             "text/plain; =value",
             "text/plain; name",
             "text/plain; name=\"unterminated",
@@ -452,6 +453,50 @@ mod tests {
         }
         assert!(split_quoted("text/plain; note=\"unterminated", ';').is_err());
         assert!(parse_parameter_value(r#""trailing\""#).is_err());
+    }
+
+    #[test]
+    fn empty_parameter_slots_canonicalize_as_if_absent() {
+        // RFC 9110 §5.6.6: parameters = *( OWS ";" OWS [ parameter ] ), so a slot may hold nothing.
+        for (input, key, encoding) in [
+            ("text/plain;", "text/plain", "text/plain"),
+            ("text/plain; ", "text/plain", "text/plain"),
+            ("Text/Plain ;\t;", "text/plain", "text/plain"),
+            (
+                "x/y;;charset=utf-8",
+                "x/y;charset=utf-8",
+                "x/y; charset=utf-8",
+            ),
+            (
+                "x/y; charset=utf-8;",
+                "x/y;charset=utf-8",
+                "x/y; charset=utf-8",
+            ),
+            (
+                "X/Y ; ; Charset=UTF-8 ; ",
+                "x/y;charset=utf-8",
+                "x/y; charset=utf-8",
+            ),
+        ] {
+            let canonical = canonical_content_key(input).expect("valid media type");
+            assert_eq!(canonical.full, key, "{input:?}");
+            assert_eq!(canonical.range_kind, MediaRangeKind::Concrete, "{input:?}");
+            assert_eq!(
+                canonical_encoding_content_type(input)
+                    .expect("valid media type")
+                    .full,
+                encoding,
+                "{input:?}"
+            );
+        }
+        // A range with only empty slots carries no parameters, so it keeps its match tier.
+        let range = canonical_content_key("text/*;").expect("valid range");
+        assert_eq!(range.full, "text/*");
+        assert_eq!(range.full, range.essence);
+        assert!(
+            canonical_content_key("x/y;;charset=utf-8;;Charset=utf-8").is_err(),
+            "a repeated parameter stays refused across empty slots"
+        );
     }
 
     #[test]
