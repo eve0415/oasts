@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 
 import { decodeJsonSequence, decodeMultipartStream, decodeSseStream } from "../serialize.ts";
+import { isAsyncDisposable, isAsyncIterable } from "./async-iteration.ts";
 import { DEFAULT_SLOT, MULTIPART_STREAM_DEFAULT_LIMIT } from "./vectors-multipart-stream.ts";
 
 const ENCODER = new TextEncoder();
@@ -15,6 +16,9 @@ type Decoder = {
   // One complete item followed by the start of another, which only more bytes or the end of the body would complete.
   readonly chunk: string;
   readonly first: unknown;
+  // A whole body of two items, ended as the decoder expects, and the items it decodes to.
+  readonly complete: string;
+  readonly items: readonly unknown[];
 };
 
 // Each trailing fragment is one the decoder would act on if a cancel-induced end were taken for the end of the body: the JSON Lines and multipart ones fail, and the JSON text sequence one is a whole value that only its terminator is missing, so it would be yielded.
@@ -25,18 +29,24 @@ const DECODERS: readonly Decoder[] = [
     decode: (body) => decodeJsonSequence(body, new AbortController().signal, "json-lines", null),
     chunk: '{"a":1}\n{"b"',
     first: { a: 1 },
+    complete: '{"a":1}\n{"b":2}\n',
+    items: [{ a: 1 }, { b: 2 }],
   },
   {
     name: "decodeJsonSequence (JSON text sequence)",
     decode: (body) => decodeJsonSequence(body, new AbortController().signal, "json-seq", null),
     chunk: '\u001e{"a":1}\n\u001e{"b":2}',
     first: { a: 1 },
+    complete: '\u001e{"a":1}\n\u001e{"b":2}\n',
+    items: [{ a: 1 }, { b: 2 }],
   },
   {
     name: "decodeSseStream",
     decode: (body) => decodeSseStream(body, new AbortController().signal, null),
     chunk: "data: 1\n\ndata: 2",
     first: { data: 1 },
+    complete: "data: 1\n\ndata: 2\n\n",
+    items: [{ data: 1 }, { data: 2 }],
   },
   {
     name: "decodeMultipartStream",
@@ -50,6 +60,8 @@ const DECODERS: readonly Decoder[] = [
       ),
     chunk: "--b\r\n\r\none\r\n--b\r\n\r\ntw",
     first: ENCODER.encode("one"),
+    complete: "--b\r\n\r\none\r\n--b\r\n\r\ntwo\r\n--b--\r\n",
+    items: [ENCODER.encode("one"), ENCODER.encode("two")],
   },
 ];
 
@@ -67,6 +79,16 @@ function stalledSource(chunk: string): StalledSource {
     },
   });
   return { stream, cancelled };
+}
+
+/** A body that delivers one chunk and then ends. */
+function closedSource(chunk: string): ReadableStream<Uint8Array> {
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(ENCODER.encode(chunk));
+      controller.close();
+    },
+  });
 }
 
 /** Starts a `next()` and confirms, a macrotask later, that it is still waiting on the body. */
@@ -147,5 +169,60 @@ describe("return() on a stream decoder", () => {
       await assert.rejects(iterator.throw(error), (thrown: unknown) => thrown === error);
       assert.deepEqual(source.cancelled, [undefined]);
     });
+  }
+});
+
+describe("the iterator a stream decoder returns", () => {
+  for (const decoder of DECODERS) {
+    test(`${decoder.name}: Array.fromAsync over the iterator yields every item`, async () => {
+      const iterator = decoder.decode(closedSource(decoder.complete))[Symbol.asyncIterator]();
+      assert.deepEqual(await Array.fromAsync(iterator), decoder.items);
+    });
+
+    test(`${decoder.name}: for await over the iterator yields every item`, async () => {
+      const iterator = decoder.decode(closedSource(decoder.complete))[Symbol.asyncIterator]();
+      assert.ok(isAsyncIterable(iterator), "the iterator is async iterable");
+      const items: unknown[] = [];
+      for await (const item of iterator) {
+        items.push(item);
+      }
+      assert.deepEqual(items, decoder.items);
+    });
+
+    test(`${decoder.name}: the iterator's [Symbol.asyncIterator]() returns the iterator`, () => {
+      const iterator = decoder.decode(closedSource(decoder.complete))[Symbol.asyncIterator]();
+      assert.ok(isAsyncIterable(iterator), "the iterator is async iterable");
+      assert.equal(iterator[Symbol.asyncIterator](), iterator);
+    });
+
+    test(`${decoder.name}: await using after one item cancels the body`, NEVER_HANGS, async () => {
+      const source = stalledSource(decoder.chunk);
+      const iterator = decoder.decode(source.stream)[Symbol.asyncIterator]();
+      assert.ok(isAsyncDisposable(iterator), "the iterator is async disposable");
+      {
+        await using disposable = iterator;
+        assert.deepEqual(await disposable.next(), { done: false, value: decoder.first });
+      }
+      assert.deepEqual(source.cancelled, [undefined]);
+      assert.deepEqual(await iterator.next(), { done: true, value: undefined });
+    });
+
+    test(
+      `${decoder.name}: [Symbol.asyncDispose]() while a read is pending cancels the body and resolves undefined`,
+      NEVER_HANGS,
+      async () => {
+        const source = stalledSource(decoder.chunk);
+        const iterator = decoder.decode(source.stream)[Symbol.asyncIterator]();
+        assert.deepEqual(await iterator.next(), { done: false, value: decoder.first });
+        const pending = await parkedNext(iterator);
+        assert.ok(isAsyncDisposable(iterator), "the iterator is async disposable");
+        const disposed = iterator[Symbol.asyncDispose]();
+        assert.deepEqual(await Promise.all([pending.result, disposed]), [
+          { done: true, value: undefined },
+          undefined,
+        ]);
+        assert.deepEqual(source.cancelled, [undefined]);
+      },
+    );
   }
 });
