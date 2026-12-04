@@ -213,8 +213,6 @@ export type MultipartContentTypeDescriptor =
   | {
       readonly kind: "selected";
       readonly admitted: readonly string[];
-      // Index-aligned with `admitted`: whether that media carries a multipart body its sender framed, under a boundary the sender chose.
-      readonly callerBoundary?: readonly boolean[];
     };
 
 // A part whose body is a single value, decoded by its payload kind.

@@ -726,7 +726,7 @@ describe("MSW request bodies ordered by position", () => {
         {
           naming: { kind: "unnamed" },
           payload: "binary",
-          contentType: { kind: "selected", admitted: ["multipart/mixed"], callerBoundary: [true] },
+          contentType: { kind: "selected", admitted: ["multipart/mixed"] },
           payloads: ["binary"],
         },
         {
@@ -735,7 +735,6 @@ describe("MSW request bodies ordered by position", () => {
           contentType: {
             kind: "selected",
             admitted: ['multipart/related; type="text/html"'],
-            callerBoundary: [true],
           },
           payloads: ["binary"],
         },
