@@ -27,6 +27,8 @@ type Decoder = {
   readonly pair: string;
   readonly partial: string;
   readonly second: unknown;
+  // The stream failure the decoder reports for a body that fails with `cause` after yielding its first item.
+  readonly failure: (cause: unknown) => unknown;
   // A whole body of two items, ended as the decoder expects, and the items it decodes to.
   readonly complete: string;
   readonly items: readonly unknown[];
@@ -46,6 +48,7 @@ const DECODERS: readonly Decoder[] = [
     pair: '{"b":2}\n{"c":3}\n',
     partial: '{"b"',
     second: { b: 2 },
+    failure: (cause) => ({ kind: "sequence", itemsYielded: 1, cause }),
     complete: '{"a":1}\n{"b":2}\n',
     items: [{ a: 1 }, { b: 2 }],
   },
@@ -61,6 +64,7 @@ const DECODERS: readonly Decoder[] = [
     pair: '{"b":2}\n\u001e{"c":3}\n\u001e',
     partial: '{"b":2}\n',
     second: { b: 2 },
+    failure: (cause) => ({ kind: "sequence", itemsYielded: 1, cause }),
     complete: '\u001e{"a":1}\n\u001e{"b":2}\n',
     items: [{ a: 1 }, { b: 2 }],
   },
@@ -74,6 +78,7 @@ const DECODERS: readonly Decoder[] = [
     pair: "data: 2\n\ndata: 3\n\n",
     partial: "data: 2",
     second: { data: 2 },
+    failure: (cause) => ({ kind: "sse", eventsYielded: 1, cause }),
     complete: "data: 1\n\ndata: 2\n\n",
     items: [{ data: 1 }, { data: 2 }],
   },
@@ -95,6 +100,7 @@ const DECODERS: readonly Decoder[] = [
     pair: "\r\ntwo\r\n--b\r\n\r\nthree\r\n--b\r\n",
     partial: "\r\ntw",
     second: ENCODER.encode("two"),
+    failure: (cause) => ({ kind: "sequence", itemsYielded: 1, cause }),
     complete: "--b\r\n\r\none\r\n--b\r\n\r\ntwo\r\n--b--\r\n",
     items: [ENCODER.encode("one"), ENCODER.encode("two")],
   },
@@ -105,6 +111,8 @@ type StalledSource = {
   readonly cancelled: unknown[];
   // Delivers one more chunk, settling a read that is waiting for it.
   readonly enqueue: (chunk: string) => void;
+  // Errors the body, rejecting a read that is waiting on it.
+  readonly fail: (reason: unknown) => void;
 };
 
 /** A body that delivers its chunks and then neither ends nor fails unless more are enqueued, logging every cancel reason it receives. */
@@ -126,7 +134,11 @@ function stalledSource(...chunks: string[]): StalledSource {
     assert.ok(source !== null);
     source.enqueue(ENCODER.encode(chunk));
   };
-  return { stream, cancelled, enqueue };
+  const fail = (reason: unknown): void => {
+    assert.ok(source !== null);
+    source.error(reason);
+  };
+  return { stream, cancelled, enqueue, fail };
 }
 
 /** A body that delivers one chunk and then ends. */
@@ -294,6 +306,69 @@ describe("return() on a stream decoder", () => {
         },
       );
     }
+
+    test(
+      `${decoder.name}: a body failing in the same tick as return() while a read is pending rejects the pending next() with the stream failure`,
+      NEVER_HANGS,
+      async () => {
+        const source = stalledSource(decoder.head);
+        const iterator = decoder.decode(source.stream)[Symbol.asyncIterator]();
+        assert.deepEqual(await iterator.next(), { done: false, value: decoder.first });
+        const pending = await parkedNext(iterator);
+        const cause = new Error("upstream broke");
+        source.fail(cause);
+        assert.ok(iterator.return !== undefined);
+        const settled = await Promise.allSettled([pending.result, iterator.return()]);
+        assert.deepEqual(settled, [
+          { status: "rejected", reason: decoder.failure(cause) },
+          { status: "fulfilled", value: { done: true, value: undefined } },
+        ]);
+        const [failed] = settled;
+        assert.ok(
+          failed.status === "rejected" &&
+            typeof failed.reason === "object" &&
+            failed.reason !== null &&
+            "cause" in failed.reason &&
+            failed.reason.cause === cause,
+          "the stream failure carries the body's own error",
+        );
+        assert.deepEqual(await iterator.next(), { done: true, value: undefined });
+      },
+    );
+
+    test(
+      `${decoder.name}: a body failing in the same tick as throw() while a read is pending rejects the pending next() with the stream failure`,
+      NEVER_HANGS,
+      async () => {
+        const source = stalledSource(decoder.head);
+        const iterator = decoder.decode(source.stream)[Symbol.asyncIterator]();
+        assert.deepEqual(await iterator.next(), { done: false, value: decoder.first });
+        const pending = await parkedNext(iterator);
+        const cause = new Error("upstream broke");
+        const error = new Error("consumer failed");
+        source.fail(cause);
+        assert.ok(iterator.throw !== undefined);
+        const settled = await Promise.allSettled([pending.result, iterator.throw(error)]);
+        assert.deepEqual(settled, [
+          { status: "rejected", reason: decoder.failure(cause) },
+          { status: "rejected", reason: error },
+        ]);
+        const [failed, thrown] = settled;
+        assert.ok(
+          failed.status === "rejected" &&
+            typeof failed.reason === "object" &&
+            failed.reason !== null &&
+            "cause" in failed.reason &&
+            failed.reason.cause === cause,
+          "the stream failure carries the body's own error",
+        );
+        assert.ok(
+          thrown.status === "rejected" && thrown.reason === error,
+          "throw() rejects with its own error",
+        );
+        assert.deepEqual(await iterator.next(), { done: true, value: undefined });
+      },
+    );
 
     test(`${decoder.name}: before the first next(), leaves the body untouched`, async () => {
       const source = stalledSource(decoder.chunk);
