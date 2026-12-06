@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 
 import {
   DecodeError,
@@ -247,7 +248,14 @@ describe("positional multipart response", () => {
       () => decodePositionalMultipartResponse(bytes("--b--"), [], READ_DOCUMENT),
       (error) =>
         error instanceof DecodeError &&
-        error.message === "multipart response Content-Type has no boundary parameter",
+        error.message === "multipart response Content-Type has no valid boundary parameter",
+    );
+  });
+
+  test("refuses a body whose boundary ends in a space, which RFC 2046 does not allow", () => {
+    assert.throws(
+      () => decodePositionalMultipartResponse(bytes("--b --"), [["boundary", "b "]], READ_DOCUMENT),
+      new DecodeError("multipart response Content-Type has no valid boundary parameter"),
     );
   });
 });
@@ -451,6 +459,37 @@ describe("positional multipart response transport wiring", () => {
 
     assert.equal(result.ok, true);
     assert.deepEqual(result.data, [1, Uint8Array.from(PNG)]);
+  });
+
+  test("refuses a body under a boundary ending in a space without reading it, and cancels it", async () => {
+    const cancelled: unknown[] = [];
+    const endless = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(bytes("--oxb \r\n"));
+      },
+      cancel(reason) {
+        cancelled.push(reason);
+      },
+    });
+    const response = new Response(endless, {
+      status: 200,
+      headers: { "Content-Type": 'multipart/mixed; boundary="oxb "' },
+    });
+
+    // The body never ends, so a client that reads it before checking the boundary never returns.
+    const result = await Promise.race([
+      execute(createTransport({ fetch: async () => response }), descriptor, {}),
+      delay(5_000, "still reading", { ref: false }),
+    ]);
+
+    assert.ok(typeof result !== "string" && result.outcome === "response-decode");
+    assert.equal(result.message, "response body decoding failed for multipart/mixed");
+    assert.ok(result.cause instanceof DecodeError);
+    assert.equal(
+      result.cause.message,
+      "multipart response Content-Type has no valid boundary parameter",
+    );
+    assert.deepEqual(cancelled, [undefined]);
   });
 
   test("reports a body that does not match the schema as response-decode", async () => {

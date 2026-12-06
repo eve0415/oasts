@@ -632,6 +632,7 @@ function streamPartMedia(
 }
 
 // The admitted media a resolver's `contentType` names, matched as the client matches a caller's: an admitted media of the same type, subtype and parameters, then a range of its type, then `*/*`, the first admitted winning within each.
+// A media whose resolver frames a multipart body of its own needs the boundary of that body, one RFC 2046 §5.1.1 allows, as the client needs it of a caller's part.
 function selectedStreamMedia(
   selected: unknown,
   policy: { readonly admitted: readonly string[]; readonly callerBoundary?: readonly boolean[] },
@@ -658,10 +659,12 @@ function selectedStreamMedia(
       }
       if (
         callerBoundary.at(position) === true &&
-        !actual.parameters.some(([parameter]) => parameter === "boundary")
+        !validMultipartBoundary(
+          actual.parameters.find(([parameter]) => parameter === "boundary")?.[1] ?? "",
+        )
       ) {
         throw new TypeError(
-          `multipart stream part ${index} contentType must name the boundary of the multipart body it carries`,
+          `multipart stream part ${index} contentType must name a valid boundary of the multipart body it carries`,
         );
       }
       return { concrete: serializeWireMediaType(actual), index: position };
@@ -794,6 +797,16 @@ const MEDIA_QUOTED_PAIR_PATTERN = /^[\t\x20-\x7e\x80-\xff]$/u;
 const MEDIA_QDTEXT_PATTERN = /^[\t\x20-!#-[\]-~\x80-\xff]$/u;
 const MEDIA_SAFE_PARAMETER_VALUE_PATTERN = /^[\t\x20-\x7e]*$/u;
 
+/** Whether `boundary` is one RFC 2046 §5.1.1 allows: 1 to 70 characters from `bchars` (digits, ASCII letters, space and `'()+_,-./:=?`), not ending in a space, read after any quoting is undone. */
+export function validMultipartBoundary(boundary: string): boolean {
+  return (
+    boundary.length > 0 &&
+    boundary.length <= 70 &&
+    /^[0-9A-Za-z'()+_,\-./:=? ]+$/u.test(boundary) &&
+    !boundary.endsWith(" ")
+  );
+}
+
 /** Parses a media type as RFC 9110 §8.3.1 writes one, or returns `null` for anything else, a repeated parameter or a value with a control character included. */
 export function parseMediaType(input: string): ParsedMediaType | null {
   const typeEnd = consumeMediaToken(input, 0);
@@ -815,6 +828,10 @@ export function parseMediaType(input: string): ParsedMediaType | null {
       return null;
     }
     index = consumeMediaOws(input, index + 1);
+    // RFC 9110 §5.6.6 makes the parameter in each `;` slot optional, so an empty slot, trailing or between two others, is skipped.
+    if (index === input.length || input[index] === ";") {
+      continue;
+    }
     const nameStart = index;
     index = consumeMediaToken(input, index);
     if (index === nameStart || input[index] !== "=") {

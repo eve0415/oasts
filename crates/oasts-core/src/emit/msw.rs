@@ -1830,21 +1830,7 @@ fn write_part_content_descriptor(
         FieldSerializationPlan::Content { media, .. } if field.wrapper.wrapped => {
             output.push_str("{ kind: \"selected\", admitted: [");
             output.push_str(&rendered_media_values(media));
-            output.push(']');
-            // A media whose sender frames the multipart body itself matches whatever boundary that sender chose.
-            if media.caller_boundary.contains(&true) {
-                output.push_str(", callerBoundary: [");
-                output.push_str(
-                    &media
-                        .caller_boundary
-                        .iter()
-                        .map(bool::to_string)
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                );
-                output.push(']');
-            }
-            output.push_str(" }, payloads: [");
+            output.push_str("] }, payloads: [");
             output.push_str(
                 &media
                     .payloads
@@ -4763,7 +4749,7 @@ components:
     }
 
     #[test]
-    fn a_part_whose_sender_frames_its_multipart_body_matches_whatever_boundary_it_names() {
+    fn a_part_whose_sender_frames_its_multipart_body_is_marked_only_where_the_handler_frames_it() {
         let document = r#"
 openapi: 3.2.0
 info: { title: t, version: "1" }
@@ -4790,39 +4776,38 @@ paths:
             schema: { type: object, properties: { archive: {} } }
             encoding: { archive: { contentType: multipart/mixed } }
       responses: { "204": { description: ok } }
+  /bundle:
+    get:
+      operationId: getBundle
+      responses:
+        "200":
+          description: ok
+          content:
+            multipart/mixed:
+              itemSchema: {}
+              itemEncoding: { contentType: "text/plain, multipart/mixed" }
 "#;
         let files = generate(document, MSW_CONFIG);
+        // A request part is matched by type and subtype whatever its parameters, so its descriptor says nothing about who chose its boundary.
         let digest = generated(&files, "msw/handlers/senddigest.ts");
         assert!(
             digest.contains("  body: [Uint8Array, string | Uint8Array];\n"),
             "{digest}"
         );
         assert!(
-            digest.contains(r#"prefix: [{ naming: { kind: "unnamed" }, payload: "binary", contentType: { kind: "selected", admitted: ["multipart/mixed"], callerBoundary: [true] }, payloads: ["binary"] }, { naming: { kind: "unnamed" }, payload: "text", contentType: { kind: "selected", admitted: ["text/plain", "multipart/mixed"], callerBoundary: [false, true] }, payloads: ["text", "binary"] }]"#),
+            digest.contains(r#"prefix: [{ naming: { kind: "unnamed" }, payload: "binary", contentType: { kind: "selected", admitted: ["multipart/mixed"] }, payloads: ["binary"] }, { naming: { kind: "unnamed" }, payload: "text", contentType: { kind: "selected", admitted: ["text/plain", "multipart/mixed"] }, payloads: ["text", "binary"] }]"#),
             "{digest}"
         );
         let archive = generated(&files, "msw/handlers/submitarchive.ts");
         assert!(
-            archive.contains(r#"payload: "binary", contentType: { kind: "selected", admitted: ["multipart/mixed"], callerBoundary: [true] }, payloads: ["binary"], filename: true },"#),
+            archive.contains(r#"payload: "binary", contentType: { kind: "selected", admitted: ["multipart/mixed"] }, payloads: ["binary"], filename: true },"#),
             "{archive}"
         );
-        // Before OpenAPI 3.2 such a part is not marked, so its media matches as declared.
-        let earlier = document
-            .replace("openapi: 3.2.0", "openapi: 3.1.0")
-            .replace(
-                "archive: {} }",
-                "archive: { type: string, format: binary } }",
-            )
-            .replace(
-                "contentType: multipart/mixed }",
-                "contentType: \"multipart/mixed, image/png\" }",
-            );
-        // `prefixEncoding` is ignored before 3.2 with a warning, which leaves the by-name body alone.
-        let (files, _) = generate_with_diagnostics(&earlier, MSW_CONFIG);
-        let archive = generated(&files, "msw/handlers/submitarchive.ts");
+        // A part the handler streams in a response still marks the media whose bytes the resolver frames, since the boundary it names must then be checked.
+        let bundle = generated(&files, "msw/handlers/getbundle.ts");
         assert!(
-            archive.contains(r#"payload: "binary", contentType: { kind: "selected", admitted: ["multipart/mixed", "image/png"] }, payloads: ["binary", "binary"], filename: true },"#),
-            "{archive}"
+            bundle.contains(r#"contentType: { kind: "selected", admitted: ["text/plain", "multipart/mixed"], callerBoundary: [false, true] }"#),
+            "{bundle}"
         );
     }
 

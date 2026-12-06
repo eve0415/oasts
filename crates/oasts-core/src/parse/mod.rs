@@ -9565,6 +9565,49 @@ mod tests {
     }
 
     #[test]
+    fn content_keys_with_empty_parameter_slots_canonicalize_as_if_absent() {
+        // RFC 9110 §5.6.6 lets a `;` slot hold no parameter, so these keys are well formed and `text/plain;` names the same media as `text/plain`.
+        let document = json!({
+            "openapi": "3.1.0",
+            "paths": {
+                "/slots": {
+                    "post": {
+                        "requestBody": {
+                            "content": {
+                                "application/json; ;charset=UTF-8;": { "schema": { "type": "string" } }
+                            }
+                        },
+                        "responses": {
+                            "200": {
+                                "description": "ok",
+                                "content": {
+                                    "text/plain": { "schema": { "type": "string" } },
+                                    "text/plain;": { "schema": { "type": "string" } },
+                                    "image/*;": { "schema": { "type": "string" } }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let (_temp, ir, sink) = parse_value(&document);
+        let operation = &ir.operations[0];
+        let body = operation.request_body.as_ref().expect("request body");
+        assert_eq!(body.media_types.len(), 1);
+        assert_eq!(body.media_types[0].full, "application/json;charset=utf-8");
+        let responses = &operation.responses[0].media_types;
+        assert_eq!(responses.len(), 1);
+        assert_eq!(responses[0].full, "image/*");
+        let codes = sink
+            .as_slice()
+            .iter()
+            .map(|diagnostic| (diagnostic.code, diagnostic.severity))
+            .collect::<Vec<_>>();
+        assert_eq!(codes, [(CODE_DUPLICATE_MEDIA_TYPE, Severity::Error)]);
+    }
+
+    #[test]
     fn parses_streaming_media_type_extension_only_from_boolean_true() {
         let document = json!({
             "openapi": "3.1.0",

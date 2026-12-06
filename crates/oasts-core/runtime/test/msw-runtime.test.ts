@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { describe, test } from "node:test";
 
-import { OastsHandlerError, respondWith } from "../msw-runtime.ts";
+import { OastsHandlerError, parseMediaType, respondWith } from "../msw-runtime.ts";
+import { serializeMediaType } from "../serialize.ts";
 import { handlerErrorConstructionVectors } from "../test-conformance/vectors-msw-handler-error.ts";
+import { MEDIA_VECTORS } from "./vectors-media.ts";
 
 describe("OastsHandlerError", () => {
   test("constructs from every frozen vector", () => {
@@ -39,6 +41,21 @@ describe("OastsHandlerError", () => {
     assert.ok(handlerErrorConstructionVectors.some((vector) => vector.applicationPath === null));
     assert.ok(handlerErrorConstructionVectors.some((vector) => vector.applicationPath !== null));
   });
+});
+
+// The client's media-type parser reads the same vectors; its serializer, pinned by them there, renders this copy's parse.
+describe("parseMediaType", () => {
+  for (const [index, vector] of MEDIA_VECTORS.entries()) {
+    test(`vector ${index + 1}: ${vector.verdict} ${JSON.stringify(vector.input)}`, () => {
+      const parsed = parseMediaType(vector.input);
+      if (vector.verdict === "canonical") {
+        assert.ok(parsed);
+        assert.equal(serializeMediaType(parsed), vector.expectedCanonical);
+      } else {
+        assert.equal(parsed, null);
+      }
+    });
+  }
 });
 
 // The map an operation's handler passes in. Its keys are that operation's declared content types,

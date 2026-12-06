@@ -6,6 +6,7 @@ import {
   decodeMultipartStreamBody,
   multipartStreamPartHeaders,
   projectRequestBody,
+  splitMultipartBody,
   type MultipartStreamPartDescriptor,
   type RequestBodyDescriptor,
 } from "../msw-project.ts";
@@ -18,6 +19,7 @@ import {
   MULTIPART_STREAM_INCREMENTAL,
   type MultipartStreamDecodeVector,
 } from "./vectors-multipart-stream.ts";
+import { PART_HEADER_VECTORS, type PartHeaderVector } from "./vectors-part-headers.ts";
 
 const ENCODER = new TextEncoder();
 const COMPLETED = Symbol("completed");
@@ -136,15 +138,25 @@ describe("the MSW streamed multipart framer and part-header reader against the s
         const label = `chunks ${JSON.stringify(chunks.map((chunk) => chunk.length))}`;
         assert.deepEqual(frame(vector, chunks), reference, label);
       }
+      // The buffered splitter takes the whole body and frames it as the client's buffered splitter does; it has no bounds, so a vector refused only by a bound is the streamed framer's alone.
+      const split = () => splitMultipartBody(Uint8Array.from(bytesOf(own)), vector.boundary);
       if (outcome.kind === "parts") {
         assert.equal(reference.error, COMPLETED);
         assert.equal(reference.closed, true);
         assert.deepEqual(reference.encapsulations.map(headersOf), outcome.parts);
+        assert.deepEqual(split().map(headersOf), outcome.parts, "buffered splitter");
         return;
       }
       if (outcome.kind === "framing-error") {
         assert.equal(reference.encapsulations.length, outcome.partsYielded);
         assertMessage(reference.error, outcome.message, "framing error");
+        if (typeof outcome.message === "string") {
+          assert.throws(
+            split,
+            { name: "TypeError", message: outcome.message },
+            "buffered splitter",
+          );
+        }
         return;
       }
       // A part that fails to decode is framed whole; only a part-header failure is the reader's.
@@ -286,15 +298,15 @@ const DECODE_CASES: readonly DecodeCase[] = [
     failure: { index: 1, message: 'multipart part 1 is not named "note"' },
   },
   {
-    description: "a form-data part with a header form data does not carry fails the stream",
+    description:
+      "a form-data part ignores a header field form data does not carry (RFC 7578 section 4.8)",
     chunks: [
       u8(
         '--frame\r\nContent-Disposition: form-data; name="note"\r\nContent-Type: text/plain\r\nX-Extra: 1\r\n\r\na\r\n--frame--',
       ),
     ],
     part: NOTE_PART,
-    items: [],
-    failure: { index: 0, message: "multipart part carries unsupported header x-extra" },
+    items: [{ note: "a" }],
   },
   {
     description: "a form-data part with a filename its slot does not take fails the stream",
@@ -821,4 +833,96 @@ describe("projectRequestBody with a streamed multipart body", () => {
       { body: ENCODER.encode("efgh"), headers: { "Content-Range": "bytes 4-7/8" } },
     ]);
   });
+});
+
+// Each part-header vector read as a request body decoded by name, by position and streamed, which must all give its outcome.
+function partHeaderDescriptors(
+  vector: PartHeaderVector,
+): readonly (readonly [string, RequestBodyDescriptor & { readonly required: true }])[] {
+  const value = {
+    payload: "text",
+    contentType: { kind: "fixed", value: "text/plain" },
+  } as const;
+  const slot = {
+    naming: { kind: "named", name: vector.name },
+    filename: true,
+    ...value,
+  } as const satisfies MultipartStreamPartDescriptor;
+  const media = (
+    kind: "multipart" | "multipart-positional" | "multipart-stream",
+  ): RequestBodyDescriptor & { readonly required: true } => ({
+    required: true,
+    discriminated: false,
+    sourcePointer: SOURCE,
+    media: [
+      {
+        media: "multipart/form-data",
+        kind,
+        sourcePointer: BODY_SOURCE,
+        ...(kind === "multipart"
+          ? {
+              fields: [
+                {
+                  name: vector.name,
+                  required: true,
+                  sourcePointer: BODY_SOURCE,
+                  repeated: false,
+                  filename: true,
+                  ...value,
+                },
+              ],
+            }
+          : kind === "multipart-positional"
+            ? { parts: { prefix: [slot], rest: null, closed: true, required: 1 } }
+            : { part: slot, limit: 100 }),
+      },
+    ],
+  });
+  return [
+    ["buffered by name", media("multipart")],
+    ["buffered by position", media("multipart-positional")],
+    ["streamed", media("multipart-stream")],
+  ];
+}
+
+async function partHeaderResult(
+  vector: PartHeaderVector,
+  descriptor: RequestBodyDescriptor & { readonly required: true },
+): Promise<unknown> {
+  const projected = await projectRequestBody(
+    streamRequest("multipart/form-data; boundary=b", Uint8Array.from(vector.body)),
+    descriptor,
+  );
+  if (isAsyncIterable(projected)) {
+    return collected(projected);
+  }
+  return projected;
+}
+
+describe("MSW part headers against the shared part-header vectors, buffered and streamed", () => {
+  for (const vector of PART_HEADER_VECTORS) {
+    test(`${vector.cite}: ${vector.description}`, async () => {
+      for (const [path, descriptor] of partHeaderDescriptors(vector)) {
+        const result = partHeaderResult(vector, descriptor);
+        if (vector.outcome.kind === "decoded") {
+          const expected =
+            path === "buffered by name" ? vector.outcome.value : [vector.outcome.value];
+          assert.deepEqual(await result, expected, path);
+          continue;
+        }
+        const { message } = vector.outcome;
+        await assert.rejects(result, (error: unknown) => {
+          assert.ok(error instanceof OastsHandlerError, path);
+          assert.equal(error.code, "multipart-decode", path);
+          assert.ok(error.cause instanceof TypeError, path);
+          if (typeof message === "string") {
+            assert.equal(error.cause.message, message, path);
+          } else {
+            assert.match(error.cause.message, message, path);
+          }
+          return true;
+        });
+      }
+    });
+  }
 });
