@@ -1903,12 +1903,9 @@ fn write_part_content_descriptor(
     Ok(())
 }
 
-/// A part descriptor's `scalar` member, written only for a part whose text carries a scalar (`ScalarPartKind`); the kernel converts that text back to the value it decodes to, or refuses every text of a `never` part.
+/// A part descriptor's `scalar` member, written only for a part whose text carries a scalar (`ScalarPartKind`), with the string literals it keeps as strings; the kernel converts that text back to the value it decodes to, or refuses every text of a `never` part.
 fn write_part_scalar(output: &mut String, field: &FormFieldPlan) {
-    if let Some(scalar) = field.scalar {
-        output.push_str(", scalar: ");
-        output.push_str(&render_ts_string(scalar.as_str()));
-    }
+    crate::emit::push_part_scalar(output, field.scalar, &field.scalar_literals);
 }
 
 fn write_source_pointer_literal(output: &mut String, source: &SourceRef) {
@@ -6889,6 +6886,7 @@ paths:
             nested: None,
             value_type: crate::client_model::PartValueType::Schema,
             scalar: None,
+            scalar_literals: Vec::new(),
             decoded: crate::client_model::PartDecodedType::Schema,
             source: source.clone(),
         };
@@ -6914,6 +6912,7 @@ paths:
             nested: None,
             value_type: crate::client_model::PartValueType::Schema,
             scalar: None,
+            scalar_literals: Vec::new(),
             decoded: crate::client_model::PartDecodedType::Schema,
             source: source.clone(),
         };
@@ -6939,6 +6938,7 @@ paths:
             nested: None,
             value_type: crate::client_model::PartValueType::Schema,
             scalar: None,
+            scalar_literals: Vec::new(),
             decoded: crate::client_model::PartDecodedType::Schema,
             source: source.clone(),
         };
@@ -7029,6 +7029,7 @@ paths:
             nested: None,
             value_type: crate::client_model::PartValueType::Schema,
             scalar: None,
+            scalar_literals: Vec::new(),
             decoded: crate::client_model::PartDecodedType::Schema,
             source: SourceRef::default(),
         };
@@ -9923,6 +9924,131 @@ paths:
         );
         assert!(
             handler.contains("nested: { prefix: [{ naming: { kind: \"unnamed\" }, payload: \"text\", scalar: \"number\", contentType: { kind: \"fixed\", value: \"text/plain\" } }], rest: null, closed: true, required: 1 }"),
+            "{handler}"
+        );
+    }
+
+    /// A request part admitting a number beside only a closed set of strings names the kind and the literals that spell a number or `null`, which the decoder keeps as strings, while one beside an open string keeps its plain text.
+    #[test]
+    fn closed_string_parts_name_their_scalar_and_literals_on_a_named_request_part() {
+        let document = r#"
+openapi: 3.1.0
+info: { title: Closed string parts, version: 1.0.0 }
+paths:
+  /upload:
+    post:
+      operationId: upload
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                word: { anyOf: [{ type: number }, { type: string, enum: [auto] }] }
+                spelled: { anyOf: [{ type: number }, { type: string, enum: ["5", auto, "true"] }] }
+                open: { anyOf: [{ type: number }, { type: string }] }
+      responses: { "204": { description: ok } }
+"#;
+        let files = generate(document, MSW_CONFIG);
+        let handler = generated(&files, "msw/handlers/upload.ts");
+        let text = "contentType: { kind: \"fixed\", value: \"text/plain\" }, filename: false";
+        for (name, content) in [
+            (
+                "word",
+                format!("payload: \"text\", scalar: \"number|string\", {text}"),
+            ),
+            (
+                "spelled",
+                format!("payload: \"text\", scalar: \"number|string\", literals: [\"5\"], {text}"),
+            ),
+            ("open", format!("payload: \"text\", {text}")),
+        ] {
+            let descriptor = scalar_part_field(name, false, &content);
+            assert!(handler.contains(&descriptor), "{descriptor}\n{handler}");
+        }
+    }
+
+    #[test]
+    fn closed_string_parts_reach_openapi_3_2_request_parts_by_position_and_streamed() {
+        let document = r#"
+openapi: 3.2.0
+info: { title: Closed string parts, version: 1.0.0 }
+paths:
+  /upload:
+    post:
+      operationId: upload
+      requestBody:
+        required: true
+        content:
+          multipart/mixed:
+            schema:
+              type: array
+              prefixItems: [{ $ref: '#/components/schemas/Level' }]
+              items: false
+      responses: { "204": { description: ok } }
+  /stream:
+    post:
+      operationId: stream
+      requestBody:
+        required: true
+        content:
+          multipart/mixed:
+            itemSchema: { $ref: '#/components/schemas/Level' }
+      responses: { "204": { description: ok } }
+components:
+  schemas:
+    Level: { anyOf: [{ type: number }, { type: string, enum: ["5", auto] }] }
+"#;
+        let (files, diagnostics) = generate_with_diagnostics(document, MSW_CONFIG);
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let upload = generated(&files, "msw/handlers/upload.ts");
+        assert!(
+            upload.contains(
+                "parts: { prefix: [{ naming: { kind: \"unnamed\" }, payload: \"text\", scalar: \"number|string\", literals: [\"5\"], contentType: { kind: \"fixed\", value: \"text/plain\" } }], rest: null, closed: true, required: 1 } },"
+            ),
+            "{upload}"
+        );
+        let stream = generated(&files, "msw/handlers/stream.ts");
+        assert!(
+            stream.contains(
+                "part: { naming: { kind: \"unnamed\" }, payload: \"text\", scalar: \"number|string\", literals: [\"5\"], contentType: { kind: \"fixed\", value: \"text/plain\" } }, limit: 67108864 },"
+            ),
+            "{stream}"
+        );
+    }
+
+    #[test]
+    fn closed_string_parts_reach_the_parts_of_an_openapi_3_2_nested_part() {
+        let document = r#"
+openapi: 3.2.0
+info: { title: Closed string parts, version: 1.0.0 }
+paths:
+  /nest:
+    post:
+      operationId: nest
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                inner:
+                  type: object
+                  properties:
+                    level: { anyOf: [{ type: boolean }, { type: string, enum: ["true", "null", off] }] }
+            encoding:
+              inner:
+                contentType: multipart/form-data
+                encoding:
+                  level: { contentType: text/plain }
+      responses: { "204": { description: ok } }
+"#;
+        let files = generate(document, MSW_CONFIG);
+        let handler = generated(&files, "msw/handlers/nest.ts");
+        assert!(
+            handler.contains("nested: [{ name: \"level\", required: false, sourcePointer: { logicalSourceId: \"workspace/openapi.yaml\", jsonPointer: \"/paths/~1nest/post/requestBody/content/multipart~1form-data/schema/properties/inner/properties/level\" }, repeated: false, payload: \"text\", scalar: \"boolean|string\", literals: [\"null\", \"true\"], contentType: { kind: \"fixed\", value: \"text/plain\" }, filename: false }]"),
             "{handler}"
         );
     }

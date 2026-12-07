@@ -265,18 +265,31 @@ function encodeMultipartFilenameValue(filename: string): string {
 export type MultipartResponsePayload = "json" | "text" | "binary" | "wire";
 
 // The scalar a multipart part carried as text holds, where its schema admits a number, a boolean or both and no string, or `never` where it admits only null or nothing, so no text converts: it applies to a text payload alone, never to a JSON or byte one or to part headers.
-export type ScalarPartKind = "number" | "boolean" | "number|boolean" | "never";
+// A `|string` kind's schema admits strings too, but only a closed set of them, such as an `enum` or a `date-time`, so a text spelling the scalar is that scalar and any other text is a string, except the string literals its descriptor's `literals` lists, which keep their string reading.
+export type ScalarPartKind =
+  | "number"
+  | "boolean"
+  | "number|boolean"
+  | "never"
+  | "number|string"
+  | "boolean|string"
+  | "number|boolean|string";
 
 // How one part's body decodes: as a single value by its payload kind, or, for an OpenAPI 3.2 part whose Encoding Object declares nesting (§4.15.2), as a multipart body of its own, split at the boundary its own Content-Type carries and decoded by position or, under `multipart/form-data`, by name.
 // An OpenAPI 3.2 part that constrains nothing, decoded by position or nested, whose Encoding Object admits both text and byte media decodes by the media its own Content-Type matches: `payloads[i]` for `admitted[i]`.
 // So does a constrained OpenAPI 3.2 part whose Encoding Object admits both JSON and text media, and, in every OpenAPI version, a part whose schema admits both a value with a text form and an object or an array, under its text media and `application/json`: its JSON media parse and its text one is a string, or, for a part carrying a number or a boolean, or admitting only null or nothing, what its `scalar` converts the text to or refuses.
 export type MultipartResponseContent =
-  | { readonly payload: MultipartResponsePayload; readonly scalar?: ScalarPartKind }
+  | {
+      readonly payload: MultipartResponsePayload;
+      readonly scalar?: ScalarPartKind;
+      readonly literals?: readonly string[];
+    }
   | {
       readonly payload: "selected";
       readonly admitted: readonly string[];
       readonly payloads: readonly Exclude<MultipartResponsePayload, "wire">[];
       readonly scalar?: ScalarPartKind;
+      readonly literals?: readonly string[];
     }
   | { readonly payload: "multipart"; readonly nested: NestedMultipartResponsePlan };
 
@@ -1081,18 +1094,31 @@ function wireClassifiedPayload(
 const SCALAR_PART_NUMBER = /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$/u;
 
 // The scalar a text part carries: a number by the JSON number token, which must convert to a finite number, then, for a part admitting both, exactly `true` or `false`. A text part never decodes to `null`: the text `null` is refused whatever the part's nullability, as a null part is refused on send, and a `never` part refuses every text.
-function scalarPartValue(kind: ScalarPartKind, text: string, label: string): number | boolean {
+// A `|string` part's text that is one of its `literals` stays that string, and any other text spelling no scalar, `null` aside, is a string too.
+function scalarPartValue(
+  kind: ScalarPartKind,
+  text: string,
+  label: string,
+  literals: readonly string[] | undefined,
+): number | boolean | string {
   if (kind === "never") {
     throw new DecodeError(`multipart part ${label} admits no value a text part decodes to`);
   }
-  if ((kind === "number" || kind === "number|boolean") && SCALAR_PART_NUMBER.test(text)) {
+  const strings = kind.endsWith("|string");
+  if (strings && literals?.includes(text) === true) {
+    return text;
+  }
+  if (kind.startsWith("number") && SCALAR_PART_NUMBER.test(text)) {
     const value = Number(text);
     if (Number.isFinite(value)) {
       return value;
     }
   }
-  if ((kind === "boolean" || kind === "number|boolean") && (text === "true" || text === "false")) {
+  if (kind.includes("boolean") && (text === "true" || text === "false")) {
     return text === "true";
+  }
+  if (strings && text !== "null") {
+    return text;
   }
   throw new DecodeError(`multipart part ${label} is not the ${kind} text its schema declares`);
 }
@@ -1104,6 +1130,7 @@ function decodePart(
   body: Uint8Array,
   label: string,
   scalar: ScalarPartKind | undefined,
+  literals: readonly string[] | undefined,
 ): unknown {
   const payload = declared === "wire" ? wireClassifiedPayload(contentType) : declared;
   if (payload === "binary") {
@@ -1111,7 +1138,7 @@ function decodePart(
   }
   const text = UTF8_DECODER.decode(body);
   if (payload !== "json") {
-    return scalar === undefined ? text : scalarPartValue(scalar, text, label);
+    return scalar === undefined ? text : scalarPartValue(scalar, text, label, literals);
   }
   try {
     return JSON.parse(text);
@@ -1133,10 +1160,24 @@ function decodePartContent(
     if (payload === undefined && !content.payloads.includes("binary")) {
       throw new DecodeError(`multipart part ${label} has a Content-Type its Encoding Object does not declare`);
     }
-    return decodePart(payload ?? "binary", contentType, body, label, content.scalar);
+    return decodePart(
+      payload ?? "binary",
+      contentType,
+      body,
+      label,
+      content.scalar,
+      content.literals,
+    );
   }
   if (content.payload !== "multipart") {
-    return decodePart(content.payload, contentType, body, label, content.scalar);
+    return decodePart(
+      content.payload,
+      contentType,
+      body,
+      label,
+      content.scalar,
+      content.literals,
+    );
   }
   const parameters = [["boundary", partBoundary(contentType, label)]] as const;
   try {

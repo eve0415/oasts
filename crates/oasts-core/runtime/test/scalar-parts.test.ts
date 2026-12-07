@@ -31,6 +31,8 @@ import {
   SCALAR_RECEIVE_REFUSED,
   SCALAR_SEND_ACCEPTED,
   SCALAR_SEND_REFUSED,
+  vectorKind,
+  vectorValue,
 } from "./vectors-scalar-parts.ts";
 
 const ENCODER = new TextEncoder();
@@ -315,11 +317,52 @@ describe("a scalar text part sent", () => {
   });
 });
 
+// A `picked` part admitting a number or the strings `"5"` and `auto`, listed as JSON and text.
+const LEVEL_PICKED = {
+  name: "picked",
+  payload: "selected",
+  admitted: ["application/json", "text/plain"],
+  payloads: ["json", "text"],
+  scalar: "number|string",
+  literals: ["5"],
+  repeated: false,
+} as const satisfies MultipartResponsePartPlan;
+
+// The `picked` value one part decodes to under `LEVEL_PICKED`.
+function decodeLevel(contentType: string, body: string): unknown {
+  return decodeNamed([LEVEL_PICKED], wire([picked([`Content-Type: ${contentType}`], body)]))[
+    "picked"
+  ];
+}
+
+describe("a part admitting a number or a closed set of strings listed as JSON and text", () => {
+  test("keeps a listed literal as its string under text, converts any other number, and parses JSON", () => {
+    assert.deepEqual(
+      [
+        decodeLevel("text/plain", "5"),
+        decodeLevel("text/plain", "7"),
+        decodeLevel("text/plain", "auto"),
+        decodeLevel("application/json", "5"),
+        decodeLevel("application/json", '"5"'),
+      ],
+      ["5", 7, "auto", 5, "5"],
+    );
+  });
+});
+
 describe("the scalar part receive vectors", () => {
   for (const vector of SCALAR_RECEIVE_ACCEPTED) {
-    test(`${vector.kind} ${JSON.stringify(vector.text)} decodes to ${Object.is(vector.value, -0) ? "-0" : String(vector.value)}`, () => {
+    test(`${vectorKind(vector)} ${JSON.stringify(vector.text)} decodes to ${vectorValue(vector.value)}`, () => {
       const decoded = decodeNamed(
-        [{ name: "value", payload: "text", scalar: vector.kind, repeated: false }],
+        [
+          {
+            name: "value",
+            payload: "text",
+            scalar: vector.kind,
+            literals: vector.literals,
+            repeated: false,
+          },
+        ],
         wire([named("value", vector.text)]),
       );
       assert.ok(Object.is(decoded.value, vector.value), `decoded ${String(decoded.value)}`);
@@ -327,10 +370,18 @@ describe("the scalar part receive vectors", () => {
   }
 
   for (const vector of SCALAR_RECEIVE_REFUSED) {
-    test(`${vector.kind} ${JSON.stringify(vector.text)} fails to decode`, () => {
+    test(`${vectorKind(vector)} ${JSON.stringify(vector.text)} fails to decode`, () => {
       const message = decodeFailure(() =>
         decodeNamed(
-          [{ name: "value", payload: "text", scalar: vector.kind, repeated: false }],
+          [
+            {
+              name: "value",
+              payload: "text",
+              scalar: vector.kind,
+              literals: vector.literals,
+              repeated: false,
+            },
+          ],
           wire([named("value", vector.text)]),
         ),
       );
@@ -345,7 +396,14 @@ describe("the scalar part receive vectors", () => {
     test(`never ${JSON.stringify(vector.text)} fails to decode`, () => {
       const message = decodeFailure(() =>
         decodeNamed(
-          [{ name: "value", payload: "text", scalar: vector.kind, repeated: false }],
+          [
+            {
+              name: "value",
+              payload: "text",
+              scalar: vector.kind,
+              repeated: false,
+            },
+          ],
           wire([named("value", vector.text)]),
         ),
       );

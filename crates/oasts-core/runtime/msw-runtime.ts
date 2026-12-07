@@ -37,7 +37,15 @@ export type ResponsePayloadKind =
 type SequentialPayloadKind = Exclude<ResponsePayloadKind, "json" | "text" | "binary" | "stream">;
 
 // The scalar a multipart part carried as text holds, where its schema admits a number, a boolean or both and no string, or `never` where it admits only null or nothing, so no text converts: it applies to a text payload alone, never to a JSON or byte one or to part headers.
-export type ScalarPartKind = "number" | "boolean" | "number|boolean" | "never";
+// A `|string` kind's schema admits strings too, but only a closed set of them, such as an `enum` or a `date-time`, so a text spelling the scalar is that scalar and any other text is a string, except the string literals its descriptor's `literals` lists, which keep their string reading.
+export type ScalarPartKind =
+  | "number"
+  | "boolean"
+  | "number|boolean"
+  | "never"
+  | "number|string"
+  | "boolean|string"
+  | "number|boolean|string";
 
 /** How one part of an OpenAPI 3.2 multipart response streamed by `itemSchema` is written, as the client writes a part of a request body encoded by position: how it is named, whether the resolver's item is a `{ body, contentType?, headers?, filename? }` wrapper, the part headers it carries, and how its body is serialized under which Content-Type. */
 export type MultipartStreamPartDescriptor = {

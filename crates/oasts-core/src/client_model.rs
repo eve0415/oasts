@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Mutex;
 
 use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use serde_json::Value;
@@ -13,7 +14,8 @@ use crate::ir::{
     AdditionalProperties, ArrayConstraints, EncodingHeader, EncodingObject, Ir, MediaType,
     NamedSecurityScheme, OAuthFlow, OasVersion, Operation, ParamLocation, ParamStyle,
     PrimitiveType, QuerystringParam, ResponseStatus, SchemaMeta, SchemaNode, SecKind,
-    SecurityRequirement, Sequence, ServerEntry, SourceRef, TupleRest, ValidationApplicators,
+    SecurityRequirement, Sequence, ServerEntry, SourceRef, StringConstraints, TupleRest,
+    ValidationApplicators,
 };
 use crate::loader::append_pointer;
 use crate::media::{MediaRangeKind, is_json, media_essence};
@@ -394,12 +396,14 @@ pub struct FormFieldPlan {
     pub value_type: PartValueType,
     /// The scalar a text payload of this multipart part carries (`ScalarPartKind`), or `None` for a part that carries no scalar text.
     pub scalar: Option<ScalarPartKind>,
+    /// The string literals of a `scalar` that admits strings which spell a scalar or `null` (`closed_string_literals`), so the receiving side keeps their string reading; empty for every other part.
+    pub scalar_literals: Vec<String>,
     /// The type the receiving side decodes this multipart part to, beside its schema's; the sending side reads `value_type` instead.
     pub decoded: PartDecodedType,
     pub source: SourceRef,
 }
 
-/// The scalar values a multipart part carried as text may hold: its schema admits a number, a boolean or both, and no string, array or object, so the part's text is the scalar's own text rather than a string value.
+/// The scalar values a multipart part carried as text may hold: its schema admits a number, a boolean or both, and no string, array or object, so the part's text is the scalar's own text rather than a string value, or it admits strings too, but only a closed set of them (`closed_string_kind`), so a text that spells a scalar is that scalar and any other text is a string.
 /// A part takes one only where some media type it admits carries text, and the kind applies to that text alone, never to a JSON or byte payload beside it or to part headers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ScalarPartKind {
@@ -408,6 +412,10 @@ pub enum ScalarPartKind {
     NumberOrBoolean,
     /// The schema admits only null or nothing, and a text part never decodes to `null`, so no text converts.
     Never,
+    /// A number, or a string from a closed set such as `anyOf: [number, {enum: [auto]}]`.
+    NumberOrString,
+    BooleanOrString,
+    NumberOrBooleanOrString,
 }
 
 impl ScalarPartKind {
@@ -418,7 +426,39 @@ impl ScalarPartKind {
             Self::Boolean => "boolean",
             Self::NumberOrBoolean => "number|boolean",
             Self::Never => "never",
+            Self::NumberOrString => "number|string",
+            Self::BooleanOrString => "boolean|string",
+            Self::NumberOrBooleanOrString => "number|boolean|string",
         }
+    }
+
+    /// Whether a text that spells no scalar decodes to itself, a string, rather than failing.
+    #[must_use]
+    pub fn admits_string(self) -> bool {
+        matches!(
+            self,
+            Self::NumberOrString | Self::BooleanOrString | Self::NumberOrBooleanOrString
+        )
+    }
+
+    fn admits_number(self) -> bool {
+        matches!(
+            self,
+            Self::Number
+                | Self::NumberOrBoolean
+                | Self::NumberOrString
+                | Self::NumberOrBooleanOrString
+        )
+    }
+
+    fn admits_boolean(self) -> bool {
+        matches!(
+            self,
+            Self::Boolean
+                | Self::NumberOrBoolean
+                | Self::BooleanOrString
+                | Self::NumberOrBooleanOrString
+        )
     }
 }
 
@@ -721,6 +761,8 @@ pub struct MultipartResponseShape {
     pub selected: Vec<(String, PayloadKind)>,
     /// The scalar a part decoded as text, or under its text media when `payload` is `Selected`, carries (`ScalarPartKind`), or `None` for a part that does not decode as scalar text.
     pub scalar: Option<ScalarPartKind>,
+    /// The string literals of a `scalar` that keep their string reading (`closed_string_literals`), empty for every other part.
+    pub scalar_literals: Vec<String>,
     /// The type the part decodes to beside its schema's (`PartDecodedType`), one item of it for a part repeated by name.
     pub decoded: PartDecodedType,
 }
@@ -3328,6 +3370,8 @@ fn field_plan(
             _ => scalar_part_kind(part_schema(schema, position, projector), projector),
         })
         .flatten();
+    let scalar_literals =
+        closed_string_literals(part_schema(schema, position, projector), scalar, projector);
     // A part decodes as text only where every media it admits carries text, or where it is styled.
     let decodes_text = match &serialization {
         FieldSerializationPlan::Style { .. } => true,
@@ -3350,6 +3394,7 @@ fn field_plan(
         nested,
         value_type,
         scalar,
+        scalar_literals,
         decoded,
         source: meta_source(schema).clone(),
     }
@@ -3382,7 +3427,7 @@ fn text_part_decoded_type(
 /// Which values with and without a text form a multipart part admits, the one classification the planners on both sides and the request diagnoser read: a string, a number and a boolean have a text form, while an object and an array have none (OAS 3.2 Appendix B) and the Encoding Object's default table sends them as `application/json`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PartForms {
-    /// Both a value with a text form and an object or an array, such as `anyOf: [integer, object]`, with the scalar its text side carries (`ScalarPartKind`), `None` where that side admits a string.
+    /// Both a value with a text form and an object or an array, such as `anyOf: [integer, object]`, with the scalar its text side carries (`ScalarPartKind`), `None` where that side admits strings it leaves open (`closed_string_kind`).
     Mixed { text_scalar: Option<ScalarPartKind> },
     /// An object or an array, perhaps `null`, and nothing with a text form.
     StructuredOnly,
@@ -3406,7 +3451,8 @@ fn part_forms(part: &SchemaNode, projector: &PrimitiveDomainProjector<'_>) -> Pa
         {
             let text_side = Domain(domain.0 & !structured.0);
             PartForms::Mixed {
-                text_scalar: scalar_kind_of(text_side),
+                text_scalar: scalar_kind_of(text_side)
+                    .or_else(|| closed_string_kind(part, text_side, projector)),
             }
         }
         Projection::Known(_) | Projection::Unsupported => PartForms::Other,
@@ -3596,7 +3642,188 @@ fn scalar_part_kind(
     let Projection::Known(domain) = projector.project(part) else {
         return None;
     };
-    scalar_kind_of(domain)
+    scalar_kind_of(domain).or_else(|| closed_string_kind(part, domain, projector))
+}
+
+/// The scalar a text part whose value admits `domain`, a string among it, carries when every string `part` admits is closed (`StringSide::Closed`): a number or a boolean beside strings that are an `enum`/`const` literal set or a `format` whose grammar excludes every number and boolean text, so a text spelling a scalar is that scalar (OAS 3.2 §4.24.4.2: a subschema inspected leaves no ambiguity to resolve) and any other text is one of the strings.
+/// An open string side, such as a bare `string`, a `pattern` or length bounds, admits the scalar's own text as a string, so its part keeps decoding as text.
+fn closed_string_kind(
+    part: &SchemaNode,
+    domain: Domain,
+    projector: &PrimitiveDomainProjector<'_>,
+) -> Option<ScalarPartKind> {
+    let scalars = Domain::NUMBER.union(Domain::BOOLEAN);
+    if !domain.contains(Domain::STRING)
+        || !scalars
+            .union(Domain::STRING)
+            .union(Domain::NULL)
+            .contains(domain)
+    {
+        return None;
+    }
+    let kind = match domain.intersect(scalars) {
+        Domain::NUMBER => ScalarPartKind::NumberOrString,
+        Domain::BOOLEAN => ScalarPartKind::BooleanOrString,
+        Domain::EMPTY => return None,
+        _ => ScalarPartKind::NumberOrBooleanOrString,
+    };
+    matches!(projector.string_side(part), StringSide::Closed(_)).then_some(kind)
+}
+
+/// The string literals a part carrying `kind` admits that its scalar rule or the text `null` would otherwise take, in order: a JSON number token beside a number, `true` or `false` beside a boolean, and `null`, each of which the receiving side keeps as that string; empty for a kind that admits no string.
+fn closed_string_literals(
+    part: &SchemaNode,
+    kind: Option<ScalarPartKind>,
+    projector: &PrimitiveDomainProjector<'_>,
+) -> Vec<String> {
+    let Some(kind) = kind.filter(|kind| kind.admits_string()) else {
+        return Vec::new();
+    };
+    let StringSide::Closed(literals) = projector.string_side(part) else {
+        return Vec::new();
+    };
+    literals
+        .into_iter()
+        .filter(|literal| {
+            literal == "null"
+                || (kind.admits_number() && is_json_number_token(literal))
+                || (kind.admits_boolean() && (literal == "true" || literal == "false"))
+        })
+        .collect()
+}
+
+/// Whether `text` is exactly the JSON number token (RFC 8259 §6), `-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?`, the runtime's `SCALAR_PART_NUMBER`.
+fn is_json_number_token(text: &str) -> bool {
+    fn digits(bytes: &[u8]) -> usize {
+        bytes
+            .iter()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count()
+    }
+    let bytes = text.as_bytes();
+    let mut at = usize::from(bytes.first() == Some(&b'-'));
+    match bytes.get(at) {
+        Some(b'0') => at += 1,
+        Some(b'1'..=b'9') => at += digits(&bytes[at..]),
+        _ => return false,
+    }
+    if bytes.get(at) == Some(&b'.') {
+        let fraction = digits(&bytes[at + 1..]);
+        if fraction == 0 {
+            return false;
+        }
+        at += 1 + fraction;
+    }
+    if matches!(bytes.get(at), Some(b'e' | b'E')) {
+        at += 1;
+        if matches!(bytes.get(at), Some(b'+' | b'-')) {
+            at += 1;
+        }
+        let exponent = digits(&bytes[at..]);
+        if exponent == 0 {
+            return false;
+        }
+        at += exponent;
+    }
+    at == bytes.len()
+}
+
+/// The `format` values whose grammar, as the validators assert it (`validation.mdx`, String formats), admits no JSON number token and neither `true`, `false` nor `null`, so a string under one is closed to a scalar's text; `hostname` and `uri-reference` admit `5` and `true`, and an unknown format asserts nothing.
+const CLOSED_STRING_FORMATS: [&str; 9] = [
+    "date-time",
+    "date",
+    "time",
+    "duration",
+    "uuid",
+    "email",
+    "ipv4",
+    "ipv6",
+    "uri",
+];
+
+/// The strings a schema admits, as far as a text part's scalar reading needs (`closed_string_kind`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum StringSide {
+    /// No string at all.
+    Absent,
+    /// Only strings from an `enum`/`const` literal set or a closed `format`: the literals among them that spell a number, a boolean or `null`, which are all such a reading must keep, or a superset of them.
+    Closed(BTreeSet<String>),
+    /// Strings the schema leaves open, so a scalar's own text may be one of them.
+    Open,
+}
+
+impl StringSide {
+    /// The strings of an `enum`/`const` pair, or `None` when the pair is absent: the strings in both where both are present.
+    fn of_finite(enum_values: Option<&[Value]>, const_value: Option<&Value>) -> Option<Self> {
+        let in_enum = |text: &str| {
+            enum_values.is_none_or(|values| values.iter().any(|value| value.as_str() == Some(text)))
+        };
+        let strings: Vec<&str> = match (enum_values, const_value) {
+            (None, None) => return None,
+            (_, Some(value)) => value
+                .as_str()
+                .filter(|text| in_enum(text))
+                .into_iter()
+                .collect(),
+            (Some(values), None) => values.iter().filter_map(Value::as_str).collect(),
+        };
+        Some(if strings.is_empty() {
+            Self::Absent
+        } else {
+            Self::Closed(
+                strings
+                    .into_iter()
+                    .filter(|text| {
+                        matches!(*text, "true" | "false" | "null") || is_json_number_token(text)
+                    })
+                    .map(str::to_owned)
+                    .collect(),
+            )
+        })
+    }
+
+    /// The side a schema's own `minLength`/`maxLength` leave, which no literal outside them survives; `pattern` and `not` may rule out more, so a closed side's literals may still be a superset of what the schema admits, which errs toward keeping a text as its string.
+    fn within_lengths(self, constraints: Option<&StringConstraints>) -> Self {
+        let Some(constraints) = constraints else {
+            return self;
+        };
+        match self {
+            Self::Closed(literals) => Self::Closed(
+                literals
+                    .into_iter()
+                    .filter(|literal| {
+                        let length = u64::try_from(literal.chars().count()).unwrap_or(u64::MAX);
+                        constraints.min_length.is_none_or(|min| length >= min)
+                            && constraints.max_length.is_none_or(|max| length <= max)
+                    })
+                    .collect(),
+            ),
+            side => side,
+        }
+    }
+
+    /// Both sides at once (`allOf`): a closed side bounds an open one, and two closed sides keep the literals both admit.
+    fn intersect(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Absent, _) | (_, Self::Absent) => Self::Absent,
+            (Self::Open, side) | (side, Self::Open) => side,
+            (Self::Closed(left), Self::Closed(right)) => {
+                Self::Closed(left.intersection(&right).cloned().collect())
+            }
+        }
+    }
+
+    /// Either side (`anyOf`, `oneOf`): one open side opens both.
+    fn union(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Open, _) | (_, Self::Open) => Self::Open,
+            (Self::Absent, side) | (side, Self::Absent) => side,
+            (Self::Closed(mut left), Self::Closed(right)) => {
+                left.extend(right);
+                Self::Closed(left)
+            }
+        }
+    }
 }
 
 /// The scalar a text part whose value admits `domain` carries, as `scalar_part_kind` reads it.
@@ -4335,6 +4562,7 @@ fn multipart_response_plan(
         nested: None,
         selected: Vec::new(),
         scalar: None,
+        scalar_literals: Vec::new(),
         decoded: PartDecodedType::Schema,
     };
     let Some(SchemaNode::Object {
@@ -4866,6 +5094,7 @@ fn multipart_response_shape(
         nested,
         selected,
         scalar,
+        scalar_literals: closed_string_literals(part, scalar, projector),
         decoded,
     };
     (shape, refused)
@@ -7585,6 +7814,8 @@ pub(crate) struct PrimitiveDomainProjector<'ir> {
     schemas: &'ir [crate::ir::NamedSchema],
     indices: HashMap<(&'ir str, &'ir str), usize>,
     domains: Vec<Projection>,
+    /// The `string_side` of each `$ref` target the walk has reached, by schema index (`string_side_within`).
+    string_sides: Mutex<HashMap<usize, Option<StringSide>>>,
 }
 
 impl MultipartItemChecks for PrimitiveDomainProjector<'_> {
@@ -7737,6 +7968,7 @@ impl<'ir> PrimitiveDomainProjector<'ir> {
                 schemas,
                 indices: HashMap::new(),
                 domains: Vec::new(),
+                string_sides: Mutex::new(HashMap::new()),
             };
         }
         let mut indices = HashMap::with_capacity(schemas.len());
@@ -7806,6 +8038,7 @@ impl<'ir> PrimitiveDomainProjector<'ir> {
             schemas,
             indices,
             domains,
+            string_sides: Mutex::new(HashMap::new()),
         }
     }
 
@@ -7833,6 +8066,101 @@ impl<'ir> PrimitiveDomainProjector<'ir> {
                 SchemaNode::Primitive { .. } | SchemaNode::Finite { .. } => true,
                 _ => false,
             }
+    }
+
+    /// The `$ref` targets' sides `string_side_within` has kept; a walk that panicked leaves every side it kept complete, so a poisoned lock still holds sound entries.
+    fn known_string_sides(&self) -> std::sync::MutexGuard<'_, HashMap<usize, Option<StringSide>>> {
+        self.string_sides
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The strings `schema` admits (`StringSide`), through `$ref`s and every composition: a schema whose composition reaches a `$ref` cycle, or one the walk cannot read, counts as open, which keeps a part's text as it is.
+    fn string_side(&self, schema: &SchemaNode) -> StringSide {
+        self.string_side_within(schema, &mut HashSet::new())
+            .unwrap_or(StringSide::Open)
+    }
+
+    /// `string_side` for a schema reached through the `$ref` targets on `path`, or `None` once the walk reaches a `$ref` cycle or a `$ref` that resolves to nothing.
+    /// Each `$ref` target's side is kept once computed, so a target shared by many branches, as in `D: {anyOf: [{$ref: E}, {$ref: E}]}` repeated down a chain, is walked once rather than once per route.
+    /// A target that reaches a cycle is kept as `None` too, which holds whatever path reached it: every target on a cycle reaches its own `$ref` again.
+    fn string_side_within(
+        &self,
+        schema: &SchemaNode,
+        path: &mut HashSet<usize>,
+    ) -> Option<StringSide> {
+        let side = match schema {
+            SchemaNode::Ref { target, .. } => {
+                let index = schema_index(&self.indices, &target.source_id, &target.json_pointer)?;
+                let known = self.known_string_sides().get(&index).cloned();
+                if let Some(side) = known {
+                    side?
+                } else {
+                    if !path.insert(index) {
+                        return None;
+                    }
+                    let side = self
+                        .schemas
+                        .get(index)
+                        .map_or(Some(StringSide::Open), |named| {
+                            self.string_side_within(&named.schema, path)
+                        });
+                    path.remove(&index);
+                    self.known_string_sides().insert(index, side.clone());
+                    side?
+                }
+            }
+            SchemaNode::Primitive {
+                ty: PrimitiveType::String,
+                format,
+                enum_values,
+                const_value,
+                ..
+            } => {
+                let finite = StringSide::of_finite(enum_values.as_deref(), const_value.as_ref());
+                if format
+                    .as_deref()
+                    .is_some_and(|format| CLOSED_STRING_FORMATS.contains(&format))
+                {
+                    // A closed format admits no string that spells a scalar or `null`, so it keeps none of its `enum` literals as one.
+                    finite
+                        .filter(|side| *side == StringSide::Absent)
+                        .unwrap_or(StringSide::Closed(BTreeSet::new()))
+                } else {
+                    finite.unwrap_or(StringSide::Open)
+                }
+            }
+            SchemaNode::Finite {
+                enum_values,
+                const_value,
+                ..
+            } => StringSide::of_finite(enum_values.as_deref(), const_value.as_ref())
+                .unwrap_or(StringSide::Open),
+            SchemaNode::Primitive { .. }
+            | SchemaNode::Object { .. }
+            | SchemaNode::Array { .. }
+            | SchemaNode::Tuple { .. }
+            | SchemaNode::Never { .. } => StringSide::Absent,
+            SchemaNode::AllOf { branches, .. } => {
+                let mut side = StringSide::Open;
+                for branch in branches {
+                    side = side.intersect(self.string_side_within(branch, path)?);
+                }
+                // A branch's own length bounds bound every branch beside it, whichever comes first, as in `{anyOf: [...], minLength: 2}`, which reaches here as `allOf: [{anyOf: [...]}, {minLength: 2}]`.
+                branches.iter().fold(side, |side, branch| {
+                    side.within_lengths(branch.meta().string_constraints.as_deref())
+                })
+            }
+            SchemaNode::OneOf { branches, .. } | SchemaNode::AnyOf { branches, .. } => {
+                let mut side = StringSide::Absent;
+                for branch in branches {
+                    side = side.union(self.string_side_within(branch, path)?);
+                }
+                side
+            }
+            SchemaNode::Any { .. } | SchemaNode::Unknown { .. } => StringSide::Open,
+        };
+        Some(side.within_lengths(schema.meta().string_constraints.as_deref()))
     }
 
     /// Whether the value may be an array or an object: true unless the schema is proven to admit only scalars, so a schema the projection cannot read counts as one that may.
@@ -9445,6 +9773,7 @@ mod tests {
             schemas: &[],
             indices: invalid_indices,
             domains: Vec::new(),
+            string_sides: Mutex::new(HashMap::new()),
         };
         assert!(
             collect_form_properties_inner(&missing, &invalid_projector, &mut HashSet::new())
@@ -23549,5 +23878,82 @@ mod tests {
                 "OASTS5108 /paths/~1sendUrlencoded/post/requestBody/content/application~1x-www-form-urlencoded/schema/properties/meta",
             ]
         );
+    }
+
+    /// The literals of a kind admitting strings are read from the strings its schema closes, so a schema whose strings are open or absent keeps none, whatever kind it is asked for.
+    #[test]
+    fn closed_string_literals_are_none_where_the_schema_closes_no_string() {
+        let ir = Ir::default();
+        let projector = PrimitiveDomainProjector::new(&ir);
+        let string = |enum_values: Option<Vec<Value>>| SchemaNode::Primitive {
+            ty: PrimitiveType::String,
+            format: None,
+            enum_values,
+            const_value: None,
+            meta: SchemaMeta::default(),
+        };
+        let number = SchemaNode::Primitive {
+            ty: PrimitiveType::Number,
+            format: None,
+            enum_values: None,
+            const_value: None,
+            meta: SchemaMeta::default(),
+        };
+        let kind = Some(ScalarPartKind::NumberOrString);
+        assert_eq!(
+            closed_string_literals(
+                &string(Some(vec![json!("5"), json!("auto")])),
+                kind,
+                &projector
+            ),
+            vec!["5".to_owned()]
+        );
+        assert!(closed_string_literals(&string(None), kind, &projector).is_empty());
+        assert!(closed_string_literals(&number, kind, &projector).is_empty());
+        assert!(
+            closed_string_literals(
+                &string(Some(vec![json!("5")])),
+                Some(ScalarPartKind::Number),
+                &projector
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn closed_string_parts_read_only_the_json_number_token_as_a_number() {
+        for (text, accepted) in [
+            ("0", true),
+            ("-0", true),
+            ("1", true),
+            ("1.0", true),
+            ("1.5", true),
+            ("1e3", true),
+            ("1E3", true),
+            ("1e+3", true),
+            ("1e-3", true),
+            ("-1.25e-2", true),
+            ("9007199254740993", true),
+            ("1e400", true),
+            ("007", false),
+            ("01", false),
+            ("+1", false),
+            ("0x10", false),
+            ("", false),
+            (" 1", false),
+            ("1 ", false),
+            ("1.", false),
+            (".5", false),
+            ("1e", false),
+            ("1e+", false),
+            ("-", false),
+            ("NaN", false),
+            ("Infinity", false),
+            ("true", false),
+            ("null", false),
+            ("\u{ff11}", false),
+        ] {
+            assert_eq!(is_json_number_token(text), accepted, "{text:?}");
+        }
     }
 }

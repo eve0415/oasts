@@ -1,5 +1,6 @@
 // How a multipart part carried as text converts to and from the scalar its schema admits, shared by the client runtime and the MSW runtime so both sides agree on every text. Expected values are hand-derived from the rule, never recorded from either implementation.
 // Receive: a `boolean` part is exactly `true` or `false`; a `number` part is a text matching the JSON number token (RFC 8259 §6, `-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?`) with nothing around it, converted to the nearest double, which must be finite; a `number|boolean` part tries the number rule, then the boolean one. The text `null` is refused whatever the part's nullability, and a `never` part, whose schema admits only null or nothing, refuses every text.
+// A `|string` part, whose schema admits strings from a closed set beside its scalar, keeps a text listed in its `literals` as that string, then tries its scalar rules as above, and keeps any other text but `null` as a string, so a number token that overflows is a string there rather than refused.
 // Send: a text part body is written with `String(value)`, a string unchanged and a bigint as its digits; a non-finite number and `null` are refused.
 // Compare every expected number with `Object.is`, which tells `-0` from `0`.
 
@@ -7,12 +8,14 @@ import type { ScalarPartKind } from "../serialize.ts";
 
 export type ScalarReceiveAccepted = {
   readonly kind: ScalarPartKind;
+  readonly literals?: readonly string[];
   readonly text: string;
-  readonly value: number | boolean;
+  readonly value: number | boolean | string;
 };
 
 export type ScalarReceiveRefused = {
   readonly kind: ScalarPartKind;
+  readonly literals?: readonly string[];
   readonly text: string;
 };
 
@@ -30,6 +33,21 @@ export type ScalarSendAccepted = {
 export type ScalarSendRefused = {
   readonly value: number | null;
 };
+
+// A receive vector's kind as a test name reads it, with the literals it keeps as strings.
+export function vectorKind(vector: ScalarReceiveRefused): string {
+  return vector.literals === undefined
+    ? vector.kind
+    : `${vector.kind} keeping ${JSON.stringify(vector.literals)}`;
+}
+
+// A decoded value as a test name reads it, telling a string from the number it spells and `-0` from `0`.
+export function vectorValue(value: number | boolean | string): string {
+  if (typeof value === "string") {
+    return JSON.stringify(value);
+  }
+  return Object.is(value, -0) ? "-0" : String(value);
+}
 
 export const SCALAR_RECEIVE_ACCEPTED: readonly ScalarReceiveAccepted[] = [
   { kind: "number", text: "0", value: 0 },
@@ -55,6 +73,40 @@ export const SCALAR_RECEIVE_ACCEPTED: readonly ScalarReceiveAccepted[] = [
   { kind: "number|boolean", text: "1.5", value: 1.5 },
   { kind: "number|boolean", text: "true", value: true },
   { kind: "number|boolean", text: "false", value: false },
+  { kind: "number|string", text: "5", value: 5 },
+  { kind: "number|string", text: "-0", value: -0 },
+  { kind: "number|string", text: "1.5", value: 1.5 },
+  { kind: "number|string", text: "auto", value: "auto" },
+  // Three characters, the JSON string `"5"`, which spells no number.
+  { kind: "number|string", text: '"5"', value: '"5"' },
+  { kind: "number|string", text: "007", value: "007" },
+  { kind: "number|string", text: " 5", value: " 5" },
+  { kind: "number|string", text: "", value: "" },
+  // Matches the token but overflows to Infinity, so it is no number.
+  { kind: "number|string", text: "1e400", value: "1e400" },
+  // No boolean side, so `true` is a string.
+  { kind: "number|string", text: "true", value: "true" },
+  { kind: "number|string", literals: ["5"], text: "5", value: "5" },
+  { kind: "number|string", literals: ["5"], text: "7", value: 7 },
+  { kind: "number|string", literals: ["5"], text: "5.0", value: 5 },
+  { kind: "number|string", literals: ["null"], text: "null", value: "null" },
+  { kind: "number|string", literals: ["5", "null"], text: "5", value: "5" },
+  { kind: "number|string", literals: ["5", "null"], text: "null", value: "null" },
+  { kind: "boolean|string", text: "true", value: true },
+  { kind: "boolean|string", text: "false", value: false },
+  { kind: "boolean|string", text: "True", value: "True" },
+  { kind: "boolean|string", text: "1", value: "1" },
+  { kind: "boolean|string", text: "off", value: "off" },
+  { kind: "boolean|string", literals: ["true"], text: "true", value: "true" },
+  { kind: "boolean|string", literals: ["true"], text: "false", value: false },
+  { kind: "number|boolean|string", text: "1", value: 1 },
+  { kind: "number|boolean|string", text: "true", value: true },
+  { kind: "number|boolean|string", text: "auto", value: "auto" },
+  { kind: "number|boolean|string", text: "1e400", value: "1e400" },
+  { kind: "number|boolean|string", literals: ["1", "false"], text: "1", value: "1" },
+  { kind: "number|boolean|string", literals: ["1", "false"], text: "false", value: "false" },
+  { kind: "number|boolean|string", literals: ["1", "false"], text: "2", value: 2 },
+  { kind: "number|boolean|string", literals: ["1", "false"], text: "true", value: true },
 ];
 
 export const SCALAR_RECEIVE_REFUSED: readonly ScalarReceiveRefused[] = [
@@ -90,6 +142,11 @@ export const SCALAR_RECEIVE_REFUSED: readonly ScalarReceiveRefused[] = [
   { kind: "number|boolean", text: "007" },
   { kind: "number|boolean", text: "True" },
   { kind: "number|boolean", text: "1e400" },
+  { kind: "number|string", text: "null" },
+  { kind: "number|string", literals: ["5"], text: "null" },
+  { kind: "boolean|string", text: "null" },
+  { kind: "boolean|string", literals: ["true"], text: "null" },
+  { kind: "number|boolean|string", text: "null" },
 ];
 
 export const SCALAR_RECEIVE_NEVER: readonly ScalarReceiveNever[] = [

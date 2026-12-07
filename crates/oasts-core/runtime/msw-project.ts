@@ -221,8 +221,10 @@ export type MultipartContentTypeDescriptor =
 export type MultipartValueDescriptor = {
   readonly payload: "json" | "text" | "binary";
   readonly payloads?: readonly ("json" | "text" | "binary")[];
-  // The scalar a text payload of this part holds, where its schema admits no string.
+  // The scalar a text payload of this part holds, where its schema admits no string or only a closed set of strings.
   readonly scalar?: ScalarPartKind;
+  // The string literals of a `|string` scalar that keep their string reading.
+  readonly literals?: readonly string[];
   readonly contentType: MultipartContentTypeDescriptor;
 };
 
@@ -1787,25 +1789,40 @@ function decodePartContent(
   if (payload === "json") {
     return JSON.parse(text);
   }
-  return content.scalar === undefined ? text : scalarPartValue(content.scalar, text, label);
+  return content.scalar === undefined
+    ? text
+    : scalarPartValue(content.scalar, text, label, content.literals);
 }
 
 // This module's own copy of the client runtime's scalar part rule, since the MSW artifact imports nothing from it; one set of frozen vectors drives both copies.
 const SCALAR_PART_NUMBER = /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$/u;
 
 // The scalar a text part carries: a number by the JSON number token, which must convert to a finite number, then, for a part admitting both, exactly `true` or `false`. A text part never decodes to `null`: the text `null` is refused whatever the part's nullability, as a null part is refused on send, and a `never` part refuses every text.
-function scalarPartValue(kind: ScalarPartKind, text: string, label: string): number | boolean {
+// A `|string` part's text that is one of its `literals` stays that string, and any other text spelling no scalar, `null` aside, is a string too.
+function scalarPartValue(
+  kind: ScalarPartKind,
+  text: string,
+  label: string,
+  literals: readonly string[] | undefined,
+): number | boolean | string {
   if (kind === "never") {
     throw new TypeError(`multipart part ${label} admits no value a text part decodes to`);
   }
-  if ((kind === "number" || kind === "number|boolean") && SCALAR_PART_NUMBER.test(text)) {
+  const strings = kind.endsWith("|string");
+  if (strings && literals?.includes(text) === true) {
+    return text;
+  }
+  if (kind.startsWith("number") && SCALAR_PART_NUMBER.test(text)) {
     const value = Number(text);
     if (Number.isFinite(value)) {
       return value;
     }
   }
-  if ((kind === "boolean" || kind === "number|boolean") && (text === "true" || text === "false")) {
+  if (kind.includes("boolean") && (text === "true" || text === "false")) {
     return text === "true";
+  }
+  if (strings && text !== "null") {
+    return text;
   }
   throw new TypeError(`multipart part ${label} is not the ${kind} text its schema declares`);
 }

@@ -702,7 +702,7 @@ fn unconvertible_transform_diagnostics(
                     &entry.source,
                 ));
             }
-            // A converting part stream converts each part as a JSON sequence converts each item, and an int64 is lost the same way: a JSON part is read with `JSON.parse`, and a text part is the string the int64 codec does not take or, where its schema admits no string, a `number` converted from its text.
+            // A converting part stream converts each part as a JSON sequence converts each item, and an int64 is lost the same way: a JSON part is read with `JSON.parse`, and a text part is the string the int64 codec does not take or, where its schema admits no string or only a closed set of strings, a `number` converted from its text.
             if matches!(
                 entry.multipart,
                 Some(MultipartResponsePlan::Stream { converts: true, .. })
@@ -713,7 +713,7 @@ fn unconvertible_transform_diagnostics(
                 diagnostics.push(source_diagnostic(
                     CODE_UNCONVERTIBLE_TRANSFORM,
                     format!(
-                        "response '{}' entry '{}': the multipart item schema applies an int64 transform, but the part stream decoder, which reads a JSON part with JSON.parse and a text part as its string or, where its schema admits no string, as a number, cannot preserve unsafe integer tokens; set the integer representation back to number",
+                        "response '{}' entry '{}': the multipart item schema applies an int64 transform, but the part stream decoder, which reads a JSON part with JSON.parse and a text part as its string or, where its schema admits no string or only a closed set of strings, as the number its text spells, cannot preserve unsafe integer tokens; set the integer representation back to number",
                         response.match_key, entry.media,
                     ),
                     &entry.source,
@@ -3466,6 +3466,7 @@ mod tests {
                 nested: None,
                 value_type: crate::client_model::PartValueType::Schema,
                 scalar: None,
+                scalar_literals: Vec::new(),
                 decoded: crate::client_model::PartDecodedType::Schema,
                 source: source.clone(),
             },
@@ -7661,7 +7662,7 @@ mod operation_pair_tests {
             assert_eq!(
                 refused(&diagnostics),
                 [
-                    "response '200' entry 'multipart/mixed': the multipart item schema applies an int64 transform, but the part stream decoder, which reads a JSON part with JSON.parse and a text part as its string or, where its schema admits no string, as a number, cannot preserve unsafe integer tokens; set the integer representation back to number"
+                    "response '200' entry 'multipart/mixed': the multipart item schema applies an int64 transform, but the part stream decoder, which reads a JSON part with JSON.parse and a text part as its string or, where its schema admits no string or only a closed set of strings, as the number its text spells, cannot preserve unsafe integer tokens; set the integer representation back to number"
                 ],
                 "{content_type}: {diagnostics:#?}"
             );
