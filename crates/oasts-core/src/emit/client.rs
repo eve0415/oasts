@@ -525,6 +525,14 @@ fn emit_operation(
             if plan.body_plan.as_ref().is_some_and(body_excludes_objects) {
                 globals.insert(OBJECT_EXCLUDING_GENERIC);
             }
+            if plan.body_plan.as_ref().is_some_and(body_takes_upload) {
+                globals.extend(CLIENT_UPLOAD_GLOBALS);
+            }
+            if plan.body_plan.as_ref().is_some_and(body_takes_bytes)
+                || responses_decode_bytes(&plan.response_table)
+            {
+                globals.insert("Uint8Array");
+            }
             let extended;
             // A module writing `SseEvent` imports it from the runtime, so a component of that name is aliased away from it.
             globals.extend(super::operation_stream_globals(operation));
@@ -3214,6 +3222,9 @@ impl PartSender {
     }
 }
 
+/// The globals the client's upload type (`PartSender::upload`) names, which a module rendering an upload reserves against its component imports.
+const CLIENT_UPLOAD_GLOBALS: [&str; 2] = ["Blob", "File"];
+
 /// Whether a multipart part takes an upload (`PartSender::upload`), itself or through any part it nests: a binary upload takes one under every media, and a part whose media mix text and bytes is wrapped and takes one under each byte media.
 pub(super) fn part_uploads(field: &FormFieldPlan) -> bool {
     field.is_binary_upload()
@@ -3231,6 +3242,43 @@ pub(super) fn positional_parts_upload(parts: &PositionalPartsPlan) -> bool {
         .iter()
         .chain(&parts.rest)
         .any(|part| part_uploads(&part.value))
+}
+
+/// Whether a request body's input type names an upload (`Blob | File`) somewhere, in any arm of a body discriminated by media.
+fn body_takes_upload(plan: &BodyPlan) -> bool {
+    match plan {
+        BodyPlan::ContentTypeDiscriminated { arms, .. } => {
+            arms.iter().any(|arm| body_takes_upload(&arm.plan))
+        }
+        BodyPlan::FormUrlencoded { fields, .. } | BodyPlan::Multipart { fields, .. } => {
+            fields.iter().any(part_uploads)
+        }
+        BodyPlan::PositionalMultipart { parts, .. } => positional_parts_upload(parts),
+        BodyPlan::MultipartSequence { part, .. } => part_uploads(&part.value),
+        BodyPlan::Json { .. }
+        | BodyPlan::TopLevelText { .. }
+        | BodyPlan::TopLevelBinary { .. }
+        | BodyPlan::TopLevelStream { .. }
+        | BodyPlan::Sequence { .. } => false,
+    }
+}
+
+/// Whether a request body's input type is `Uint8Array` in some arm. A byte stream names it too, through `operation_stream_globals`.
+fn body_takes_bytes(plan: &BodyPlan) -> bool {
+    match plan {
+        BodyPlan::TopLevelBinary { .. } => true,
+        BodyPlan::ContentTypeDiscriminated { arms, .. } => {
+            arms.iter().any(|arm| body_takes_bytes(&arm.plan))
+        }
+        BodyPlan::Json { .. }
+        | BodyPlan::TopLevelText { .. }
+        | BodyPlan::TopLevelStream { .. }
+        | BodyPlan::Sequence { .. }
+        | BodyPlan::FormUrlencoded { .. }
+        | BodyPlan::Multipart { .. }
+        | BodyPlan::PositionalMultipart { .. }
+        | BodyPlan::MultipartSequence { .. } => false,
+    }
 }
 
 /// The object a form body or a nested multipart part by name takes, its fields framed by `framing`.
@@ -3557,6 +3605,40 @@ fn body_has_part(plan: &BodyPlan, matches: fn(&FormFieldPlan) -> bool) -> bool {
         | BodyPlan::Sequence { .. }
         | BodyPlan::FormUrlencoded { .. } => false,
     }
+}
+
+/// Whether some multipart response part decodes to bytes, alone or as one member of a part whose media mix text and bytes (`render_multipart_part_type`), so its module names the global `Uint8Array`, which a component import of that name must not shadow.
+fn responses_decode_bytes(responses: &[ResponsePlan]) -> bool {
+    fn plan_decodes_bytes(plan: &MultipartResponsePlan) -> bool {
+        match plan {
+            MultipartResponsePlan::Named(plan) => plan
+                .parts
+                .iter()
+                .map(|part| &part.shape)
+                .chain([&plan.additional])
+                .any(shape_decodes_bytes),
+            MultipartResponsePlan::Positional(plan) => plan
+                .prefix
+                .iter()
+                .chain(&plan.rest)
+                .any(|part| shape_decodes_bytes(&part.shape)),
+            MultipartResponsePlan::Stream { slot, .. } => shape_decodes_bytes(&slot.shape),
+        }
+    }
+    fn shape_decodes_bytes(shape: &MultipartResponseShape) -> bool {
+        match &shape.nested {
+            Some(plan) => plan_decodes_bytes(plan),
+            None => {
+                shape.payload == MultipartResponsePayload::Binary
+                    || (shape.payload == MultipartResponsePayload::Selected && mixes_bytes(shape))
+            }
+        }
+    }
+    responses
+        .iter()
+        .flat_map(|response| &response.media)
+        .filter_map(|media| media.multipart.as_ref())
+        .any(plan_decodes_bytes)
 }
 
 /// Whether some multipart response part decodes to its schema's type without `null` (`PartDecodedType::WithoutNull`), so its module names the global `NonNullable`, which a component import of that name must not shadow.

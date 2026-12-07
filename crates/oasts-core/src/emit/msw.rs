@@ -328,6 +328,7 @@ fn emit_paths(
         .unwrap_or_default();
     let mut component_imports = BTreeMap::<String, BTreeSet<String>>::new();
     let mut decodes_without_null = false;
+    let mut names_bytes = false;
     {
         let renderer = factory.worker();
         for operation in &operations {
@@ -349,8 +350,10 @@ fn emit_paths(
                     let plan = body_plan_for_media(media, projector);
                     collect_request_body_imports(&renderer, &plan, &mut component_imports);
                     decodes_without_null |= body_decodes_without_null(&plan);
+                    names_bytes |= body_decodes_bytes(&plan);
                 }
             }
+            names_bytes |= responses_send_bytes(operation, projector);
             for response in &operation.responses {
                 for media in &response.media_types {
                     collect_response_body_imports(
@@ -365,7 +368,10 @@ fn emit_paths(
     }
 
     let declared = BTreeSet::from(["paths".to_owned()]);
-    let mut reserved = BTreeSet::from(["Uint8Array"]);
+    let mut reserved = BTreeSet::new();
+    if names_bytes {
+        reserved.insert("Uint8Array");
+    }
     let names_sse_event = operations
         .iter()
         .any(|operation| responses_name_sse_event(operation, projector));
@@ -656,6 +662,13 @@ fn emit_operation(
         }
         reserved.extend(super::representation_globals(&model.config.types));
         reserved.extend(super::querystring_globals(model, operation));
+        if projected_body
+            .as_ref()
+            .is_some_and(|body| body_decodes_bytes(&body.plan))
+            || responses_send_bytes(operation, projector)
+        {
+            reserved.insert("Uint8Array");
+        }
         let (aliases, diagnostics) =
             assign_import_aliases(&declared, &reserved, &component_imports, &operation.source);
         renderer.set_import_aliases(aliases.clone());
@@ -3089,6 +3102,64 @@ fn response_body_type(
     } else {
         "Uint8Array".to_owned()
     }
+}
+
+/// Whether a request body or one of its parts decodes to bytes (`render_request_body_type`), so a module rendering it names `Uint8Array`.
+fn body_decodes_bytes(plan: &BodyPlan) -> bool {
+    fn part_decodes_bytes(field: &FormFieldPlan) -> bool {
+        match &field.nested {
+            Some(NestedPartsPlan::Positional(parts)) => parts_decode_bytes(parts),
+            Some(NestedPartsPlan::Named(fields)) => fields.iter().any(part_decodes_bytes),
+            None => {
+                mixed_part_payloads(field).is_some()
+                    || multipart_field_payload(field) == PayloadKind::Binary
+            }
+        }
+    }
+    fn parts_decode_bytes(parts: &PositionalPartsPlan) -> bool {
+        parts
+            .prefix
+            .iter()
+            .chain(&parts.rest)
+            .any(|part| part_decodes_bytes(&part.value))
+    }
+    match plan {
+        BodyPlan::TopLevelBinary { .. } => true,
+        BodyPlan::MultipartSequence { part, .. } => part_decodes_bytes(&part.value),
+        BodyPlan::PositionalMultipart { parts, .. } => parts_decode_bytes(parts),
+        BodyPlan::Multipart { fields, .. } => fields.iter().any(part_decodes_bytes),
+        BodyPlan::ContentTypeDiscriminated { arms, .. } => {
+            arms.iter().any(|arm| body_decodes_bytes(&arm.plan))
+        }
+        BodyPlan::Json { .. }
+        | BodyPlan::TopLevelText { .. }
+        | BodyPlan::TopLevelStream { .. }
+        | BodyPlan::Sequence { .. }
+        | BodyPlan::FormUrlencoded { .. } => false,
+    }
+}
+
+/// Whether a resolver supplies some response of this operation as bytes, or as parts of which one is (`response_body_type`), so a module rendering its responses names `Uint8Array`.
+fn responses_send_bytes(operation: &Operation, projector: &PrimitiveDomainProjector<'_>) -> bool {
+    operation
+        .responses
+        .iter()
+        .flat_map(|response| &response.media_types)
+        .any(|media| {
+            if matches!(response_payload_kind(media, projector), "stream") {
+                return true;
+            }
+            if let Ok(Some(part)) = handler_stream_part_of(media, projector) {
+                return super::client::part_uploads(&part.value);
+            }
+            if let ResponseMediaKind::Streaming(StreamKind::Sequence(kind)) =
+                classify_response_media(media, projector)
+                && kind != SequenceKind::Multipart
+            {
+                return true;
+            }
+            !response_body_uses_schema(media, projector)
+        })
 }
 
 /// The TypeScript globals this artifact names for an operation's streams, reserved in its modules so a component of the same name is aliased away from the global instead of shadowing it.
