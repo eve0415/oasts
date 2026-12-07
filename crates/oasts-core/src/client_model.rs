@@ -18096,12 +18096,7 @@ mod tests {
             )],
         );
         let (_, diagnostics) = response_plans(&responses);
-        assert!(
-            diagnostics
-                .iter()
-                .all(|(code, ..)| code != CODE_RESPONSE_BODY_UNSATISFIABLE),
-            "{diagnostics:#?}"
-        );
+        assert_eq!(diagnostics, []);
         // The same nested body in a buffered body is reported.
         let buffered = operation_document(&[(
             "mixed",
