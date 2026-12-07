@@ -396,7 +396,7 @@ if (result.ok) {
 }
 ```
 
-Each part decodes as a part of a [multipart body ordered by position](/artifacts/client#multipart-by-position) does past its fixed slots: an unconstrained part whose `contentType` carries only bytes is its `Uint8Array`, a JSON part its parsed value, a text part its string, or the number or boolean its schema declares, [converted](/artifacts/client#multipart-parts) from the text, and a part whose Encoding Object declares headers is `{ body, headers }`, with every required header required.
+Each part decodes as a part of a [multipart body ordered by position](/artifacts/client#multipart-by-position) does past its fixed slots: an unconstrained part whose `contentType` carries only bytes is its `Uint8Array`, a JSON part its parsed value, a text part its string, or the number or boolean its schema declares, [converted](/artifacts/client#multipart-parts) from the text, a part whose `itemEncoding` lists a JSON media type beside another, such as `application/json, text/plain`, either of these by the listed media its Content-Type matches, and a part whose Encoding Object declares headers is `{ body, headers }`, with every required header required.
 A text part never decodes to `null`: under an item schema that also admits `null` it is typed without `null`, unless `itemEncoding` lists a JSON media type, and under one that admits only `null` or nothing, such as `itemSchema: { type: "null" }`, its first part fails the iteration with a `SequenceStreamFailure`, and generation warns with `OASTS5209`.
 An unconstrained part with no such `contentType` is typed `unknown` and decodes by its own Content-Type.
 `itemEncoding` describes every part, and without it each part takes the default content type of its schema; `prefixEncoding` describes no part of a stream and gets an `OASTS2126` warning.
@@ -442,7 +442,7 @@ Each of these fails the stream with a `SequenceStreamFailure` after the parts be
 - a part that does not decode, such as the text `yes` in a `type: boolean` part, or, with response validation on, a part that fails its check.
 
 With response validation on, each part is checked as it is yielded, after a number or boolean text part converts and before its headers wrap it, where every media type its Encoding Object admits is JSON or `text/*`; a part that may arrive as bytes is never checked.
-Under a date/time representation such a part converts as it is yielded where it decodes as written, every media type the part admits being JSON or every one `text/*`; any other part stream reaching a converting schema, and every part stream under [`types.integer: bigint`](/artifacts/types#integer-width) reaching a `format: int64`, is refused with `OASTS4302`.
+Under a date/time representation such a part converts as it is yielded where it decodes as written, a part under each JSON media type it admits as JSON and under each `text/*` one as text, with no other media type admitted, so a string part listed as `application/json, text/plain` converts whichever it arrives under, while an object part listed so, which decodes as JSON under both, does not; any other part stream reaching a converting schema, and every part stream under [`types.integer: bigint`](/artifacts/types#integer-width) reaching a `format: int64`, is refused with `OASTS4302`.
 Breaking out of the loop and aborting the signal cancel the body as for any stream.
 
 ### Sending parts

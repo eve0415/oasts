@@ -3964,18 +3964,25 @@ fn push_part_payload_notes(note: &mut String, parts: &[&PositionalResponsePart],
     {
         note.push_str(" A binary part decodes to Uint8Array.");
     }
-    let selected = |scalar: fn(Option<ScalarPartKind>) -> bool| {
+    let selected = |bytes: bool, scalar: fn(Option<ScalarPartKind>) -> bool| {
         parts.iter().any(|part| {
-            part.shape.payload == MultipartResponsePayload::Selected && scalar(part.shape.scalar)
+            part.shape.payload == MultipartResponsePayload::Selected
+                && mixes_bytes(&part.shape) == bytes
+                && scalar(part.shape.scalar)
         })
     };
-    if selected(|scalar| scalar.is_none()) {
+    if selected(true, |_| true) {
         note.push_str(" A part whose media mix text and bytes decodes under the declared media its Content-Type matches, a text media to a string and a byte media to Uint8Array, and one matching none of them to its raw bytes as Uint8Array.");
     }
-    if selected(|scalar| scalar.is_some_and(|kind| kind != ScalarPartKind::Never)) {
+    if selected(false, |scalar| scalar.is_none()) {
+        note.push_str(&format!(" A part whose media mix JSON and text decodes under the declared media its Content-Type matches, a JSON media as JSON and any other as its text, and one matching none of them fails the {failure}."));
+    }
+    if selected(false, |scalar| {
+        scalar.is_some_and(|kind| kind != ScalarPartKind::Never)
+    }) {
         note.push_str(&format!(" A number or boolean part whose media mix JSON and text decodes under the declared media its Content-Type matches, a JSON media as JSON and any other as the number or boolean its text spells, and one matching none of them fails the {failure}."));
     }
-    if selected(|scalar| scalar == Some(ScalarPartKind::Never)) {
+    if selected(false, |scalar| scalar == Some(ScalarPartKind::Never)) {
         note.push_str(&format!(" A part admitting only null or nothing whose media mix JSON and text decodes under a JSON media as JSON, and fails the {failure} under any other media or a Content-Type matching none of them, since a text part never decodes to null."));
     }
     if parts.iter().any(|part| !part.headers.is_empty()) {
@@ -4253,8 +4260,8 @@ fn render_multipart_part_type(
             "Uint8Array".to_owned()
         };
     }
-    // A part whose text carries a scalar, or no value at all (`ScalarPartKind::Never`), decodes to the value its schema types under every media it lists, JSON `null` included.
-    if shape.payload == MultipartResponsePayload::Selected && shape.scalar.is_none() {
+    // A constrained part whose media mix JSON and text decodes to the value its schema types under every media it lists, JSON `null` included, its text being a string or the scalar its `ScalarPartKind` converts it to.
+    if shape.payload == MultipartResponsePayload::Selected && mixes_bytes(shape) {
         // Text media decode to a string, byte media to bytes, and JSON media to the value the schema types, one item of it for a part repeated by name.
         let schema = if shape.repeated {
             schema_array_items(renderer.model, &shape.schema, &mut HashSet::new())
@@ -5712,6 +5719,14 @@ fn render_multipart_shape(shape: &MultipartResponseShape) -> String {
         render_response_content(shape),
         if shape.repeated { "true" } else { "false" }
     )
+}
+
+/// Whether a part decoded by the media it arrives under lists a byte media beside its text ones, which only a part constraining nothing does, so it decodes each listed media to its own type and an unlisted one to its raw bytes.
+fn mixes_bytes(shape: &MultipartResponseShape) -> bool {
+    shape
+        .selected
+        .iter()
+        .any(|(_, payload)| *payload == PayloadKind::Binary)
 }
 
 /// A part's `payload` value, followed by its `nested` plan for a nested multipart part.
@@ -16049,10 +16064,10 @@ mod tests {
         let (bundle, readings) =
             mixed_list_response_modules("3.2.0", json!({ "type": ["integer", "null"] }));
         let readings = readings.expect("a 3.2 document orders by position");
-        // Each media takes the payload the request side sends it under, so a third media that is neither JSON nor text is text, as is a value that does not parse; a string part or a list of text media alone keeps one payload.
+        // Each media takes the payload the request side sends it under, so a third media that is neither JSON nor text is text, as is a value that does not parse; a string part decodes by its media as well, while a list of text media alone keeps one payload.
         assert!(
             bundle.contains(
-                "plan: { parts: [{ name: \"picked\", payload: \"selected\", admitted: [\"application/json\", \"text/plain\"], payloads: [\"json\", \"text\"], scalar: \"number\", repeated: false }, { name: \"flags\", payload: \"selected\", admitted: [\"text/plain\", \"application/json\"], payloads: [\"text\", \"json\"], scalar: \"boolean\", repeated: true }, { name: \"ratio\", payload: \"selected\", admitted: [\"application/json\", \"application/xml\"], payloads: [\"json\", \"text\"], scalar: \"number\", repeated: false }, { name: \"label\", payload: \"text\", repeated: false }, { name: \"only\", payload: \"text\", scalar: \"number\", repeated: false }, { name: \"odd\", payload: \"selected\", admitted: [\"application/json\", \"text/\"], payloads: [\"json\", \"text\"], scalar: \"number\", repeated: false }], additional: { payload: \"wire\", repeated: false } }"
+                "plan: { parts: [{ name: \"picked\", payload: \"selected\", admitted: [\"application/json\", \"text/plain\"], payloads: [\"json\", \"text\"], scalar: \"number\", repeated: false }, { name: \"flags\", payload: \"selected\", admitted: [\"text/plain\", \"application/json\"], payloads: [\"text\", \"json\"], scalar: \"boolean\", repeated: true }, { name: \"ratio\", payload: \"selected\", admitted: [\"application/json\", \"application/xml\"], payloads: [\"json\", \"text\"], scalar: \"number\", repeated: false }, { name: \"label\", payload: \"selected\", admitted: [\"application/json\", \"text/plain\"], payloads: [\"json\", \"text\"], repeated: false }, { name: \"only\", payload: \"text\", scalar: \"number\", repeated: false }, { name: \"odd\", payload: \"selected\", admitted: [\"application/json\", \"text/\"], payloads: [\"json\", \"text\"], scalar: \"number\", repeated: false }], additional: { payload: \"wire\", repeated: false } }"
             ),
             "{bundle}"
         );
@@ -16089,6 +16104,101 @@ mod tests {
                 "{version}: {bundle}"
             );
         }
+    }
+
+    #[test]
+    fn a_3_2_string_response_part_listed_as_json_and_text_decodes_by_its_media_in_every_shape() {
+        // OAS 3.2 §4.15.4.1: the part's own Content-Type says how it parses, so a JSON part `"abc"` is `abc`; each media takes the payload the request side sends it under and the MSW handlers decode it with.
+        let listed = json!({ "contentType": "application/json, text/plain" });
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": {
+                "/named": { "get": {
+                    "operationId": "named",
+                    "responses": { "200": { "description": "ok", "content": { "multipart/form-data": {
+                        "schema": {
+                            "type": "object",
+                            "properties": {
+                                "word": { "type": "string" },
+                                "maybe": { "type": ["string", "null"] },
+                                "tags": { "type": "array", "items": { "type": "string" } },
+                                "png": { "type": "string" },
+                                "upload": { "type": "string", "format": "binary" },
+                                "meta": { "type": "object", "properties": { "a": { "type": "integer" } } },
+                                "plain": { "type": "string" }
+                            }
+                        },
+                        "encoding": {
+                            "word": listed,
+                            "maybe": listed,
+                            "tags": { "contentType": "text/plain, application/json" },
+                            "png": { "contentType": "application/json, image/png" },
+                            "upload": { "contentType": "application/json, image/png" },
+                            "meta": listed,
+                            "plain": { "contentType": "text/plain, text/csv" }
+                        }
+                    } } } }
+                } },
+                "/ordered": { "get": {
+                    "operationId": "ordered",
+                    "responses": { "200": { "description": "ok", "content": { "multipart/mixed": {
+                        "schema": { "type": "array", "prefixItems": [{ "type": ["string", "null"] }], "items": false },
+                        "prefixEncoding": [listed]
+                    } } } }
+                } },
+                "/streamed": { "get": {
+                    "operationId": "streamed",
+                    "responses": { "200": { "description": "ok", "content": { "multipart/mixed": {
+                        "itemSchema": { "type": "string" },
+                        "itemEncoding": listed
+                    } } } }
+                } }
+            }
+        });
+        let (files, diagnostics) = emit_files_with_types(document, false, json!({}));
+        // An object part has no text to decode, so it stays JSON under every media, as before.
+        assert_eq!(
+            warned(&diagnostics),
+            [(
+                "OASTS5114",
+                "multipart response part 'meta' declares contentType \"text/plain\", but its schema admits no string, so the part decodes as json instead"
+            )]
+        );
+        let named = operation_file(&files, "named");
+        // A by-name part, each item of a repeated one and a text arm under a byte media decode by the media they arrive under; an upload keeps its text plan, an object part its JSON one, and a list of text media alone its one payload.
+        assert!(
+            named.contains(
+                "plan: { parts: [{ name: \"word\", payload: \"selected\", admitted: [\"application/json\", \"text/plain\"], payloads: [\"json\", \"text\"], repeated: false }, { name: \"maybe\", payload: \"selected\", admitted: [\"application/json\", \"text/plain\"], payloads: [\"json\", \"text\"], repeated: false }, { name: \"tags\", payload: \"selected\", admitted: [\"text/plain\", \"application/json\"], payloads: [\"text\", \"json\"], repeated: true }, { name: \"png\", payload: \"selected\", admitted: [\"application/json\", \"image/png\"], payloads: [\"json\", \"text\"], repeated: false }, { name: \"upload\", payload: \"text\", repeated: false }, { name: \"meta\", payload: \"json\", repeated: false }, { name: \"plain\", payload: \"text\", repeated: false }], additional: { payload: \"wire\", repeated: false } }"
+            ),
+            "{named}"
+        );
+        // The decoded type is the schema's, `null` included, which only the JSON media parses.
+        assert_eq!(
+            read_data_type(&named),
+            "{\n    word?: string;\n    maybe?: string | null;\n    tags?: string[];\n    png?: string;\n    upload?: string;\n    meta?: {\n      a?: number;\n    };\n    plain?: string;\n    [key: string]: unknown;\n  }"
+        );
+        let ordered = operation_file(&files, "ordered");
+        assert!(
+            ordered.contains(" A part whose media mix JSON and text decodes under the declared media its Content-Type matches, a JSON media as JSON and any other as its text, and one matching none of them fails the decode."),
+            "{ordered}"
+        );
+        assert!(!ordered.contains("mix text and bytes"), "{ordered}");
+        assert!(
+            ordered.contains(
+                "plan: { prefix: [{ naming: { kind: \"unnamed\" }, payload: \"selected\", admitted: [\"application/json\", \"text/plain\"], payloads: [\"json\", \"text\"] }], rest: null, required: 1 }"
+            ),
+            "{ordered}"
+        );
+        assert_eq!(read_data_type(&ordered), "[string | null]");
+        let streamed = operation_file(&files, "streamed");
+        assert!(
+            streamed.contains(
+                "plan: { slot: { naming: { kind: \"unnamed\" }, payload: \"selected\", admitted: [\"application/json\", \"text/plain\"], payloads: [\"json\", \"text\"] }, limit: 67108864 }"
+            ),
+            "{streamed}"
+        );
+        assert_eq!(read_data_type(&streamed), "AsyncIterable<string>");
     }
 
     #[test]
@@ -16213,14 +16323,14 @@ mod tests {
             emit_files_with_types(nullable_text_part_response_document(), false, json!({}));
         assert_eq!(warned(&diagnostics), [ORDERED_NULL_SLOT_WARNING]);
         let named = operation_file(&files, "named");
-        // A nullable text part, each item of a repeated one and an `additionalProperties` one decode without `null`; a part admitting only null or nothing converts no text; a JSON part, and a part listing a JSON media, keep `null`, which JSON parses.
+        // A nullable text part, each item of a repeated one and an `additionalProperties` one decode without `null`; a part admitting only null or nothing converts no text; a JSON part, and a part listing a JSON media, which decodes by the media it arrives under, keep `null`, which JSON parses.
         assert_eq!(
             read_data_type(&named),
             "{\n    label?: NonNullable<string | null>;\n    level?: NonNullable<number | null>;\n    gone?: NonNullable<null>;\n    nothing?: never;\n    tags?: NonNullable<string | null>[];\n    meta?: {\n      a?: number;\n    } | null;\n    picked?: string | null;\n    either?: null;\n    [key: string]: NonNullable<null> | NonNullable<string | null> | NonNullable<number | null> | never | NonNullable<string | null>[] | {\n      a?: number;\n    } | null | string | null | null;\n  }"
         );
         assert!(
             named.contains(
-                "plan: { parts: [{ name: \"label\", payload: \"text\", repeated: false }, { name: \"level\", payload: \"text\", scalar: \"number\", repeated: false }, { name: \"gone\", payload: \"text\", scalar: \"never\", repeated: false }, { name: \"nothing\", payload: \"text\", scalar: \"never\", repeated: false }, { name: \"tags\", payload: \"text\", repeated: true }, { name: \"meta\", payload: \"json\", repeated: false }, { name: \"picked\", payload: \"text\", repeated: false }, { name: \"either\", payload: \"selected\", admitted: [\"application/json\", \"text/plain\"], payloads: [\"json\", \"text\"], scalar: \"never\", repeated: false }], additional: { payload: \"text\", scalar: \"never\", repeated: false } }"
+                "plan: { parts: [{ name: \"label\", payload: \"text\", repeated: false }, { name: \"level\", payload: \"text\", scalar: \"number\", repeated: false }, { name: \"gone\", payload: \"text\", scalar: \"never\", repeated: false }, { name: \"nothing\", payload: \"text\", scalar: \"never\", repeated: false }, { name: \"tags\", payload: \"text\", repeated: true }, { name: \"meta\", payload: \"json\", repeated: false }, { name: \"picked\", payload: \"selected\", admitted: [\"application/json\", \"text/plain\"], payloads: [\"json\", \"text\"], repeated: false }, { name: \"either\", payload: \"selected\", admitted: [\"application/json\", \"text/plain\"], payloads: [\"json\", \"text\"], scalar: \"never\", repeated: false }], additional: { payload: \"text\", scalar: \"never\", repeated: false } }"
             ),
             "{named}"
         );
