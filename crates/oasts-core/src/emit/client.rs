@@ -14617,8 +14617,13 @@ mod tests {
             json!({ "application/jsonl": { "itemSchema": false } }),
             json!({}),
         );
+        // Every part fails in both validation modes, so the warning is the same either way.
+        let no_value = (
+            "OASTS5209",
+            "response '200' media 'multipart/mixed' streams its parts by itemSchema but its item schema admits no value, so every part a response streams under this media fails decoding and ends the iteration with a SequenceStreamFailure",
+        );
         let (files, diagnostics) = emit_validated_files(&parts, false, true);
-        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        assert_eq!(warned(&diagnostics), [no_value]);
         let content = operation_file(&files, "read");
         assert_eq!(read_data_type(&content), "AsyncIterable<never>");
         assert!(
@@ -14640,7 +14645,7 @@ mod tests {
             ),
         );
         let (files, diagnostics) = emit_all_client_files(&parts);
-        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        assert_eq!(warned(&diagnostics), [no_value]);
         let content = operation_file(&files, "read");
         assert_eq!(read_data_type(&content), "AsyncIterable<never>");
         assert!(
@@ -16185,11 +16190,26 @@ mod tests {
         })
     }
 
+    /// The warnings among `diagnostics` as (code, message).
+    fn warned(diagnostics: &[Diagnostic]) -> Vec<(&str, &str)> {
+        diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.severity == Severity::Warning)
+            .map(|diagnostic| (diagnostic.code, diagnostic.message.as_str()))
+            .collect()
+    }
+
+    /// The warning on `nullable_text_part_response_document`'s `ordered` response, whose first part is decoded as text and admits only null.
+    const ORDERED_NULL_SLOT_WARNING: (&str, &str) = (
+        "OASTS5209",
+        "response '200' media 'multipart/mixed' is decoded by position but no body the client can decode satisfies its schema: part 0 admits only null, which a text part never decodes to, and every body needs part 0 (one per prefixItems entry, each required here), and the client validates no multipart response, so every response under this media fails with outcome \"response-decode\" or resolves with parts its schema refuses",
+    );
+
     #[test]
     fn a_text_response_part_never_decodes_to_null_in_any_shape() {
         let (files, diagnostics) =
             emit_files_with_types(nullable_text_part_response_document(), false, json!({}));
-        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        assert_eq!(warned(&diagnostics), [ORDERED_NULL_SLOT_WARNING]);
         let named = operation_file(&files, "named");
         // A nullable text part, each item of a repeated one and an `additionalProperties` one decode without `null`; a part admitting only null or nothing converts no text; a JSON part, and a part listing a JSON media, keep `null`, which JSON parses.
         assert_eq!(
@@ -16234,7 +16254,8 @@ mod tests {
             } }
         } } } });
         let (files, diagnostics) = emit_files_with_types(document, false, json!({}));
-        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        // The `picked` part decodes `null` under its JSON media, so only `ordered` warns.
+        assert_eq!(warned(&diagnostics), [ORDERED_NULL_SLOT_WARNING]);
         let picked = operation_file(&files, "picked");
         assert_eq!(read_data_type(&picked), "[null]");
         assert!(

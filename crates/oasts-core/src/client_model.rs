@@ -64,6 +64,8 @@ const CODE_MULTIPART_PART_UNFRAMED: &str = "OASTS5120";
 const CODE_POSITIONAL_BODY_UNSATISFIABLE: &str = "OASTS5121";
 /// An OpenAPI 3.2 multipart response streamed by `itemSchema` whose key differs from another streamed key of the same response only by its `boundary` parameter, so the client selects the other entry for it.
 const CODE_STREAM_KEY_SHADOWED_BY_BOUNDARY: &str = "OASTS5208";
+/// An OpenAPI 3.2 multipart response decoded by position, nested or streamed whose schema no body the client can decode satisfies: a part count no array meets, a part every body needs admitting no value, or a part decoded as text admitting only null, which a text part never decodes to.
+const CODE_RESPONSE_BODY_UNSATISFIABLE: &str = "OASTS5209";
 const CODE_OAUTH2_EMPTY_FLOWS: &str = "OASTS5403";
 const CODE_OAUTH2_FLOW_REQUIRED_URL: &str = "OASTS5404";
 const CODE_OAUTH2_FLOW_URL: &str = "OASTS5405";
@@ -3732,16 +3734,112 @@ fn multipart_response_plan(
 /// A slot of any other multipart media type surfaces the part headers its Encoding Object declares and a request part could send (`part_headers`).
 fn positional_response_plan(
     media: &MediaType,
+    status: &str,
     projector: &PrimitiveDomainProjector<'_>,
     sink: &mut DiagnosticSink,
 ) -> Option<PositionalResponsePlan> {
     let slots = positional_decision(media, projector, PositionalDirection::Response)?.ok()?;
-    positional_response_from(media, &slots, projector, sink)
+    positional_response_from(
+        media,
+        &slots,
+        ResponseScope::Body { status },
+        projector,
+        sink,
+    )
+}
+
+/// Where a multipart response decoded by position sits, which its diagnostics name it by.
+#[derive(Clone, Copy, Debug)]
+enum ResponseScope<'a> {
+    /// The body of the response keyed `status`.
+    Body { status: &'a str },
+    /// The nested body of part `label` (§4.15.2), whose Encoding Object is `source`.
+    Nested {
+        label: &'a str,
+        source: &'a SourceRef,
+    },
+}
+
+impl MultipartResponseShape {
+    /// Whether the part decodes as text that no text converts to (`ScalarPartKind::Never`), so the client fails every part it receives here.
+    fn never_decodes(&self) -> bool {
+        self.payload == MultipartResponsePayload::Text && self.scalar == Some(ScalarPartKind::Never)
+    }
+
+    /// What the part admits on the side that decodes it: a part decoded as text admitting only null never decodes, a JSON one decodes `null`, and a nested part's value is checked at its own nested level.
+    fn received_admits(&self, projector: &PrimitiveDomainProjector<'_>) -> PartAdmits {
+        if self.nested.is_some() {
+            return PartAdmits::Value;
+        }
+        match projected_admits(&self.schema, projector) {
+            PartAdmits::OnlyNull if self.never_decodes() => PartAdmits::OnlyNull,
+            PartAdmits::Nothing => PartAdmits::Nothing,
+            PartAdmits::OnlyNull | PartAdmits::Value => PartAdmits::Value,
+        }
+    }
+}
+
+/// Why a part decoded as text never carries null.
+const TEXT_NEVER_DECODES: &str = "a text part never decodes to";
+
+/// Warns on a multipart response decoded by position, or a nested body of one, whose schema no body the client can decode satisfies (OASTS5209): the client validates no multipart response, so such a response fails to decode or resolves with parts its schema refuses.
+fn diagnose_response_inhabitance(
+    media: &MediaType,
+    plan: &PositionalResponsePlan,
+    scope: ResponseScope<'_>,
+    projector: &PrimitiveDomainProjector<'_>,
+    sink: &mut DiagnosticSink,
+) {
+    let received = |part: &PositionalResponsePart| SlotFact {
+        admits: part.shape.received_admits(projector),
+        checked: true,
+    };
+    let prefix = plan.prefix.iter().map(received).collect::<Vec<_>>();
+    let counts = positional_counts(media, plan.required, projector);
+    let reason = match positional_inhabitance(counts, &prefix, plan.rest.as_ref().map(received)) {
+        Inhabitance::Inhabited => return,
+        Inhabitance::NoPart => "its schema admits no part, and a multipart body carries at least one part (RFC 2046 §5.1.1)".to_owned(),
+        Inhabitance::Dead {
+            index, part, needs, ..
+        } => format!(
+            "{}, and every body needs part {index} ({})",
+            part.text(index, TEXT_NEVER_DECODES),
+            needs.reason.text()
+        ),
+        Inhabitance::Refused(refusal) => refusal.text(),
+    };
+    let unsatisfied = format!(
+        "is decoded by position but no body the client can decode satisfies its schema: {reason}, and the client validates no multipart response"
+    );
+    match scope {
+        ResponseScope::Body { status } => sink.push(source_diagnostic(
+            CODE_RESPONSE_BODY_UNSATISFIABLE,
+            format!(
+                "response '{status}' media '{}' {unsatisfied}, so every response under this media fails with outcome \"response-decode\" or resolves with parts its schema refuses",
+                media.full
+            ),
+            &media.source,
+            Severity::Warning,
+        )),
+        ResponseScope::Nested { label, source } => push_once(
+            sink,
+            source_diagnostic(
+                CODE_RESPONSE_BODY_UNSATISFIABLE,
+                format!(
+                    "multipart response part {label}'s nested '{}' {unsatisfied}, so every response that carries part {label} fails with outcome \"response-decode\" or resolves with a nested body its schema refuses",
+                    media.full
+                ),
+                source,
+                Severity::Warning,
+            ),
+        ),
+    }
 }
 
 fn positional_response_from(
     media: &MediaType,
     slots: &PositionalSlots<'_>,
+    scope: ResponseScope<'_>,
     projector: &PrimitiveDomainProjector<'_>,
     sink: &mut DiagnosticSink,
 ) -> Option<PositionalResponsePlan> {
@@ -3764,12 +3862,14 @@ fn positional_response_from(
         .collect::<Option<Vec<_>>>()
         .map(|mut prefix| {
             let rest = if opens_rest { prefix.pop() } else { None };
-            PositionalResponsePlan {
+            let plan = PositionalResponsePlan {
                 prefix,
                 closed: rest.is_none(),
                 rest,
                 required,
-            }
+            };
+            diagnose_response_inhabitance(media, &plan, scope, projector, sink);
+            plan
         })
 }
 
@@ -3836,6 +3936,7 @@ fn positional_response_part(
 /// The single slot is planned as the rest slot of a response decoded by position, and a part body may hold `maxLength` bytes when the part is carried as bytes (§4.14.3.2), whatever it declares, or else `MULTIPART_STREAM_PART_LIMIT`.
 fn stream_response_plan(
     media: &MediaType,
+    status: &str,
     projector: &PrimitiveDomainProjector<'_>,
     sink: &mut DiagnosticSink,
 ) -> Option<MultipartResponsePlan> {
@@ -3848,6 +3949,38 @@ fn stream_response_plan(
         &mut Vec::new(),
         sink,
     )?;
+    // A stream is never checked by count, and a part decoded as JSON or bytes still decodes whatever its schema admits, so only a part no text converts to fails every part.
+    let fact = SlotFact {
+        admits: if part.shape.never_decodes() {
+            part.shape.received_admits(projector)
+        } else {
+            PartAdmits::Value
+        },
+        checked: true,
+    };
+    let subject = match positional_inhabitance(PositionalCounts::STREAM, &[], Some(fact)) {
+        Inhabitance::Dead { part: dead, .. } => {
+            Some(dead_stream_part(&part.naming, dead, TEXT_NEVER_DECODES))
+        }
+        Inhabitance::Refused(_) => Some(match &part.naming {
+            PartNaming::Named(name) => format!("the part '{name}' its items carry admits no value"),
+            PartNaming::Unnamed | PartNaming::Caller => {
+                "its item schema admits no value".to_owned()
+            }
+        }),
+        Inhabitance::Inhabited | Inhabitance::NoPart => None,
+    };
+    if let Some(subject) = subject {
+        sink.push(source_diagnostic(
+            CODE_RESPONSE_BODY_UNSATISFIABLE,
+            format!(
+                "response '{status}' media '{}' streams its parts by itemSchema but {subject}, so every part a response streams under this media fails decoding and ends the iteration with a SequenceStreamFailure",
+                media.full
+            ),
+            &media.source,
+            Severity::Warning,
+        ));
+    }
     let limit = stream_part_limit(&part.shape, projector);
     let checked = projector.multipart_item_checked(media);
     let converts = checked
@@ -4091,7 +4224,16 @@ fn nested_response_parts(
     };
     match positional_slots_of(&nested, projector, PositionalDirection::Response, true) {
         Ok(slots) => {
-            let plan = positional_response_from(&nested, &slots, projector, sink);
+            let plan = positional_response_from(
+                &nested,
+                &slots,
+                ResponseScope::Nested {
+                    label,
+                    source: &source.source,
+                },
+                projector,
+                sink,
+            );
             if let Some(index) =
                 unnamed_form_data_item(&slots, projector).filter(|_| plan.is_none())
             {
@@ -4352,11 +4494,11 @@ fn response_table(
                             ),
                         ))),
                         DecoderClass::MultipartPositional => {
-                            positional_response_plan(media, projector, sink)
+                            positional_response_plan(media, &match_key, projector, sink)
                                 .map(|plan| MultipartResponsePlan::Positional(Box::new(plan)))
                         }
                         DecoderClass::Streaming(StreamKind::Sequence(SequenceKind::Multipart)) => {
-                            stream_response_plan(media, projector, sink)
+                            stream_response_plan(media, &match_key, projector, sink)
                         }
                         DecoderClass::Streaming(_)
                         | DecoderClass::Json
@@ -17557,6 +17699,220 @@ mod tests {
     }
 
     #[test]
+    fn a_multipart_response_no_body_the_client_can_decode_satisfies_warns_that_it_fails_or_resolves_refused()
+     {
+        let positional = |schema: Value| json!({ "multipart/mixed": { "schema": schema } });
+        let nested = |schema: Value| {
+            json!({ "multipart/mixed": {
+                "schema": { "type": "array", "prefixItems": [{ "type": "string" }], "items": schema },
+                "itemEncoding": { "contentType": "multipart/mixed", "prefixEncoding": [{}] }
+            } })
+        };
+        let operations = [
+            (
+                "readControl",
+                positional(json!({ "type": "array", "items": false })),
+            ),
+            (
+                "readNullSlot",
+                positional(
+                    json!({ "type": "array", "prefixItems": [{ "type": "null" }, { "type": "string" }] }),
+                ),
+            ),
+            (
+                "readNullRest",
+                positional(json!({ "type": "array", "items": { "type": "null" } })),
+            ),
+            (
+                "readClosedMinOver",
+                positional(
+                    json!({ "type": "array", "prefixItems": [{ "type": "string" }], "items": false, "minItems": 2 }),
+                ),
+            ),
+            (
+                "readMaxZero",
+                positional(
+                    json!({ "type": "array", "items": { "type": "string" }, "maxItems": 0 }),
+                ),
+            ),
+            (
+                "readNeverSlot",
+                positional(json!({ "type": "array", "prefixItems": [false] })),
+            ),
+            (
+                "readNestedMinOver",
+                nested(
+                    json!({ "type": "array", "prefixItems": [{ "type": "string" }], "items": false, "minItems": 2 }),
+                ),
+            ),
+            (
+                "readNestedNull",
+                nested(json!({ "type": "array", "prefixItems": [{ "type": "null" }] })),
+            ),
+            // A JSON part decodes `null`, a nullable text part decodes its text, and no body needs an optional null-only part.
+            (
+                "readNullJson",
+                json!({ "multipart/mixed": {
+                "schema": { "type": "array", "prefixItems": [{ "type": "null" }] },
+                "prefixEncoding": [{ "contentType": "application/json" }]
+            } }),
+            ),
+            (
+                "readNullable",
+                positional(
+                    json!({ "type": "array", "prefixItems": [{ "type": ["string", "null"] }] }),
+                ),
+            ),
+            (
+                "readOptionalNull",
+                json!({ "multipart/mixed": {
+                "schema": { "type": "array", "prefixItems": [{ "type": "string" }], "items": { "type": "null" } },
+                "prefixEncoding": [{}, {}]
+            } }),
+            ),
+        ];
+        let (_, mut diagnostics) = response_plans(&response_document("3.2.0", &operations));
+        diagnostics.retain(|(code, ..)| code == CODE_RESPONSE_BODY_UNSATISFIABLE);
+        diagnostics.sort_by(|left, right| left.2.cmp(&right.2));
+        let at = |id: &str, suffix: &str| {
+            format!("/paths/~1{id}/get/responses/200/content/multipart~1mixed{suffix}")
+        };
+        let body = |id: &str, reason: &str| {
+            warning(
+                CODE_RESPONSE_BODY_UNSATISFIABLE,
+                &at(id, ""),
+                &format!(
+                    "response '200' media 'multipart/mixed' is decoded by position but no body the client can decode satisfies its schema: {reason}, and the client validates no multipart response, so every response under this media fails with outcome \"response-decode\" or resolves with parts its schema refuses"
+                ),
+            )
+        };
+        let part = |id: &str, reason: &str| {
+            warning(
+                CODE_RESPONSE_BODY_UNSATISFIABLE,
+                &at(id, "/itemEncoding"),
+                &format!(
+                    "multipart response part 1's nested 'multipart/mixed' is decoded by position but no body the client can decode satisfies its schema: {reason}, and the client validates no multipart response, so every response that carries part 1 fails with outcome \"response-decode\" or resolves with a nested body its schema refuses"
+                ),
+            )
+        };
+        let mut expected = vec![
+            body(
+                "readClosedMinOver",
+                "it needs at least 2 parts (minItems) and takes at most 1 (its prefixItems with no later item admitted)",
+            ),
+            body(
+                "readControl",
+                "its schema admits no part, and a multipart body carries at least one part (RFC 2046 §5.1.1)",
+            ),
+            body(
+                "readMaxZero",
+                "it needs at least 1 part (a multipart body carries at least one part, per RFC 2046 §5.1.1) and takes at most 0 (maxItems)",
+            ),
+            part(
+                "readNestedMinOver",
+                "it needs at least 2 parts (minItems) and takes at most 1 (its prefixItems with no later item admitted)",
+            ),
+            part(
+                "readNestedNull",
+                "part 0 admits only null, which a text part never decodes to, and every body needs part 0 (one per prefixItems entry, each required here)",
+            ),
+            body(
+                "readNeverSlot",
+                "part 0 admits no value and every body needs it (one per prefixItems entry, each required here)",
+            ),
+            body(
+                "readNullRest",
+                "part 0 admits only null, which a text part never decodes to, and every body needs part 0 (a multipart body carries at least one part, per RFC 2046 §5.1.1)",
+            ),
+            body(
+                "readNullSlot",
+                "part 0 admits only null, which a text part never decodes to, and every body needs part 0 (one per prefixItems entry, each required here)",
+            ),
+        ];
+        expected.sort_by(|left, right| left.2.cmp(&right.2));
+        assert_eq!(diagnostics, expected);
+    }
+
+    #[test]
+    fn a_streamed_multipart_response_whose_item_no_text_converts_to_warns_that_every_part_fails() {
+        let operations = [
+            (
+                "readStreamNull",
+                json!({ "multipart/mixed": { "itemSchema": { "type": "null" } } }),
+            ),
+            (
+                "readStreamFalse",
+                json!({ "multipart/mixed": { "itemSchema": false } }),
+            ),
+            (
+                "readStreamNamed",
+                json!({ "multipart/form-data": {
+                "itemSchema": { "type": "object", "properties": { "note": { "type": "null" } } }
+            } }),
+            ),
+            (
+                "readStreamNamedFalse",
+                json!({ "multipart/form-data": {
+                "itemSchema": { "type": "object", "properties": { "note": false } }
+            } }),
+            ),
+            // A JSON item decodes `null`, and a string item decodes its text.
+            (
+                "readStreamJsonNull",
+                json!({ "multipart/mixed": {
+                "itemSchema": { "type": "null" },
+                "itemEncoding": { "contentType": "application/json" }
+            } }),
+            ),
+            (
+                "readStreamString",
+                json!({ "multipart/mixed": { "itemSchema": { "type": "string" } } }),
+            ),
+        ];
+        let (_, mut diagnostics) = response_plans(&response_document("3.2.0", &operations));
+        diagnostics.retain(|(code, ..)| code == CODE_RESPONSE_BODY_UNSATISFIABLE);
+        diagnostics.sort_by(|left, right| left.2.cmp(&right.2));
+        let message = |id: &str, key: &str, media: &str, subject: &str| {
+            warning(
+                CODE_RESPONSE_BODY_UNSATISFIABLE,
+                &format!("/paths/~1{id}/get/responses/200/content/{key}"),
+                &format!(
+                    "response '200' media '{media}' streams its parts by itemSchema but {subject}, so every part a response streams under this media fails decoding and ends the iteration with a SequenceStreamFailure"
+                ),
+            )
+        };
+        assert_eq!(
+            diagnostics,
+            [
+                message(
+                    "readStreamFalse",
+                    "multipart~1mixed",
+                    "multipart/mixed",
+                    "its item schema admits no value"
+                ),
+                message(
+                    "readStreamNamed",
+                    "multipart~1form-data",
+                    "multipart/form-data",
+                    "the part 'note' its items carry admits only null, which a text part never decodes to"
+                ),
+                message(
+                    "readStreamNamedFalse",
+                    "multipart~1form-data",
+                    "multipart/form-data",
+                    "the part 'note' its items carry admits no value"
+                ),
+                message(
+                    "readStreamNull",
+                    "multipart~1mixed",
+                    "multipart/mixed",
+                    "its item schema admits only null, which a text part never decodes to"
+                ),
+            ]
+        );
+    }
+
+    #[test]
     fn a_streamed_multipart_request_body_is_diagnosed_through_its_one_slot() {
         // OAS 3.2 §4.14.3.1.1: `itemSchema` types every part and `itemEncoding` describes every part, so the stream's one slot is diagnosed as the rest slot of a body encoded by position is.
         let string = || json!({ "type": "string" });
@@ -17782,6 +18138,13 @@ mod tests {
                     Severity::Error,
                     pointer("formUnnamed", "form-data"),
                     "OpenAPI 3.2 multipart/form-data streamed by itemSchema needs its item schema to name each part: an object with exactly one property names it, since the property name of each item populates its part's Content-Disposition name (OpenAPI 3.2 §4.14.5.3), and an item schema that constrains nothing ({}) or an object with no properties, an additionalProperties schema (not true) and maxProperties: 1 lets the server name it; the itemSchema of response media 'multipart/form-data' is none of these, so no part of the stream can be decoded".to_owned(),
+                ),
+                // An item admitting no value converts no text, so every part fails.
+                (
+                    CODE_RESPONSE_BODY_UNSATISFIABLE.to_owned(),
+                    Severity::Warning,
+                    pointer("never", "mixed"),
+                    "response '200' media 'multipart/mixed' streams its parts by itemSchema but its item schema admits no value, so every part a response streams under this media fails decoding and ends the iteration with a SequenceStreamFailure".to_owned(),
                 ),
                 (
                     CODE_RESPONSE_PART_CONTENT_TYPE_IGNORED.to_owned(),
