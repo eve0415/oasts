@@ -323,8 +323,9 @@ For the same reason items are typed and sent in their wire form: no per-item req
 
 ### int64 under `bigint`
 
-`JSON.parse` cannot preserve an integer beyond the safe range, and request items are framed after dispatch without conversion, so a `bigint` never reaches the wire in its JSON form.
-Under [`types.integer: bigint`](/artifacts/types#integer-width), an item schema that reaches a `format: int64` is therefore refused with `OASTS4302`, on a JSON Lines or JSON text sequence response, on server-sent events whose `data` is JSON, and on a sequential request body.
+`JSON.parse` cannot preserve an integer beyond the safe range, so under [`types.integer: bigint`](/artifacts/types#integer-width) a JSON Lines or JSON text sequence response, and server-sent events whose `data` is JSON, parse each item a second time with a reviver that reads each number's source text, and only the item's int64 positions take the `bigint` that text spells: with `n` an int64 and `x` a `type: number`, the item `{"n":9007199254740993,"x":12345678901234567890}` yields `{ n: 9007199254740993n, x: 12345678901234567000 }`.
+On a runtime whose `JSON.parse` gives a reviver no source text, an unsafe int64 fails the stream at its item, with a `TransformError` of code `invalid-wire-value` as the cause, rather than rounding.
+Request items are framed after dispatch without conversion, so a `bigint` never reaches the wire in its JSON form, and a sequential request body whose item schema reaches a `format: int64` is refused with `OASTS4302`.
 
 ### Media Type Object references
 
@@ -454,7 +455,7 @@ Each of these fails the stream with a `SequenceStreamFailure` after the parts be
 
 With response validation on, each part is checked as it is yielded, after a number or boolean text part converts and before its headers wrap it, where every media type its Encoding Object admits is JSON or `text/*`; a part that may arrive as bytes is never checked.
 Under a date/time representation such a part converts as it is yielded where it decodes as written, a part under each JSON media type it admits as JSON and under each `text/*` one as text, with no other media type admitted, so a string part listed as `application/json, text/plain` converts whichever it arrives under, and so does a part admitting a string and an object, which decodes as text under its `text/*` media types and as JSON under `application/json`, while an object part listed so, which decodes as JSON under both, does not; any other part stream reaching a converting schema is refused with `OASTS4302`.
-Under [`types.integer: bigint`](/artifacts/types#integer-width) a text part whose number is a `format: int64` yields the `bigint` its digits spell, as [a part by name](/artifacts/client#multipart-parts) decodes, and a part stream reaching an int64 any other way, through a JSON part or a text part whose strings are open, is refused with `OASTS4302`.
+Under [`types.integer: bigint`](/artifacts/types#integer-width) a text part whose number is a `format: int64` yields the `bigint` its digits spell, as [a part by name](/artifacts/client#multipart-parts) decodes, a JSON part yields the `bigint` at each of its int64 positions, parsed a second time as a JSON Lines item is, and a part stream reaching an int64 through a text part whose strings are open is refused with `OASTS4302`.
 A part admitting a number beside a `date-time` string, such as `anyOf: [integer, {type: string, format: date-time}]`, yields a number for a text that spells one and converts any other text as a date-time, so under `types.dateTime: date` the text `5` yields `5` and `2024-01-02T03:04:05Z` yields a `Date`.
 Breaking out of the loop and aborting the signal cancel the body as for any stream.
 
