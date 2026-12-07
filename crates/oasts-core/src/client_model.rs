@@ -282,6 +282,17 @@ impl BodyPlan {
             Some(_) | None => MemberChecks::Called,
         }
     }
+
+    /// The plan of this body's media type `media` (canonical, as `BodyPlanArm::media`): the arm's plan of a content-discriminated body, or this plan for a body of one media type.
+    fn plan_for(&self, media: &str) -> Option<&Self> {
+        match self.discriminated_arms() {
+            Some((arms, _)) => arms
+                .iter()
+                .find(|arm| arm.media == media)
+                .map(|arm| &arm.plan),
+            None => Some(self),
+        }
+    }
 }
 
 /// Whether the client calls a request body's checks that read the payload's members, those of a form or positional media type.
@@ -879,8 +890,11 @@ pub fn build_client_model(
                     let checks = body_plan
                         .as_ref()
                         .map_or(MemberChecks::Called, |plan| plan.member_checks(&media.full));
-                    diagnose_form_media(media, &projector, deep_object, checks, sink);
-                    diagnose_positional_media(media, checks, &projector, sink);
+                    let plan = body_plan
+                        .as_ref()
+                        .and_then(|plan| plan.plan_for(&media.full));
+                    diagnose_form_media(media, plan, &projector, deep_object, checks, sink);
+                    diagnose_positional_media(media, plan, checks, &projector, sink);
                 }
             }
             for response in &operation.responses {
@@ -1184,7 +1198,14 @@ fn plan_querystring(
     let media = &querystring.media;
     let encoding = match classify_querystring_media(media, projector) {
         QuerystringMediaClass::FormUrlencoded => {
-            diagnose_form_media(media, projector, deep_object, MemberChecks::Called, sink);
+            diagnose_form_media(
+                media,
+                None,
+                projector,
+                deep_object,
+                MemberChecks::Called,
+                sink,
+            );
             QuerystringEncoding::FormUrlencoded {
                 fields: form_fields(media, FieldFraming::Urlencoded, projector),
             }
@@ -5729,8 +5750,10 @@ fn stream_tail(checks: MemberChecks) -> String {
     }
 }
 
+/// `plan` is the request body plan of `media`, or `None` for a querystring, whose parts are never framed.
 fn diagnose_form_media(
     media: &MediaType,
+    plan: Option<&BodyPlan>,
     projector: &PrimitiveDomainProjector<'_>,
     deep_object: DeepObjectEncoding,
     checks: MemberChecks,
@@ -5790,13 +5813,14 @@ fn diagnose_form_media(
         }
         return;
     }
-    let plan = body_plan_for_media(media, projector);
-    let nested = NestedScope::of(media, &plan, checks);
+    let nested = plan.map_or(NestedScope::Unframed, |plan| {
+        NestedScope::of(media, plan, checks)
+    });
     // A body encoded by position has no properties to name its parts by: array-modelled form data is diagnosed slot by slot, and the parts of any other multipart body by `diagnose_positional_media`.
     if let Some(slots) = positional_slots(media, projector) {
         // The parts are diagnosed as the body is planned: a form-data slot that names no part is refused (OASTS5106), so its body is never planned, and a `+json` key is planned as one JSON value, which frames no part.
-        if let BodyPlan::PositionalMultipart { parts, .. } = plan {
-            diagnose_positional_inhabitance(media, &parts, checks, projector, sink);
+        if let Some(BodyPlan::PositionalMultipart { parts, .. }) = plan {
+            diagnose_positional_inhabitance(media, parts, checks, projector, sink);
         }
         if media.essence == "multipart/form-data" {
             diagnose_array_form_data(media, &slots, false, nested, projector, deep_object, sink);
@@ -6348,6 +6372,7 @@ fn diagnose_array_form_data(
 /// Array-modelled `multipart/form-data` parts are form-data parts, whose headers `diagnose_form_media` checks.
 fn diagnose_positional_media(
     media: &MediaType,
+    plan: Option<&BodyPlan>,
     checks: MemberChecks,
     projector: &PrimitiveDomainProjector<'_>,
     sink: &mut DiagnosticSink,
@@ -6399,7 +6424,9 @@ fn diagnose_positional_media(
         media,
         &slots,
         |index| index.to_string(),
-        NestedScope::of(media, &body_plan_for_media(media, projector), checks),
+        plan.map_or(NestedScope::Unframed, |plan| {
+            NestedScope::of(media, plan, checks)
+        }),
         projector,
         sink,
     );
@@ -10809,6 +10836,7 @@ mod tests {
         let mut diagnostic_sink = DiagnosticSink::new();
         diagnose_form_media(
             &any_media,
+            None,
             &projector,
             DeepObjectEncoding::Strict,
             MemberChecks::Called,
