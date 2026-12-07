@@ -25,9 +25,10 @@ pub use crate::response_media::ResponseMediaKind as DecoderClass;
 #[cfg(test)]
 use crate::response_media::response_status_name;
 use crate::response_media::{
-    MultipartItemChecks, MultipartLayout, ResponseMediaProjector, ResponseSchemaProjection,
-    classify_response_media, diagnose_operation_response_media, diagnose_unchecked_raw_streams,
-    media_stream_kind, xml_requires_structural_mapping,
+    FormDataNamer, MultipartItemChecks, MultipartLayout, ResponseMediaProjector,
+    ResponseSchemaProjection, array_form_data_rule, classify_response_media,
+    diagnose_operation_response_media, diagnose_unchecked_raw_streams, media_stream_kind,
+    stream_form_data_rule, xml_requires_structural_mapping,
 };
 pub use crate::response_media::{SequenceKind, StreamKind};
 use crate::semantic::Analyzed;
@@ -5100,12 +5101,19 @@ fn diagnose_array_form_data(
                 rest_reported |= slot.from_rest;
                 let message = if stream {
                     format!(
-                        "OpenAPI 3.2 multipart/form-data streamed by itemSchema needs its item schema to be an object with exactly one property, since the property name of each item populates its part's Content-Disposition name (OpenAPI 3.2 §4.14.5.3); the itemSchema of request body media '{}' is not",
+                        "OpenAPI 3.2 multipart/form-data streamed by itemSchema {}; the itemSchema of request body media '{}' is none of these",
+                        stream_form_data_rule(FormDataNamer::Caller),
                         media.full
+                    )
+                } else if slot.from_rest {
+                    format!(
+                        "OpenAPI 3.2 array-modelled multipart/form-data {}; the item schema of the items from item {index} on is none of these",
+                        array_form_data_rule(FormDataNamer::Caller, true)
                     )
                 } else {
                     format!(
-                        "OpenAPI 3.2 array-modelled multipart/form-data needs each item schema to be an object with exactly one property, which names the part; item {index} is not"
+                        "OpenAPI 3.2 array-modelled multipart/form-data {}; item {index} is neither",
+                        array_form_data_rule(FormDataNamer::Caller, false)
                     )
                 };
                 slot_sink.push(source_diagnostic(
@@ -5848,7 +5856,10 @@ impl ResponseMediaProjector for PrimitiveDomainProjector<'_> {
                     })
                     .flatten();
                 match unnamed {
-                    Some((index, _)) => MultipartLayout::UnnamedFormDataItem { index },
+                    Some((index, slot)) => MultipartLayout::UnnamedFormDataItem {
+                        index,
+                        rest: slot.from_rest,
+                    },
                     None => MultipartLayout::Positional,
                 }
             }
@@ -15613,25 +15624,25 @@ mod tests {
                     CODE_FORM_SCHEMA_PROPERTIES,
                     Severity::Error,
                     "/paths/~1unnamed/post/requestBody/content/multipart~1form-data",
-                    "OpenAPI 3.2 array-modelled multipart/form-data needs each item schema to be an object with exactly one property, which names the part; item 0 is not",
+                    "OpenAPI 3.2 array-modelled multipart/form-data needs each item schema to name its part, as an object with exactly one property, which names the part, or as an object with no properties, an additionalProperties schema and maxProperties: 1, which lets the caller name it; item 0 is neither",
                 ),
                 (
                     CODE_FORM_SCHEMA_PROPERTIES,
                     Severity::Error,
                     "/paths/~1unnamed/post/requestBody/content/multipart~1form-data",
-                    "OpenAPI 3.2 array-modelled multipart/form-data needs each item schema to be an object with exactly one property, which names the part; item 1 is not",
+                    "OpenAPI 3.2 array-modelled multipart/form-data needs each item schema to name its part, as an object with exactly one property, which names the part, or as an object with no properties, an additionalProperties schema and maxProperties: 1, which lets the caller name it; item 1 is neither",
                 ),
                 (
                     CODE_FORM_SCHEMA_PROPERTIES,
                     Severity::Error,
                     "/paths/~1unnamed/post/requestBody/content/multipart~1form-data",
-                    "OpenAPI 3.2 array-modelled multipart/form-data needs each item schema to be an object with exactly one property, which names the part; item 2 is not",
+                    "OpenAPI 3.2 array-modelled multipart/form-data needs each item schema to name its part, as an object with exactly one property, which names the part, or as an object with no properties, an additionalProperties schema and maxProperties: 1, which lets the caller name it, and the items past prefixItems may instead constrain nothing (items: {}); the item schema of the items from item 2 on is none of these",
                 ),
                 (
                     CODE_FORM_SCHEMA_PROPERTIES,
                     Severity::Error,
                     "/paths/~1pairs/post/requestBody/content/multipart~1form-data",
-                    "OpenAPI 3.2 array-modelled multipart/form-data needs each item schema to be an object with exactly one property, which names the part; item 0 is not",
+                    "OpenAPI 3.2 array-modelled multipart/form-data needs each item schema to name its part, as an object with exactly one property, which names the part, or as an object with no properties, an additionalProperties schema and maxProperties: 1, which lets the caller name it, and the items past prefixItems may instead constrain nothing (items: {}); the item schema of the items from item 0 on is none of these",
                 ),
             ]
         );
@@ -15816,7 +15827,7 @@ mod tests {
             vec![
                 (
                     "/paths/~1itemSchema/post/requestBody/content/multipart~1form-data",
-                    "OpenAPI 3.2 multipart/form-data streamed by itemSchema needs its item schema to be an object with exactly one property, since the property name of each item populates its part's Content-Disposition name (OpenAPI 3.2 §4.14.5.3); the itemSchema of request body media 'multipart/form-data' is not"
+                    "OpenAPI 3.2 multipart/form-data streamed by itemSchema needs its item schema to name each part: an object with exactly one property names it, since the property name of each item populates its part's Content-Disposition name (OpenAPI 3.2 §4.14.5.3), and an item schema that constrains nothing ({}) or an object with no properties, an additionalProperties schema and maxProperties: 1 lets the caller name it; the itemSchema of request body media 'multipart/form-data' is none of these"
                 ),
                 (
                     "/paths/~1streamed/post/requestBody/content/multipart~1form-data",
@@ -16260,7 +16271,7 @@ mod tests {
                     CODE_FORM_SCHEMA_PROPERTIES.to_owned(),
                     Severity::Error,
                     pointer("formUnnamed", "form-data"),
-                    "OpenAPI 3.2 multipart/form-data streamed by itemSchema needs its item schema to be an object with exactly one property, since the property name of each item populates its part's Content-Disposition name (OpenAPI 3.2 §4.14.5.3); the itemSchema of request body media 'multipart/form-data' is not".to_owned(),
+                    "OpenAPI 3.2 multipart/form-data streamed by itemSchema needs its item schema to name each part: an object with exactly one property names it, since the property name of each item populates its part's Content-Disposition name (OpenAPI 3.2 §4.14.5.3), and an item schema that constrains nothing ({}) or an object with no properties, an additionalProperties schema and maxProperties: 1 lets the caller name it; the itemSchema of request body media 'multipart/form-data' is none of these".to_owned(),
                 ),
                 warning(
                     CODE_PART_HEADER_NEVER_EMITTED,
@@ -16377,7 +16388,7 @@ mod tests {
                     "OASTS5202".to_owned(),
                     Severity::Error,
                     pointer("formUnnamed", "form-data"),
-                    "OpenAPI 3.2 multipart/form-data streamed by itemSchema needs its item schema to be an object with exactly one property, since the property name of each item populates its part's Content-Disposition name (OpenAPI 3.2 §4.14.5.3); the itemSchema of response media 'multipart/form-data' is not, so no part of the stream can be decoded".to_owned(),
+                    "OpenAPI 3.2 multipart/form-data streamed by itemSchema needs its item schema to name each part: an object with exactly one property names it, since the property name of each item populates its part's Content-Disposition name (OpenAPI 3.2 §4.14.5.3), and an item schema that constrains nothing ({}) or an object with no properties, an additionalProperties schema and maxProperties: 1 lets the server name it; the itemSchema of response media 'multipart/form-data' is none of these, so no part of the stream can be decoded".to_owned(),
                 ),
                 (
                     CODE_RESPONSE_PART_CONTENT_TYPE_IGNORED.to_owned(),
@@ -17202,9 +17213,15 @@ mod tests {
                     .is_none()
             );
         }
-        let message = |index: usize| {
+        let rule = "OpenAPI 3.2 array-modelled multipart/form-data needs each item schema to name its part, as an object with exactly one property, which names the part, or as an object with no properties, an additionalProperties schema and maxProperties: 1, which lets the server name it";
+        let prefix_message = |index: usize| {
             format!(
-                "OpenAPI 3.2 array-modelled multipart/form-data needs each item schema to be an object with exactly one property, which names the part; item {index} of response media 'multipart/form-data' is not, so the response is decoded by part name into an object instead"
+                "{rule}; item {index} of response media 'multipart/form-data' is neither, so the response is decoded by part name into an object instead"
+            )
+        };
+        let rest_message = |index: usize| {
+            format!(
+                "{rule}, and the items past prefixItems may instead constrain nothing (items: {{}}); the item schema of the items from item {index} on of response media 'multipart/form-data' is none of these, so the response is decoded by part name into an object instead"
             )
         };
         let pointer =
@@ -17217,25 +17234,25 @@ mod tests {
                     "OASTS5207".to_owned(),
                     Severity::Warning,
                     pointer("twoProperties"),
-                    message(1)
+                    prefix_message(1)
                 ),
                 (
                     "OASTS5207".to_owned(),
                     Severity::Warning,
                     pointer("emptyPrefix"),
-                    message(0)
+                    prefix_message(0)
                 ),
                 (
                     "OASTS5207".to_owned(),
                     Severity::Warning,
                     pointer("unionRest"),
-                    message(1)
+                    rest_message(1)
                 ),
                 (
                     "OASTS5207".to_owned(),
                     Severity::Warning,
                     pointer("pairOfTwo"),
-                    message(0)
+                    rest_message(0)
                 ),
             ]
         );
