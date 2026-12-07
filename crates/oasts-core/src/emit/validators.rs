@@ -3070,7 +3070,7 @@ impl<'scope, 'model, 'input> FnBody<'scope, 'model, 'input> {
             .join(", ");
         let name = self.helper_name("PatternKey", None);
         self.helpers.push(format!(
-            "const {name}Matchers: readonly (() => RegExp)[] = [{matchers}];\n\nfunction {name}(key: string): boolean {{\n  return {name}Matchers.some((matcher) => matcher().test(key));\n}}\n\n"
+            "const {name}Matchers: readonly (() => globalThis.RegExp)[] = [{matchers}];\n\nfunction {name}(key: string): boolean {{\n  return {name}Matchers.some((matcher) => matcher().test(key));\n}}\n\n"
         ));
         format!(" && !{name}({key})")
     }
@@ -4436,9 +4436,14 @@ fn assemble_file(
             "function isArray(value: unknown): value is readonly unknown[] {\n  return Array.isArray(value);\n}\n\n",
         );
     }
+    // The global is written qualified for the reason `isRecord` is spelled structurally: a component named `RegExp` is a type this module may import or declare, and a bare `RegExp` would then name it. The constructor call below needs nothing, since a type-only binding has no value meaning.
     for (slot, (pattern, unicode)) in scope.patterns.iter().enumerate() {
-        output.push_str(&format!("let pattern{slot}: RegExp | undefined;\n"));
-        output.push_str(&format!("function pattern{slot}Regex(): RegExp {{\n"));
+        output.push_str(&format!(
+            "let pattern{slot}: globalThis.RegExp | undefined;\n"
+        ));
+        output.push_str(&format!(
+            "function pattern{slot}Regex(): globalThis.RegExp {{\n"
+        ));
         let flags = if *unicode { ", \"u\"" } else { "" };
         output.push_str(&format!(
             "  return (pattern{slot} ??= new RegExp({}{flags}));\n",
@@ -5764,9 +5769,9 @@ mod tests {
         })));
         assert_clean(&diagnostics);
         let content = component(&files, "thing");
-        assert!(content.contains("let pattern0: RegExp | undefined;"));
+        assert!(content.contains("let pattern0: globalThis.RegExp | undefined;"));
         assert!(content.contains(
-            "function pattern0Regex(): RegExp {\n  return (pattern0 ??= new RegExp(\"^[A-Za-z0-9-]+$\"));\n}"
+            "function pattern0Regex(): globalThis.RegExp {\n  return (pattern0 ??= new RegExp(\"^[A-Za-z0-9-]+$\"));\n}"
         ));
         // The only `new RegExp` is inside the lazy getter — never at module top level.
         assert_eq!(content.matches("new RegExp").count(), 1);
@@ -6760,10 +6765,9 @@ mod tests {
         assert!(content.contains("new RegExp(\"^x-\", \"u\")"));
         assert!(content.contains("new RegExp(\"count$\", \"u\")"));
         assert!(content.contains("const validatePatternedPatternKey"));
-        assert!(
-            content
-                .contains("Matchers: readonly (() => RegExp)[] = [pattern0Regex, pattern1Regex];")
-        );
+        assert!(content.contains(
+            "Matchers: readonly (() => globalThis.RegExp)[] = [pattern0Regex, pattern1Regex];"
+        ));
         assert!(
             content.contains(
                 "key !== \"fixed\" && key !== \"x-count\" && !validatePatternedPatternKey"
@@ -8577,7 +8581,10 @@ mod tests {
         assert_clean(&diagnostics);
         let content = component(&files, "thing");
         // Equal patterns deduplicate to a single module-scope cache slot used by both checks.
-        assert_eq!(content.matches("let pattern0: RegExp").count(), 1);
+        assert_eq!(
+            content.matches("let pattern0: globalThis.RegExp").count(),
+            1
+        );
         assert!(!content.contains("pattern1"));
         assert_eq!(content.matches("pattern0Regex().test(").count(), 2);
     }
