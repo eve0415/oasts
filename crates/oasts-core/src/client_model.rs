@@ -5849,16 +5849,10 @@ fn diagnose_nested_part(
                 report_ignored_nesting(source, NotNested::UnnamedItem(index), label, sink);
                 return;
             }
-            if let Some(parts) = positional_parts_from(&nested, &slots, projector) {
-                diagnose_nested_inhabitance(
-                    &nested,
-                    &parts,
-                    label,
-                    &source.source,
-                    projector,
-                    sink,
-                );
-            }
+            // The slots all name a part here, so the parts are always planned.
+            positional_parts_from(&nested, &slots, projector).inspect(|parts| {
+                diagnose_nested_inhabitance(&nested, parts, label, &source.source, projector, sink);
+            });
             for (index, slot) in slots.indexed() {
                 if !form_data {
                     for skipped in part_headers(slot.encoding, projector).skipped {
