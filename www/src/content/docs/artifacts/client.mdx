@@ -125,7 +125,7 @@ A 3.2 cookie parameter declaring `explode: false` is refused (`OASTS5007`) in bo
 The [MSW artifact](/artifacts/msw) runs the same matrix backwards to decode request values.
 
 A request body the document does not mark `required` is optional: leaving `body` out, or passing `undefined`, sends no content and no `Content-Type` header, whatever the body's media type, while `null` is a value and is sent, as `null` for a JSON body.
-A required body left `undefined`, which only a cast or plain JavaScript can do, is never sent: the encoder refuses it with `outcome: "request-encode"` and the message `required request body is missing`, unless a body conversion reads the body first and fails the call itself, or request validation checks a JSON body and reports it as `request-validation`.
+A required body left `undefined`, which only a cast or plain JavaScript can do, is never sent: the encoder refuses it with `outcome: "request-encode"` and the message `required request body is missing`, unless a body conversion reads the body first and fails the call itself, or request validation checks a body whose only media type is JSON and reports it as `request-validation`.
 
 ### Cookie style
 
