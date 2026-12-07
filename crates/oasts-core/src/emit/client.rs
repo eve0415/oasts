@@ -1009,7 +1009,7 @@ struct RequestCheck {
     /// Skip the call when the value is `undefined`, mirroring the transport's serialization
     /// presence test (`input[name] === undefined` is never serialized, so it is never validated).
     guarded: bool,
-    /// The value a guarded check tests for `undefined` instead of `access`: the optional body the parts of a body ordered by position are read from.
+    /// The value a guarded check tests for `null` and `undefined` instead of testing `access` for `undefined`: the optional body the parts of a body ordered by position are read from.
     presence: Option<String>,
     /// The condition of the block the check sits in, shared with the checks around it: the presence of a required form or positional body, or the `contentType` test selecting one arm of a content-discriminated body, which doubles as that arm's presence guard.
     scope: Option<String>,
@@ -1473,15 +1473,13 @@ fn request_validation_checks(
                 ..
             }) if has_wrapped_field(fields) => {
                 for position in super::form_field_positions(fields, &type_name, *required) {
-                    let (repeated_wrapper, optional_repeated_wrapper) =
-                        wrapper_repetition(model, fields, &position.access);
+                    let repeated_wrapper = wrapper_repetition(model, fields, &position.access);
                     checks.push(RequestCheck {
                         access: body_member_access(
                             &position.access,
                             &input_member(InputMember::Querystring, root),
                             *required,
                             repeated_wrapper,
-                            optional_repeated_wrapper,
                         ),
                         base_path: body_member_path(
                             &position.access,
@@ -1609,10 +1607,9 @@ fn request_body_check(
     body: &BodyRoot<'_>,
     scope: Option<String>,
 ) -> RequestCheck {
-    let (repeated_wrapper, optional_repeated_wrapper) =
-        body.fields.map_or((false, false), |fields| {
-            wrapper_repetition(model, fields, &access)
-        });
+    let repeated_wrapper = body
+        .fields
+        .is_some_and(|fields| wrapper_repetition(model, fields, &access));
     let each = match &access {
         RequestBodyAccess::Items { from, .. } => {
             // An absent body has no elements.
@@ -1662,13 +1659,7 @@ fn request_body_check(
         .then(|| body.access.clone())
         .filter(|_| !body.required);
     RequestCheck {
-        access: body_member_access(
-            &access,
-            &body.access,
-            body.required,
-            repeated_wrapper,
-            optional_repeated_wrapper,
-        ),
+        access: body_member_access(&access, &body.access, body.required, repeated_wrapper),
         base_path: body_member_path(&access, &body.path, repeated_wrapper),
         validator: format!("validate{name}"),
         guarded,
@@ -1683,14 +1674,13 @@ fn request_body_check(
 
 /// The accessor for one request-body validator position, rooted at the dispatched object.
 ///
-/// Every hop that can be absent is optional-chained: the body itself when it is not required, a wrapper object when its field is optional, and every member read from an element of a body ordered by position, since a hole or `null` element leaves nothing to read.
+/// Every hop that can be absent is optional-chained: the body itself when it is not required, a wrapper object when its field is optional, a repeated wrapper and each of its items, and every member read from an element of a body ordered by position, since a hole or `null` element leaves nothing to read.
 /// A guarded check then tests the whole expression, so an absent hop short-circuits to `undefined` and the call is skipped rather than throwing; an unguarded check hands that `undefined` to the validator, which reports it.
 fn body_member_access(
     access: &RequestBodyAccess,
     base: &str,
     body_required: bool,
     repeated_wrapper: bool,
-    optional_repeated_wrapper: bool,
 ) -> String {
     let chain = if body_required { "." } else { "?." };
     match access {
@@ -1706,12 +1696,9 @@ fn body_member_access(
             } else {
                 format!("{base}?.[{property}]")
             };
+            // A repeated wrapper and each of its items are optional-chained whether or not the field is required, since the field type does not stop a caller passing an absent or `null` one, and the validator is what reports it.
             if *wrapped && repeated_wrapper {
-                access.push_str(if optional_repeated_wrapper {
-                    "?.map((item) => item.body)"
-                } else {
-                    ".map((item) => item.body)"
-                });
+                access.push_str("?.map((item) => item?.body)");
             } else if *wrapped {
                 access.push_str("?.body");
             }
@@ -1805,22 +1792,19 @@ fn upload_selection(selected: &str, media: &PartMediaPlan) -> String {
     }
 }
 
-/// Whether a wrapped form field repeats its wrapper, and whether that repetition is optional, so the accessor unwraps each item's `.body`.
+/// Whether a wrapped form field repeats its wrapper, so the accessor unwraps each item's `.body`.
 fn wrapper_repetition(
     model: &EmissionModel<'_>,
     fields: &[FormFieldPlan],
     access: &RequestBodyAccess,
-) -> (bool, bool) {
+) -> bool {
     let RequestBodyAccess::Field { key, wrapped: true } = access else {
-        return (false, false);
+        return false;
     };
     fields
         .iter()
         .find(|field| field.name == key.as_str())
-        .map_or((false, false), |field| {
-            let repeated = form_field_render_schema(model, field).repeated;
-            (repeated, repeated && !field.required)
-        })
+        .is_some_and(|field| form_field_render_schema(model, field).repeated)
 }
 
 /// The issue path for one request-body or querystring validator position, starting with the rendered segments `group` and mirroring the accessor hop for hop.
@@ -11031,7 +11015,7 @@ mod tests {
 
         assert!(
             content.contains(
-                "validateUploadRequestBodyMetas(input.body.metas.map((item) => item.body), [\"body\", \"metas\"], requestIssues);"
+                "validateUploadRequestBodyMetas(input.body.metas?.map((item) => item?.body), [\"body\", \"metas\"], requestIssues);"
             ),
             "repeated wrapper validation mismatch:\n{content}"
         );
@@ -11079,7 +11063,7 @@ mod tests {
 
         assert!(
             content.contains(
-                "input.body.dates?.map((item) => item.body), [\"body\", \"dates\"], requestIssues);"
+                "input.body.dates?.map((item) => item?.body), [\"body\", \"dates\"], requestIssues);"
             ),
             "optional repeated wrapper validation mismatch:\n{content}"
         );
