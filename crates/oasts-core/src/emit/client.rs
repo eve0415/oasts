@@ -2202,21 +2202,21 @@ fn result_function_body(
     if !request.is_empty() {
         body.push_str("  const requestIssues: Issue[] = [];\n");
         // Consecutive checks sharing a scope share its block.
-        let mut open: Option<&str> = None;
-        for check in request {
-            if check.scope.as_deref() != open {
-                if open.is_some() {
+        for group in request.chunk_by(|left, right| left.scope == right.scope) {
+            match group.first().and_then(|check| check.scope.as_deref()) {
+                Some(scope) => {
+                    body.push_str(&format!("  if ({scope}) {{\n"));
+                    for check in group {
+                        write_request_check(&mut body, check, "    ");
+                    }
                     body.push_str("  }\n");
                 }
-                if let Some(scope) = &check.scope {
-                    body.push_str(&format!("  if ({scope}) {{\n"));
+                None => {
+                    for check in group {
+                        write_request_check(&mut body, check, "  ");
+                    }
                 }
-                open = check.scope.as_deref();
             }
-            write_request_check(&mut body, check, if open.is_some() { "    " } else { "  " });
-        }
-        if open.is_some() {
-            body.push_str("  }\n");
         }
         body.push_str("  if (requestIssues.length > 0) {\n");
         body.push_str(
