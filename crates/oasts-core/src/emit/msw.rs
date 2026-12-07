@@ -45,8 +45,8 @@ use crate::client_model::{
     NestedPartsPlan, ParameterPlan, PartDecodedType, PartMediaPlan, PartNaming, PartPosition,
     PartValueType, PayloadKind, PositionalPartPlan, PositionalPartsPlan, PrimitiveDomainProjector,
     QuerystringMediaClass, body_plan_for_media, build_body_plan, classify_querystring_media,
-    collect_form_properties, encodes_by_position, form_fields, handler_stream_part, parameter_plan,
-    reachable_api_key_names,
+    collect_form_properties, dead_stream_part, dead_stream_slot, encodes_by_position, form_fields,
+    handler_stream_part, parameter_plan, reachable_api_key_names,
 };
 use crate::composition::{finite_values, json_equal};
 use crate::diag::Diagnostic;
@@ -91,7 +91,7 @@ const CODE_UNCONSTRAINED_FORM_BODY: &str = "OASTS6207";
 /// One response content type is written two different ways across an operation's statuses, and a handler frames each content type one way, so the artifact emits no handler for the operation.
 const CODE_CONFLICTING_RESPONSE_FRAMING: &str = "OASTS6209";
 
-/// An OpenAPI 3.2 multipart response streamed by an `itemSchema` that admits no part, so its handler can return no part and a multipart body carries at least one (RFC 2046 §5.1.1). The handler is still emitted.
+/// An OpenAPI 3.2 multipart response streamed by an `itemSchema` that admits no part, or only null, which the handler never sends as a part, so its handler can return no part and a multipart body carries at least one (RFC 2046 §5.1.1). The handler is still emitted.
 const CODE_EMPTY_RESPONSE_STREAM: &str = "OASTS6210";
 
 const MAX_PARAMETER_SHAPE_DEPTH: usize = 10;
@@ -3261,7 +3261,7 @@ fn response_framing_conflict(
     None
 }
 
-/// A warning for each OpenAPI 3.2 multipart response, on a status that carries a body, streamed by an `itemSchema` that admits no part: its handler is typed to return no part, and the kernel refuses a multipart body without one (RFC 2046 §5.1.1), as the client's request side says with OASTS5119.
+/// A warning for each OpenAPI 3.2 multipart response, on a status that carries a body, streamed by an `itemSchema` that admits no part or only null: its handler is typed to return no part, or a part the kernel refuses, and the kernel refuses a multipart body without one (RFC 2046 §5.1.1), as the client's request side says with OASTS5119.
 fn empty_response_stream_diagnostics(
     operation: &Operation,
     projector: &PrimitiveDomainProjector<'_>,
@@ -3276,26 +3276,34 @@ fn empty_response_stream_diagnostics(
                 .iter()
                 .map(move |media| (response, media))
         })
-        .filter(|(_, media)| {
-            media.oas_version >= OasVersion::V3_2
-                && matches!(handler_stream_part_of(media, projector), Ok(Some(_)))
-                && matches!(
-                    projector
-                        .resolve_schema(&media.schema)
-                        .unwrap_or(&media.schema),
-                    SchemaNode::Never { .. }
+        .filter(|(_, media)| media.oas_version >= OasVersion::V3_2)
+        .filter_map(|(response, media)| {
+            let Ok(Some(part)) = handler_stream_part_of(media, projector) else {
+                return None;
+            };
+            let subject = if matches!(
+                projector
+                    .resolve_schema(&media.schema)
+                    .unwrap_or(&media.schema),
+                SchemaNode::Never { .. }
+            ) {
+                "its item schema admits no part".to_owned()
+            } else {
+                dead_stream_part(
+                    &part.naming,
+                    dead_stream_slot(&part, projector)?,
+                    "the handler never sends as a part",
                 )
-        })
-        .map(|(response, media)| {
-            warning_diagnostic(
+            };
+            Some(warning_diagnostic(
                 CODE_EMPTY_RESPONSE_STREAM,
                 format!(
-                    "response '{}' media '{}' streams its parts by itemSchema but its item schema admits no part, and a multipart body carries at least one part (RFC 2046 §5.1.1), so every response the handler returns under this media fails",
+                    "response '{}' media '{}' streams its parts by itemSchema but {subject}, and a multipart body carries at least one part (RFC 2046 §5.1.1), so every response the handler returns under this media fails",
                     response_status_key(&response.status),
                     media.full
                 ),
                 &media.source,
-            )
+            ))
         })
         .collect()
 }
@@ -5919,6 +5927,7 @@ components:
     fn a_streamed_multipart_response_whose_item_schema_admits_no_part_warns_that_its_handler_always_fails()
      {
         // RFC 2046 §5.1.1: a multipart body carries at least one part, and a handler typed to return no part has none to send; a statically bodyless status frames no body, and a JSON Lines body may carry no item, so neither is reported.
+        // An item admitting only null is refused under every media, JSON included; a typeless `const: null` item is sent as bytes, and a nullable one as its string.
         let document = r#"
 openapi: 3.2.0
 info: { title: Parts, version: 1.0.0 }
@@ -5951,6 +5960,52 @@ paths:
           content:
             multipart/mixed:
               itemSchema: { type: string }
+  /nullText:
+    get:
+      operationId: readNullText
+      responses:
+        "200":
+          description: ok
+          content:
+            multipart/mixed:
+              itemSchema: { type: "null" }
+  /nullJson:
+    get:
+      operationId: readNullJson
+      responses:
+        "200":
+          description: ok
+          content:
+            multipart/mixed:
+              itemSchema: { type: "null" }
+              itemEncoding: { contentType: application/json }
+  /constNull:
+    get:
+      operationId: readConstNull
+      responses:
+        "200":
+          description: ok
+          content:
+            multipart/mixed:
+              itemSchema: { const: null }
+  /nullable:
+    get:
+      operationId: readNullable
+      responses:
+        "200":
+          description: ok
+          content:
+            multipart/mixed:
+              itemSchema: { type: [string, "null"] }
+  /namedNull:
+    get:
+      operationId: readNamedNull
+      responses:
+        "200":
+          description: ok
+          content:
+            multipart/form-data:
+              itemSchema: { type: object, properties: { note: { type: "null" } } }
   /lines:
     get:
       operationId: readLines
@@ -5978,8 +6033,23 @@ components:
             [
                 (
                     Severity::Warning,
+                    "response '200' media 'multipart/form-data' streams its parts by itemSchema but the part 'note' its items carry admits only null, which the handler never sends as a part, and a multipart body carries at least one part (RFC 2046 §5.1.1), so every response the handler returns under this media fails",
+                    Some("/paths/~1namedNull/get/responses/200/content/multipart~1form-data"),
+                ),
+                (
+                    Severity::Warning,
                     "response '200' media 'multipart/mixed' streams its parts by itemSchema but its item schema admits no part, and a multipart body carries at least one part (RFC 2046 §5.1.1), so every response the handler returns under this media fails",
                     Some("/paths/~1parts/get/responses/200/content/multipart~1mixed"),
+                ),
+                (
+                    Severity::Warning,
+                    "response '200' media 'multipart/mixed' streams its parts by itemSchema but its item schema admits only null, which the handler never sends as a part, and a multipart body carries at least one part (RFC 2046 §5.1.1), so every response the handler returns under this media fails",
+                    Some("/paths/~1nullJson/get/responses/200/content/multipart~1mixed"),
+                ),
+                (
+                    Severity::Warning,
+                    "response '200' media 'multipart/mixed' streams its parts by itemSchema but its item schema admits only null, which the handler never sends as a part, and a multipart body carries at least one part (RFC 2046 §5.1.1), so every response the handler returns under this media fails",
+                    Some("/paths/~1nullText/get/responses/200/content/multipart~1mixed"),
                 ),
                 (
                     Severity::Warning,
@@ -9483,7 +9553,18 @@ paths:
 
     #[test]
     fn a_text_request_part_never_reaches_the_handler_as_null_in_any_shape() {
-        let files = generate(NULLABLE_TEXT_PARTS, MSW_CONFIG);
+        let (files, diagnostics) = generate_with_diagnostics(NULLABLE_TEXT_PARTS, MSW_CONFIG);
+        // The handler of `streamed` can send no part of its response, whose item admits only null.
+        assert_eq!(
+            diagnostics
+                .iter()
+                .map(|diagnostic| (diagnostic.code, diagnostic.json_pointer.as_deref()))
+                .collect::<Vec<_>>(),
+            [(
+                CODE_EMPTY_RESPONSE_STREAM,
+                Some("/paths/~1streamed/post/responses/200/content/multipart~1mixed")
+            )]
+        );
         let named = generated(&files, "msw/handlers/named.ts");
         // A nullable text part, styled or not, and each item of a repeated one decode without `null`; a part admitting only null or nothing converts no text; a JSON part, and a part listing a JSON media, keep `null`, which JSON parses.
         let named_body = "    label?: NonNullable<string | null>;\n    level?: NonNullable<number | null>;\n    gone?: NonNullable<null>;\n    nothing?: never;\n    tags?: NonNullable<string | null>[];\n    meta?: {\n      a?: number;\n    } | null;\n    picked?: string | null;\n    either?: null;\n    styled?: NonNullable<boolean | null>;\n";

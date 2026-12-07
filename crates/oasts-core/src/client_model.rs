@@ -2100,6 +2100,21 @@ pub(crate) fn dead_stream_part(naming: &PartNaming, dead: DeadPart, never: &str)
     }
 }
 
+/// The way no item of a stream of parts can be sent, if none can, as its sending side sees it, the client or an MSW handler: every stream needs one part (RFC 2046 §5.1.1), and its one slot is checked as a body ordered by position checks its rest.
+pub(crate) fn dead_stream_slot(
+    part: &PositionalPartPlan,
+    projector: &PrimitiveDomainProjector<'_>,
+) -> Option<DeadPart> {
+    match positional_inhabitance(
+        PositionalCounts::STREAM,
+        &[],
+        Some(SlotFact::sent(part, projector)),
+    ) {
+        Inhabitance::Dead { part, .. } => Some(part),
+        Inhabitance::Inhabited | Inhabitance::NoPart | Inhabitance::Refused(_) => None,
+    }
+}
+
 /// What one slot of a multipart body ordered by position admits, and whether a value it refuses is refused by validation (`checked`) or reaches the encoder.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct SlotFact {
@@ -5404,11 +5419,7 @@ fn diagnose_form_media(
                 Severity::Warning,
             ));
         } else if let Some(part) = positional_request_part(media, &slot, projector)
-            && let Inhabitance::Dead { part: dead, .. } = positional_inhabitance(
-                PositionalCounts::STREAM,
-                &[],
-                Some(SlotFact::sent(&part, projector)),
-            )
+            && let Some(dead) = dead_stream_slot(&part, projector)
         {
             sink.push(source_diagnostic(
                 CODE_MULTIPART_BODY_UNSENDABLE,

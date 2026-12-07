@@ -565,7 +565,7 @@ fn classify(code: &str) -> Outcome {
 
         // No arm for the msw operation warnings (OASTS6202-6210): each is scoped to the operation that earned it and carries warning severity, so it never reaches an outcome.
         // OASTS6202 (a TRACE, CONNECT or TRACK operation, which Fetch forbids sending), OASTS6203-6206 (projection and streaming refusals), OASTS6208 (methods differing only by case) and OASTS6209 (a response content type framed two ways) each cost the operation its handler.
-        // OASTS6207, a form body with no declared properties, and OASTS6210, a multipart stream response whose item schema admits no part, still emit the handler.
+        // OASTS6207, a form body with no declared properties, and OASTS6210, a multipart stream response whose item schema admits no part or only null, still emit the handler.
         // The refusals are still work owed, but the document generates, and a category here would never be read.
         _ => Outcome::GeneratorDefect,
     }
