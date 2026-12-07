@@ -72,6 +72,12 @@ Every branch, including the six response-phase failures and the nine request-pha
   It resolves to the matched success arm's `{ data, meta }` and throws `ApiError` otherwise, with the whole failed result preserved on `error.result`.
 </Aside>
 
+## Response headers
+
+A response that declares headers types its arm's `meta.headers` by their names, and `meta.headers.get(name)` returns the wire text, `string | null`, whatever the header's schema declares.
+A header declared as a number, an `int64` or a boolean is therefore text to read yourself, for example `Number(result.meta.headers.get("X-Rate-Limit"))`; the generated `Headers` interface in the [types artifact](/artifacts/types) names the schema type the text spells.
+With [response validation](/artifacts/validation#response-headers) on, the client checks that text by the same schema.
+
 ## Auth
 
 An operation's security requirements compile into its call signature, so calling one whose auth you never configured is a type error rather than a 401 you find in staging.
