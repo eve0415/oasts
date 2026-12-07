@@ -73,7 +73,7 @@ A header arrives as text, so a header declared by a schema is read by that schem
 | `number`, `integer` | a JSON number token such as `42`, `-1.5` or `1e3`; `abc`, `+1`, `.5`, `01` and `NaN` fail |
 | `int64` under `types.integer: bigint` | the same token, with an integer past the safe range read exactly, so `9007199254740993` validates and `9223372036854775808` is out of range |
 | `boolean` | `true` or `false`, and nothing else |
-| `array` | the comma-separated items of the `simple` style, each read by its item schema, so `1,2.5` validates against `number[]`; the empty text is the empty array |
+| `array` | a list, read as an HTTP list: items separated by commas with spaces or tabs around them dropped and empty elements ignored, each read by its item schema, so `1,2.5` and `1, 2.5` validate against `number[]` and the empty text is the empty array; a repeated header line reads as one list, and a list of lists is the string it is |
 | a number or boolean beside a closed set of strings | a text spelling the scalar is the scalar, any other text is a string, so `2.5` and `auto` validate against `anyOf: [number, {enum: [auto]}]` |
 | an object, or a number beside a string with no closed set | the string it is |
 

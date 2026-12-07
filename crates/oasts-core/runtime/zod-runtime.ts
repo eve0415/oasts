@@ -928,8 +928,10 @@ export type HeaderCheck = {
 // How the wire text of a response header reads before its schema is applied. `Headers.get` returns
 // text, so a header declared as a number, a boolean or a list is read by that scalar's text grammar:
 // a JSON number token (RFC 8259 section 6) for `number`, `true` or `false` for `boolean`, and for
-// `items` the `simple` style's comma-separated items (RFC 6570 section 3.2.2), the empty text being
-// the empty list. `bigint` reads an integer text past the safe range exactly, `strings` keeps the
+// `items` the comma-separated items of the `simple` style (RFC 6570 section 3.2.2) read as an HTTP
+// list (RFC 9110 section 5.6.1): optional spaces and tabs around each comma are dropped, and empty
+// elements are ignored, so the empty text is the empty list and `Headers.get`'s `", "` join of a
+// repeated field line reads as one list. `bigint` reads an integer text past the safe range exactly, `strings` keeps the
 // texts a closed string side of the schema admits as strings, and a text no rule reads stays text,
 // which the schema then refuses.
 export type HeaderText = {
@@ -942,11 +944,16 @@ export type HeaderText = {
 
 const HEADER_NUMBER = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
 const HEADER_INTEGER = /^-?(?:0|[1-9]\d*)$/;
+const HEADER_SPACING = /^[ \t]+|[ \t]+$/gu;
 
 export function headerText(text: string, shape: HeaderText): unknown {
   if (shape.items !== undefined) {
     const { items } = shape;
-    return text === "" ? [] : text.split(",").map((item) => headerText(item, items));
+    return text
+      .split(",")
+      .map((item) => item.replace(HEADER_SPACING, ""))
+      .filter((item) => item !== "")
+      .map((item) => headerText(item, items));
   }
   if (shape.strings?.includes(text) === true) {
     return text;

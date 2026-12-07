@@ -4,13 +4,17 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { constants } from "node:fs";
 import { access, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
-import { register } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, before, test } from "node:test";
 import { pathToFileURL } from "node:url";
 
-import { requiredFunction, requiredRecord, type ExportedFunction } from "./harness.ts";
+import {
+  registerGeneratedTsResolution,
+  requiredFunction,
+  requiredRecord,
+  type ExportedFunction,
+} from "./harness.ts";
 
 const repoRoot = path.resolve(import.meta.dirname, "../../../..");
 const binary = path.join(repoRoot, "target/debug/oasts");
@@ -32,6 +36,7 @@ paths:
             X-Ratio: { schema: { type: number } }
             X-Flag: { schema: { type: boolean } }
             X-Ns: { schema: { type: array, items: { type: number } } }
+            X-Words: { schema: { type: array, items: { type: string, minLength: 2 } } }
             X-Ids: { schema: { type: array, items: { type: integer, format: int64 } } }
             X-Mode: { schema: { anyOf: [{ type: number }, { type: string, enum: [auto] }] } }
             X-Name: { schema: { type: string, minLength: 2 } }
@@ -99,9 +104,15 @@ before(async () => {
     path.join(temporaryRoot, "node_modules"),
   );
   await writeFile(path.join(temporaryRoot, "openapi.yaml"), DOCUMENT);
-  register(new URL("./resolve-generated.mjs", import.meta.url), {
-    data: { generatedRootUrl: pathToFileURL(temporaryRoot).href },
-  });
+  const hooks = registerGeneratedTsResolution(pathToFileURL(temporaryRoot).href);
+  try {
+    await loadVariants();
+  } finally {
+    hooks.deregister();
+  }
+});
+
+async function loadVariants(): Promise<void> {
   for (const { engine, integer } of VARIANTS) {
     const configName = `oasts-${engine}-${integer}.yaml`;
     await writeFile(path.join(temporaryRoot, configName), config(engine, integer));
@@ -123,7 +134,7 @@ before(async () => {
       createTransport: requiredFunction(transportModule, "createTransport"),
     });
   }
-});
+}
 
 after(async () => {
   await rm(temporaryRoot, { recursive: true, force: true });
@@ -241,12 +252,59 @@ eachVariant(
 );
 
 eachVariant("an array header is checked item by item", async (variant) => {
-  for (const text of ["1,x", "1,,2", "1,", ",1"]) {
+  for (const text of ["1,x", "1,2,x", "x", "1;2", "1 2", "1,2 3"]) {
     const refused = await call(variant, { "X-Ns": text });
     assert.equal(refused["outcome"], "response-validation", JSON.stringify(text));
     assert.match(issuePaths(refused), /X-Ns/u);
   }
 });
+
+eachVariant(
+  "an array header read as an HTTP list ignores spacing and empty elements",
+  async (variant) => {
+    for (const text of ["1, 2", "1 ,2", "1,\t2", "1,,2", "1,", ",1", " 1 , 2 ,"]) {
+      const accepted = await call(variant, { "X-Ns": text });
+      assert.equal(accepted["ok"], true, `${JSON.stringify(text)}: ${JSON.stringify(accepted)}`);
+    }
+    const twice = variant.createTransport({
+      baseUrl: "https://headers.example.test",
+      fetch: async () => {
+        const headers = new Headers({ "X-Required": "1" });
+        headers.append("X-Ns", "1");
+        headers.append("X-Ns", "2.5");
+        return new Response(null, { status: 200, headers });
+      },
+    });
+    const result = requiredRecord(await variant.probe(twice, {}), "probe result");
+    assert.equal(result["ok"], true, JSON.stringify(result));
+  },
+);
+
+eachVariant("a scalar header sent twice is two values and is refused", async (variant) => {
+  const twice = variant.createTransport({
+    baseUrl: "https://headers.example.test",
+    fetch: async () => {
+      const headers = new Headers({ "X-Required": "1" });
+      headers.append("X-Ratio", "1");
+      headers.append("X-Ratio", "2");
+      return new Response(null, { status: 200, headers });
+    },
+  });
+  const result = requiredRecord(await variant.probe(twice, {}), "probe result");
+  assert.equal(result["outcome"], "response-validation");
+  assert.match(issuePaths(result), /X-Ratio/u);
+});
+
+eachVariant(
+  "a list of strings is trimmed and drops empty elements like any other list",
+  async (variant) => {
+    const accepted = await call(variant, { "X-Words": "ab, cd,,ef" });
+    assert.equal(accepted["ok"], true, JSON.stringify(accepted));
+    const refused = await call(variant, { "X-Words": "ab, c" });
+    assert.equal(refused["outcome"], "response-validation");
+    assert.match(issuePaths(refused), /X-Words/u);
+  },
+);
 
 eachVariant("a number or closed string header reads a number as a number", async (variant) => {
   for (const text of ["auto", "3"]) {

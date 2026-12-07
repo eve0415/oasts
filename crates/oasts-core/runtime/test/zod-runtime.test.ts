@@ -1142,15 +1142,19 @@ describe("headerText", () => {
     );
   });
 
-  test("splits a list on commas, the empty text being the empty list", () => {
+  test("reads a list as an HTTP list: comma-separated, spacing dropped, empty elements ignored", () => {
     const numbers = { items: { number: true } } as const;
 
     assert.deepEqual(headerText("", numbers), []);
     assert.deepEqual(headerText("1,2.5,-3", numbers), [1, 2.5, -3]);
+    assert.deepEqual(headerText("1, 2\t,\t3", numbers), [1, 2, 3]);
+    assert.deepEqual(headerText(" 1 , 2 ,", numbers), [1, 2]);
+    assert.deepEqual(headerText("1,,2", numbers), [1, 2]);
+    assert.deepEqual(headerText(",", numbers), []);
     assert.deepEqual(headerText("1,x", numbers), [1, "x"]);
-    assert.deepEqual(headerText("1,,2", numbers), [1, "", 2]);
-    assert.deepEqual(headerText("1,", numbers), [1, ""]);
-    assert.deepEqual(headerText("a,b", { items: {} }), ["a", "b"]);
+    assert.deepEqual(headerText("1 2", numbers), ["1 2"]);
+    assert.deepEqual(headerText("a, b ,c", { items: {} }), ["a", "b", "c"]);
+    assert.deepEqual(headerText("true, false", { items: { boolean: true } }), [true, false]);
     assert.deepEqual(headerText("9007199254740993,1", { items: { number: true, bigint: true } }), [
       9007199254740993n,
       1,
