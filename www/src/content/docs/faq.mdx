@@ -19,19 +19,29 @@ The point is that the output has to compile in your project, not in ours.
 **3.0, 3.1 and 3.2.**
 Any `3.0.x`, `3.1.x` or `3.2.x` patch release is accepted, and any other `openapi` value, `3.3.0` included, is rejected with `OASTS2101`.
 
-A 3.2 document is compiled under the 3.1 rules plus the rules 3.2 changes for existing objects: an optional response `description` and its `summary`, response encodings, `allowReserved` on path and cookie parameters, a cookie's `explode: false` refused, a discriminator's `defaultMapping`, a server variable named once per URL, and the default content type of a nested multipart array.
-The `query` method and `additionalOperations` generate operations in every artifact, and the `querystring` parameter location and the `cookie` parameter style are read.
-The `deviceAuthorization` OAuth flow, a security scheme's `oauth2MetadataUrl` and `deprecated`, and security requirements keyed by URI references are read too (see [Auth](/artifacts/client#auth)).
-Media Type Objects written as a `$ref` to `components.mediaTypes` are followed, and the sequential media types (JSON Lines, JSON text sequences and server-sent events) stream item by item, typed by `itemSchema`: see [Streaming](/guides/streaming#openapi-32-sequential-media-types).
-A document's `$self` is the base of its relative references and a name other documents can reference it by, an unrecognised `jsonSchemaDialect` or `$schema` is reported with `OASTS2206`, and an example's `dataValue` and `serializedValue` reach the generated documentation.
-Multipart content ordered by position is read too: `prefixEncoding` and `itemEncoding`, nested multipart parts, and `multipart/form-data` modelled as an array (see [Multipart by position](/artifacts/client#multipart-by-position)).
-A concrete multipart media type with an `itemSchema` streams its parts, typed and decoded one by one, in requests and responses (see [Multipart streams](/guides/streaming#openapi-32-multipart-streams)).
-What else 3.2 adds is not read yet.
+A 3.2 document is compiled under the 3.1 rules plus what 3.2 adds and changes:
+
+- **Methods.** The `query` method and `additionalOperations` generate operations in every artifact, and a `QUERY` is [a read](/artifacts/tanstack#query-is-a-read) in TanStack Query.
+- **Parameters.** [`in: querystring`](/artifacts/client#querystring-parameters), [`style: cookie`](/artifacts/client#cookie-style), and `allowReserved` on path and `form` cookie parameters; a cookie's `explode: false` is refused with `OASTS5007`.
+- **Responses.** `description` is optional, `summary` documents a response, and responses read Encoding Objects.
+- **Media types.** A `$ref` to `components.mediaTypes` is followed, and JSON Lines, JSON text sequences and server-sent events [stream item by item](/guides/streaming#openapi-32-sequential-media-types), typed by `itemSchema`.
+- **Multipart.** Parts [ordered by position](/artifacts/client#multipart-by-position) with `prefixEncoding` and `itemEncoding`, nested multipart parts, `multipart/form-data` modelled as an array, and [multipart streams](/guides/streaming#openapi-32-multipart-streams) typed by `itemSchema`, in requests and responses.
+- **Security.** The `deviceAuthorization` flow, a scheme's `oauth2MetadataUrl` and `deprecated`, and requirements keyed by URI reference: see [Auth](/artifacts/client#auth).
+- **Documents.** `$self` is the base of a document's relative references and a name other documents [can reference it by](/guides/workspaces#one-spec-across-several-documents), a discriminator's `defaultMapping` is read, a server URL naming one variable twice is refused with `OASTS2124`, an unrecognised `jsonSchemaDialect` or `$schema` gets an `OASTS2206` warning (in 3.1 documents too), and an example's `dataValue` and `serializedValue` reach the [generated documentation](/artifacts/types#constraints-the-type-cannot-hold-go-in-the-doc-comment).
+
+A few 3.2 fields are accepted and not used, in every version: a Tag's `summary`, `parent` and `kind`, a Server's `name`, and an XML Object's `nodeType`.
+`allowEmptyValue`, which 3.2 deprecates, is not read in any version.
+Two things stay out of scope: no OAuth flow helper is generated, so an `oauth2` scheme takes [the token you obtained](/guides/auth#the-credential-each-scheme-kind-wants), and there is no XML codec, so an XML body or response whose schema admits anything other than a string is refused with `OASTS5201`.
 
 Every document one compile reads is interpreted under the entry document's version, so a referenced document declaring a different one gets an `OASTS2108` warning saying so.
 
-A 3.0 document using a 3.1-only keyword is never silently reinterpreted.
-It is diagnosed at the exact node, and what happens next depends on the artifact:
+A 3.2 construct in a 3.0 or 3.1 document is never silently reinterpreted: it is warned about, refused, or read under the older version's rules.
+
+- **A field 3.2 introduces that changes the output** gets an `OASTS2201` warning at its node and is ignored: a path item's `query` or `additionalOperations`, a response `summary`, a Media Type Object's `$ref`, `itemSchema`, `prefixEncoding` or `itemEncoding`, a request-body Encoding Object's nested fields, a discriminator's `defaultMapping`, a security scheme's `oauth2MetadataUrl` or `deprecated`, an example's `dataValue` or `serializedValue`, and a root `$self`. See [Diagnostics](/concepts/diagnostics#document-and-schema) for the code.
+- **A value the older version does not allow** is refused as it always was: `in: querystring`, `style: cookie` and a response with no `description` with `OASTS2102`, and a `deviceAuthorization` flow with `OASTS5406`.
+- **A rule 3.2 changes** keeps the older version's meaning: `allowReserved` applies to query parameters only, a security requirement key is a component name, `schema` on `text/event-stream` describes each event's `data`, and a response's Encoding Objects are not read.
+
+A 3.0 document using a 3.1-only keyword gets the same `OASTS2201` warning at the exact node, and what happens next depends on the artifact:
 
 ```text
 warning[OASTS2201]: schema keyword 'const' requires OpenAPI 3.1 and is dropped from the emitted type; the schema widens to unknown only where no representable sibling remains
@@ -68,7 +78,7 @@ See [Results](/concepts/results#unmatched--an-undocumented-status).
 
 ## Does it handle `style: deepObject` / `spaceDelimited` / multipart properly?
 
-Yes — the whole matrix, to the letter of the spec: `form`, `spaceDelimited`, `pipeDelimited`, `deepObject`, `label`, `matrix` and `simple`, across path, query and header parameters, plus multipart encoding with per-part content types.
+Yes — the whole matrix, to the letter of the spec: `form`, `spaceDelimited`, `pipeDelimited`, `deepObject`, `label`, `matrix` and `simple`, and in OpenAPI 3.2 `cookie`, across path, query, header and cookie parameters, plus multipart encoding with per-part content types.
 The [MSW artifact](/artifacts/msw) runs the same rules backwards to decode request values, which is the strongest test there is that the two agree.
 
 ## Can I use my own `fetch`, or add interceptors?
@@ -120,7 +130,7 @@ A typed slot you fill is worth more than a plausible body nobody reviewed.
 ## Server-sent events? Streaming?
 
 Both directions, no flag needed — the document's media types decide.
-An SSE response is `AsyncIterable<SseEvent<T>>` with per-event validation, or in OpenAPI 3.2 an async iterable of the declared event objects when their `data` stays text; an OpenAPI 3.2 JSON Lines or JSON text sequence is an `AsyncIterable` of typed items; a raw body is a `ReadableStream<Uint8Array>`.
+An SSE response is `AsyncIterable<SseEvent<T>>` with per-event validation, or in OpenAPI 3.2 an async iterable of the declared event objects when their `data` stays text; an OpenAPI 3.2 JSON Lines or JSON text sequence is an `AsyncIterable` of typed items, and an OpenAPI 3.2 multipart stream an `AsyncIterable` of its parts; a raw body is a `ReadableStream<Uint8Array>`.
 See [Streaming](/guides/streaming).
 
 ## Infinite queries / pagination?
