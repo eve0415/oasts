@@ -9856,13 +9856,20 @@ paths:
                 .iter()
                 .map(|diagnostic| (diagnostic.code, diagnostic.json_pointer.as_deref()))
                 .collect::<Vec<_>>(),
-            ["everyListed", "everyText", "twinListed", "twinText"]
-                .map(|name| format!(
-                    "/paths/~1upload/post/requestBody/content/multipart~1form-data/encoding/{name}"
-                ))
-                .iter()
-                .map(|pointer| ("OASTS5122", Some(pointer.as_str())))
-                .collect::<Vec<_>>(),
+            std::iter::once((
+                "OASTS2201",
+                Some("/paths/~1upload/post/responses/200/content/multipart~1form-data/encoding")
+            ))
+            .chain(
+                ["everyListed", "everyText", "twinListed", "twinText"]
+                    .map(|name| format!(
+                        "/paths/~1upload/post/requestBody/content/multipart~1form-data/encoding/{name}"
+                    ))
+                    .iter()
+                    .map(|pointer| ("OASTS5122", Some(pointer.as_str())))
+                    .collect::<Vec<_>>()
+            )
+            .collect::<Vec<_>>(),
             "{diagnostics:#?}"
         );
         let by_value =

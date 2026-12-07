@@ -721,6 +721,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             })
         });
         self.diagnose_document_dialects();
+        self.diagnose_older_tag_fields(&root);
         let mut security_schemes = self.parse_security_schemes(&root);
         let mut webhooks = self.parse_webhooks(&root);
         let mut operations = self.parse_operations(root.clone());
@@ -1899,6 +1900,31 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             .collect()
     }
 
+    /// The Tag Object fields OpenAPI 3.2 added: `summary`, `parent` and `kind`. Tags are not read, so in an earlier document, which does not define them, each one is only reported.
+    fn diagnose_older_tag_fields(&mut self, root: &NodeView<'graph>) {
+        if self.version >= OasVersion::V3_2 {
+            return;
+        }
+        let Some(tags) = root.value.get("tags").and_then(Value::as_array) else {
+            return;
+        };
+        for (index, tag) in tags.iter().enumerate() {
+            let Some(tag) = tag.as_object() else {
+                continue;
+            };
+            for field in ["summary", "parent", "kind"] {
+                if tag.contains_key(field) {
+                    let tag_pointer = append_pointer_index("/tags", index);
+                    self.sink.push(self.unsupported_diagnostic(
+                        root.doc_id,
+                        &append_pointer(&tag_pointer, field),
+                        format!("tag '{field}' requires OpenAPI 3.2 and is ignored"),
+                    ));
+                }
+            }
+        }
+    }
+
     /// The Response Object `summary` OpenAPI 3.2 added. An earlier document does not define the field, so it is reported and ignored rather than read under a later version's meaning.
     fn parse_response_summary(
         &mut self,
@@ -2038,6 +2064,13 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                     "link",
                 )?;
                 let link = link_node.value.as_object()?;
+                if let Some(server) = link.get("server").and_then(Value::as_object) {
+                    self.diagnose_older_server_name(
+                        link_node.doc_id,
+                        &append_pointer(&link_node.pointer, "server"),
+                        server,
+                    );
+                }
                 let target = match (
                     link.get("operationId").and_then(Value::as_str),
                     link.get("operationRef").and_then(Value::as_str),
@@ -2711,19 +2744,22 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             }
         }
         let by_name = match media.value.get("encoding") {
-            Some(encoding)
-                if parse_encodings
-                    && (multipart || essence == "application/x-www-form-urlencoded") =>
-            {
-                self.parse_encoding_map(
-                    NodeView {
-                        doc_id: media.doc_id,
-                        pointer: append_pointer(&media.pointer, "encoding"),
-                        value: encoding,
-                    },
-                    EncodingParent::FormFields,
-                    owner,
-                )
+            Some(encoding) if multipart || essence == "application/x-www-form-urlencoded" => {
+                let encoding = NodeView {
+                    doc_id: media.doc_id,
+                    pointer: append_pointer(&media.pointer, "encoding"),
+                    value: encoding,
+                };
+                if parse_encodings {
+                    self.parse_encoding_map(encoding, EncodingParent::FormFields, owner)
+                } else {
+                    self.sink.push(self.unsupported_diagnostic(
+                        encoding.doc_id,
+                        &encoding.pointer,
+                        "response media type 'encoding' applies only from OpenAPI 3.2 and is ignored",
+                    ));
+                    Vec::new()
+                }
             }
             _ => Vec::new(),
         };
@@ -3199,6 +3235,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 if self.version >= OasVersion::V3_2 {
                     self.diagnose_repeated_server_variables(node.doc_id, &pointer, url);
                 }
+                self.diagnose_older_server_name(node.doc_id, &pointer, server);
                 let variables = server.get("variables").map_or_else(Vec::new, |variables| {
                     self.parse_server_variables(NodeView {
                         doc_id: node.doc_id,
@@ -3213,6 +3250,22 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 })
             })
             .collect()
+    }
+
+    /// The Server Object `name` OpenAPI 3.2 added. An earlier document does not define the field, so it is reported and ignored.
+    fn diagnose_older_server_name(
+        &mut self,
+        doc_id: DocId,
+        server_pointer: &str,
+        server: &Map<String, Value>,
+    ) {
+        if self.version < OasVersion::V3_2 && server.contains_key("name") {
+            self.sink.push(self.unsupported_diagnostic(
+                doc_id,
+                &append_pointer(server_pointer, "name"),
+                "server 'name' requires OpenAPI 3.2 and is ignored",
+            ));
+        }
     }
 
     /// Reports each variable a server URL template names more than once. The template grammar (`server-variable = "{" server-variable-name "}"`, where a name is anything but a brace) makes every brace pair one variable expression.
@@ -3946,6 +3999,18 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 "schema must be an object or a boolean schema (OpenAPI 3.1 or later)",
             );
         };
+        if self.version < OasVersion::V3_2
+            && object
+                .get("xml")
+                .and_then(Value::as_object)
+                .is_some_and(|xml| xml.contains_key("nodeType"))
+        {
+            self.sink.push(self.unsupported_diagnostic(
+                node.doc_id,
+                &append_pointer(&append_pointer(&node.pointer, "xml"), "nodeType"),
+                "XML Object 'nodeType' requires OpenAPI 3.2 and is ignored",
+            ));
+        }
         let mut meta = self.schema_meta(&node, Some(object));
         if self.version >= OasVersion::V3_1
             && meta.validation_applicators().property_names.is_some()
@@ -16284,6 +16349,12 @@ mod tests {
                         &format!("{UP_RESPONSE}/multipart~1mixed/itemEncoding"),
                         &media("itemEncoding")
                     ),
+                    diagnostic(
+                        CODE_UNSUPPORTED,
+                        Severity::Warning,
+                        &format!("{UP_RESPONSE}/multipart~1form-data/encoding"),
+                        "response media type 'encoding' applies only from OpenAPI 3.2 and is ignored"
+                    ),
                 ]),
                 "{version}"
             );
@@ -16303,6 +16374,217 @@ mod tests {
                 "{version}"
             );
         }
+    }
+
+    #[test]
+    fn response_encoding_is_reported_before_3_2_on_form_content_only() {
+        const MESSAGE: &str =
+            "response media type 'encoding' applies only from OpenAPI 3.2 and is ignored";
+        for version in ["3.0.3", "3.1.1"] {
+            let (_temp, ir, sink) = parse_value(&encoding_document(
+                version,
+                json!({
+                    "application/x-www-form-urlencoded": { "encoding": { "a": { "style": "form" } } }
+                }),
+                json!({
+                    "application/x-www-form-urlencoded": { "encoding": { "a": { "style": "form" } } },
+                    "multipart/form-data": { "encoding": { "b": { "contentType": "text/plain" } } },
+                    "application/json": { "encoding": { "c": { "contentType": "text/plain" } } },
+                    "text/plain": {}
+                }),
+            ));
+            assert_eq!(
+                sorted_diagnostics(&sink),
+                sorted(vec![
+                    diagnostic(
+                        CODE_UNSUPPORTED,
+                        Severity::Warning,
+                        &format!("{UP_RESPONSE}/application~1x-www-form-urlencoded/encoding"),
+                        MESSAGE
+                    ),
+                    diagnostic(
+                        CODE_UNSUPPORTED,
+                        Severity::Warning,
+                        &format!("{UP_RESPONSE}/multipart~1form-data/encoding"),
+                        MESSAGE
+                    ),
+                ]),
+                "{version}"
+            );
+            assert_eq!(
+                encoding_tree(request_media(&ir, "application/x-www-form-urlencoded")),
+                ["/encoding/a -"],
+                "{version}"
+            );
+            for essence in ["application/x-www-form-urlencoded", "multipart/form-data"] {
+                assert_eq!(
+                    encoding_tree(response_media(&ir, essence)),
+                    Vec::<String>::new(),
+                    "{version} {essence}"
+                );
+            }
+        }
+        let (_temp, ir, sink) = parse_value(&encoding_document(
+            "3.2.0",
+            json!({}),
+            json!({
+                "application/x-www-form-urlencoded": { "encoding": { "a": { "style": "form" } } },
+                "multipart/form-data": { "encoding": { "b": { "contentType": "text/plain" } } },
+                "application/json": { "encoding": { "c": { "contentType": "text/plain" } } }
+            }),
+        ));
+        assert_eq!(sorted_diagnostics(&sink), Vec::<Owned>::new());
+        assert_eq!(
+            encoding_tree(response_media(&ir, "multipart/form-data")),
+            ["/encoding/b text/plain"]
+        );
+    }
+
+    #[test]
+    fn tag_summary_parent_and_kind_require_3_2() {
+        let tags = json!([
+            { "name": "pets", "summary": "Pets", "parent": "animals", "kind": "nav" },
+            { "name": "animals", "description": "Animals", "externalDocs": { "url": "https://example.test" } },
+            "not-an-object",
+            { "name": "rest", "kind": "audience" }
+        ]);
+        for version in ["3.0.3", "3.1.1"] {
+            let message =
+                |field: &str| format!("tag '{field}' requires OpenAPI 3.2 and is ignored");
+            let (_temp, _ir, sink) = parse_value(&json!({
+                "openapi": version,
+                "tags": tags,
+                "paths": {}
+            }));
+            assert_eq!(
+                sorted_diagnostics(&sink),
+                sorted(vec![
+                    diagnostic(
+                        CODE_UNSUPPORTED,
+                        Severity::Warning,
+                        "/tags/0/summary",
+                        &message("summary")
+                    ),
+                    diagnostic(
+                        CODE_UNSUPPORTED,
+                        Severity::Warning,
+                        "/tags/0/parent",
+                        &message("parent")
+                    ),
+                    diagnostic(
+                        CODE_UNSUPPORTED,
+                        Severity::Warning,
+                        "/tags/0/kind",
+                        &message("kind")
+                    ),
+                    diagnostic(
+                        CODE_UNSUPPORTED,
+                        Severity::Warning,
+                        "/tags/3/kind",
+                        &message("kind")
+                    ),
+                ]),
+                "{version}"
+            );
+        }
+        let (_temp, _ir, sink) = parse_value(&json!({
+            "openapi": "3.2.0",
+            "tags": tags,
+            "paths": {}
+        }));
+        assert_eq!(sorted_diagnostics(&sink), Vec::<Owned>::new());
+    }
+
+    #[test]
+    fn server_name_requires_3_2() {
+        let document = |version: &str| {
+            json!({
+                "openapi": version,
+                "servers": [{ "url": "https://api.example.test", "name": "production" }, { "url": "/v2" }],
+                "paths": { "/pets": {
+                    "servers": [{ "url": "https://pets.example.test", "name": "pets" }],
+                    "get": {
+                        "servers": [{ "url": "https://ops.example.test", "name": "operation" }],
+                        "responses": { "200": { "description": "ok", "links": {
+                            "next": {
+                                "operationId": "listPets",
+                                "server": { "url": "https://link.example.test", "name": "linked" }
+                            },
+                            "plain": {
+                                "operationId": "listPets",
+                                "server": { "url": "https://plain.example.test" }
+                            }
+                        } } }
+                    }
+                } }
+            })
+        };
+        for version in ["3.0.3", "3.1.1"] {
+            let (_temp, _ir, sink) = parse_value(&document(version));
+            assert_eq!(
+                sorted_diagnostics(&sink),
+                sorted(
+                    [
+                        "/servers/0/name",
+                        "/paths/~1pets/servers/0/name",
+                        "/paths/~1pets/get/servers/0/name",
+                        "/paths/~1pets/get/responses/200/links/next/server/name",
+                    ]
+                    .map(|pointer| diagnostic(
+                        CODE_UNSUPPORTED,
+                        Severity::Warning,
+                        pointer,
+                        "server 'name' requires OpenAPI 3.2 and is ignored"
+                    ))
+                    .to_vec()
+                ),
+                "{version}"
+            );
+        }
+        let (_temp, _ir, sink) = parse_value(&document("3.2.0"));
+        assert_eq!(sorted_diagnostics(&sink), Vec::<Owned>::new());
+    }
+
+    #[test]
+    fn xml_node_type_requires_3_2() {
+        let document = |version: &str| {
+            json!({
+                "openapi": version,
+                "paths": {},
+                "components": { "schemas": {
+                    "Pet": {
+                        "type": "object",
+                        "xml": { "name": "pet", "nodeType": "element" },
+                        "properties": {
+                            "id": { "type": "string", "xml": { "nodeType": "attribute" } },
+                            "tag": { "type": "string", "xml": { "name": "tag", "wrapped": true } }
+                        }
+                    }
+                } }
+            })
+        };
+        for version in ["3.0.3", "3.1.1"] {
+            let (_temp, _ir, sink) = parse_value(&document(version));
+            assert_eq!(
+                sorted_diagnostics(&sink),
+                sorted(
+                    [
+                        "/components/schemas/Pet/xml/nodeType",
+                        "/components/schemas/Pet/properties/id/xml/nodeType",
+                    ]
+                    .map(|pointer| diagnostic(
+                        CODE_UNSUPPORTED,
+                        Severity::Warning,
+                        pointer,
+                        "XML Object 'nodeType' requires OpenAPI 3.2 and is ignored"
+                    ))
+                    .to_vec()
+                ),
+                "{version}"
+            );
+        }
+        let (_temp, _ir, sink) = parse_value(&document("3.2.0"));
+        assert_eq!(sorted_diagnostics(&sink), Vec::<Owned>::new());
     }
 
     #[test]
