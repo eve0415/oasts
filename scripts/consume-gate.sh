@@ -1183,6 +1183,84 @@ try {
 NODE
 echo "ok: multipart stream round trip (generated client to generated MSW handler under setupServer)"
 
+# The OpenAPI 3.2 showcase end to end through consumed output: a QUERY whose form querystring and JSON body the generated client sends together and the generated MSW handler projects apart, and a JSON Lines feed typed by a Media Type Object reached by `$ref`, framed by the handler from the items its resolver returns and decoded by the client.
+generate_fixture showcase-js .js fixtures/showcase-3.2 oasts-msw.yaml
+showcase_fixture="$work/showcase-js"
+ln -s "$runtime_root/node_modules" "$showcase_fixture/node_modules"
+printf '%s\n' \
+  'export { searchCameras } from "./generated-msw/client/operations/searchcameras.js";' \
+  'export { watchTelemetry } from "./generated-msw/client/operations/watchtelemetry.js";' \
+  'export { createTransport } from "./generated-msw/runtime/transport.js";' \
+  'export { searchCamerasHandler } from "./generated-msw/msw/handlers/searchcameras.js";' \
+  'export { watchTelemetryHandler } from "./generated-msw/msw/handlers/watchtelemetry.js";' \
+  'export { setupServer } from "msw/node";' \
+  >"$showcase_fixture/showcase-entry.ts"
+showcase_bundle="$showcase_fixture/showcase-bundle.mjs"
+if ! "$esbuild_bin" "$showcase_fixture/showcase-entry.ts" --bundle --format=esm --platform=node \
+  --target=es2022 --packages=external --outfile="$showcase_bundle" >"$work/esbuild-showcase.log" 2>&1; then
+  cat "$work/esbuild-showcase.log" >&2
+  exit 1
+fi
+node --input-type=module - "$showcase_bundle" <<'NODE'
+import assert from "node:assert/strict";
+import { pathToFileURL } from "node:url";
+
+const bundle = await import(pathToFileURL(process.argv[2]).href);
+const baseUrl = "https://fleet.example.test/v1";
+const seen = [];
+const server = bundle.setupServer(
+  bundle.searchCamerasHandler(({ request, querystring, body, respond }) => {
+    seen.push([request.method, new URL(request.url).search, querystring, body]);
+    return respond({
+      match: 200,
+      status: 200,
+      contentType: "application/json",
+      body: [{ id: "cam-1", name: "Lobby", online: body.online }],
+    });
+  }, { baseUrl }),
+  bundle.watchTelemetryHandler(({ request, params, respond }) => {
+    seen.push([request.method, params.cameraId]);
+    return respond({
+      match: 200,
+      status: 200,
+      contentType: "application/jsonl",
+      body: (function* () {
+        yield { seq: 1, celsius: 21.5 };
+        yield { seq: 2, celsius: 22 };
+      })(),
+    });
+  }, { baseUrl }),
+);
+server.listen({ onUnhandledFrame: "error" });
+try {
+  const transport = bundle.createTransport({ baseUrl });
+  const search = await bundle.searchCameras(transport, {
+    querystring: { page: 2, limit: 10 },
+    body: { term: "lobby", online: true },
+  });
+  assert.equal(search.ok, true, JSON.stringify(search));
+  assert.equal(search.status, 200);
+  assert.deepEqual(search.data, [{ id: "cam-1", name: "Lobby", online: true }]);
+  const feed = await bundle.watchTelemetry(transport, { path: { cameraId: "cam-1" } });
+  assert.equal(feed.ok, true, JSON.stringify(feed));
+  const readings = [];
+  for await (const reading of feed.data) {
+    readings.push(reading);
+  }
+  assert.deepEqual(readings, [
+    { seq: 1, celsius: 21.5 },
+    { seq: 2, celsius: 22 },
+  ]);
+  assert.deepEqual(seen, [
+    ["QUERY", "?page=2&limit=10", { page: 2, limit: 10 }, { term: "lobby", online: true }],
+    ["GET", "cam-1"],
+  ]);
+} finally {
+  server.close();
+}
+NODE
+echo "ok: OpenAPI 3.2 showcase round trip (generated client to generated MSW handler under setupServer)"
+
 # Integer, number and boolean multipart parts end to end through consumed output, in both directions: by name in an OpenAPI 3.0 and a 3.1 document, and by position and streamed part by part in a 3.2 document, each sent by the generated client and decoded by the generated MSW handler, and answered by the handler and decoded by the generated client, with the 3.2 part stream response also decoded by a client that validates each part.
 # Such a part defaults to text/plain (Encoding Object default values), so it is sent as the text `String` writes and read back as the number or boolean its schema declares; the wire text is compared literally with the boundary the encoder chose substituted in.
 generate_fixture scalar-parts-30-js .js fixtures/scalar-parts-3.0 oasts-msw.yaml

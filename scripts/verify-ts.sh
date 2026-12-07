@@ -9,7 +9,7 @@ bin=target/debug/oasts
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 pnpm exec tsc -p crates/oasts-core/runtime
-for f in petstore-3.0 tictactoe-3.1 petstore-3.2 rules-3.2 methods-3.2 params-3.2 security-3.2 streaming-3.2 document-3.2 encoding-3.2 multipart-stream-3.2 scalar-parts-3.0 scalar-parts-3.1 scalar-parts-3.2; do
+for f in petstore-3.0 tictactoe-3.1 petstore-3.2 rules-3.2 methods-3.2 params-3.2 security-3.2 streaming-3.2 document-3.2 encoding-3.2 multipart-stream-3.2 showcase-3.2 scalar-parts-3.0 scalar-parts-3.1 scalar-parts-3.2; do
   cp -r "fixtures/$f" "$work/$f"
   (cd "$work/$f" && "$OLDPWD/$bin" generate)
   pnpm exec tsc --strict --noEmit --skipLibCheck false --target es2022 --module esnext --moduleResolution bundler "$work/$f"/generated/types/**/*.ts
@@ -406,7 +406,7 @@ for identity in composition-identity-3.1 composition-identity-3.0; do
   echo "compile-assert matrix ok: $identity"
 done
 
-for f in client-showcase-3.1 petstore-3.0 petstore-3.2 rules-3.2 methods-3.2 params-3.2 security-3.2 streaming-3.2 document-3.2 encoding-3.2 multipart-stream-3.2 scalar-parts-3.0 scalar-parts-3.1 scalar-parts-3.2 tictactoe-3.1 auth-showcase-3.1 server-variables-enum-3.1 relative-server-3.1 wire-fidelity-3.1 media-classification-3.1 form-composition-3.1 multipart-response-3.0 streaming-3.1; do
+for f in client-showcase-3.1 petstore-3.0 petstore-3.2 rules-3.2 methods-3.2 params-3.2 security-3.2 streaming-3.2 document-3.2 encoding-3.2 multipart-stream-3.2 showcase-3.2 scalar-parts-3.0 scalar-parts-3.1 scalar-parts-3.2 tictactoe-3.1 auth-showcase-3.1 server-variables-enum-3.1 relative-server-3.1 wire-fidelity-3.1 media-classification-3.1 form-composition-3.1 multipart-response-3.0 streaming-3.1; do
   # A fixture whose client config lives in a separate file says so on disk.
   fixture_config=oasts.yaml
   if [[ -f "fixtures/$f/oasts-client.yaml" ]]; then
@@ -619,6 +619,8 @@ generate_and_verify streaming-3.2 oasts-msw-date.yaml "$work/streaming-3.2-msw-d
 generate_and_verify encoding-3.2 oasts-msw.yaml "$work/encoding-3.2-msw" msw "encoding-3.2" link
 # OpenAPI 3.2 multipart streamed by itemSchema: a resolver receives a streamed request body as an async iterable of parts and answers a streamed response with parts the kernel frames, which no row above exercises.
 generate_and_verify multipart-stream-3.2 oasts-msw.yaml "$work/multipart-stream-3.2-msw" msw "multipart-stream-3.2" link
+# The OpenAPI 3.2 showcase: the constructs the targeted 3.2 fixtures each take alone, side by side in one document, so a handler module that imports for several of them at once still compiles.
+generate_and_verify showcase-3.2 oasts-msw.yaml "$work/showcase-3.2-msw" msw "showcase-3.2" link
 # Integer, number and boolean multipart parts by name in OpenAPI 3.0 and 3.1, and by position and streamed in 3.2: a resolver receives them as numbers and booleans.
 for f in scalar-parts-3.0 scalar-parts-3.1 scalar-parts-3.2; do
   generate_and_verify "$f" oasts-msw.yaml "$work/$f-msw" msw "$f" link
@@ -681,6 +683,14 @@ generate_and_verify multipart-stream-3.2 oasts-tanstack.yaml "$work/multipart-st
 pnpm exec tsc --strict --noEmit --skipLibCheck false --target es2022 --module esnext \
   --moduleResolution bundler "$work/multipart-stream-3.2-msw/compile-assert/cases.ts"
 echo "compile-assert matrix ok: multipart-stream-3.2"
+# The showcase's QUERY keys its querystring and body together, and its streaming operations are skipped as every other stream is.
+generate_and_verify showcase-3.2 oasts-tanstack.yaml "$work/showcase-3.2-tanstack" tanstack "showcase-3.2"
+# The showcase compile-assert reads the client, msw and tanstack trees together, so all three are generated beside it in the msw row's directory, which already carries the node_modules link.
+(cd "$work/showcase-3.2-msw" && "$OLDPWD/$bin" generate --config oasts.yaml \
+  && "$OLDPWD/$bin" generate --config oasts-tanstack.yaml)
+pnpm exec tsc --strict --noEmit --skipLibCheck false --target es2022 --module esnext \
+  --moduleResolution bundler "$work/showcase-3.2-msw/compile-assert/cases.ts"
+echo "compile-assert matrix ok: showcase-3.2"
 
 # Colliding path segments generate, end to end. The unit tests pin the allocated names; these pin
 # that the whole tree still compiles with them, and that the compile-assert matrix agrees on which

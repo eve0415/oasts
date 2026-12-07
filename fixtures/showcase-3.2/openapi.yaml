@@ -1,0 +1,523 @@
+openapi: 3.2.1
+$self: https://fleet.example.test/openapi.yaml
+jsonSchemaDialect: https://spec.openapis.org/oas/3.2/dialect/2025-09-17
+info:
+  title: Camera fleet
+  summary: A small camera fleet API written against OpenAPI 3.2.
+  version: 1.0.0
+  description: >-
+    Cameras are listed, searched with QUERY and rebooted with a custom method, stream their telemetry, audit records and events as sequential media, and upload and serve snapshots and clips as multipart bodies ordered by position.
+  license:
+    name: Apache-2.0
+    identifier: Apache-2.0
+servers:
+  - url: https://fleet.example.test/v1
+    name: production
+    description: The hosted fleet.
+tags:
+  - name: fleet
+    summary: Fleet
+    kind: nav
+  - name: cameras
+    summary: Cameras
+    parent: fleet
+    kind: nav
+  - name: media
+    summary: Media
+    parent: fleet
+    kind: nav
+components:
+  securitySchemes:
+    # A device signs in with the device authorization flow, and its authorization server publishes its metadata.
+    deviceAuth:
+      type: oauth2
+      oauth2MetadataUrl: https://auth.fleet.example.test/.well-known/oauth-authorization-server
+      flows:
+        deviceAuthorization:
+          deviceAuthorizationUrl: https://auth.fleet.example.test/device
+          tokenUrl: https://auth.fleet.example.test/token
+          scopes:
+            read:cameras: Read the cameras in the fleet
+            write:cameras: Reboot the cameras in the fleet
+    legacyKey:
+      type: apiKey
+      in: header
+      name: X-Fleet-Key
+      deprecated: true
+  parameters:
+    CameraId:
+      name: cameraId
+      in: path
+      required: true
+      schema:
+        type: string
+  schemas:
+    Camera:
+      type: object
+      required:
+        - id
+        - name
+      xml:
+        name: camera
+        nodeType: element
+      properties:
+        id:
+          type: string
+          xml:
+            nodeType: attribute
+        name:
+          type: string
+        online:
+          type: boolean
+    CameraFilter:
+      type: object
+      required:
+        - term
+      properties:
+        term:
+          type: string
+        online:
+          type: boolean
+    Paging:
+      type: object
+      properties:
+        page:
+          type: integer
+        limit:
+          type: integer
+    # A camera event is told apart by `kind`, and any kind the mapping does not name is an OtherEvent.
+    # The branches are `anyOf` rather than `oneOf` because an OtherEvent admits every kind, so a named event matches it as well.
+    CameraEvent:
+      anyOf:
+        - $ref: '#/components/schemas/WentOnline'
+        - $ref: '#/components/schemas/WentOffline'
+        - $ref: '#/components/schemas/OtherEvent'
+      discriminator:
+        propertyName: kind
+        mapping:
+          online: '#/components/schemas/WentOnline'
+          offline: '#/components/schemas/WentOffline'
+        defaultMapping: OtherEvent
+    WentOnline:
+      type: object
+      required:
+        - kind
+        - cameraId
+      properties:
+        kind:
+          const: online
+        cameraId:
+          type: string
+    WentOffline:
+      type: object
+      required:
+        - kind
+        - cameraId
+      properties:
+        kind:
+          const: offline
+        cameraId:
+          type: string
+        reason:
+          type: string
+    OtherEvent:
+      type: object
+      required:
+        - cameraId
+      properties:
+        kind:
+          type: string
+        cameraId:
+          type: string
+    Reading:
+      type: object
+      required:
+        - seq
+        - celsius
+      properties:
+        seq:
+          type: integer
+        celsius:
+          type: number
+    AuditRecord:
+      type: object
+      required:
+        - actor
+        - action
+      properties:
+        actor:
+          type: string
+        action:
+          type: string
+    CaptureMetadata:
+      type: object
+      required:
+        - takenAt
+      properties:
+        takenAt:
+          type: string
+        exposure:
+          type: number
+  mediaTypes:
+    # One JSON Lines Media Type Object shared by reference: the telemetry upload and the telemetry feed both read it.
+    TelemetryLines:
+      itemSchema:
+        $ref: '#/components/schemas/Reading'
+  examples:
+    Lobby:
+      summary: The lobby camera
+      dataValue:
+        id: cam-1
+        name: Lobby
+        online: true
+paths:
+  /cameras:
+    get:
+      operationId: listCameras
+      tags:
+        - cameras
+      # The requirement is keyed by a URI reference to the scheme rather than by its component name.
+      security:
+        - '#/components/securitySchemes/deviceAuth':
+            - read:cameras
+      responses:
+        '200':
+          summary: The cameras
+          description: Every camera in the fleet.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Camera'
+              examples:
+                lobby:
+                  summary: One camera
+                  dataValue:
+                    - id: cam-1
+                      name: Lobby
+                      online: true
+    # A safe read whose filter travels in the body, paged by the whole query string as form fields.
+    query:
+      operationId: searchCameras
+      parameters:
+        - name: paging
+          in: querystring
+          content:
+            application/x-www-form-urlencoded:
+              schema:
+                $ref: '#/components/schemas/Paging'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CameraFilter'
+            examples:
+              lobby:
+                dataValue:
+                  term: lobby
+                serializedValue: '{"term":"lobby"}'
+      responses:
+        '200':
+          description: The cameras the filter selects.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Camera'
+  /cameras/{cameraId}:
+    parameters:
+      - name: cameraId
+        in: path
+        required: true
+        allowReserved: true
+        schema:
+          type: string
+    get:
+      operationId: getCamera
+      parameters:
+        - name: session
+          in: cookie
+          allowReserved: true
+          schema:
+            type: string
+      responses:
+        '200':
+          summary: The camera
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Camera'
+              examples:
+                lobby:
+                  $ref: '#/components/examples/Lobby'
+        '404':
+          summary: No camera has that identifier
+    additionalOperations:
+      REBOOT:
+        operationId: rebootCamera
+        security:
+          - deviceAuth:
+              - write:cameras
+        responses:
+          '202':
+            description: The reboot was scheduled.
+            content:
+              application/json:
+                schema:
+                  $ref: '#/components/schemas/Camera'
+        callbacks:
+          onRebooted:
+            '{$request.header.X-Callback-Url}':
+              query:
+                requestBody:
+                  required: true
+                  content:
+                    application/json:
+                      schema:
+                        $ref: '#/components/schemas/Camera'
+                responses:
+                  '204':
+                    description: Acknowledged.
+  /preferences:
+    get:
+      operationId: getPreferences
+      parameters:
+        - name: layout
+          in: cookie
+          style: cookie
+          schema:
+            type: array
+            items:
+              type: string
+      responses:
+        '200':
+          description: The viewer layout the cookie names.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: string
+  /cameras/{cameraId}/telemetry:
+    parameters:
+      - $ref: '#/components/parameters/CameraId'
+    get:
+      operationId: watchTelemetry
+      responses:
+        '200':
+          description: One reading per line.
+          content:
+            application/jsonl:
+              $ref: '#/components/mediaTypes/TelemetryLines'
+    post:
+      operationId: uploadTelemetry
+      requestBody:
+        required: true
+        content:
+          application/jsonl:
+            $ref: '#/components/mediaTypes/TelemetryLines'
+      responses:
+        '204':
+          description: Stored.
+  /audit:
+    get:
+      operationId: readAudit
+      security:
+        - legacyKey: []
+      responses:
+        '200':
+          description: One audit record per RFC 7464 record.
+          content:
+            application/json-seq:
+              itemSchema:
+                $ref: '#/components/schemas/AuditRecord'
+  /events:
+    get:
+      operationId: watchEvents
+      responses:
+        '200':
+          description: One camera event per server-sent event.
+          content:
+            text/event-stream:
+              itemSchema:
+                type: object
+                required:
+                  - data
+                properties:
+                  event:
+                    const: camera
+                  data:
+                    type: string
+                    contentMediaType: application/json
+                    contentSchema:
+                      $ref: '#/components/schemas/CameraEvent'
+    # An event a camera reports by hand, checked by the same discriminator.
+    post:
+      operationId: reportEvent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CameraEvent'
+      responses:
+        '204':
+          description: Recorded.
+  /cameras/{cameraId}/snapshots:
+    parameters:
+      - $ref: '#/components/parameters/CameraId'
+    # The capture metadata as JSON, then the image it describes, by position.
+    post:
+      operationId: uploadSnapshot
+      tags:
+        - media
+      requestBody:
+        required: true
+        content:
+          multipart/mixed:
+            schema:
+              type: array
+              prefixItems:
+                - $ref: '#/components/schemas/CaptureMetadata'
+                - {}
+            prefixEncoding:
+              - contentType: application/json
+              - contentType: image/jpeg
+      responses:
+        '204':
+          description: Stored.
+    # The latest snapshot as named form-data parts, each with its own encoding; the histogram is an array of arrays, whose inner arrays take the default contentType.
+    get:
+      operationId: readSnapshot
+      responses:
+        '200':
+          description: The latest snapshot.
+          content:
+            multipart/form-data:
+              schema:
+                type: object
+                required:
+                  - caption
+                properties:
+                  caption:
+                    type: string
+                  exposure:
+                    type: number
+                  histogram:
+                    type: array
+                    items:
+                      type: array
+                      items:
+                        type: integer
+              encoding:
+                exposure:
+                  contentType: application/json
+                caption:
+                  contentType: text/plain
+                  headers:
+                    X-Caption-Language:
+                      schema:
+                        type: string
+  /cameras/{cameraId}/notes:
+    parameters:
+      - $ref: '#/components/parameters/CameraId'
+    # Any number of text notes, every one encoded alike.
+    post:
+      operationId: uploadNotes
+      requestBody:
+        required: true
+        content:
+          multipart/mixed:
+            schema:
+              type: array
+              items:
+                type: string
+            itemEncoding:
+              contentType: text/plain
+      responses:
+        '204':
+          description: Stored.
+  /cameras/{cameraId}/bundles:
+    parameters:
+      - $ref: '#/components/parameters/CameraId'
+    # The capture metadata, then a nested multipart/mixed of a caption and the image.
+    post:
+      operationId: uploadBundle
+      requestBody:
+        required: true
+        content:
+          multipart/mixed:
+            schema:
+              type: array
+              prefixItems:
+                - $ref: '#/components/schemas/CaptureMetadata'
+                - type: array
+                  prefixItems:
+                    - type: string
+                    - {}
+            prefixEncoding:
+              - contentType: application/json
+              - contentType: multipart/mixed
+                prefixEncoding:
+                  - contentType: text/plain
+                  - contentType: image/jpeg
+      responses:
+        '204':
+          description: Stored.
+  /cameras/{cameraId}/reports:
+    parameters:
+      - $ref: '#/components/parameters/CameraId'
+    # multipart/form-data modelled as an array of single-property objects: each property name is its part's name, and the parts keep their order.
+    post:
+      operationId: submitReport
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: array
+              prefixItems:
+                - type: object
+                  properties:
+                    meta:
+                      $ref: '#/components/schemas/CaptureMetadata'
+                - type: object
+                  properties:
+                    photo: {}
+            prefixEncoding:
+              - contentType: application/json
+              - contentType: image/jpeg
+      responses:
+        '204':
+          description: Stored.
+  /cameras/{cameraId}/frames:
+    parameters:
+      - $ref: '#/components/parameters/CameraId'
+    # Each part one image as the camera takes it, streamed part by part.
+    get:
+      operationId: watchFrames
+      responses:
+        '200':
+          description: One JPEG frame per part.
+          content:
+            multipart/mixed:
+              itemSchema:
+                $comment: A single frame from the camera
+              itemEncoding:
+                contentType: image/jpeg
+webhooks:
+  cameraChanged:
+    additionalOperations:
+      NOTIFY:
+        requestBody:
+          required: true
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Camera'
+        responses:
+          '204':
+            description: Acknowledged.
