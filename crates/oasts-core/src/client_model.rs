@@ -8094,20 +8094,21 @@ impl<'ir> PrimitiveDomainProjector<'ir> {
                 let index = schema_index(&self.indices, &target.source_id, &target.json_pointer)?;
                 let known = self.known_string_sides().get(&index).cloned();
                 if let Some(side) = known {
-                    return side;
+                    side?
+                } else {
+                    if !path.insert(index) {
+                        return None;
+                    }
+                    let side = self
+                        .schemas
+                        .get(index)
+                        .map_or(Some(StringSide::Open), |named| {
+                            self.string_side_within(&named.schema, path)
+                        });
+                    path.remove(&index);
+                    self.known_string_sides().insert(index, side.clone());
+                    side?
                 }
-                if !path.insert(index) {
-                    return None;
-                }
-                let side = self
-                    .schemas
-                    .get(index)
-                    .map_or(Some(StringSide::Open), |named| {
-                        self.string_side_within(&named.schema, path)
-                    });
-                path.remove(&index);
-                self.known_string_sides().insert(index, side.clone());
-                side?
             }
             SchemaNode::Primitive {
                 ty: PrimitiveType::String,
@@ -8145,7 +8146,10 @@ impl<'ir> PrimitiveDomainProjector<'ir> {
                 for branch in branches {
                     side = side.intersect(self.string_side_within(branch, path)?);
                 }
-                side
+                // A branch's own length bounds bound every branch beside it, whichever comes first, as in `{anyOf: [...], minLength: 2}`, which reaches here as `allOf: [{anyOf: [...]}, {minLength: 2}]`.
+                branches.iter().fold(side, |side, branch| {
+                    side.within_lengths(branch.meta().string_constraints.as_deref())
+                })
             }
             SchemaNode::OneOf { branches, .. } | SchemaNode::AnyOf { branches, .. } => {
                 let mut side = StringSide::Absent;

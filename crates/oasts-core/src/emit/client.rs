@@ -4091,7 +4091,7 @@ fn push_part_payload_notes(note: &mut String, parts: &[&PositionalResponsePart],
     if selected(false, |scalar| {
         scalar.is_some_and(ScalarPartKind::admits_string)
     }) {
-        note.push_str(&format!(" A part admitting a number or boolean and a closed set of strings whose media mix JSON and text decodes under the declared media its Content-Type matches, a JSON media as JSON and any other as the number or boolean its text spells or else as its text, and one matching none of them fails the {failure}."));
+        note.push_str(&format!(" A part admitting a number or boolean and a closed set of strings whose media mix JSON and text decodes under the declared media its Content-Type matches, a JSON media as JSON and any other as the number or boolean its text spells or else as its text, except the text null, which fails the {failure} unless it is one of the part's strings, and one matching none of them fails the {failure}."));
     }
     if selected(false, |scalar| scalar == Some(ScalarPartKind::Never)) {
         note.push_str(&format!(" A part admitting only null or nothing whose media mix JSON and text decodes under a JSON media as JSON, and fails the {failure} under any other media or a Content-Type matching none of them, since a text part never decodes to null."));
@@ -17060,6 +17060,24 @@ mod tests {
                     .to_owned(),
             ),
             (
+                "length bounds beside a union",
+                json!({ "allOf": [{ "anyOf": [number(), { "type": "string", "enum": ["5", "55", "auto"] }] }, { "minLength": 2 }] }),
+                "payload: \"text\", scalar: \"number|string\", literals: [\"55\"], repeated: false"
+                    .to_owned(),
+            ),
+            (
+                "length bounds before a union",
+                json!({ "allOf": [{ "maxLength": 1 }, { "anyOf": [number(), { "type": "string", "enum": ["5", "55", "auto"] }] }] }),
+                "payload: \"text\", scalar: \"number|string\", literals: [\"5\"], repeated: false"
+                    .to_owned(),
+            ),
+            (
+                "length bounds as siblings of a union",
+                json!({ "anyOf": [number(), { "type": "string", "enum": ["5", "55", "auto"] }], "minLength": 2 }),
+                "payload: \"text\", scalar: \"number|string\", literals: [\"55\"], repeated: false"
+                    .to_owned(),
+            ),
+            (
                 "a closed format beside an enum",
                 json!({ "anyOf": [number(), { "type": "string", "format": "date-time", "enum": ["5", "2024-01-02T03:04:05Z"] }] }),
                 text("number|string"),
@@ -17299,7 +17317,7 @@ mod tests {
             "{readings}"
         );
         assert!(
-            readings.contains(" A part admitting a number or boolean and a closed set of strings whose media mix JSON and text decodes under the declared media its Content-Type matches, a JSON media as JSON and any other as the number or boolean its text spells or else as its text, and one matching none of them fails the decode."),
+            readings.contains(" A part admitting a number or boolean and a closed set of strings whose media mix JSON and text decodes under the declared media its Content-Type matches, a JSON media as JSON and any other as the number or boolean its text spells or else as its text, except the text null, which fails the decode unless it is one of the part's strings, and one matching none of them fails the decode."),
             "{readings}"
         );
         // The part's text may be one of its strings, so the note for a part admitting only a number or a boolean does not describe it.
