@@ -26,9 +26,9 @@ use foldhash::{HashMap, HashSet, HashSetExt};
 use serde_json::Value;
 
 use crate::client_model::{
-    BodyPlan, ClientModel, FormFieldPlan, MultipartResponsePayload, MultipartResponsePlan,
-    OperationPlan, PayloadDisposition, PayloadKind, QuerystringEncoding, QuerystringPlan,
-    ResponseMediaPlan,
+    BodyPlan, ClientModel, FieldSerializationPlan, FormFieldPlan, MultipartResponsePayload,
+    MultipartResponsePlan, OperationPlan, PayloadDisposition, PayloadKind, QuerystringEncoding,
+    QuerystringPlan, ResponseMediaPlan,
 };
 use crate::diag::Diagnostic;
 use crate::ir::{
@@ -811,14 +811,16 @@ fn body_transform_refusals(
                         &field.source,
                     ));
                 }
+                // A part sent by its value writes JSON or text by the value it carries, so it mixes the two as such a list does.
                 let mixes_json_and_non_json =
-                    field.serialization.content_media().is_some_and(|media| {
-                        media.payloads.contains(&PayloadKind::Json)
-                            && media
-                                .payloads
-                                .iter()
-                                .any(|payload| *payload != PayloadKind::Json)
-                    });
+                    matches!(field.serialization, FieldSerializationPlan::ByValue { .. })
+                        || field.serialization.content_media().is_some_and(|media| {
+                            media.payloads.contains(&PayloadKind::Json)
+                                && media
+                                    .payloads
+                                    .iter()
+                                    .any(|payload| *payload != PayloadKind::Json)
+                        });
                 if mixes_json_and_non_json
                     && model
                         .transform_facts()
@@ -3452,6 +3454,8 @@ mod tests {
                         caller_boundary: Vec::new(),
                     },
                     encoding_source: None,
+                    json_aliases: Vec::new(),
+                    text_arms: crate::client_model::TextArmValue::Schema,
                 },
                 wrapper: FieldWrapperPlan {
                     wrapped: false,
@@ -6982,6 +6986,85 @@ mod operation_pair_tests {
                 "{body_media}: {diagnostics:#?}"
             );
         }
+    }
+
+    #[test]
+    fn a_bigint_part_sent_by_its_value_is_refused_as_a_part_mixing_json_and_text_is() {
+        let (_files, diagnostics, has_errors) = compile_document(
+            operation_document(
+                json!({
+                    "operationId": "submitMixedCounter",
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "multipart/form-data": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "id": { "anyOf": [
+                                            { "type": "integer", "format": "int64" },
+                                            { "type": "object", "properties": { "a": { "type": "string" } } }
+                                        ] }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "responses": { "204": { "description": "ok" } }
+                }),
+                json!({}),
+            ),
+            date_and_bigint_mode,
+        );
+
+        assert!(has_errors, "{diagnostics:#?}");
+        assert_eq!(
+            refused(&diagnostics),
+            [
+                "form field 'id' mixes JSON and non-JSON media while its schema applies an int64 transform, so no single field encoder can preserve both payloads; split the field media, or set the integer representation back to number"
+            ],
+            "{diagnostics:#?}"
+        );
+    }
+
+    #[test]
+    fn a_bigint_part_listing_only_text_media_is_refused_once_application_json_joins_them() {
+        let (_files, diagnostics, has_errors) = compile_document(
+            operation_document(
+                json!({
+                    "operationId": "submitListedCounter",
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "multipart/form-data": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "id": { "anyOf": [
+                                            { "type": "integer", "format": "int64" },
+                                            { "type": "object", "properties": { "a": { "type": "string" } } }
+                                        ] }
+                                    }
+                                },
+                                "encoding": { "id": { "contentType": "text/plain, text/csv" } }
+                            }
+                        }
+                    },
+                    "responses": { "204": { "description": "ok" } }
+                }),
+                json!({}),
+            ),
+            date_and_bigint_mode,
+        );
+
+        assert!(has_errors, "{diagnostics:#?}");
+        assert_eq!(
+            refused(&diagnostics),
+            [
+                "form field 'id' mixes JSON and non-JSON media while its schema applies an int64 transform, so no single field encoder can preserve both payloads; split the field media, or set the integer representation back to number"
+            ],
+            "{diagnostics:#?}"
+        );
     }
 
     #[test]

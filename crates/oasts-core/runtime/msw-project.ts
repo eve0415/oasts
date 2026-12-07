@@ -213,7 +213,9 @@ export type MultipartContentTypeDescriptor =
   | {
       readonly kind: "selected";
       readonly admitted: readonly string[];
-    };
+    }
+  // A part whose schema admits both a value with a text form and an object or array, which its sender writes as JSON under `json` for an object or array and as text under `text` for anything else.
+  | { readonly kind: "by-value"; readonly text: string; readonly json: string };
 
 // A part whose body is a single value, decoded by its payload kind.
 export type MultipartValueDescriptor = {
@@ -1851,6 +1853,12 @@ function multipartPayload(
       throw new TypeError(`multipart part ${label} has the wrong Content-Type`);
     }
     return content.payload;
+  }
+  // Its Content-Type picks the text or the JSON payload as a selected part's does, and one matching neither is refused.
+  if (content.contentType.kind === "by-value") {
+    return selectPartMedia(contentType, [content.contentType.text, content.contentType.json]) === 0
+      ? "text"
+      : "json";
   }
   const selected = selectPartMedia(contentType, content.contentType.admitted);
   const payload = content.payloads?.[selected];

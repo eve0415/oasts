@@ -269,7 +269,7 @@ export type ScalarPartKind = "number" | "boolean" | "number|boolean" | "never";
 
 // How one part's body decodes: as a single value by its payload kind, or, for an OpenAPI 3.2 part whose Encoding Object declares nesting (§4.15.2), as a multipart body of its own, split at the boundary its own Content-Type carries and decoded by position or, under `multipart/form-data`, by name.
 // An OpenAPI 3.2 part that constrains nothing, decoded by position or nested, whose Encoding Object admits both text and byte media decodes by the media its own Content-Type matches: `payloads[i]` for `admitted[i]`.
-// So does a constrained OpenAPI 3.2 part whose Encoding Object admits both JSON and text media: its JSON media parse and its text one is a string, or, for a part carrying a number or a boolean, or admitting only null or nothing, what its `scalar` converts the text to or refuses.
+// So does a constrained OpenAPI 3.2 part whose Encoding Object admits both JSON and text media, and, in every OpenAPI version, a part whose schema admits both a value with a text form and an object or an array, under its text media and `application/json`: its JSON media parse and its text one is a string, or, for a part carrying a number or a boolean, or admitting only null or nothing, what its `scalar` converts the text to or refuses.
 export type MultipartResponseContent =
   | { readonly payload: MultipartResponsePayload; readonly scalar?: ScalarPartKind }
   | {

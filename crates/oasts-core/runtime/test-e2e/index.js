@@ -1,4 +1,5 @@
 import "./auth.test.ts";
+import "./by-value-parts.test.ts";
 import "./client.test.ts";
 import "./discriminated-validation.test.ts";
 import "./int64.test.ts";
