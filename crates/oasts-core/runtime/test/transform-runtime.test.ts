@@ -173,8 +173,16 @@ describe("integer: bigint", () => {
   test("tells a genuine raw JSON value from every other value", () => {
     assert.equal(isRawJsonValue(encodeInt64(9007199254740993n, POINTER, PATH)), true);
     assert.equal(isRawJsonValue(JSON.rawJSON?.("1")), true);
-    for (const value of [{ rawJSON: "9007199254740993" }, null, 1, 1n, "1", [], {}]) {
-      assert.equal(isRawJsonValue(value), false, String(value));
+    for (const [index, value] of [
+      { rawJSON: "9007199254740993" },
+      null,
+      1,
+      1n,
+      "1",
+      [],
+      {},
+    ].entries()) {
+      assert.equal(isRawJsonValue(value), false, `case ${index}`);
     }
   });
 
