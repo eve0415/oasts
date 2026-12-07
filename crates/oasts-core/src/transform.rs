@@ -746,6 +746,12 @@ impl<'ir> TransformFacts<'ir> {
         }
     }
 
+    /// The JSON value kinds this node admits, following `$ref` edges.
+    #[must_use]
+    pub fn json_kinds(&self, node: &SchemaNode) -> JsonKinds {
+        self.kinds(node, &mut Vec::new())
+    }
+
     /// The codecs this node's value can itself convert with — at its root, rather than inside an
     /// object or array it holds — through `$ref` edges and composition branches, in the order they
     /// are first reached.

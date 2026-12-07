@@ -2590,6 +2590,13 @@ impl<'a, 'model, 'input> PairBuilder<'a, 'model, 'input> {
                 prefix_items, rest, ..
             } => self.convert_tuple(prefix_items, rest, direction, value, path, frame),
             SchemaNode::AllOf { branches, .. } => {
+                // A converting branch that admits no object makes the whole value a non-object, so there are no keys to merge and spreading its result would discard it: the value converts as that branch does.
+                if let Some(branch) = branches.iter().find(|branch| {
+                    self.facts().reaches(branch)
+                        && !self.facts().json_kinds(branch).contains(JsonKinds::OBJECT)
+                }) {
+                    return self.convert(branch, direction, value, path, frame);
+                }
                 let mut object = ObjectParts::default();
                 let declared = self.declared_names_across(branches);
                 let site = ObjectSite {
@@ -9138,6 +9145,49 @@ mod scalar_codec_tests {
             .find(|file| file.relative_path == "client/transform/components/notice.ts")
             .map(|file| file.content)
             .expect("a converting component emits a codec module")
+    }
+
+    #[test]
+    fn an_all_of_over_a_branch_admitting_no_object_converts_as_that_branch() {
+        let content = notice_codecs(json!({
+            "id": { "allOf": [{ "$ref": "#/components/schemas/Id" }] },
+            "at": { "allOf": [{ "$ref": "#/components/schemas/At" }] },
+            "ids": {
+                "allOf": [{ "type": "array", "items": { "$ref": "#/components/schemas/Id" } }]
+            },
+            "either": {
+                "allOf": [{
+                    "anyOf": [{ "type": "integer", "format": "int64" }, { "type": "string" }]
+                }]
+            },
+            "twice": {
+                "allOf": [
+                    { "$ref": "#/components/schemas/Id" },
+                    { "$ref": "#/components/schemas/Id" }
+                ]
+            }
+        }));
+
+        for line in [
+            "    id: decodeId(value.id, pushPath(path, \"id\")),",
+            "    at: decodeAt(value.at, pushPath(path, \"at\")),",
+            "    ids: value.ids.map((item0, index0) => decodeId(item0, pushPath(pushPath(path, \"ids\"), index0))),",
+            "    either: typeof value.either === \"number\" || typeof value.either === \"bigint\" || isRawJsonValue(value.either) ? decodeInt64(value.either, P0, pushPath(path, \"either\")) : value.either,",
+            "    twice: decodeId(value.twice, pushPath(path, \"twice\")),",
+            "    id: encodeId(value.id, pushPath(path, \"id\")),",
+            "    at: encodeAt(value.at, pushPath(path, \"at\")),",
+            "    ids: value.ids.map((item0, index0) => encodeId(item0, pushPath(pushPath(path, \"ids\"), index0))),",
+            "    either: typeof value.either === \"bigint\" ? encodeInt64(value.either, P0, pushPath(path, \"either\")) : value.either,",
+            "    twice: encodeId(value.twice, pushPath(path, \"twice\")),",
+            "    id: reviveId(value.id, pushPath(path, \"id\")),",
+            "    twice: reviveId(value.twice, pushPath(path, \"twice\")),",
+        ] {
+            assert!(
+                content.lines().any(|emitted| emitted == line),
+                "{line}\n{content}"
+            );
+        }
+        assert!(!content.contains("...value."), "{content}");
     }
 
     #[test]
