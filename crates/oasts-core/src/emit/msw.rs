@@ -1871,7 +1871,7 @@ fn write_part_content_descriptor(
     Ok(())
 }
 
-/// A part descriptor's `scalar` member, written only for a part whose text carries a scalar (`ScalarPartKind`); the kernel converts that text back to the value it decodes to.
+/// A part descriptor's `scalar` member, written only for a part whose text carries a scalar (`ScalarPartKind`); the kernel converts that text back to the value it decodes to, or refuses every text of a `never` part.
 fn write_part_scalar(output: &mut String, field: &FormFieldPlan) {
     if let Some(scalar) = field.scalar {
         output.push_str(", scalar: ");
