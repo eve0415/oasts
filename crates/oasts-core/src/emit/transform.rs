@@ -7583,7 +7583,7 @@ mod operation_pair_tests {
                 "{content_type}: {diagnostics:#?}"
             );
         }
-        // An unchecked part, or a checked one not decoded as its media types write it, keeps the refusal of a payload no codec converts, whichever conversion its item schema applies.
+        // An unchecked part keeps the refusal of a payload no codec converts, whichever conversion its item schema applies.
         for content_type in ["text/plain, image/png", "application/xml, application/json"] {
             let (_files, diagnostics, has_errors) = compile_document(
                 streamed(
@@ -7601,6 +7601,22 @@ mod operation_pair_tests {
                 "{content_type}: {diagnostics:#?}"
             );
         }
+        // So does a checked part not decoded as each of its media types writes it: an object part listed as JSON and text decodes as JSON under both, so its text media is not read as written.
+        let (_files, diagnostics, has_errors) = compile_document(
+            streamed(
+                json!({ "type": "object", "properties": { "at": { "type": "string", "format": "date-time" } } }),
+                "application/json, text/plain",
+            ),
+            date_mode,
+        );
+        assert!(has_errors, "{diagnostics:#?}");
+        assert_eq!(
+            refused(&diagnostics),
+            [
+                "response '200' entry 'multipart/mixed' applies a date/time transform, but its payload is the stream of items its parts decode to rather than the shape its schema renders, and no emitted codec converts that stream of items; set the representation back to string"
+            ],
+            "{diagnostics:#?}"
+        );
     }
 
     #[test]
