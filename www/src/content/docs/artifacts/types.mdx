@@ -70,7 +70,7 @@ export interface Thing {
 }
 ```
 
-In an OpenAPI 3.2 document an Example Object's `dataValue` is shown as JSON, and its `serializedValue`, the example as the wire carries it, as text written exactly as declared; where both are present, `dataValue` is the one shown.
+In an OpenAPI 3.2 document an Example Object's `dataValue` is shown as JSON, and its `serializedValue`, the example as the wire carries it, as the declared text with its line breaks normalized; where both are present, `dataValue` is the one shown.
 A response with no `description` is documented by its OpenAPI 3.2 `summary`.
 
 Every switch is on by default and individually disableable — see [`documentation`](/reference/configuration#documentation).
