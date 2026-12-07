@@ -430,10 +430,9 @@ jobs:
           tar xzf "${archive}" actionlint
           ./actionlint
 
-  # scripts/allocs-gate.sh stays a local gate. Measured on this runner, whose
-  # architecture matches the baseline's: pathological-3.1 emit drifts by -12
-  # allocs/deallocs and nothing else. The counters follow the checkout path, so
-  # a baseline would have to be per-path, not per-target.
+  # scripts/allocs-gate.sh stays a local gate. Its counts follow the rayon
+  # thread count, so a baseline would have to be per core count, not only
+  # per target.
   coverage:
     name: rust coverage floor
     runs-on: ubuntu-24.04-arm
