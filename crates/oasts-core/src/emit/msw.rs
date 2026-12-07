@@ -5928,6 +5928,7 @@ components:
      {
         // RFC 2046 §5.1.1: a multipart body carries at least one part, and a handler typed to return no part has none to send; a statically bodyless status frames no body, and a JSON Lines body may carry no item, so neither is reported.
         // An item admitting only null is refused under every media, JSON included; a typeless `const: null` item is sent as bytes, and a nullable one as its string.
+        // An item admitting no value without being `false`, such as `allOf: [false]`, leaves the handler no part to send either.
         let document = r#"
 openapi: 3.2.0
 info: { title: Parts, version: 1.0.0 }
@@ -6006,6 +6007,24 @@ paths:
           content:
             multipart/form-data:
               itemSchema: { type: object, properties: { note: { type: "null" } } }
+  /namedNothing:
+    get:
+      operationId: readNamedNothing
+      responses:
+        "200":
+          description: ok
+          content:
+            multipart/form-data:
+              itemSchema: { type: object, properties: { note: { allOf: [false] } } }
+  /nothing:
+    get:
+      operationId: readNothing
+      responses:
+        "200":
+          description: ok
+          content:
+            multipart/mixed:
+              itemSchema: { allOf: [false] }
   /lines:
     get:
       operationId: readLines
@@ -6033,6 +6052,11 @@ components:
             [
                 (
                     Severity::Warning,
+                    "response '200' media 'multipart/form-data' streams its parts by itemSchema but the part 'note' its items carry admits no value, and a multipart body carries at least one part (RFC 2046 §5.1.1), so every response the handler returns under this media fails",
+                    Some("/paths/~1namedNothing/get/responses/200/content/multipart~1form-data"),
+                ),
+                (
+                    Severity::Warning,
                     "response '200' media 'multipart/form-data' streams its parts by itemSchema but the part 'note' its items carry admits only null, which the handler never sends as a part, and a multipart body carries at least one part (RFC 2046 §5.1.1), so every response the handler returns under this media fails",
                     Some("/paths/~1namedNull/get/responses/200/content/multipart~1form-data"),
                 ),
@@ -6040,6 +6064,11 @@ components:
                     Severity::Warning,
                     "response '200' media 'multipart/mixed' streams its parts by itemSchema but its item schema admits no part, and a multipart body carries at least one part (RFC 2046 §5.1.1), so every response the handler returns under this media fails",
                     Some("/paths/~1parts/get/responses/200/content/multipart~1mixed"),
+                ),
+                (
+                    Severity::Warning,
+                    "response '200' media 'multipart/mixed' streams its parts by itemSchema but its item schema admits no value, and a multipart body carries at least one part (RFC 2046 §5.1.1), so every response the handler returns under this media fails",
+                    Some("/paths/~1nothing/get/responses/200/content/multipart~1mixed"),
                 ),
                 (
                     Severity::Warning,

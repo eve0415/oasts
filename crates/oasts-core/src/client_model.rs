@@ -2069,65 +2069,72 @@ impl Refusal {
     }
 }
 
-/// A part no call can carry: its value admits only null, or it is a caller-named part of array-modelled form data, which is not validated, whose member value admits only null or nothing.
+/// A part no call can carry: its value admits only null, or it is not validated and its value admits nothing; `caller_named` when it is a caller-named part of array-modelled form data, whose member the caller supplies.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum DeadPart {
+pub(crate) struct DeadPart {
+    admits: DeadValue,
+    caller_named: bool,
+}
+
+/// What a part no call can carry admits.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DeadValue {
     OnlyNull,
-    CallerNamedOnlyNull,
-    CallerNamedNothing,
+    Nothing,
 }
 
 impl DeadPart {
+    /// What the dead part admits, `never` saying why null cannot be carried.
+    fn clause(self, never: &str) -> String {
+        match self.admits {
+            DeadValue::OnlyNull => format!("admits only null, which {never}"),
+            DeadValue::Nothing => "admits no value".to_owned(),
+        }
+    }
+
     /// The clause naming part `index` as dead, `never` saying why null cannot be carried.
     fn text(self, index: usize, never: &str) -> String {
-        match self {
-            Self::OnlyNull => format!("part {index} admits only null, which {never}"),
-            Self::CallerNamedOnlyNull => format!(
-                "part {index} takes its name from a member the caller supplies, and that member's value admits only null, which {never}"
-            ),
-            Self::CallerNamedNothing => format!(
-                "part {index} takes its name from a member the caller supplies, and that member admits no value"
-            ),
-        }
+        let member = "takes its name from a member the caller supplies, and that member";
+        let subject = match (self.caller_named, self.admits) {
+            (false, _) => format!("part {index}"),
+            (true, DeadValue::OnlyNull) => format!("part {index} {member}'s value"),
+            (true, DeadValue::Nothing) => format!("part {index} {member}"),
+        };
+        format!("{subject} {}", self.clause(never))
     }
 }
 
 /// The clause naming the part a stream of parts carries as dead, `never` saying why null cannot be carried.
 pub(crate) fn dead_stream_part(naming: &PartNaming, dead: DeadPart, never: &str) -> String {
-    match (dead, naming) {
-        (DeadPart::OnlyNull, PartNaming::Named(name)) => {
-            format!("the part '{name}' its items carry admits only null, which {never}")
-        }
-        (DeadPart::OnlyNull, _) => format!("its item schema admits only null, which {never}"),
-        (DeadPart::CallerNamedOnlyNull, _) => {
-            format!("the member each item names its part by admits only null, which {never}")
-        }
-        (DeadPart::CallerNamedNothing, _) => {
-            "the member each item names its part by admits no value".to_owned()
-        }
+    let clause = dead.clause(never);
+    match naming {
+        PartNaming::Named(name) => format!("the part '{name}' its items carry {clause}"),
+        PartNaming::Caller => format!("the member each item names its part by {clause}"),
+        PartNaming::Unnamed => format!("its item schema {clause}"),
     }
 }
 
-/// The way no item of a stream of parts can be sent, if none can, as its sending side sees it, the client or an MSW handler: every stream needs one part (RFC 2046 §5.1.1), and its one slot is checked as a body ordered by position checks its rest.
+/// The way no item of a stream of parts can be sent, if none can, as its sending side sees it, the client or an MSW handler: every stream needs one part (RFC 2046 §5.1.1), and no streamed part is validated, so an item admitting no value leaves the stream no part to carry, as an item admitting only null does.
 pub(crate) fn dead_stream_slot(
     part: &PositionalPartPlan,
     projector: &PrimitiveDomainProjector<'_>,
 ) -> Option<DeadPart> {
-    match positional_inhabitance(
-        PositionalCounts::STREAM,
-        &[],
-        Some(SlotFact::sent(part, projector)),
-    ) {
+    let slot = SlotFact {
+        checked: false,
+        ..SlotFact::sent(part, projector)
+    };
+    match positional_inhabitance(PositionalCounts::STREAM, &[], Some(slot)) {
         Inhabitance::Dead { part, .. } => Some(part),
         Inhabitance::Inhabited | Inhabitance::NoPart | Inhabitance::Refused(_) => None,
     }
 }
 
-/// What one slot of a multipart body ordered by position admits, and whether a value it refuses is refused by validation (`checked`) or reaches the encoder.
+/// What one slot of a multipart body ordered by position admits, whether a value it refuses is refused by validation (`checked`) or reaches the encoder, and whether the caller supplies the member naming it (`caller_named`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct SlotFact {
     admits: PartAdmits,
     checked: bool,
+    caller_named: bool,
 }
 
 impl SlotFact {
@@ -2135,17 +2142,21 @@ impl SlotFact {
         Self {
             admits: part.value.sent_admits(projector),
             checked: part.checked(),
+            caller_named: matches!(part.naming, PartNaming::Caller),
         }
     }
 
     /// The way no call can carry this slot, if none can: only null, which is never sent, or, for a slot validation does not check, nothing at all.
     fn dead(self) -> Option<DeadPart> {
-        match (self.admits, self.checked) {
-            (PartAdmits::OnlyNull, true) => Some(DeadPart::OnlyNull),
-            (PartAdmits::OnlyNull, false) => Some(DeadPart::CallerNamedOnlyNull),
-            (PartAdmits::Nothing, false) => Some(DeadPart::CallerNamedNothing),
-            (PartAdmits::Value | PartAdmits::Nothing, true) | (PartAdmits::Value, false) => None,
-        }
+        let admits = match (self.admits, self.checked) {
+            (PartAdmits::OnlyNull, _) => DeadValue::OnlyNull,
+            (PartAdmits::Nothing, false) => DeadValue::Nothing,
+            (PartAdmits::Value, _) | (PartAdmits::Nothing, true) => return None,
+        };
+        Some(DeadPart {
+            admits,
+            caller_named: self.caller_named,
+        })
     }
 
     /// Whether the slot's schema admits no value, which its validator refuses.
@@ -3860,6 +3871,7 @@ fn diagnose_response_inhabitance(
     let received = |part: &PositionalResponsePart| SlotFact {
         admits: part.shape.received_admits(projector),
         checked: true,
+        caller_named: false,
     };
     let prefix = plan.prefix.iter().map(received).collect::<Vec<_>>();
     let counts = positional_counts(media, plan.required, projector);
@@ -4060,6 +4072,7 @@ fn stream_response_plan(
             PartAdmits::Value
         },
         checked: true,
+        caller_named: false,
     };
     let subject = match positional_inhabitance(PositionalCounts::STREAM, &[], Some(fact)) {
         Inhabitance::Dead { part: dead, .. } => {
@@ -17557,7 +17570,8 @@ mod tests {
     }
 
     #[test]
-    fn a_streamed_multipart_request_body_whose_item_admits_only_null_fails_every_call() {
+    fn a_streamed_multipart_request_body_whose_item_admits_only_null_or_no_value_fails_every_call()
+    {
         let operations = [
             (
                 "text",
@@ -17586,6 +17600,17 @@ mod tests {
                 "callerNothing",
                 json!({ "multipart/form-data": {
                 "itemSchema": { "type": "object", "additionalProperties": { "not": {} }, "maxProperties": 1 }
+            } }),
+            ),
+            // Streamed parts are not validated, so an item admitting no value without being `false` leaves no part to send either.
+            (
+                "nothing",
+                json!({ "multipart/mixed": { "itemSchema": { "allOf": [false] } } }),
+            ),
+            (
+                "namedNothing",
+                json!({ "multipart/form-data": {
+                "itemSchema": { "type": "object", "properties": { "note": { "allOf": [false] } } }
             } }),
             ),
             // Carried as bytes, and admitting a string as well.
@@ -17633,6 +17658,18 @@ mod tests {
                     "multipart~1form-data",
                     "multipart/form-data",
                     "the part 'note' its items carry admits only null, which the client never sends as a part"
+                ),
+                message(
+                    "namedNothing",
+                    "multipart~1form-data",
+                    "multipart/form-data",
+                    "the part 'note' its items carry admits no value"
+                ),
+                message(
+                    "nothing",
+                    "multipart~1mixed",
+                    "multipart/mixed",
+                    "its item schema admits no value"
                 ),
                 message(
                     "text",
