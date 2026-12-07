@@ -5673,8 +5673,8 @@ fn diagnose_form_media(
     }
     // A body encoded by position has no properties to name its parts by: array-modelled form data is diagnosed slot by slot, and the parts of any other multipart body by `diagnose_positional_media`.
     if let Some(slots) = positional_slots(media, projector) {
-        // A form-data slot that names no part is refused (OASTS5106), and its body is never planned.
-        if let Some(parts) = positional_parts_from(media, &slots, projector) {
+        // The parts are diagnosed as the body is planned: a form-data slot that names no part is refused (OASTS5106), so its body is never planned, and a `+json` key is planned as one JSON value, which frames no part.
+        if let BodyPlan::PositionalMultipart { parts, .. } = body_plan_for_media(media, projector) {
             diagnose_positional_inhabitance(media, &parts, checks, projector, sink);
         }
         if media.essence == "multipart/form-data" {
@@ -17950,6 +17950,66 @@ mod tests {
         assert_eq!(
             inhabitance_warnings(&operation_document(&operations)),
             expected
+        );
+    }
+
+    #[test]
+    fn a_multipart_json_key_planned_as_one_json_value_gets_no_positional_body_warning() {
+        // A `+json` key is sent as one JSON value, so neither a slot admitting only null nor a count no array meets stops a call from being sent; the same schemas under `multipart/mixed` frame parts and warn, and a `+json` stream is framed part by part.
+        let null_slot =
+            json!({ "type": "array", "prefixItems": [{ "type": "null" }, { "type": "string" }] });
+        let count =
+            json!({ "type": "array", "items": { "type": "string" }, "minItems": 4, "maxItems": 2 });
+        let text = json!({ "contentType": "text/plain" });
+        let operations = [
+            (
+                "jsonNull",
+                json!({ "multipart/mixed+json": { "schema": null_slot, "prefixEncoding": [text, text] } }),
+            ),
+            (
+                "jsonCount",
+                json!({ "multipart/mixed+json": { "schema": count, "itemEncoding": text } }),
+            ),
+            (
+                "jsonNullRanged",
+                json!({
+                    "multipart/mixed+json": { "schema": null_slot, "prefixEncoding": [text, text] },
+                    "*/*": { "schema": { "type": "string", "format": "binary" } }
+                }),
+            ),
+            (
+                "mixedNull",
+                json!({ "multipart/mixed": { "schema": null_slot, "prefixEncoding": [text, text] } }),
+            ),
+            (
+                "mixedCount",
+                json!({ "multipart/mixed": { "schema": count, "itemEncoding": text } }),
+            ),
+            (
+                "jsonStream",
+                json!({ "multipart/mixed+json": { "itemSchema": { "type": "null" }, "itemEncoding": text } }),
+            ),
+        ];
+        let at = |id: &str, media: &str| format!("/paths/~1{id}/post/requestBody/content/{media}");
+        assert_eq!(
+            inhabitance_warnings(&operation_document(&operations)),
+            vec![
+                warning(
+                    CODE_MULTIPART_BODY_UNSENDABLE,
+                    &at("jsonStream", "multipart~1mixed+json"),
+                    "request body media 'multipart/mixed+json' streams its parts by itemSchema but its item schema admits only null, which the client never sends as a part, and a multipart body carries at least one part (RFC 2046 §5.1.1), so every call with this body fails with outcome \"network\" once its stream is read",
+                ),
+                warning(
+                    CODE_POSITIONAL_BODY_UNSATISFIABLE,
+                    &at("mixedCount", "multipart~1mixed"),
+                    "request body media 'multipart/mixed' is encoded by position but no body the client can send satisfies its schema: it needs at least 4 parts (minItems) and takes at most 2 (maxItems), so request validation refuses every call with this body, and without it the call sends parts its schema refuses",
+                ),
+                warning(
+                    CODE_MULTIPART_BODY_UNSENDABLE,
+                    &at("mixedNull", "multipart~1mixed"),
+                    "request body media 'multipart/mixed' is encoded by position but part 0 admits only null, which the client never sends as a part, and every body needs part 0 (one per prefixItems entry, each required here), so every call with this body fails with outcome \"request-encode\"",
+                ),
+            ]
         );
     }
 
