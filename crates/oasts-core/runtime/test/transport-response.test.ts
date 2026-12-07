@@ -3,6 +3,7 @@ import { describe, test } from "node:test";
 import vm from "node:vm";
 
 import { ApiError } from "../result.ts";
+import { losslessInt64Reviver } from "../transform-runtime.ts";
 import { isDocumented, responseFailure } from "./result-narrowing.ts";
 import {
   createTransport,
@@ -233,7 +234,10 @@ describe("response matching and decoding", () => {
         responses: [
           responsePlan({
             media: [
-              ["application/json", { json: "int64", revive: (_value, lossless) => lossless }],
+              [
+                "application/json",
+                { lossless: losslessInt64Reviver, revive: (_value, lossless) => lossless },
+              ],
             ],
           }),
         ],
@@ -284,7 +288,7 @@ describe("response matching and decoding", () => {
               [
                 "application/json",
                 {
-                  json: "int64",
+                  lossless: losslessInt64Reviver,
                   revive: (value, lossless) => {
                     if (!isRecord(value) || !isRecord(lossless)) {
                       return value;

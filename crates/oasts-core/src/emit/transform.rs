@@ -35,7 +35,7 @@ use crate::ir::{
     AdditionalProperties, Discriminator, Operation, PatternProperty, PatternPropertyKey,
     PrimitiveType, PropMeta, SchemaMeta, SchemaNode, SchemaRef, SourceRef, TupleRest,
 };
-use crate::response_media::{SequenceKind, StreamKind};
+use crate::response_media::SequenceKind;
 use crate::transform::{JsonKinds, KindBranch, TransformFacts, TransformKind, UnionDispatch};
 
 use super::client::{FormFieldRenderSchema, ResponseConversion, form_field_render_schema};
@@ -701,49 +701,19 @@ fn unconvertible_transform_diagnostics(
             continue;
         }
         for entry in &response.media {
-            // Every stream whose items come out of `JSON.parse` loses an unsafe integer token before any codec sees it; a text-data event parses nothing.
-            if let Some(stream) = entry.decoder.stream()
-                && stream.parses_json()
-                && model
-                    .transform_facts()
-                    .reaches_kind(&entry.schema, TransformKind::IntegerBigInt)
-            {
-                let reader = match stream {
-                    StreamKind::Sequence(SequenceKind::JsonLines | SequenceKind::JsonSeq) => {
-                        "the JSON sequence item schema applies an int64 transform, but the sequence decoder"
-                    }
-                    // A multipart part stream parses no JSON at the stream level, so it never reaches here, as a raw stream does not; its converted parts are refused below.
-                    StreamKind::Sse
-                    | StreamKind::Sequence(
-                        SequenceKind::SseJson
-                        | SequenceKind::SseText { .. }
-                        | SequenceKind::Multipart,
-                    )
-                    | StreamKind::Raw => {
-                        "the SSE event schema applies an int64 transform, but the SSE frame parser"
-                    }
-                };
-                diagnostics.push(source_diagnostic(
-                    CODE_UNCONVERTIBLE_TRANSFORM,
-                    format!(
-                        "response '{}' entry '{}': {reader} cannot preserve unsafe integer tokens; set the integer representation back to number",
-                        response.match_key, entry.media,
-                    ),
-                    &entry.source,
-                ));
-            }
-            // A converting part stream converts each part as a JSON sequence converts each item, and an int64 is lost the same way unless its part decodes the int64 from its text (`decodes_int64_text`): a JSON part is read with `JSON.parse`, and any other text part is the string the int64 codec does not take or a `number` converted from its text.
+            // A JSON Lines, JSON text sequence or JSON-data SSE item an int64 reaches is parsed a second time with the lossless reviver its descriptor carries, and its check revives the exact tokens before it decodes, so none is refused.
+            // A converting part stream converts each part as a JSON sequence converts each item, and a JSON part is parsed again with the reviver the same way; an int64 is lost only where its part does not decode it exactly (`decodes_int64_exactly`), as a text part whose schema admits no int64 as its one number reads it as a string or a `number`.
             if let Some(MultipartResponsePlan::Stream {
                 converts: true,
                 slot,
                 ..
             }) = &entry.multipart
-                && loses_int64(model, &slot.shape)
+                && loses_int64(model, &slot.shape, true)
             {
                 diagnostics.push(source_diagnostic(
                     CODE_UNCONVERTIBLE_TRANSFORM,
                     format!(
-                        "response '{}' entry '{}': the multipart item schema applies an int64 transform, but the part stream decoder, which reads a JSON part with JSON.parse and a text part as its digits only where its schema admits an int64 as its one number and no string or only a closed set of strings, cannot preserve unsafe integer tokens; set the integer representation back to number",
+                        "response '{}' entry '{}': the multipart item schema applies an int64 transform, but the part stream decoder reads a text part as its digits only where its schema admits an int64 as its one number and no string or only a closed set of strings, so it cannot preserve unsafe integer tokens in a text part; set the integer representation back to number",
                         response.match_key, entry.media,
                     ),
                     &entry.source,
@@ -776,7 +746,7 @@ fn unconvertible_transform_diagnostics(
 /// schema renders, so no pair names it. Binary parts render `Uint8Array` and never reach their
 /// schema, so they cannot put a wire string behind a `Date` either.
 /// A converting multipart part stream is the exception: each part is converted on its own, as an event of a stream is.
-/// An int64 a text part decodes to the bigint its digits spell (`decodes_int64_text`) needs no codec, since the part decoder already makes it the value its type declares.
+/// An int64 a text part decodes to the bigint its digits spell (`decodes_int64_exactly`) needs no codec, since the part decoder already makes it the value its type declares.
 fn multipart_response_transform_terms(
     model: &EmissionModel<'_>,
     entry: &ResponseMediaPlan,
@@ -802,9 +772,9 @@ fn multipart_response_transform_terms(
         .into_iter()
         .filter(|shape| shape.payload != MultipartResponsePayload::Binary)
         .collect::<Vec<_>>();
-    // An int64 a text part decodes from its digits is no loss (`loses_int64`).
+    // An int64 a text part decodes from its digits is no loss (`loses_int64`); a JSON part of a buffered multipart response is not parsed again with the lossless reviver, so it still loses one.
     let refused = RefusedTransforms {
-        int64: shapes.iter().any(|shape| loses_int64(model, shape)),
+        int64: shapes.iter().any(|shape| loses_int64(model, shape, false)),
         ..RefusedTransforms::of(model, shapes.iter().map(|shape| &shape.schema))
     };
     (refused.date_time || refused.int64)
@@ -895,19 +865,42 @@ impl RefusedTransforms {
     }
 }
 
-/// Whether a received part reaches an int64 that its decoded value does not carry as a bigint, so no codec makes its value the one its type declares.
-fn loses_int64(model: &EmissionModel<'_>, shape: &MultipartResponseShape) -> bool {
+/// Whether a received part reaches an int64 that neither its decoded value nor its lossless value carries exactly, so no codec makes its value the one its type declares.
+/// `json_revived` says whether the decoder parses a JSON part again with the lossless reviver, as a part stream does.
+fn loses_int64(
+    model: &EmissionModel<'_>,
+    shape: &MultipartResponseShape,
+    json_revived: bool,
+) -> bool {
     model
         .transform_facts()
         .reaches_kind(&shape.schema, TransformKind::IntegerBigInt)
-        && !decodes_int64_text(shape)
+        && !decodes_int64_exactly(shape, json_revived)
 }
 
-/// Whether a part decodes its int64 from its text as the bigint the digits spell: a text part whose scalar reads an int64 (`ScalarPartKind::admits_int64`). A JSON part reads its number with `JSON.parse`, which rounds an unsafe integer, and a nested part is refused through its outer slot.
-fn decodes_int64_text(shape: &MultipartResponseShape) -> bool {
-    shape.nested.is_none()
-        && shape.scalar.is_some_and(ScalarPartKind::admits_int64)
-        && matches!(shape.payload, MultipartResponsePayload::Text)
+/// Whether a part decodes its int64 exactly, under every media it may arrive as.
+/// A text part does where its scalar reads an int64 as the bigint its digits spell (`ScalarPartKind::admits_int64`), and a JSON part does only where `json_revived`, since a plain `JSON.parse` rounds an unsafe integer.
+/// A part selecting among its declared media, or classified by its own Content-Type, does where its JSON side is revived and its text side, if it has one, reads an int64; a classified part can always arrive as text.
+/// A binary part carries no number, and a nested part is refused through its outer slot.
+fn decodes_int64_exactly(shape: &MultipartResponseShape, json_revived: bool) -> bool {
+    if shape.nested.is_some() {
+        return false;
+    }
+    let text_reads_int64 = shape.scalar.is_some_and(ScalarPartKind::admits_int64);
+    match shape.payload {
+        MultipartResponsePayload::Text => text_reads_int64,
+        MultipartResponsePayload::Json => json_revived,
+        MultipartResponsePayload::Selected => {
+            json_revived
+                && (text_reads_int64
+                    || shape
+                        .selected
+                        .iter()
+                        .all(|(_, payload)| *payload != PayloadKind::Text))
+        }
+        MultipartResponsePayload::Wire => json_revived && text_reads_int64,
+        MultipartResponsePayload::Binary => false,
+    }
 }
 
 fn body_transform_refusals(
@@ -7284,8 +7277,8 @@ mod operation_pair_tests {
     }
 
     #[test]
-    fn a_bigint_sse_event_is_refused_before_emitting_a_decoder() {
-        let (_files, diagnostics, has_errors) = compile_document(
+    fn a_bigint_sse_event_emits_its_decoder_and_reviver() {
+        let (files, diagnostics, has_errors) = compile_document(
             operation_document(
                 json!({
                     "operationId": "watchCounters",
@@ -7311,12 +7304,15 @@ mod operation_pair_tests {
             bigint_mode,
         );
 
-        assert!(has_errors, "{diagnostics:#?}");
-        assert_eq!(refused(&diagnostics).len(), 1, "{diagnostics:#?}");
-        assert!(
-            refused(&diagnostics)[0].contains("SSE event schema applies an int64 transform"),
-            "{diagnostics:#?}"
-        );
+        assert!(!has_errors, "{diagnostics:#?}");
+        assert!(refused(&diagnostics).is_empty(), "{diagnostics:#?}");
+        let codecs = operation_module(&files, "watchcounters").expect("operation codecs");
+        for codec in [
+            "export function decodeWatchCountersResponse200Event(value: WatchCountersResponse200EventWire, path: ApplicationPath = []): WatchCountersResponse200Event {",
+            "export function reviveWatchCountersResponse200Event(value: WatchCountersResponse200EventWire, lossless: unknown, path: ApplicationPath = []): WatchCountersResponse200EventWire {",
+        ] {
+            assert!(codecs.contains(codec), "{codecs}");
+        }
     }
 
     #[test]
@@ -7829,8 +7825,8 @@ mod operation_pair_tests {
     }
 
     #[test]
-    fn an_unchecked_or_int64_multipart_part_stream_is_refused() {
-        // A part that may arrive as byte media binds no per-part hook, so its conversion is refused; an int64 is lost whichever way a checked part is read, as it is for a JSON sequence.
+    fn an_unchecked_or_inexact_int64_multipart_part_stream_is_refused() {
+        // A part that may arrive as byte media binds no per-part hook, so its conversion is refused, and so is an int64 a checked part reads as a string.
         let streamed = |item: Value, content_type: &str| {
             json!({
                 "openapi": "3.2.0",
@@ -7860,20 +7856,24 @@ mod operation_pair_tests {
             ],
             "{diagnostics:#?}"
         );
-        // A part listing JSON and text decodes each under its own media (§4.15.4.1), so it is checked and converted as a single media is, and a JSON one rounds an unsafe integer.
-        for content_type in ["application/json", "application/json, text/plain"] {
-            let (_files, diagnostics, has_errors) = compile_document(
-                streamed(
-                    json!({ "type": "integer", "format": "int64" }),
-                    content_type,
-                ),
-                bigint_mode,
-            );
+        // A part listing JSON and text decodes each under its own media (§4.15.4.1), so it is checked and converted as a single media is, and a JSON part is parsed again with the lossless reviver; an int64 is lost only by a text part whose schema also admits a free string, which reads its digits as that string.
+        for (item, content_type) in [
+            (
+                json!({ "anyOf": [{ "type": "integer", "format": "int64" }, { "type": "string" }] }),
+                "text/plain",
+            ),
+            (
+                json!({ "anyOf": [{ "type": "integer", "format": "int64" }, { "type": "object" }] }),
+                "application/json, text/plain",
+            ),
+        ] {
+            let (_files, diagnostics, has_errors) =
+                compile_document(streamed(item, content_type), bigint_mode);
             assert!(has_errors, "{content_type}: {diagnostics:#?}");
             assert_eq!(
                 refused(&diagnostics),
                 [
-                    "response '200' entry 'multipart/mixed': the multipart item schema applies an int64 transform, but the part stream decoder, which reads a JSON part with JSON.parse and a text part as its digits only where its schema admits an int64 as its one number and no string or only a closed set of strings, cannot preserve unsafe integer tokens; set the integer representation back to number"
+                    "response '200' entry 'multipart/mixed': the multipart item schema applies an int64 transform, but the part stream decoder reads a text part as its digits only where its schema admits an int64 as its one number and no string or only a closed set of strings, so it cannot preserve unsafe integer tokens in a text part; set the integer representation back to number"
                 ],
                 "{content_type}: {diagnostics:#?}"
             );
@@ -7910,6 +7910,113 @@ mod operation_pair_tests {
             ],
             "{diagnostics:#?}"
         );
+    }
+
+    #[test]
+    fn an_int64_multipart_part_stream_revives_a_json_part_and_reads_a_text_part_as_digits() {
+        let streamed = |media: &str, item: Value, encoding: Value| {
+            json!({
+                "openapi": "3.2.0",
+                "info": { "title": "t", "version": "1" },
+                "paths": { "/parts": { "get": {
+                    "operationId": "readParts",
+                    "responses": { "200": { "description": "ok", "content": { media: {
+                        "itemSchema": item,
+                        "itemEncoding": encoding
+                    } } } }
+                } } }
+            })
+        };
+        let counter = json!({ "type": "object", "properties": { "n": { "type": "integer", "format": "int64" } } });
+        let int64 = json!({ "type": "integer", "format": "int64" });
+        for (media, item, encoding, slot) in [
+            (
+                "multipart/mixed",
+                counter.clone(),
+                json!({ "contentType": "application/json" }),
+                r#"{ naming: { kind: "unnamed" }, payload: "json" }"#,
+            ),
+            (
+                "multipart/form-data",
+                json!({ "type": "object", "properties": { "doc": counter }, "required": ["doc"], "maxProperties": 1 }),
+                json!({ "contentType": "application/json" }),
+                r#"{ naming: { kind: "named", name: "doc" }, payload: "json" }"#,
+            ),
+            (
+                "multipart/mixed",
+                int64.clone(),
+                json!({ "contentType": "application/json, text/plain" }),
+                r#"{ naming: { kind: "unnamed" }, payload: "selected", admitted: ["application/json", "text/plain"], payloads: ["json", "text"], scalar: "int64" }"#,
+            ),
+            (
+                "multipart/mixed",
+                int64,
+                json!({ "contentType": "text/plain" }),
+                r#"{ naming: { kind: "unnamed" }, payload: "text", scalar: "int64" }"#,
+            ),
+        ] {
+            let (files, diagnostics, has_errors) =
+                compile_document(streamed(media, item, encoding), bigint_mode);
+            assert!(!has_errors, "{slot}: {diagnostics:#?}");
+            assert!(refused(&diagnostics).is_empty(), "{slot}: {diagnostics:#?}");
+            let client = client_operation(&files, "readparts");
+            assert!(
+                client.contains(&format!(
+                    "{{ multipartStream: decodeMultipartStream, plan: {{ slot: {slot}, limit: 67108864 }}, onItem: checkReadPartsResponse200Part, lossless: losslessInt64Reviver }}"
+                )),
+                "{slot}: {client}"
+            );
+            assert!(
+                operation_module(&files, "readparts")
+                    .is_some_and(|codecs| codecs
+                        .contains("export function reviveReadPartsResponse200Part(",)),
+                "{slot}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_buffered_multipart_response_still_refuses_an_int64_json_part_by_name_and_by_position() {
+        let response = |media: &str, content: Value| {
+            json!({
+                "openapi": "3.2.0",
+                "info": { "title": "t", "version": "1" },
+                "paths": { "/parts": { "get": {
+                    "operationId": "readParts",
+                    "responses": { "200": { "description": "ok", "content": { media: content } } }
+                } } }
+            })
+        };
+        let int64 = json!({ "type": "integer", "format": "int64" });
+        for (media, content, decoded) in [
+            (
+                "multipart/form-data",
+                json!({
+                    "schema": { "type": "object", "properties": { "count": int64 } },
+                    "encoding": { "count": { "contentType": "application/json" } }
+                }),
+                "object",
+            ),
+            (
+                "multipart/mixed",
+                json!({
+                    "schema": { "type": "array", "prefixItems": [int64] },
+                    "prefixEncoding": [{ "contentType": "application/json" }]
+                }),
+                "array",
+            ),
+        ] {
+            let (_files, diagnostics, has_errors) =
+                compile_document(response(media, content), bigint_mode);
+            assert!(has_errors, "{media}: {diagnostics:#?}");
+            assert_eq!(
+                refused(&diagnostics),
+                [format!(
+                    "response '200' entry '{media}' applies an int64 transform, but its payload is the {decoded} its parts decode to rather than the shape its schema renders, and no emitted codec converts that {decoded}; set the integer representation back to number"
+                )],
+                "{media}: {diagnostics:#?}"
+            );
+        }
     }
 
     #[test]
@@ -9246,41 +9353,76 @@ mod sequence_tests {
     }
 
     #[test]
-    fn every_json_parsed_stream_refuses_an_int64_item_and_a_text_data_event_does_not() {
+    fn every_json_parsed_stream_revives_an_int64_item_and_a_text_data_event_parses_nothing() {
         let int64 = json!({ "type": "object", "properties": { "n": { "type": "integer", "format": "int64" } } });
-        for (media, item, reader) in [
+        let sse_31 = json!({
+            "openapi": "3.1.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": { "/feed": { "get": {
+                "operationId": "watchFeed",
+                "responses": { "200": { "description": "streamed", "content": {
+                    "text/event-stream": { "schema": int64 }
+                } } }
+            } } }
+        });
+        for (document, pair, entry) in [
             (
-                "application/jsonl",
-                int64.clone(),
-                "the JSON sequence item schema applies an int64 transform, but the sequence decoder cannot preserve unsafe integer tokens",
+                feed_document("application/jsonl", int64.clone()),
+                "WatchFeedResponse200Item",
+                "{ sequence: decodeJsonSequence, framing: \"json-lines\", onItem: checkWatchFeedResponse200Item, lossless: losslessInt64Reviver }",
             ),
             (
-                "application/json-seq",
-                int64.clone(),
-                "the JSON sequence item schema applies an int64 transform, but the sequence decoder cannot preserve unsafe integer tokens",
+                feed_document("application/json-seq", int64.clone()),
+                "WatchFeedResponse200Item",
+                "{ sequence: decodeJsonSequence, framing: \"json-seq\", onItem: checkWatchFeedResponse200Item, lossless: losslessInt64Reviver }",
             ),
             (
-                "text/event-stream",
-                json!({ "type": "object", "properties": { "data": {
-                    "type": "string",
-                    "contentMediaType": "application/json",
-                    "contentSchema": int64
-                } } }),
-                "the SSE event schema applies an int64 transform, but the SSE frame parser cannot preserve unsafe integer tokens",
+                feed_document(
+                    "text/event-stream",
+                    json!({ "type": "object", "properties": { "data": {
+                        "type": "string",
+                        "contentMediaType": "application/json",
+                        "contentSchema": int64
+                    } } }),
+                ),
+                "WatchFeedResponse200Event",
+                "{ sse: decodeSseStream, onEvent: checkWatchFeedResponse200Event, lossless: losslessInt64Reviver }",
+            ),
+            (
+                sse_31,
+                "WatchFeedResponse200Event",
+                "{ sse: decodeSseStream, onEvent: checkWatchFeedResponse200Event, lossless: losslessInt64Reviver }",
             ),
         ] {
-            let (_files, diagnostics, has_errors) =
-                compile_document(feed_document(media, item), bigint_mode);
-            assert!(has_errors, "{media}");
+            let (files, diagnostics, has_errors) = compile_document(document, bigint_mode);
+            assert!(!has_errors, "{entry}: {diagnostics:#?}");
+            assert!(diagnostics.is_empty(), "{entry}: {diagnostics:#?}");
+            let client = &files
+                .iter()
+                .find(|file| file.relative_path == "client/operations/watchfeed.ts")
+                .expect("operation client")
+                .content;
+            assert!(client.contains(entry), "{client}");
             assert!(
-                diagnostics
-                    .iter()
-                    .any(|diagnostic| diagnostic.message.contains(reader)),
-                "{media}: {diagnostics:#?}"
+                client.contains(&format!(
+                    "function check{pair}(data: {pair}Wire, lossless: unknown): unknown {{\n  const revived = revive{pair}(data, lossless);\n"
+                )),
+                "{client}"
+            );
+            let codecs = &files
+                .iter()
+                .find(|file| file.relative_path == "client/transform/operations/watchfeed.ts")
+                .expect("operation codecs")
+                .content;
+            assert!(
+                codecs.contains(&format!(
+                    "export function revive{pair}(value: {pair}Wire, lossless: unknown, path: ApplicationPath = []): {pair}Wire {{"
+                )),
+                "{codecs}"
             );
         }
-        // A text-data event parses nothing, so its integer reaches the codec as the declared value.
-        let (_files, diagnostics, _has_errors) = compile_document(
+        // A text-data event parses nothing, so its integer reaches the codec as the declared value, and its check takes no lossless value.
+        let (files, diagnostics, _has_errors) = compile_document(
             feed_document(
                 "text/event-stream",
                 json!({ "type": "object", "properties": { "data": { "type": "string" }, "retry": { "type": "integer", "format": "int64" } } }),
@@ -9288,6 +9430,22 @@ mod sequence_tests {
             bigint_mode,
         );
         assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let client = &files
+            .iter()
+            .find(|file| file.relative_path == "client/operations/watchfeed.ts")
+            .expect("operation client")
+            .content;
+        assert!(
+            client.contains(
+                "{ sse: decodeSseStream, onEvent: checkWatchFeedResponse200Event, data: \"text\" }"
+            ),
+            "{client}"
+        );
+        assert!(
+            client.contains("function checkWatchFeedResponse200Event(data: WatchFeedResponse200EventWire): unknown {\n  return decodeWatchFeedResponse200Event(data);\n}\n"),
+            "{client}"
+        );
+        assert!(!client.contains("losslessInt64Reviver"), "{client}");
     }
 
     #[test]

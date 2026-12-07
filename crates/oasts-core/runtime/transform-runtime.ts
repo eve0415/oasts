@@ -4,6 +4,7 @@
 // these exact signatures, so the surface is fixed and additive-only. All helpers are pure and
 // side-effect-free at import time — the module-scope RegExps and the month-length table are
 // constant allocations that never throw or touch IO.
+// The only work done on import is reading the `JSON.rawJSON` global once and parsing one constant to probe whether a `JSON.parse` reviver receives `context.source`.
 //
 // The wire grammar is validated here rather than delegated to the engine, because both engines
 // are more permissive than the contract: `new Date(...)` accepts shapes outside RFC 3339 and
@@ -28,6 +29,82 @@ declare global {
 // Captured once: a missing API is a runtime capability, not a value-by-value decision.
 const rawJson = typeof JSON.rawJSON === "function" ? JSON.rawJSON : null;
 const isRawJson = typeof JSON.isRawJSON === "function" ? JSON.isRawJSON : null;
+
+type JsonParseContext = { readonly source?: unknown };
+
+/** A `JSON.parse` reviver that reads each number's source text, as `losslessInt64Reviver` is. */
+type LosslessJsonParseReviver = (
+  key: string,
+  value: unknown,
+  context?: JsonParseContext,
+) => unknown;
+
+// Probed once, for the reason `JSON.rawJSON` is captured once: a reviver that receives no `context.source` cannot recover a rounded token, so it is a runtime capability rather than a value-by-value decision.
+let jsonParseProbeContext: unknown;
+JSON.parse("0", (_key: string, value: unknown, context?: JsonParseContext) => {
+  jsonParseProbeContext = context;
+  return value;
+});
+const jsonParseHasSource =
+  typeof jsonParseProbeContext === "object" &&
+  jsonParseProbeContext !== null &&
+  "source" in jsonParseProbeContext &&
+  jsonParseProbeContext.source === "0";
+const NONZERO_DIGIT = /[1-9]/u;
+const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+const MIN_SAFE_BIGINT = BigInt(Number.MIN_SAFE_INTEGER);
+
+function jsonIntegerToken(source: string): bigint | null {
+  // `context.source` for a numeric reviver value is always a valid JSON number token.
+  const exponentIndex = source.search(/[eE]/u);
+  const mantissa = exponentIndex === -1 ? source : source.slice(0, exponentIndex);
+  const exponent = exponentIndex === -1 ? "0" : source.slice(exponentIndex + 1);
+  const sign = mantissa.startsWith("-") ? "-" : "";
+  const unsignedMantissa = sign === "" ? mantissa : mantissa.slice(1);
+  const decimalIndex = unsignedMantissa.indexOf(".");
+  const whole = decimalIndex === -1 ? unsignedMantissa : unsignedMantissa.slice(0, decimalIndex);
+  const fraction = decimalIndex === -1 ? "" : unsignedMantissa.slice(decimalIndex + 1);
+  const digits = `${whole}${fraction}`;
+  const scale = BigInt(exponent) - BigInt(fraction.length);
+  let magnitude: bigint;
+  try {
+    if (scale >= 0n) {
+      magnitude = BigInt(digits) * 10n ** scale;
+    } else {
+      const decimalPlaces = -scale;
+      if (decimalPlaces >= BigInt(digits.length)) {
+        return NONZERO_DIGIT.test(digits) ? null : 0n;
+      }
+      const retainedLength = digits.length - Number(decimalPlaces);
+      if (NONZERO_DIGIT.test(digits.slice(retainedLength))) {
+        return null;
+      }
+      magnitude = BigInt(digits.slice(0, retainedLength));
+    }
+  } catch {
+    return null;
+  }
+  return sign === "-" ? -magnitude : magnitude;
+}
+
+function int64SourceReviver(_key: string, value: unknown, context?: JsonParseContext): unknown {
+  if (typeof value !== "number" || context === undefined || typeof context.source !== "string") {
+    return value;
+  }
+  const integer = jsonIntegerToken(context.source);
+  return integer !== null && (integer < MIN_SAFE_BIGINT || integer > MAX_SAFE_BIGINT)
+    ? integer
+    : value;
+}
+
+/**
+ * The `JSON.parse` reviver that makes every integer token outside the safe range the bigint it spells, so a `revive*` codec can read the exact token at an int64 path while every other number keeps its plain parse.
+ * `null` on a runtime whose reviver receives no `context.source`, where no parse recovers the token: a decoder then skips the lossless parse, and `decodeInt64` refuses the rounded number an unsafe token parses to.
+ * Every response decoder that reads JSON an int64 reaches carries it in its descriptor, since the client runtime never imports this module.
+ */
+export const losslessInt64Reviver: LosslessJsonParseReviver | null = jsonParseHasSource
+  ? int64SourceReviver
+  : null;
 
 /** Extend a path without mutating the parent, so each nested transform forks its own child path. */
 export function pushPath(path: ApplicationPath, key: string | number): ApplicationPath {

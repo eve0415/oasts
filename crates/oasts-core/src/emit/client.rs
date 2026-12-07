@@ -668,7 +668,7 @@ fn emit_operation(
         dispatch_root,
     );
     let response_checks = response_validation_checks(plan, &stem, validate_response);
-    let event_checks = event_pipelines(plan, &stem, validate_response, &conversions);
+    let event_checks = event_pipelines(model, plan, &stem, validate_response, &conversions);
     // Only the checks that name a validator: a per-event pipeline that converts without validating
     // names no validator module, and changes nothing about the functions this module declares —
     // its codec runs inside the runtime, so `orThrow` still delegates straight to the kernel.
@@ -891,6 +891,13 @@ fn emit_operation(
                 .filter_map(|check| check.pair.as_ref())
                 .map(|pair| format!("decode{pair}")),
         )
+        .chain(
+            event_checks
+                .iter()
+                .filter(|check| check.lossless)
+                .filter_map(|check| check.pair.as_ref())
+                .map(|pair| format!("revive{pair}")),
+        )
         .collect::<Vec<_>>();
     if request_transforms {
         codec_names.push(format!("encode{stem}Input"));
@@ -901,6 +908,16 @@ fn emit_operation(
         output.push_str(&render_ts_string(&relative_import(
             self_path,
             &[model.dirs.client, TRANSFORM_SUBDIR, "operations", file_base],
+            &extension,
+        )));
+        output.push_str(";\n");
+    }
+    // The client runtime never imports the transform kernel, so the reviver a lossless entry parses with reaches it through the descriptor, imported only where one renders it.
+    if renders_lossless_reviver(model, plan, &event_checks) {
+        output.push_str(&format!("import {{ {LOSSLESS_INT64_REVIVER} }} from "));
+        output.push_str(&render_ts_string(&relative_import(
+            self_path,
+            &[model.dirs.client, TRANSFORM_SUBDIR, "runtime"],
             &extension,
         )));
         output.push_str(";\n");
@@ -2010,6 +2027,8 @@ pub(super) struct EventCheck {
     pub(super) function: String,
     /// The check of an OpenAPI 3.2 JSON-data event's envelope, run on each framed event before its `data` is decoded: the validator it calls and the function declared to wrap it. Present only where response validation is on.
     pub(super) envelope: Option<EnvelopeCheck>,
+    /// Whether the event pair reaches an int64, so the entry's descriptor carries the transform kernel's `losslessInt64Reviver` and the check takes the lossless value as its second argument, revives with `revive{pair}`, and validates and decodes what that returns.
+    pub(super) lossless: bool,
 }
 
 pub(super) struct EnvelopeCheck {
@@ -2026,6 +2045,7 @@ pub(super) struct EnvelopeCheck {
 /// consumer and before the progress counter moves, which is the position the contract puts per-item
 /// checking at.
 fn event_pipelines(
+    model: &EmissionModel<'_>,
     plan: &OperationPlan,
     stem: &str,
     validate: bool,
@@ -2049,6 +2069,7 @@ fn event_pipelines(
                     checks_stream_items(media).then_some((media_index, stream))
                 })
                 .filter_map(move |(media_index, stream)| {
+                    let schema = &response.media[media_index].schema;
                     let validator = validators
                         .iter()
                         .find(|(index, _, _)| *index == media_index)
@@ -2074,6 +2095,12 @@ fn event_pipelines(
                         }
                         _ => None,
                     };
+                    // A text-data event is never parsed, so it has no lossless value to hand the check.
+                    let lossless = pair.is_some()
+                        && !matches!(stream, StreamKind::Sequence(SequenceKind::SseText { .. }))
+                        && model
+                            .transform_facts()
+                            .reaches_kind(schema, TransformKind::IntegerBigInt);
                     Some(EventCheck {
                         response_index,
                         media_index,
@@ -2081,6 +2108,7 @@ fn event_pipelines(
                         validator,
                         pair,
                         envelope,
+                        lossless,
                     })
                 })
                 .collect::<Vec<_>>()
@@ -2444,29 +2472,46 @@ fn write_response_validation(body: &mut String, response: &[ResponseCheck]) {
 /// The parameter names the event's wire type wherever this converts, because that is what the codec
 /// accepts; the runtime's own `unknown` meets it at the descriptor's hook slot, which is declared
 /// for exactly that.
+///
+/// A check whose pair reaches an int64 (`EventCheck::lossless`) also takes the item's lossless value, which the runtime parses with the descriptor's reviver, and revives the exact int64 tokens into the item before it validates and decodes it.
 fn write_event_check(output: &mut String, check: &EventCheck) {
     let EventCheck {
         validator,
         pair,
         function,
+        lossless,
         ..
     } = check;
     let parameter = match pair {
         Some(pair) => format!("{pair}Wire"),
         None => "unknown".to_owned(),
     };
-    output.push_str(&format!(
-        "function {function}(data: {parameter}): unknown {{\n"
-    ));
+    let revived = match pair {
+        Some(pair) if *lossless => {
+            output.push_str(&format!(
+                "function {function}(data: {parameter}, lossless: unknown): unknown {{\n"
+            ));
+            output.push_str(&format!(
+                "  const revived = revive{pair}(data, lossless);\n"
+            ));
+            "revived"
+        }
+        _ => {
+            output.push_str(&format!(
+                "function {function}(data: {parameter}): unknown {{\n"
+            ));
+            "data"
+        }
+    };
     if let Some(validator) = validator {
         output.push_str("  const eventIssues: Issue[] = [];\n");
-        output.push_str(&format!("  {validator}(data, [], eventIssues);\n"));
+        output.push_str(&format!("  {validator}({revived}, [], eventIssues);\n"));
         output.push_str("  if (eventIssues.length > 0) {\n");
         output.push_str("    throw eventIssues;\n");
         output.push_str("  }\n");
     }
     match pair {
-        Some(pair) => output.push_str(&format!("  return decode{pair}(data);\n")),
+        Some(pair) => output.push_str(&format!("  return decode{pair}({revived});\n")),
         None => output.push_str("  return data;\n"),
     }
     output.push_str("}\n");
@@ -2580,6 +2625,8 @@ const CLIENT_MODULE_BINDINGS: &[&str] = &[
     "textQuerystring",
     "urlencodedBody",
     "urlencodedQuerystring",
+    // client/transform/runtime
+    LOSSLESS_INT64_REVIVER,
     // runtime/serialize
     "decodeJsonSequence",
     "decodeMultipartResponse",
@@ -4878,11 +4925,8 @@ fn write_descriptor(
                     let on_event = event_checks.iter().find(|check| {
                         check.response_index == response_index && check.media_index == media_index
                     });
-                    let lossless_int64 = !bodyless
-                        && media.decoder == DecoderClass::Json
-                        && model
-                            .transform_facts()
-                            .reaches_kind(&media.schema, TransformKind::IntegerBigInt);
+                    let lossless_int64 = !media.decoder.is_streaming()
+                        && carries_lossless_reviver(model, response, media, on_event);
                     let outcome = outcome_literal(response);
                     let reviver = lossless_int64.then(|| {
                         // The transform planner creates a reviver on this response/media entry
@@ -5852,6 +5896,51 @@ fn style_name(style: ParamStyle) -> &'static str {
     }
 }
 
+/// The transform kernel's `JSON.parse` reviver, which a response entry an int64 reaches carries in its descriptor.
+const LOSSLESS_INT64_REVIVER: &str = "losslessInt64Reviver";
+
+/// Whether one rendered response media entry carries `LOSSLESS_INT64_REVIVER`: a buffered JSON entry an int64 reaches, or a stream whose per-item check revives (`EventCheck::lossless`). A statically bodyless branch reads no body, so it carries none.
+fn carries_lossless_reviver(
+    model: &EmissionModel<'_>,
+    response: &ResponsePlan,
+    media: &ResponseMediaPlan,
+    check: Option<&EventCheck>,
+) -> bool {
+    if matches!(response.payload, PayloadDisposition::StaticBodyless) {
+        return false;
+    }
+    if media.decoder.is_streaming() {
+        return check.is_some_and(|check| check.lossless);
+    }
+    media.decoder == DecoderClass::Json
+        && model
+            .transform_facts()
+            .reaches_kind(&media.schema, TransformKind::IntegerBigInt)
+}
+
+/// Whether the operation's descriptor renders `LOSSLESS_INT64_REVIVER` in any entry, so its module imports it.
+fn renders_lossless_reviver(
+    model: &EmissionModel<'_>,
+    plan: &OperationPlan,
+    event_checks: &[EventCheck],
+) -> bool {
+    plan.response_table
+        .iter()
+        .enumerate()
+        .any(|(response_index, response)| {
+            response
+                .media
+                .iter()
+                .enumerate()
+                .any(|(media_index, media)| {
+                    let check = event_checks.iter().find(|check| {
+                        check.response_index == response_index && check.media_index == media_index
+                    });
+                    carries_lossless_reviver(model, response, media, check)
+                })
+        })
+}
+
 /// The descriptor's decoder slot for one media entry: a tag string for the three built-in decoders,
 /// and for multipart the decoder function itself alongside its plan. Shipping the function through
 /// the descriptor rather than tagging it is what keeps the parser out of every other client — the
@@ -5867,7 +5956,7 @@ fn render_response_decoder(
     // runtime skips per-event checking when it is.
     let on_event = check.map_or("null", |check| check.function.as_str());
     if let Some(stream) = media.decoder.stream() {
-        return match stream {
+        let rendered = match stream {
             StreamKind::Sse => format!("{{ sse: {SSE_DECODER}, onEvent: {on_event} }}"),
             StreamKind::Sequence(SequenceKind::SseJson) => {
                 match check.and_then(|check| check.envelope.as_ref()) {
@@ -5911,9 +6000,17 @@ fn render_response_decoder(
             ),
             StreamKind::Raw => format!("{{ raw: {RAW_STREAM_READER} }}"),
         };
+        // The reviver rides after every other member, so an entry that revives nothing renders as it always has.
+        return match check.filter(|check| check.lossless) {
+            Some(_) => format!(
+                "{}, lossless: {LOSSLESS_INT64_REVIVER} }}",
+                rendered.strip_suffix(" }").unwrap_or(&rendered)
+            ),
+            None => rendered,
+        };
     }
     if let Some(reviver) = int64_reviver {
-        return format!("{{ json: \"int64\", revive: {reviver} }}");
+        return format!("{{ lossless: {LOSSLESS_INT64_REVIVER}, revive: {reviver} }}");
     }
     match &media.multipart {
         // A multipart stream is a streaming entry, whose reader is returned above.
@@ -6488,7 +6585,11 @@ mod tests {
         assert!(diagnostics.is_empty(), "{diagnostics:#?}");
         let bigint = operation_file(&files, "readcounter");
         assert!(
-            bigint.contains("media: [[\"application/json\", { json: \"int64\", revive: reviveReadCounterResponse200ApplicationJson }], [\"text/plain\", \"text\"]], hasContentTypeDiscriminant: true"),
+            bigint.contains("media: [[\"application/json\", { lossless: losslessInt64Reviver, revive: reviveReadCounterResponse200ApplicationJson }], [\"text/plain\", \"text\"]], hasContentTypeDiscriminant: true"),
+            "{bigint}"
+        );
+        assert!(
+            bigint.contains("import { losslessInt64Reviver } from \"../transform/runtime.js\";\n"),
             "{bigint}"
         );
 
@@ -6499,6 +6600,7 @@ mod tests {
             date.contains("media: [[\"application/json\", \"json\"]]"),
             "{date}"
         );
+        assert!(!date.contains("losslessInt64Reviver"), "{date}");
     }
 
     #[test]
@@ -6540,6 +6642,129 @@ mod tests {
             ),
             "{operation}"
         );
+        assert!(!operation.contains("losslessInt64Reviver"), "{operation}");
+    }
+
+    fn int64_stream_document() -> Value {
+        let counter = json!({
+            "type": "object",
+            "required": ["n", "x"],
+            "properties": {
+                "n": { "type": "integer", "format": "int64" },
+                "x": { "type": "number" }
+            }
+        });
+        let get = |operation_id: &str, media: &str, content: Value| {
+            json!({ "get": {
+                "operationId": operation_id,
+                "responses": { "200": { "description": "ok", "content": { media: content } } }
+            } })
+        };
+        json!({
+            "openapi": "3.2.0",
+            "info": { "title": "T", "version": "1.0.0" },
+            "paths": {
+                "/feed": get("watchFeed", "application/jsonl", json!({ "itemSchema": counter })),
+                "/notices": get("watchNotices", "application/json-seq", json!({ "itemSchema": counter })),
+                "/events": get("watchEvents", "text/event-stream", json!({ "itemSchema": {
+                    "type": "object",
+                    "properties": { "data": {
+                        "type": "string",
+                        "contentMediaType": "application/json",
+                        "contentSchema": counter
+                    } }
+                } })),
+                "/parts": get("readParts", "multipart/mixed", json!({
+                    "itemSchema": counter,
+                    "itemEncoding": { "contentType": "application/json" }
+                })),
+                "/labels": get("watchLabels", "application/jsonl", json!({
+                    "itemSchema": { "type": "object", "properties": { "label": { "type": "string" } } }
+                }))
+            }
+        })
+    }
+
+    #[test]
+    fn an_int64_stream_entry_carries_the_reviver_and_its_check_revives_first() {
+        let (files, diagnostics) = emit_files_with_types(
+            int64_stream_document(),
+            false,
+            json!({ "integer": "bigint" }),
+        );
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        for (file, pair, entry) in [
+            (
+                "watchfeed",
+                "WatchFeedResponse200Item",
+                "{ sequence: decodeJsonSequence, framing: \"json-lines\", onItem: checkWatchFeedResponse200Item, lossless: losslessInt64Reviver }",
+            ),
+            (
+                "watchnotices",
+                "WatchNoticesResponse200Item",
+                "{ sequence: decodeJsonSequence, framing: \"json-seq\", onItem: checkWatchNoticesResponse200Item, lossless: losslessInt64Reviver }",
+            ),
+            (
+                "watchevents",
+                "WatchEventsResponse200Event",
+                "{ sse: decodeSseStream, onEvent: checkWatchEventsResponse200Event, lossless: losslessInt64Reviver }",
+            ),
+            (
+                "readparts",
+                "ReadPartsResponse200Part",
+                "{ multipartStream: decodeMultipartStream, plan: { slot: { naming: { kind: \"unnamed\" }, payload: \"json\" }, limit: 67108864 }, onItem: checkReadPartsResponse200Part, lossless: losslessInt64Reviver }",
+            ),
+        ] {
+            let module = operation_file(&files, file);
+            assert!(module.contains(entry), "{file}: {module}");
+            assert!(
+                module.contains(&format!(
+                    "function check{pair}(data: {pair}Wire, lossless: unknown): unknown {{\n  const revived = revive{pair}(data, lossless);\n  return decode{pair}(revived);\n}}\n"
+                )),
+                "{file}: {module}"
+            );
+            assert!(
+                module.contains(&format!(
+                    "import {{ decode{pair}, revive{pair} }} from \"../transform/operations/{file}.js\";\nimport {{ losslessInt64Reviver }} from \"../transform/runtime.js\";\n"
+                )),
+                "{file}: {module}"
+            );
+        }
+        // A stream no int64 reaches converts nothing, so it binds no check and carries no reviver.
+        let labels = operation_file(&files, "watchlabels");
+        assert!(
+            labels.contains(
+                "{ sequence: decodeJsonSequence, framing: \"json-lines\", onItem: null }"
+            ),
+            "{labels}"
+        );
+        assert!(!labels.contains("losslessInt64Reviver"), "{labels}");
+    }
+
+    #[test]
+    fn a_validated_int64_stream_check_validates_the_revived_item() {
+        let (files, diagnostics) = emit_files_with_types(
+            int64_stream_document(),
+            true,
+            json!({ "integer": "bigint" }),
+        );
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let feed = operation_file(&files, "watchfeed");
+        assert!(
+            feed.contains(
+                "function checkWatchFeedResponse200Item(data: WatchFeedResponse200ItemWire, lossless: unknown): unknown {\n  const revived = reviveWatchFeedResponse200Item(data, lossless);\n  const eventIssues: Issue[] = [];\n  validateWatchFeedResponse200(revived, [], eventIssues);\n  if (eventIssues.length > 0) {\n    throw eventIssues;\n  }\n  return decodeWatchFeedResponse200Item(revived);\n}\n"
+            ),
+            "{feed}"
+        );
+        // A validated stream that converts nothing still checks the item as it was parsed.
+        let labels = operation_file(&files, "watchlabels");
+        assert!(
+            labels.contains(
+                "function checkWatchLabelsResponse200Item(data: unknown): unknown {\n  const eventIssues: Issue[] = [];\n  validateWatchLabelsResponse200(data, [], eventIssues);\n"
+            ),
+            "{labels}"
+        );
+        assert!(!labels.contains("losslessInt64Reviver"), "{labels}");
     }
 
     #[test]

@@ -16,6 +16,7 @@ import {
   serializeMediaType,
   serializeQueryFormExplode,
   validMultipartBoundary,
+  type LosslessJsonParseReviver,
   type MultipartPart,
   type MultipartResponsePlan,
   type ParamPrimitive,
@@ -287,8 +288,9 @@ export type PositionalMultipartResponseDecoder = {
 // converts names the wire type its schema declares. That is the same claim `execute<…ResultWire>`
 // already makes about a buffered body, made in the one place the two surfaces meet — and the hook's
 // own validator is what checks it whenever response validation is on.
+// A decoder whose entry carries `lossless` calls the hook with a second argument, the same item parsed again with that reviver, which the generated hook hands its `revive*` codec.
 type SseEventHookHost = {
-  hook(data: unknown): unknown;
+  hook(data: unknown, lossless?: unknown): unknown;
 };
 
 export type SseEventHook = SseEventHookHost['hook'];
@@ -301,6 +303,7 @@ export type SseResponseDecoder = {
     onEvent: SseEventHook | null,
     data: 'json' | 'text',
     onFrame: SseEventHook | null,
+    lossless?: LosslessJsonParseReviver | null,
   ) => AsyncIterable<unknown>;
   // The generated per-event validate-then-convert pipeline, or null when the operation declares
   // neither. It rides the descriptor because the parser knows nothing of schemas.
@@ -309,6 +312,8 @@ export type SseResponseDecoder = {
   readonly data?: 'text';
   // The check of each framed event's envelope, run before its data is decoded; absent means none, and its return value is ignored.
   readonly onFrame?: SseEventHook | null;
+  // Present where the event data reaches an int64: each JSON data is parsed again with it and `onEvent` receives that lossless value as its second argument, the plain parse itself where the reviver is `null`.
+  readonly lossless?: LosslessJsonParseReviver | null;
 };
 
 // A JSON Lines or JSON text sequence response, shipped as its decoder for the reason an SSE one is.
@@ -319,9 +324,13 @@ export type SequenceResponseDecoder = {
     signal: AbortSignal,
     framing: 'json-lines' | 'json-seq',
     onItem: SseEventHook | null,
+    onSkip: ((record: string, cause: unknown) => void) | null,
+    lossless?: LosslessJsonParseReviver | null,
   ) => AsyncIterable<unknown>;
   readonly framing: 'json-lines' | 'json-seq';
   readonly onItem: SseEventHook | null;
+  // Present where the item reaches an int64, as an SSE decoder's is.
+  readonly lossless?: LosslessJsonParseReviver | null;
 };
 
 // An OpenAPI 3.2 multipart response streamed part by part (`itemSchema`), shipped as its decoder for the reason a JSON sequence is, and told apart by the property it carries.
@@ -339,9 +348,12 @@ export type MultipartStreamResponseDecoder = {
     parameters: ParsedMediaType['parameters'],
     plan: MultipartStreamPlan,
     onItem: SseEventHook | null,
+    lossless?: LosslessJsonParseReviver | null,
   ) => AsyncIterable<unknown>;
   readonly plan: MultipartStreamPlan;
   readonly onItem: SseEventHook | null;
+  // Present where the item reaches an int64, as an SSE decoder's is; a part decoded as JSON is parsed again with it, and any other part's lossless value is its decoded value.
+  readonly lossless?: LosslessJsonParseReviver | null;
 };
 
 export type RawResponseDecoder = {
@@ -360,8 +372,9 @@ type LosslessJsonReviverHost = {
 
 type LosslessJsonReviver = LosslessJsonReviverHost['revive'];
 
+// A JSON body an int64 reaches, told apart from the other decoders by `revive`. The body is parsed again with `lossless` and both parses go to `revive`; a `null` reviver, on a runtime whose `JSON.parse` gives no `context.source`, skips the second parse and the revive, so the plain parse decodes as it would with no reviver at all.
 export type LosslessJsonResponseDecoder = {
-  readonly json: 'int64';
+  readonly lossless: LosslessJsonParseReviver | null;
   readonly revive: LosslessJsonReviver;
 };
 
@@ -2508,70 +2521,6 @@ type SelectedResponseMedia = {
   readonly actual: ParsedMediaType;
 };
 
-type JsonParseContext = { readonly source?: unknown };
-
-let jsonParseProbeContext: unknown;
-JSON.parse('0', (_key: string, value: unknown, context?: JsonParseContext) => {
-  jsonParseProbeContext = context;
-  return value;
-});
-const jsonParseHasSource =
-  isRecord(jsonParseProbeContext) && jsonParseProbeContext.source === '0';
-const NONZERO_DIGIT = /[1-9]/u;
-const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
-const MIN_SAFE_BIGINT = BigInt(Number.MIN_SAFE_INTEGER);
-
-function jsonIntegerToken(source: string): bigint | null {
-  // `context.source` for a numeric reviver value is always a valid JSON number token.
-  const exponentIndex = source.search(/[eE]/u);
-  const mantissa = exponentIndex === -1 ? source : source.slice(0, exponentIndex);
-  const exponent = exponentIndex === -1 ? '0' : source.slice(exponentIndex + 1);
-  const sign = mantissa.startsWith('-') ? '-' : '';
-  const unsignedMantissa = sign === '' ? mantissa : mantissa.slice(1);
-  const decimalIndex = unsignedMantissa.indexOf('.');
-  const whole = decimalIndex === -1 ? unsignedMantissa : unsignedMantissa.slice(0, decimalIndex);
-  const fraction = decimalIndex === -1 ? '' : unsignedMantissa.slice(decimalIndex + 1);
-  const digits = `${whole}${fraction}`;
-  const scale = BigInt(exponent) - BigInt(fraction.length);
-  let magnitude: bigint;
-  try {
-    if (scale >= 0n) {
-      magnitude = BigInt(digits) * 10n ** scale;
-    } else {
-      const decimalPlaces = -scale;
-      if (decimalPlaces >= BigInt(digits.length)) {
-        return NONZERO_DIGIT.test(digits) ? null : 0n;
-      }
-      const retainedLength = digits.length - Number(decimalPlaces);
-      if (NONZERO_DIGIT.test(digits.slice(retainedLength))) {
-        return null;
-      }
-      magnitude = BigInt(digits.slice(0, retainedLength));
-    }
-  } catch {
-    return null;
-  }
-  return sign === '-' ? -magnitude : magnitude;
-}
-
-function losslessInt64Reviver(
-  _key: string,
-  value: unknown,
-  context?: JsonParseContext,
-): unknown {
-  if (
-    typeof value !== 'number' ||
-    context === undefined ||
-    typeof context.source !== 'string'
-  ) {
-    return value;
-  }
-  const integer = jsonIntegerToken(context.source);
-  return integer !== null && (integer < MIN_SAFE_BIGINT || integer > MAX_SAFE_BIGINT)
-    ? integer
-    : value;
-}
-
 function selectedResponseMedia(
   rawContentType: string | null,
   media: ResponsePlan['media'],
@@ -2601,9 +2550,9 @@ async function decodedBody(
   if (typeof decoder !== 'string') {
     const text = await new Response(bytes).text();
     const value: unknown = JSON.parse(text);
-    return jsonParseHasSource
-      ? decoder.revive(value, JSON.parse(text, losslessInt64Reviver))
-      : value;
+    return decoder.lossless === null
+      ? value
+      : decoder.revive(value, JSON.parse(text, decoder.lossless));
   }
   if (decoder === 'text') {
     return new Response(bytes).text();
@@ -2842,6 +2791,7 @@ async function assembleResponse(
           selected.actual.parameters,
           decoder.plan,
           decoder.onItem,
+          decoder.lossless,
         );
       } catch (cause) {
         // The boundary is checked before any byte is read, with the buffered decoder's rule, so both paths refuse the same responses; the unread body is released rather than left open.
@@ -2872,9 +2822,17 @@ async function assembleResponse(
             decoder.onEvent,
             decoder.data ?? 'json',
             decoder.onFrame ?? null,
+            decoder.lossless,
           )
         : 'sequence' in decoder
-          ? decoder.sequence(response.body, signal, decoder.framing, decoder.onItem)
+          ? decoder.sequence(
+              response.body,
+              signal,
+              decoder.framing,
+              decoder.onItem,
+              null,
+              decoder.lossless,
+            )
           : decoder.raw(response.body, signal),
       media,
       responseMeta(provenanceUrl, response),
@@ -2884,7 +2842,7 @@ async function assembleResponse(
   let unread: ArrayBuffer | undefined;
   if (
     typeof decoder !== 'string' &&
-    !('json' in decoder) &&
+    !('revive' in decoder) &&
     !validMultipartBoundary(selected.actual.parameters.find(([name]) => name === 'boundary')?.[1] ?? '')
   ) {
     // A multipart body under a boundary RFC 2046 does not allow is refused unread, as a streamed one is, and released. The decoder checks the boundary before it looks at a byte, so decoding no bytes below throws what it throws for the whole body.
@@ -2899,7 +2857,7 @@ async function assembleResponse(
     // The multipart decoder is reached only through the descriptor, so a client with no multipart
     // response never links it. It takes the received media parameters because the boundary lives
     // there and nowhere else.
-    const payload = typeof decoder === 'string' || 'json' in decoder
+    const payload = typeof decoder === 'string' || 'revive' in decoder
       ? await decodedBody(read, decoder)
       : 'decodeParts' in decoder
         ? decoder.decodeParts(new Uint8Array(read), selected.actual.parameters, decoder.plan)

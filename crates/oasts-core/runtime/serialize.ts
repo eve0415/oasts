@@ -252,6 +252,10 @@ function encodeMultipartFilenameValue(filename: string): string {
 
   return encoded;
 }
+// The `JSON.parse` reviver a streaming or multipart decoder parses a JSON item, event data or part with a second time, declared in core for the reason the plan types below are: transport.ts type-imports it, and the four helper regions that take it are not all selected together.
+// The generated client hands it in as the transform kernel's `losslessInt64Reviver`, which also reads the `context.source` argument `JSON.parse` passes; `null` there means the runtime gives no source, and a decoder then uses the plain parse as the lossless value.
+export type LosslessJsonParseReviver = (key: string, value: unknown) => unknown;
+
 // The multipart response decoding plan, declared here rather than beside the decoder in its own
 // helper region: transport.ts type-imports it unconditionally, so a client that selects no
 // multipart helper would otherwise import a name its serialize.ts no longer declares. Types are
@@ -1133,7 +1137,15 @@ function scalarPartValue(
   throw new DecodeError(`multipart part ${label} is not the ${kind} text its schema declares`);
 }
 
+// A part's decoded value and its lossless value: for a part decoded as JSON, the same text parsed again with the reviver a caller passes, and otherwise, the reviver absent or `null` included, the decoded value itself.
+type DecodedPart = { readonly value: unknown; readonly lossless: unknown };
+
+function decodedPart(value: unknown): DecodedPart {
+  return { value, lossless: value };
+}
+
 // `label` names the part in the error a malformed JSON body or an unconvertible scalar raises: its quoted name, or its index for a part decoded by position.
+// The JSON choice of a `wire` or `selected` part is made here, so this is where a JSON part is parsed again with `lossless`.
 function decodePart(
   declared: MultipartResponsePayload,
   contentType: string | undefined,
@@ -1141,20 +1153,26 @@ function decodePart(
   label: string,
   scalar: ScalarPartKind | undefined,
   literals: readonly string[] | undefined,
-): unknown {
+  lossless: LosslessJsonParseReviver | null | undefined,
+): DecodedPart {
   const payload = declared === "wire" ? wireClassifiedPayload(contentType) : declared;
   if (payload === "binary") {
-    return body;
+    return decodedPart(body);
   }
   const text = UTF8_DECODER.decode(body);
   if (payload !== "json") {
-    return scalar === undefined ? text : scalarPartValue(scalar, text, label, literals);
+    return decodedPart(scalar === undefined ? text : scalarPartValue(scalar, text, label, literals));
   }
+  let value: unknown;
   try {
-    return JSON.parse(text);
+    value = JSON.parse(text);
   } catch (cause) {
     throw new DecodeError(`multipart part ${label} is not valid JSON`, { cause });
   }
+  // Text the plain parse accepted parses again, so this needs no catch of its own.
+  return typeof lossless === "function"
+    ? { value, lossless: JSON.parse(text, lossless) }
+    : decodedPart(value);
 }
 
 // A nested part is split only where its slot declares nesting, so a part decoded by its own Content-Type never recurses, whatever that Content-Type says.
@@ -1163,7 +1181,8 @@ function decodePartContent(
   contentType: string | undefined,
   body: Uint8Array,
   label: string,
-): unknown {
+  lossless?: LosslessJsonParseReviver | null,
+): DecodedPart {
   if (content.payload === "selected") {
     const payload = selectedPartPayload(content.admitted, content.payloads, contentType);
     // Only a part whose media mix text and bytes admits its raw bytes; one whose media mix JSON and text, a scalar or no value at all (`never`) included, fails on a Content-Type matching none of its media.
@@ -1177,6 +1196,7 @@ function decodePartContent(
       label,
       content.scalar,
       content.literals,
+      lossless,
     );
   }
   if (content.payload !== "multipart") {
@@ -1187,13 +1207,16 @@ function decodePartContent(
       label,
       content.scalar,
       content.literals,
+      lossless,
     );
   }
   const parameters = [["boundary", partBoundary(contentType, label)]] as const;
   try {
-    return "parts" in content.nested
-      ? decodeMultipartResponse(body, parameters, content.nested)
-      : decodePositionalMultipartResponse(body, parameters, content.nested);
+    return decodedPart(
+      "parts" in content.nested
+        ? decodeMultipartResponse(body, parameters, content.nested)
+        : decodePositionalMultipartResponse(body, parameters, content.nested),
+    );
   } catch (cause) {
     throw new DecodeError(`multipart part ${label} is not the nested multipart body its Encoding Object declares`, { cause });
   }
@@ -1276,7 +1299,7 @@ export function decodeMultipartResponse(
     const { headers, body } = partHeaders(encapsulation);
     const name = dispositionName(headers.get("content-disposition"));
     const shape = plan.parts.find((declared) => declared.name === name) ?? plan.additional;
-    const value = decodePartContent(shape, headers.get("content-type"), body, `"${name}"`);
+    const { value } = decodePartContent(shape, headers.get("content-type"), body, `"${name}"`);
     if (!repeated.has(name) && !single.has(name)) {
       order.push(name);
     }
@@ -1356,7 +1379,7 @@ function decodePositionalPart(
       `multipart response part ${index} is named "${String(name)}", but its slot expects "${slot.naming.name}"`,
     );
   }
-  const value = decodePartContent(slot, headers.get("content-type"), body, String(index));
+  const { value } = decodePartContent(slot, headers.get("content-type"), body, String(index));
   if (name !== null) {
     const member: Record<string, unknown> = {};
     defineMember(member, name, value);
@@ -1705,11 +1728,13 @@ function multipartStreamFailure(itemsYielded: number, cause: unknown): Multipart
 
 // The item one encapsulation decodes to: the value `itemSchema` describes, the one-member object for a part of `multipart/form-data`, checked by `onItem`, and only then wrapped with the part headers its Encoding Object declares, so the check applies to what the item schema describes rather than to the wrapper.
 // The buffered decoder wraps before anything checks a part, which is why this step is not shared with it.
+// Where `lossless` is present, `onItem` also receives the part's lossless value, wrapped exactly as the item is.
 function streamedPart(
   slot: PositionalResponsePartPlan,
   encapsulation: Uint8Array,
   index: number,
-  onItem: ((item: unknown) => unknown) | null,
+  onItem: ((item: unknown, lossless?: unknown) => unknown) | null,
+  lossless: LosslessJsonParseReviver | null | undefined,
 ): unknown {
   const { headers, body, name } = readPositionalPart(slot, encapsulation, index);
   if (slot.naming.kind === "named" && name !== slot.naming.name) {
@@ -1717,15 +1742,19 @@ function streamedPart(
       `multipart response part ${index} is named "${String(name)}", but its slot expects "${slot.naming.name}"`,
     );
   }
-  const value = decodePartContent(slot, headers.get("content-type"), body, String(index));
-  let item: unknown = value;
+  const decoded = decodePartContent(slot, headers.get("content-type"), body, String(index), lossless);
+  let item: unknown = decoded.value;
+  let exact: unknown = decoded.lossless;
   if (name !== null) {
     const member: Record<string, unknown> = {};
-    defineMember(member, name, value);
+    defineMember(member, name, item);
     item = member;
+    const exactMember: Record<string, unknown> = {};
+    defineMember(exactMember, name, exact);
+    exact = exactMember;
   }
   if (onItem !== null) {
-    item = onItem(item);
+    item = lossless === undefined ? onItem(item) : onItem(item, exact);
   }
   if (name !== null || slot.headers === undefined) {
     return item;
@@ -1749,7 +1778,8 @@ async function* multipartStreamItems(
   signal: AbortSignal,
   boundary: string,
   plan: { readonly slot: PositionalResponsePartPlan; readonly limit: number },
-  onItem: ((item: unknown) => unknown) | null,
+  onItem: ((item: unknown, lossless?: unknown) => unknown) | null,
+  lossless: LosslessJsonParseReviver | null | undefined,
   state: StreamReturnState,
 ): AsyncGenerator {
   const framer = createMultipartFramer(boundary, plan.limit);
@@ -1797,7 +1827,7 @@ async function* multipartStreamItems(
         }
         let item: unknown;
         try {
-          item = streamedPart(plan.slot, encapsulation, index, onItem);
+          item = streamedPart(plan.slot, encapsulation, index, onItem, lossless);
         } catch (cause) {
           throw multipartStreamFailure(itemsYielded, cause);
         }
@@ -1833,6 +1863,7 @@ async function* multipartStreamItems(
 /**
  * Decodes an OpenAPI 3.2 multipart response streamed part by part into its items, each part decoded under `plan.slot` as the rest slot of a body decoded by position is, as soon as the delimiter after it arrives.
  * `onItem` is the generated per-item check, which throws on failure and runs on the value `itemSchema` describes, before a declared part header wraps it; `null` means the operation checks no part.
+ * Where `lossless` is given, `onItem` also receives each part's lossless value as its second argument, wrapped as the item is: a part decoded as JSON parsed again with that reviver, or its plain parse where the reviver is `null`, and any other part's decoded value. Where it is absent no part is parsed twice.
  * The boundary is read from `parameters` before anything else, and its absence, or a boundary RFC 2046 §5.1.1 does not allow, throws a `DecodeError` at once, which the transport reports as a `response-decode` failure.
  * Every read, framing, bound, part decoding, part header and `onItem` failure rejects with a `SequenceStreamFailure` after the parts before it were yielded, and caller cancellation rejects with the signal's own reason.
  * The iterable is single-consumer: the body is read once and cannot be replayed.
@@ -1842,7 +1873,8 @@ export function decodeMultipartStream(
   signal: AbortSignal,
   parameters: readonly (readonly [string, string])[],
   plan: { readonly slot: PositionalResponsePartPlan; readonly limit: number },
-  onItem: ((item: unknown) => unknown) | null,
+  onItem: ((item: unknown, lossless?: unknown) => unknown) | null,
+  lossless?: LosslessJsonParseReviver | null,
 ): AsyncIterable<unknown> {
   const boundary = responseBoundary(parameters);
   let consumed = false;
@@ -1853,7 +1885,7 @@ export function decodeMultipartStream(
       }
       consumed = true;
       return cancelOnReturn((state) =>
-        multipartStreamItems(body, signal, boundary, plan, onItem, state),
+        multipartStreamItems(body, signal, boundary, plan, onItem, lossless, state),
       );
     },
   };
@@ -2298,8 +2330,9 @@ async function* sequenceItems(
   body: ReadableStream<Uint8Array>,
   signal: AbortSignal,
   framing: "json-lines" | "json-seq",
-  onItem: ((item: unknown) => unknown) | null,
+  onItem: ((item: unknown, lossless?: unknown) => unknown) | null,
   onSkip: ((record: string, cause: unknown) => void) | null,
+  lossless: LosslessJsonParseReviver | null | undefined,
   state: StreamReturnState,
 ): AsyncGenerator {
   const framer = framing === "json-lines" ? createJsonLinesFramer() : createJsonSeqFramer();
@@ -2351,7 +2384,11 @@ async function* sequenceItems(
             continue;
           }
           if (onItem !== null) {
-            item = onItem(item);
+            // A record the plain parse accepted parses again, so the lossless parse fails nothing the plain one passed.
+            item =
+              lossless === undefined
+                ? onItem(item)
+                : onItem(item, typeof lossless === "function" ? JSON.parse(record, lossless) : item);
           }
         } catch (cause) {
           throw sequenceStreamFailure(itemsYielded, cause);
@@ -2376,6 +2413,7 @@ async function* sequenceItems(
  * Decodes a JSON Lines or JSON text sequence body into its items.
  * `onItem` is the generated per-item validate-then-transform pipeline, which throws on failure; `null` means the operation declares no per-item checking.
  * A JSON text sequence record that does not parse is skipped, as RFC 7464 sections 2.1 and 2.3 recommend, and handed to `onSkip` with the parse error; `null` skips it unreported.
+ * Where `lossless` is given, `onItem` also receives each item's record parsed again with that reviver as its second argument, or the plain parse where the reviver is `null`; where it is absent no record is parsed twice.
  * Every read, framing or pipeline failure, an `onSkip` that throws and a JSON Lines line that is not JSON reject with a `SequenceStreamFailure`, and caller cancellation rejects with the signal's own reason.
  * The iterable is single-consumer: the body is read once and cannot be replayed.
  */
@@ -2383,8 +2421,9 @@ export function decodeJsonSequence(
   body: ReadableStream<Uint8Array>,
   signal: AbortSignal,
   framing: "json-lines" | "json-seq",
-  onItem: ((item: unknown) => unknown) | null,
+  onItem: ((item: unknown, lossless?: unknown) => unknown) | null,
   onSkip: ((record: string, cause: unknown) => void) | null = null,
+  lossless?: LosslessJsonParseReviver | null,
 ): AsyncIterable<unknown> {
   let consumed = false;
   return {
@@ -2393,7 +2432,9 @@ export function decodeJsonSequence(
         throw new TypeError("a sequential response body can only be consumed once");
       }
       consumed = true;
-      return cancelOnReturn((state) => sequenceItems(body, signal, framing, onItem, onSkip, state));
+      return cancelOnReturn((state) =>
+        sequenceItems(body, signal, framing, onItem, onSkip, lossless, state),
+      );
     },
   };
 }
@@ -2636,12 +2677,17 @@ function sseStreamFailure(eventsYielded: number, cause: unknown): StreamFailure 
 
 function sseJsonEvent(
   framed: StreamedSseEvent<string>,
-  onEvent: ((data: unknown) => unknown) | null,
+  onEvent: ((data: unknown, lossless?: unknown) => unknown) | null,
+  lossless: LosslessJsonParseReviver | null | undefined,
 ): StreamedSseEvent<unknown> {
   // The declared schema describes the decoded value, so JSON decoding runs before the per-event pipeline, and either failing is a mid-stream failure.
   let data: unknown = JSON.parse(framed.data);
   if (onEvent !== null) {
-    data = onEvent(data);
+    // Data the plain parse accepted parses again, so the lossless parse fails nothing the plain one passed.
+    data =
+      lossless === undefined
+        ? onEvent(data)
+        : onEvent(data, typeof lossless === "function" ? JSON.parse(framed.data, lossless) : data);
   }
   return { ...framed, data };
 }
@@ -2716,9 +2762,10 @@ function sseTextEvent(
 async function* sseEvents(
   body: ReadableStream<Uint8Array>,
   signal: AbortSignal,
-  onEvent: ((data: unknown) => unknown) | null,
+  onEvent: ((data: unknown, lossless?: unknown) => unknown) | null,
   dataMode: "json" | "text",
   onFrame: ((event: StreamedSseEvent<string>) => void) | null,
+  lossless: LosslessJsonParseReviver | null | undefined,
   state: StreamReturnState,
 ): AsyncGenerator {
   const framer = createSseFramer();
@@ -2767,7 +2814,10 @@ async function* sseEvents(
           if (onFrame !== null) {
             onFrame(framed);
           }
-          event = dataMode === "text" ? sseTextEvent(framed, onEvent) : sseJsonEvent(framed, onEvent);
+          event =
+            dataMode === "text"
+              ? sseTextEvent(framed, onEvent)
+              : sseJsonEvent(framed, onEvent, lossless);
         } catch (cause) {
           throw sseStreamFailure(eventsYielded, cause);
         }
@@ -2797,27 +2847,32 @@ async function* sseEvents(
  *
  * `onFrame` is the generated check of the event envelope, run on each framed event before `data` is decoded and before `onEvent`, in either mode.
  * Its return value is ignored, and a throw fails the stream exactly as an `onEvent` failure does.
+ *
+ * Where `lossless` is given, `onEvent` in JSON mode also receives each event's data parsed again with that reviver as its second argument, or the plain parse where the reviver is `null`; where it is absent no data is parsed twice. Text mode parses nothing and ignores it.
  */
 export function decodeSseStream(
   body: ReadableStream<Uint8Array>,
   signal: AbortSignal,
-  onEvent: ((data: unknown) => unknown) | null,
+  onEvent: ((data: unknown, lossless?: unknown) => unknown) | null,
   data?: "json",
   onFrame?: ((event: StreamedSseEvent<string>) => void) | null,
+  lossless?: LosslessJsonParseReviver | null,
 ): AsyncIterable<StreamedSseEvent<unknown>>;
 export function decodeSseStream(
   body: ReadableStream<Uint8Array>,
   signal: AbortSignal,
-  onEvent: ((data: unknown) => unknown) | null,
+  onEvent: ((data: unknown, lossless?: unknown) => unknown) | null,
   data: "json" | "text",
   onFrame?: ((event: StreamedSseEvent<string>) => void) | null,
+  lossless?: LosslessJsonParseReviver | null,
 ): AsyncIterable<unknown>;
 export function decodeSseStream(
   body: ReadableStream<Uint8Array>,
   signal: AbortSignal,
-  onEvent: ((data: unknown) => unknown) | null,
+  onEvent: ((data: unknown, lossless?: unknown) => unknown) | null,
   data: "json" | "text" = "json",
   onFrame: ((event: StreamedSseEvent<string>) => void) | null = null,
+  lossless?: LosslessJsonParseReviver | null,
 ): AsyncIterable<unknown> {
   let consumed = false;
   return {
@@ -2826,7 +2881,9 @@ export function decodeSseStream(
         throw new TypeError("an event stream response body can only be consumed once");
       }
       consumed = true;
-      return cancelOnReturn((state) => sseEvents(body, signal, onEvent, data, onFrame, state));
+      return cancelOnReturn((state) =>
+        sseEvents(body, signal, onEvent, data, onFrame, lossless, state),
+      );
     },
   };
 }
