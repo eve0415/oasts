@@ -915,21 +915,63 @@ export function oneOf(branches: readonly Schema[]): Check<unknown> {
 /// One declared response header. `schema` is absent for an opaque content header, whose wire value
 /// is always a string and therefore carries no schema check at all — only, when required, a presence
 /// check. `json` marks a JSON-family content header, whose value is JSON text on the wire and so is
-/// parsed before the schema sees it.
+/// parsed before the schema sees it, and `text` reads a schema-style header's wire text by its
+/// declared scalar first (`headerText`).
 export type HeaderCheck = {
   readonly name: string;
   readonly required: boolean;
   readonly schema?: Schema;
   readonly json?: boolean;
+  readonly text?: HeaderText;
 };
+
+// How the wire text of a response header reads before its schema is applied. `Headers.get` returns
+// text, so a header declared as a number, a boolean or a list is read by that scalar's text grammar:
+// a JSON number token (RFC 8259 section 6) for `number`, `true` or `false` for `boolean`, and for
+// `items` the `simple` style's comma-separated items (RFC 6570 section 3.2.2), the empty text being
+// the empty list. `bigint` reads an integer text past the safe range exactly, `strings` keeps the
+// texts a closed string side of the schema admits as strings, and a text no rule reads stays text,
+// which the schema then refuses.
+export type HeaderText = {
+  readonly number?: boolean;
+  readonly boolean?: boolean;
+  readonly bigint?: boolean;
+  readonly strings?: readonly string[];
+  readonly items?: HeaderText;
+};
+
+const HEADER_NUMBER = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
+const HEADER_INTEGER = /^-?(?:0|[1-9]\d*)$/;
+
+export function headerText(text: string, shape: HeaderText): unknown {
+  if (shape.items !== undefined) {
+    const { items } = shape;
+    return text === "" ? [] : text.split(",").map((item) => headerText(item, items));
+  }
+  if (shape.strings?.includes(text) === true) {
+    return text;
+  }
+  if (shape.number === true && HEADER_NUMBER.test(text)) {
+    const value = Number(text);
+    if (shape.bigint === true && HEADER_INTEGER.test(text) && !Number.isSafeInteger(value)) {
+      return BigInt(text);
+    }
+    return Number.isFinite(value) ? value : text;
+  }
+  if (shape.boolean === true && (text === "true" || text === "false")) {
+    return text === "true";
+  }
+  return text;
+}
 
 /// Validates a `Headers`-like object against the declared headers.
 ///
 /// A response's headers reach validation as the platform `Headers` object the client already holds,
 /// not as a plain record, so the value is read through `get(name)` rather than by property access —
 /// a plain object schema would reject a `Headers` instance outright. A schema-style header value
-/// arrives as a wire string and is checked as one, so a non-string schema domain over-reports by
-/// design; that is the same bargain the dependency-free engine strikes, and the two must agree.
+/// arrives as wire text, so one declared as a number, a boolean or a list is read by that scalar's
+/// text grammar (`text`, `headerText`) before the schema sees it, exactly as the dependency-free
+/// engine reads it, and any other schema-style header is checked as the string it is.
 export function headers<T>(checks: readonly HeaderCheck[]): Check<T> {
   return (payload) => {
     const value: unknown = payload.value;
@@ -955,7 +997,8 @@ export function headers<T>(checks: readonly HeaderCheck[]): Check<T> {
         continue;
       }
       if (check.json !== true) {
-        relay(payload, check.schema.safeParse(raw), [check.name]);
+        const spelled = check.text === undefined ? raw : headerText(raw, check.text);
+        relay(payload, check.schema.safeParse(spelled), [check.name]);
         continue;
       }
       let decoded: unknown;

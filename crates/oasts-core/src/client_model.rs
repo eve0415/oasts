@@ -7754,6 +7754,127 @@ pub(crate) fn response_header_is_opaque_string(header: &crate::ir::ResponseHeade
         .is_some_and(|media| !is_json(media))
 }
 
+/// How a schema-style response header's wire text reads before its schema is applied: the validators check the text a `Headers` object holds, so a header declared as a number, a boolean or a list of them is read by that scalar's text grammar first (the runtimes' `headerText`).
+/// A number is the JSON number token (RFC 8259 §6) and a boolean is `true` or `false`; an integer text past the safe range is read as a bigint where the schema is an int64 under `types.integer: bigint`; a list is the `simple` style's comma-separated items (RFC 6570 §3.2.2), the empty text being the empty list.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct HeaderText {
+    /// A text spelling a JSON number is read as that number.
+    pub number: bool,
+    /// The text `true` or `false` is read as that boolean.
+    pub boolean: bool,
+    /// An integer text past the safe range is read as a bigint rather than rounded.
+    pub bigint: bool,
+    /// Texts a closed string side of the schema admits that the scalar rule would otherwise take, kept as strings.
+    pub strings: Vec<String>,
+    /// The reading of each item when the header is a list.
+    pub items: Option<Box<HeaderText>>,
+}
+
+impl HeaderText {
+    /// The TypeScript object literal the runtimes' `headerText` takes.
+    pub(crate) fn render(&self) -> String {
+        let mut members = Vec::new();
+        if self.number {
+            members.push("number:true".to_owned());
+        }
+        if self.boolean {
+            members.push("boolean:true".to_owned());
+        }
+        if self.bigint {
+            members.push("bigint:true".to_owned());
+        }
+        if !self.strings.is_empty() {
+            let strings = self
+                .strings
+                .iter()
+                .map(|text| crate::emit::render_ts_string(text))
+                .collect::<Vec<_>>();
+            members.push(format!("strings:[{}]", strings.join(",")));
+        }
+        if let Some(items) = &self.items {
+            members.push(format!("items:{}", items.render()));
+        }
+        format!("{{{}}}", members.join(","))
+    }
+}
+
+impl PrimitiveDomainProjector<'_> {
+    /// The reading of each header of `response`, in declaration order, where an opaque or JSON-family content header, whose text the validators already read as it is or parse, has none.
+    pub(crate) fn response_header_texts(
+        &self,
+        response: &crate::ir::ResponseEntry,
+        facts: &crate::transform::TransformFacts<'_>,
+    ) -> Vec<Option<HeaderText>> {
+        let bigint = |schema: &SchemaNode| {
+            facts.reaches_kind(schema, crate::transform::TransformKind::IntegerBigInt)
+        };
+        response
+            .headers
+            .iter()
+            .map(|(_, header)| {
+                if header.content_media_type.is_some() {
+                    None
+                } else {
+                    self.header_text(&header.schema, &bigint)
+                }
+            })
+            .collect()
+    }
+
+    /// The reading of the wire text of a schema-style response header declared as `schema`, or `None` where the text is checked as the string it is: a schema admitting an open string side, an object, a tuple or no number or boolean at all.
+    /// `bigint` answers whether a schema reaches an int64 read as a bigint.
+    pub(crate) fn header_text(
+        &self,
+        schema: &SchemaNode,
+        bigint: &dyn Fn(&SchemaNode) -> bool,
+    ) -> Option<HeaderText> {
+        if let Some(items) = self.header_list_items(schema) {
+            return Some(HeaderText {
+                items: Some(Box::new(
+                    self.header_text(items, bigint).unwrap_or_default(),
+                )),
+                ..HeaderText::default()
+            });
+        }
+        let kind = scalar_part_kind(schema, self)?;
+        let (number, boolean) = (kind.admits_number(), kind.admits_boolean());
+        if !number && !boolean {
+            return None;
+        }
+        Some(HeaderText {
+            number,
+            boolean,
+            bigint: number && bigint(schema),
+            strings: closed_string_literals(schema, Some(kind), self)
+                .into_iter()
+                .filter(|text| text != "null")
+                .collect(),
+            items: None,
+        })
+    }
+
+    /// The items schema of an array schema reached through `$ref`s, or `None` for anything else, a tuple included.
+    fn header_list_items<'a>(&'a self, schema: &'a SchemaNode) -> Option<&'a SchemaNode> {
+        let mut current = schema;
+        let mut seen = Vec::new();
+        loop {
+            match current {
+                SchemaNode::Array { items, .. } => return Some(items),
+                SchemaNode::Ref { target, .. } => {
+                    let index =
+                        schema_index(&self.indices, &target.source_id, &target.json_pointer)?;
+                    if seen.contains(&index) {
+                        return None;
+                    }
+                    seen.push(index);
+                    current = &self.schemas.get(index)?.schema;
+                }
+                _ => return None,
+            }
+        }
+    }
+}
+
 fn build_accept<'a>(
     declared: impl IntoIterator<Item = (&'a str, MediaRangeKind)>,
 ) -> Option<String> {

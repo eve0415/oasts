@@ -530,3 +530,42 @@ export function int64WireValue(value: unknown): bigint | null {
   }
   return null;
 }
+
+// How the wire text of a response header reads before its schema is applied. `Headers.get` returns
+// text, so a header declared as a number, a boolean or a list is read by that scalar's text grammar:
+// a JSON number token (RFC 8259 section 6) for `number`, `true` or `false` for `boolean`, and for
+// `items` the `simple` style's comma-separated items (RFC 6570 section 3.2.2), the empty text being
+// the empty list. `bigint` reads an integer text past the safe range exactly, `strings` keeps the
+// texts a closed string side of the schema admits as strings, and a text no rule reads stays text,
+// which the schema then refuses.
+export type HeaderText = {
+  readonly number?: boolean;
+  readonly boolean?: boolean;
+  readonly bigint?: boolean;
+  readonly strings?: readonly string[];
+  readonly items?: HeaderText;
+};
+
+const HEADER_NUMBER = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
+const HEADER_INTEGER = /^-?(?:0|[1-9]\d*)$/;
+
+export function headerText(text: string, shape: HeaderText): unknown {
+  if (shape.items !== undefined) {
+    const { items } = shape;
+    return text === "" ? [] : text.split(",").map((item) => headerText(item, items));
+  }
+  if (shape.strings?.includes(text) === true) {
+    return text;
+  }
+  if (shape.number === true && HEADER_NUMBER.test(text)) {
+    const value = Number(text);
+    if (shape.bigint === true && HEADER_INTEGER.test(text) && !Number.isSafeInteger(value)) {
+      return BigInt(text);
+    }
+    return Number.isFinite(value) ? value : text;
+  }
+  if (shape.boolean === true && (text === "true" || text === "false")) {
+    return text === "true";
+  }
+  return text;
+}

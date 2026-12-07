@@ -51,8 +51,8 @@ use super::{
     source_diagnostic, sse_envelope_name, uppercase_first, warning_diagnostic,
 };
 use crate::client_model::{
-    FieldFraming, FormFieldPlan, PrimitiveDomainProjector, QuerystringMediaClass, build_body_plan,
-    classify_querystring_media, form_fields,
+    FieldFraming, FormFieldPlan, HeaderText, PrimitiveDomainProjector, QuerystringMediaClass,
+    build_body_plan, classify_querystring_media, form_fields,
 };
 use crate::response_media::{media_has_validatable_schema, sse_envelope};
 
@@ -170,6 +170,7 @@ const VALIDATOR_RESERVED_NAMES: &[&str] = &[
     "isDuration",
     "isInt32",
     "int64WireValue",
+    "headerText",
     "StandardSchemaV1",
     "SyncStandardSchemaV1",
     "isRecord",
@@ -2031,10 +2032,10 @@ impl<'scope, 'model, 'input> FnBody<'scope, 'model, 'input> {
         self.close("}");
     }
 
-    fn gen_response_headers(&mut self, response: &ResponseEntry) {
+    fn gen_response_headers(&mut self, response: &ResponseEntry, texts: &[Option<HeaderText>]) {
         self.scope.runtime_values.insert("hasGet");
         self.open("if (hasGet(value)) {");
-        for (name, header) in &response.headers {
+        for ((name, header), text) in response.headers.iter().zip(texts) {
             // An opaque content header is typed `string`; its wire value is always a string when
             // present, so an optional one needs no check at all and a required one needs only the
             // presence check below — never a schema check that would reject the raw string.
@@ -2084,12 +2085,23 @@ impl<'scope, 'model, 'input> FnBody<'scope, 'model, 'input> {
                     ));
                     self.close("}");
                 } else {
-                    // Schema-style header values arrive as wire strings, so non-string schema domains
-                    // over-report by design.
+                    // Schema-style header values arrive as wire strings, so a header declared as a
+                    // number, a boolean or a list is read by that scalar's text grammar first.
+                    let read = if let Some(text) = text {
+                        self.scope.runtime_values.insert("headerText");
+                        let read = format!("t{index}");
+                        self.line(&format!(
+                            "const {read} = headerText({val}, {});",
+                            text.render()
+                        ));
+                        read
+                    } else {
+                        val.clone()
+                    };
                     self.gen_child_schema(
                         format!("headers/{name}"),
                         &header.schema,
-                        &val,
+                        &read,
                         &child_path,
                         "issues",
                         &EvaluationCallbacks::default(),
@@ -4197,7 +4209,10 @@ fn emit_operation_file(
             export_type,
             response.source.display(),
         );
-        body.gen_response_headers(response);
+        body.gen_response_headers(
+            response,
+            &projector.response_header_texts(response, model.transform_facts()),
+        );
         let (helpers, body) = body.finish();
         declarations.push(Decl {
             type_declaration: type_declaration.content,
@@ -7583,7 +7598,7 @@ mod tests {
     }
 
     #[test]
-    fn non_string_header_schema_still_emits_with_wire_string_semantics() {
+    fn a_number_header_is_read_by_its_text_before_its_schema() {
         let (files, diagnostics) = compile(response_headers_document(json!({
             "X-Count": { "schema": { "type": "integer", "minimum": 1 } }
         })));
@@ -7594,10 +7609,138 @@ mod tests {
             "{content}"
         );
         assert!(
-            content.contains("if (typeof v0 === \"number\" && Number.isInteger(v0)) {"),
+            content.contains("const t0 = headerText(v0, {number:true});"),
             "{content}"
         );
-        assert!(content.contains("if (v0 < 1) {"), "{content}");
+        assert!(
+            content.contains("if (typeof t0 === \"number\" && Number.isInteger(t0)) {"),
+            "{content}"
+        );
+        assert!(content.contains("if (t0 < 1) {"), "{content}");
+    }
+
+    /// The reading each header's text is given, by header name, or `None` where it is checked as the string it is.
+    fn header_readings(content: &str) -> Vec<(String, Option<String>)> {
+        let mut variables = Vec::new();
+        for line in content.lines() {
+            let line = line.trim();
+            if let Some((variable, name)) = line
+                .strip_prefix("const ")
+                .and_then(|rest| rest.split_once(" = value.get(\""))
+            {
+                variables.push((
+                    variable.to_owned(),
+                    name.trim_end_matches("\");").to_owned(),
+                ));
+            }
+        }
+        variables
+            .into_iter()
+            .map(|(variable, name)| {
+                let call = format!(" = headerText({variable}, ");
+                let reading = content.lines().find_map(|line| {
+                    line.trim()
+                        .split_once(&call)
+                        .map(|(_, reading)| reading.trim_end_matches(");").to_owned())
+                });
+                (name, reading)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn header_text_readings_follow_the_schema_scalar() {
+        let mut document = response_headers_document(json!({
+            "X-Flag": { "schema": { "type": "boolean" } },
+            "X-Ns": { "schema": { "type": "array", "items": { "type": "number" } } },
+            "X-Names": { "schema": { "type": "array", "items": { "type": "string" } } },
+            "X-Mode": { "schema": { "anyOf": [
+                { "type": "number" },
+                { "type": "string", "enum": ["auto", "7"] }
+            ] } },
+            "X-Name": { "schema": { "type": "string" } },
+            "X-Any": { "schema": { "anyOf": [{ "type": "number" }, { "type": "string" }] } },
+            "X-Pair": { "schema": { "type": "object" } },
+            "X-Nullable": { "schema": { "type": ["number", "null"] } },
+            "X-Null": { "schema": { "type": "null" } },
+            "X-Tuple": { "schema": { "prefixItems": [{ "type": "number" }] } },
+            "X-Listed": { "schema": { "$ref": "#/components/schemas/Listed" } },
+            "X-Loop": { "schema": { "$ref": "#/components/schemas/Loop" } }
+        }));
+        document["components"] = json!({ "schemas": {
+            "Listed": { "$ref": "#/components/schemas/Numbers" },
+            "Numbers": { "type": "array", "items": { "type": "number" } },
+            "Loop": { "$ref": "#/components/schemas/Loop" }
+        } });
+        let (files, _) = compile(document);
+        let content = operation(&files, "fetchthing");
+        let readings = header_readings(&content)
+            .into_iter()
+            .map(|(name, reading)| (name, reading.unwrap_or_default()))
+            .collect::<Vec<_>>();
+        let expected = [
+            ("X-Flag", "{boolean:true}"),
+            ("X-Ns", "{items:{number:true}}"),
+            ("X-Names", "{items:{}}"),
+            ("X-Mode", "{number:true,strings:[\"7\"]}"),
+            ("X-Name", ""),
+            ("X-Any", ""),
+            ("X-Pair", ""),
+            ("X-Nullable", "{number:true}"),
+            ("X-Null", ""),
+            ("X-Tuple", ""),
+            ("X-Listed", "{items:{number:true}}"),
+            ("X-Loop", ""),
+        ];
+        let mut readings = readings;
+        readings.sort();
+        let mut expected = expected
+            .into_iter()
+            .map(|(name, reading)| (name.to_owned(), reading.to_owned()))
+            .collect::<Vec<_>>();
+        expected.sort();
+        assert_eq!(readings, expected, "{content}");
+    }
+
+    #[test]
+    fn an_int64_header_reads_an_unsafe_integer_text_as_a_bigint_under_the_bigint_representation() {
+        let document = || {
+            let mut document = response_headers_document(json!({
+                "X-Id": { "schema": { "$ref": "#/components/schemas/Id" } },
+                "X-Ids": { "schema": { "type": "array", "items": { "$ref": "#/components/schemas/Id" } } },
+                "X-Plain": { "schema": { "type": "integer" } }
+            }));
+            document["components"] = json!({
+                "schemas": { "Id": { "type": "integer", "format": "int64" } }
+            });
+            document
+        };
+        let (files, diagnostics) = compile_with_config(
+            document(),
+            json!({
+                "schemaVersion": 1,
+                "input": { "path": "./openapi.json" },
+                "output": "./generated",
+                "artifacts": { "types": true, "client": true, "validators": true },
+                "types": { "integer": "bigint" },
+                "validation": { "engine": "generated", "request": true, "response": true }
+            }),
+        );
+        assert_clean(&diagnostics);
+        let readings = header_readings(&operation(&files, "fetchthing"));
+        assert_eq!(
+            readings,
+            [
+                ("X-Id", "{number:true,bigint:true}"),
+                ("X-Ids", "{items:{number:true,bigint:true}}"),
+                ("X-Plain", "{number:true}"),
+            ]
+            .map(|(name, reading)| (name.to_owned(), Some(reading.to_owned())))
+            .to_vec()
+        );
+        let (files, diagnostics) = compile(document());
+        assert_clean(&diagnostics);
+        assert!(!operation(&files, "fetchthing").contains("bigint:true"));
     }
 
     #[test]
