@@ -269,7 +269,7 @@ export type ScalarPartKind = "number" | "boolean" | "number|boolean" | "never";
 
 // How one part's body decodes: as a single value by its payload kind, or, for an OpenAPI 3.2 part whose Encoding Object declares nesting (§4.15.2), as a multipart body of its own, split at the boundary its own Content-Type carries and decoded by position or, under `multipart/form-data`, by name.
 // An OpenAPI 3.2 part that constrains nothing, decoded by position or nested, whose Encoding Object admits both text and byte media decodes by the media its own Content-Type matches: `payloads[i]` for `admitted[i]`.
-// So does an OpenAPI 3.2 part carrying a number or a boolean, or admitting only null or nothing, whose Encoding Object admits both JSON and text media, whose `scalar` converts or refuses the text one.
+// So does a constrained OpenAPI 3.2 part whose Encoding Object admits both JSON and text media: its JSON media parse and its text one is a string, or, for a part carrying a number or a boolean, or admitting only null or nothing, what its `scalar` converts the text to or refuses.
 export type MultipartResponseContent =
   | { readonly payload: MultipartResponsePayload; readonly scalar?: ScalarPartKind }
   | {
@@ -1129,8 +1129,8 @@ function decodePartContent(
 ): unknown {
   if (content.payload === "selected") {
     const payload = selectedPartPayload(content.admitted, content.payloads, contentType);
-    // A part whose text carries a scalar, or no value at all (`never`), admits no raw bytes, so a Content-Type matching none of its media fails.
-    if (payload === undefined && content.scalar !== undefined) {
+    // Only a part whose media mix text and bytes admits its raw bytes; one whose media mix JSON and text, a scalar or no value at all (`never`) included, fails on a Content-Type matching none of its media.
+    if (payload === undefined && !content.payloads.includes("binary")) {
       throw new DecodeError(`multipart part ${label} has a Content-Type its Encoding Object does not declare`);
     }
     return decodePart(payload ?? "binary", contentType, body, label, content.scalar);
