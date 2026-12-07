@@ -749,6 +749,23 @@ fn unconvertible_transform_diagnostics(
                     &entry.source,
                 ));
             }
+            // A converting part stream whose item holds a union reaching an int64 runs a union codec whose result type is the wire union (`holds_int64_union`).
+            else if let Some(MultipartResponsePlan::Stream {
+                converts: true,
+                slot,
+                ..
+            }) = &entry.multipart
+                && holds_int64_union(model, &slot.shape.schema, &mut HashSet::new())
+            {
+                diagnostics.push(source_diagnostic(
+                    CODE_UNCONVERTIBLE_TRANSFORM,
+                    format!(
+                        "response '{}' entry '{}': the multipart item schema applies an int64 transform inside an anyOf or oneOf, and the part codec for such a union cannot type its result as the item's type; set the integer representation back to number",
+                        response.match_key, entry.media,
+                    ),
+                    &entry.source,
+                ));
+            }
             if let Some((transforms, advice)) = multipart_response_transform_terms(model, entry) {
                 let decoded = match entry.multipart {
                     Some(MultipartResponsePlan::Positional(_)) => "array",
@@ -903,16 +920,40 @@ fn loses_int64(model: &EmissionModel<'_>, shape: &MultipartResponseShape) -> boo
         && !decodes_int64_text(shape)
 }
 
-/// Whether a part decodes its int64 from its text as the bigint the digits spell: a text part, or one whose media mix text and bytes, whose scalar reads an int64 (`ScalarPartKind::admits_int64`). A JSON part reads its number with `JSON.parse`, which rounds an unsafe integer, and a nested part is refused through its outer slot.
+/// Whether a part decodes its int64 from its text as the bigint the digits spell: a text part whose scalar reads an int64 (`ScalarPartKind::admits_int64`). A JSON part reads its number with `JSON.parse`, which rounds an unsafe integer, and a nested part is refused through its outer slot.
 fn decodes_int64_text(shape: &MultipartResponseShape) -> bool {
     shape.nested.is_none()
         && shape.scalar.is_some_and(ScalarPartKind::admits_int64)
-        && (matches!(shape.payload, MultipartResponsePayload::Text)
-            || matches!(shape.payload, MultipartResponsePayload::Selected)
-                && shape
-                    .selected
-                    .iter()
-                    .all(|(_, payload)| *payload != PayloadKind::Json))
+        && matches!(shape.payload, MultipartResponsePayload::Text)
+}
+
+/// Whether `node`, the schema of a text part, holds an `anyOf` or `oneOf` that reaches an int64, through `$ref`s and `allOf` branches; a text part carries no object or array, so properties and items are not walked. The codec a converting part stream runs on each part types such a union's result as its wire union rather than its application type, so the emitted module does not compile.
+fn holds_int64_union(
+    model: &EmissionModel<'_>,
+    node: &SchemaNode,
+    seen: &mut HashSet<usize>,
+) -> bool {
+    let facts = model.transform_facts();
+    if !facts.reaches_kind(node, TransformKind::IntegerBigInt) {
+        return false;
+    }
+    match node {
+        SchemaNode::OneOf { .. } | SchemaNode::AnyOf { .. } => true,
+        SchemaNode::Ref { target, .. } => model
+            .schema_target(&target.source_id, &target.json_pointer)
+            .is_some_and(|resolved| {
+                seen.insert(resolved.index)
+                    && holds_int64_union(
+                        model,
+                        &model.analyzed.ir.schemas[resolved.index].schema,
+                        seen,
+                    )
+            }),
+        SchemaNode::AllOf { branches, .. } => branches
+            .iter()
+            .any(|branch| holds_int64_union(model, branch, seen)),
+        _ => false,
+    }
 }
 
 fn body_transform_refusals(
@@ -8052,13 +8093,36 @@ mod operation_pair_tests {
                 r#"slot: { naming: { kind: "unnamed" }, payload: "text", scalar: "int64" }"#,
             ),
             (
-                "3.2 streamed under a closed string",
+                "3.1 by name under a union with null",
+                named("3.1.0", json!({ "anyOf": [int64(), { "type": "null" }] })),
+                r#"parts: [{ name: "count", payload: "text", scalar: "int64", repeated: false }]"#,
+            ),
+            (
+                "3.2 by position under a union with null",
                 response(
                     "3.2.0",
                     "multipart/mixed",
-                    json!({ "itemSchema": { "anyOf": [int64(), { "type": "string", "enum": ["auto"] }] } }),
+                    json!({ "schema": { "type": "array", "prefixItems": [{ "anyOf": [int64(), { "type": "null" }] }] } }),
                 ),
-                r#"slot: { naming: { kind: "unnamed" }, payload: "text", scalar: "int64|string" }"#,
+                r#"prefix: [{ naming: { kind: "unnamed" }, payload: "text", scalar: "int64" }]"#,
+            ),
+            (
+                "3.2 streamed under a type array with null",
+                response(
+                    "3.2.0",
+                    "multipart/mixed",
+                    json!({ "itemSchema": { "type": ["integer", "null"], "format": "int64" } }),
+                ),
+                r#"slot: { naming: { kind: "unnamed" }, payload: "text", scalar: "int64" }"#,
+            ),
+            (
+                "3.2 streamed by name",
+                response(
+                    "3.2.0",
+                    "multipart/form-data",
+                    json!({ "itemSchema": { "type": "object", "properties": { "count": int64() } } }),
+                ),
+                r#"slot: { naming: { kind: "named", name: "count" }, payload: "text", scalar: "int64" }"#,
             ),
             (
                 "3.2 streamed under text or bytes",
@@ -8098,6 +8162,73 @@ mod operation_pair_tests {
             assert_eq!(
                 refused(&diagnostics),
                 [refusal],
+                "{label}: {diagnostics:#?}"
+            );
+        }
+        // An `allOf` of an int64 and another number renders as `Count & number`, which no bigint inhabits, so its part keeps the refusal.
+        for (label, count) in [
+            (
+                "allOf over a $ref",
+                json!({ "allOf": [{ "$ref": "#/components/schemas/Count" }, { "type": "integer", "minimum": 0 }] }),
+            ),
+            (
+                "allOf over an int32",
+                json!({ "allOf": [int64(), { "type": "integer", "format": "int32" }] }),
+            ),
+        ] {
+            let mut document = named("3.1.0", count);
+            document["components"] = json!({ "schemas": { "Count": int64() } });
+            let (_files, diagnostics, has_errors) = compile_document(document, bigint_mode);
+            assert!(has_errors, "{label}: {diagnostics:#?}");
+            assert_eq!(
+                refused(&diagnostics),
+                [refusal],
+                "{label}: {diagnostics:#?}"
+            );
+        }
+        // A converting part stream whose item holds a union reaching an int64, inline, through a `$ref` or an `allOf`, or in a named part, runs a union codec that cannot type its result.
+        let stamp = json!({ "anyOf": [int64(), { "type": "string", "format": "date-time" }] });
+        for (label, media, content) in [
+            (
+                "a union with null",
+                "multipart/mixed",
+                json!({ "itemSchema": { "anyOf": [int64(), { "type": "null" }] } }),
+            ),
+            (
+                "a closed string",
+                "multipart/mixed",
+                json!({ "itemSchema": { "anyOf": [int64(), { "type": "string", "enum": ["auto"] }] } }),
+            ),
+            (
+                "a oneOf with a boolean",
+                "multipart/mixed",
+                json!({ "itemSchema": { "oneOf": [int64(), { "type": "boolean" }] } }),
+            ),
+            (
+                "a $ref",
+                "multipart/mixed",
+                json!({ "itemSchema": { "$ref": "#/components/schemas/Stamp" } }),
+            ),
+            (
+                "an allOf",
+                "multipart/mixed",
+                json!({ "itemSchema": { "allOf": [{ "anyOf": [int64(), { "type": "null" }] }] } }),
+            ),
+            (
+                "a named part",
+                "multipart/form-data",
+                json!({ "itemSchema": { "type": "object", "properties": { "stamp": stamp.clone() } } }),
+            ),
+        ] {
+            let mut document = response("3.2.0", media, content);
+            document["components"] = json!({ "schemas": { "Stamp": stamp.clone() } });
+            let (_files, diagnostics, has_errors) = compile_document(document, bigint_mode);
+            assert!(has_errors, "{label}: {diagnostics:#?}");
+            assert_eq!(
+                refused(&diagnostics),
+                [format!(
+                    "response '200' entry '{media}': the multipart item schema applies an int64 transform inside an anyOf or oneOf, and the part codec for such a union cannot type its result as the item's type; set the integer representation back to number"
+                )],
                 "{label}: {diagnostics:#?}"
             );
         }
