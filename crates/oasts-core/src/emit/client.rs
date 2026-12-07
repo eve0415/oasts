@@ -1510,7 +1510,7 @@ fn request_validation_checks(
     // A required body is always sent, so it is validated unconditionally; an optional body — or any
     // member reached through one — is skipped when absent, matching the parameter presence rule.
     // Which positions exist, and what each is called, is decided in one place for all three
-    // emitters; a position with no sound access path is declared but never called.
+    // emitters; a position the client cannot reach soundly is declared but never called.
     if let Some(body) = &operation.request_body {
         let body_access = input_member(InputMember::Body, root);
         let body_plan = plan.body_plan.as_ref();
@@ -1531,10 +1531,9 @@ fn request_validation_checks(
         )
         .then(|| format!("{body_access} != null"))
         .filter(|_| body.required);
-        let arms = match body_plan {
-            Some(BodyPlan::ContentTypeDiscriminated { arms, .. }) => arms.as_slice(),
-            _ => &[],
-        };
+        let (arms, all_concrete) = body_plan
+            .and_then(BodyPlan::discriminated_arms)
+            .unwrap_or((&[], true));
         for position in request_body_validator_positions(body, body_plan, stem) {
             let check = match &position.arm {
                 // The arm's test doubles as the presence guard, optional-chained whether or not the body is required: a missing or `null` body selects no arm.
@@ -1545,6 +1544,10 @@ fn request_validation_checks(
                     let mut scope =
                         format!("{body_access}?.contentType === {}", render_ts_string(media));
                     if !matches!(arm_plan.map(|arm| &arm.plan), Some(BodyPlan::Json { .. })) {
+                        // Beside a media range the test cannot narrow the payload to this arm's type, so its members cannot be read.
+                        if !all_concrete {
+                            continue;
+                        }
                         scope.push_str(&format!(" && {payload} != null"));
                     }
                     let arm = BodyRoot {
@@ -11236,8 +11239,8 @@ mod tests {
     }
 
     #[test]
-    fn a_form_or_positional_arm_beside_a_media_range_is_not_checked() {
-        // Beside a range every arm's `contentType` is typed `string`, so its test narrows nothing and a member read through the payload would not compile; the JSON arm, passed whole, keeps its check.
+    fn a_form_or_positional_arm_beside_a_media_range_is_declared_but_not_called() {
+        // Beside a range every arm's `contentType` is typed `string`, so its test narrows nothing and a member read through the payload would not compile; the JSON arm, passed whole, keeps its check, and every validator is still declared for direct use.
         let document = positional_document(
             json!({
                 "application/json": { "schema": { "type": "object" } },
@@ -11268,7 +11271,11 @@ mod tests {
             );
             assert_eq!(
                 exported_validators(&files, directory, "upload"),
-                ["validateUploadRequestBody"],
+                [
+                    "validateUploadRequestBody",
+                    "validateUploadRequestBodyMultipartFormDataCaption",
+                    "validateUploadRequestBodyMultipartMixedItem0",
+                ],
                 "{engine}"
             );
         }

@@ -6009,6 +6009,7 @@ pub(super) struct RequestBodyPosition<'a> {
     /// Whether the client must test the value for presence before calling.
     pub guarded: bool,
     /// The media of the content-type arm the position belongs to: the client selects the arm by testing `<root>.body.contentType` against it rather than by a presence guard, and reads the arm's payload `<root>.body.body` as `access` reads a body that is the only media.
+    /// Beside a media range every arm's `contentType` is typed `string`, which narrows nothing, so the client calls no position of a form or positional arm there, whose reads go through the payload's members; the validator is still declared for direct use.
     pub arm: Option<String>,
     /// The admitted media of a part whose media mix text and bytes: the client skips the call when the caller's `contentType` selects a byte media, whose upload the schema does not describe.
     pub uploads: Option<&'a PartMediaPlan>,
@@ -6078,8 +6079,8 @@ pub(super) fn request_body_validator_positions<'a>(
         BodyPlan::FormUrlencoded { fields, .. } | BodyPlan::Multipart { fields, .. } => {
             form_field_positions(fields, &base, body.required)
         }
-        BodyPlan::ContentTypeDiscriminated { arms, all_concrete } => {
-            discriminated_arm_positions(body, arms, *all_concrete, &base)
+        BodyPlan::ContentTypeDiscriminated { arms, .. } => {
+            discriminated_arm_positions(body, arms, &base)
         }
     }
 }
@@ -6212,12 +6213,9 @@ pub(super) fn positional_part_positions<'a>(
 ///
 /// JSON arms are named by `response_media_names`, so a lone JSON arm keeps the bare name and two or more are tagged by media.
 /// Every other arm's positions are named from `{base}{media tag}`, as that media's own body would be from `{base}`; they are bumped past any name already taken, so a JSON arm's name never moves.
-///
-/// A form or positional arm is read member by member, which the client can do only once the arm's `contentType` test narrows the payload to that arm's type; beside a media range every arm's `contentType` is typed `string`, which narrows nothing, so such an arm is checked only when every arm is concrete.
 fn discriminated_arm_positions<'a>(
     body: &'a Body,
     arms: &'a [BodyPlanArm],
-    all_concrete: bool,
     base: &str,
 ) -> Vec<RequestBodyPosition<'a>> {
     let json = arms
@@ -6263,18 +6261,13 @@ fn discriminated_arm_positions<'a>(
                 .map(|(_, position)| position)
                 .into_iter()
                 .collect(),
-            BodyPlan::FormUrlencoded { fields, .. } | BodyPlan::Multipart { fields, .. }
-                if all_concrete =>
-            {
+            BodyPlan::FormUrlencoded { fields, .. } | BodyPlan::Multipart { fields, .. } => {
                 bump_names(form_field_positions(fields, &tagged(), true), &mut used)
             }
-            BodyPlan::PositionalMultipart { parts, .. } if all_concrete => {
+            BodyPlan::PositionalMultipart { parts, .. } => {
                 bump_names(positional_part_positions(parts, &tagged(), true), &mut used)
             }
-            BodyPlan::FormUrlencoded { .. }
-            | BodyPlan::Multipart { .. }
-            | BodyPlan::PositionalMultipart { .. }
-            | BodyPlan::TopLevelText { .. }
+            BodyPlan::TopLevelText { .. }
             | BodyPlan::TopLevelBinary { .. }
             | BodyPlan::TopLevelStream { .. }
             | BodyPlan::Sequence { .. }
