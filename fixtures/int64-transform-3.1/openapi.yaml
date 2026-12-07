@@ -184,6 +184,16 @@ components:
         - type: string
           format: date-time
         - type: integer
+    CountOrLabel:
+      oneOf:
+        - type: integer
+          format: int64
+        - type: object
+          required:
+            - label
+          properties:
+            label:
+              type: string
     Reading:
       type: object
       required:
@@ -192,6 +202,7 @@ components:
         - flag
         - at
         - id
+        - choice
       properties:
         text:
           anyOf:
@@ -219,3 +230,6 @@ components:
         id:
           allOf:
             - $ref: '#/components/schemas/CounterId'
+        choice:
+          allOf:
+            - $ref: '#/components/schemas/CountOrLabel'

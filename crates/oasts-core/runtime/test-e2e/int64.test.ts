@@ -156,12 +156,12 @@ test('emitted client scopes exact revival to int64 and sends raw bytes equal {"i
   assert.equal(requiredRequest(1).body.toString("utf8"), `{"id":${EXACT_DIGITS}}`);
 });
 
-test("emitted client converts unions holding an int64 and an allOf over an int64 reference by value", async () => {
+test("emitted client converts unions holding an int64 and an allOf over a reference that may hold one by value", async () => {
   scriptRoute("POST", "/readings", {
     status: 200,
     headers: [["Content-Type", "application/json"]],
     body: Buffer.from(
-      `{"text":${EXACT_DIGITS},"entry":{"label":"x"},"flag":${EXACT_DIGITS},"at":true,"id":${EXACT_DIGITS}}`,
+      `{"text":${EXACT_DIGITS},"entry":{"label":"x"},"flag":${EXACT_DIGITS},"at":true,"id":${EXACT_DIGITS},"choice":{"label":"y"}}`,
     ),
   });
 
@@ -173,6 +173,7 @@ test("emitted client converts unions holding an int64 and an allOf over an int64
         flag: 5n,
         at: new Date("2024-01-02T03:04:05.000Z"),
         id: EXACT_INT64,
+        choice: EXACT_INT64,
       },
     }),
     "recordReading result",
@@ -180,7 +181,7 @@ test("emitted client converts unions holding an int64 and an allOf over an int64
 
   assert.equal(
     requiredRequest(0).body.toString("utf8"),
-    `{"text":"abc","entry":${EXACT_DIGITS},"flag":5,"at":"2024-01-02T03:04:05.000Z","id":${EXACT_DIGITS}}`,
+    `{"text":"abc","entry":${EXACT_DIGITS},"flag":5,"at":"2024-01-02T03:04:05.000Z","id":${EXACT_DIGITS},"choice":${EXACT_DIGITS}}`,
   );
   assert.equal(result.outcome, 200);
   assert.deepEqual(result.data, {
@@ -189,6 +190,7 @@ test("emitted client converts unions holding an int64 and an allOf over an int64
     flag: EXACT_INT64,
     at: true,
     id: EXACT_INT64,
+    choice: { label: "y" },
   });
 });
 
