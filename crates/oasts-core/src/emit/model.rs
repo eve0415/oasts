@@ -201,7 +201,7 @@ impl<'input> EmissionModel<'input> {
         if querystrings.is_empty() {
             return (caller_serialized, null_excluding);
         }
-        let projector = PrimitiveDomainProjector::new(&self.analyzed.ir);
+        let projector = PrimitiveDomainProjector::new(&self.analyzed.ir, self.config.types.integer);
         for querystring in querystrings {
             if classify_querystring_media(&querystring.media, &projector)
                 == QuerystringMediaClass::CallerSerialized
@@ -229,7 +229,7 @@ impl<'input> EmissionModel<'input> {
         if streams.is_empty() {
             return Vec::new();
         }
-        let projector = PrimitiveDomainProjector::new(&self.analyzed.ir);
+        let projector = PrimitiveDomainProjector::new(&self.analyzed.ir, self.config.types.integer);
         streams
             .into_iter()
             .filter(|media| projector.multipart_item_checked(media))

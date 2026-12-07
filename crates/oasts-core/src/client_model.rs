@@ -7,7 +7,9 @@ use std::sync::Mutex;
 use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use serde_json::Value;
 
-use crate::config::{DeepObjectEncoding, ResolvedBaseUrl, ResolvedConfig, UncheckedPolicy};
+use crate::config::{
+    DeepObjectEncoding, IntegerRepresentation, ResolvedBaseUrl, ResolvedConfig, UncheckedPolicy,
+};
 use crate::diag::{Diagnostic, DiagnosticSink, Severity};
 use crate::headers::forbidden_request_header_name;
 use crate::ir::{
@@ -34,6 +36,7 @@ use crate::response_media::{
 };
 pub use crate::response_media::{SequenceKind, StreamKind};
 use crate::semantic::Analyzed;
+use crate::transform::is_int64_site;
 
 const CODE_DEEP_OBJECT_FALSE_EXPLODE: &str = "OASTS5005";
 const CODE_CONTENT_CALLER_SERIALIZED: &str = "OASTS5006";
@@ -416,6 +419,11 @@ pub enum ScalarPartKind {
     NumberOrString,
     BooleanOrString,
     NumberOrBooleanOrString,
+    /// The number kinds where the number is an int64 under `types.integer: bigint` (`int64_counterpart`): a text matching the JSON integer grammar `-?(0|[1-9][0-9]*)` decodes to the bigint its digits spell, with no range check, and any other text is not that number.
+    Int64,
+    Int64OrBoolean,
+    Int64OrString,
+    Int64OrBooleanOrString,
 }
 
 impl ScalarPartKind {
@@ -429,7 +437,32 @@ impl ScalarPartKind {
             Self::NumberOrString => "number|string",
             Self::BooleanOrString => "boolean|string",
             Self::NumberOrBooleanOrString => "number|boolean|string",
+            Self::Int64 => "int64",
+            Self::Int64OrBoolean => "int64|boolean",
+            Self::Int64OrString => "int64|string",
+            Self::Int64OrBooleanOrString => "int64|boolean|string",
         }
+    }
+
+    /// The kind whose number is an int64, for a part whose number side is one under `types.integer: bigint` (`NumberSide::Int64`); a kind with no number keeps itself.
+    #[must_use]
+    pub fn int64_counterpart(self) -> Self {
+        match self {
+            Self::Number => Self::Int64,
+            Self::NumberOrBoolean => Self::Int64OrBoolean,
+            Self::NumberOrString => Self::Int64OrString,
+            Self::NumberOrBooleanOrString => Self::Int64OrBooleanOrString,
+            other => other,
+        }
+    }
+
+    /// Whether the number a text spells decodes to a bigint by its digits rather than to a JavaScript number.
+    #[must_use]
+    pub fn admits_int64(self) -> bool {
+        matches!(
+            self,
+            Self::Int64 | Self::Int64OrBoolean | Self::Int64OrString | Self::Int64OrBooleanOrString
+        )
     }
 
     /// Whether a text that spells no scalar decodes to itself, a string, rather than failing.
@@ -437,7 +470,11 @@ impl ScalarPartKind {
     pub fn admits_string(self) -> bool {
         matches!(
             self,
-            Self::NumberOrString | Self::BooleanOrString | Self::NumberOrBooleanOrString
+            Self::NumberOrString
+                | Self::BooleanOrString
+                | Self::NumberOrBooleanOrString
+                | Self::Int64OrString
+                | Self::Int64OrBooleanOrString
         )
     }
 
@@ -458,6 +495,8 @@ impl ScalarPartKind {
                 | Self::NumberOrBoolean
                 | Self::BooleanOrString
                 | Self::NumberOrBooleanOrString
+                | Self::Int64OrBoolean
+                | Self::Int64OrBooleanOrString
         )
     }
 }
@@ -866,7 +905,7 @@ pub fn build_client_model(
         .client
         .as_ref()
         .expect("the client model runs only when the client artifact is enabled");
-    let projector = PrimitiveDomainProjector::new(&analyzed.ir);
+    let projector = PrimitiveDomainProjector::new(&analyzed.ir, config.types.integer);
     let deep_object = config.compat.deep_object_encoding;
     let oas_version = analyzed.ir.version;
     diagnose_security_schemes(&analyzed.ir, sink);
@@ -3466,7 +3505,8 @@ fn part_forms(part: &SchemaNode, projector: &PrimitiveDomainProjector<'_>) -> Pa
             let text_side = Domain(domain.0 & !structured.0);
             PartForms::Mixed {
                 text_scalar: scalar_kind_of(text_side)
-                    .or_else(|| closed_string_kind(part, text_side, projector)),
+                    .or_else(|| closed_string_kind(part, text_side, projector))
+                    .map(|kind| projector.number_side_kind(part, kind)),
             }
         }
         Projection::Known(_) | Projection::Unsupported => PartForms::Other,
@@ -3646,7 +3686,9 @@ fn scalar_part_kind(
     let Projection::Known(domain) = projector.project(part) else {
         return None;
     };
-    scalar_kind_of(domain).or_else(|| closed_string_kind(part, domain, projector))
+    scalar_kind_of(domain)
+        .or_else(|| closed_string_kind(part, domain, projector))
+        .map(|kind| projector.number_side_kind(part, kind))
 }
 
 /// The scalar a text part whose value admits `domain`, a string among it, carries when every string `part` admits is closed (`StringSide::Closed`): a number or a boolean beside strings that are an `enum`/`const` literal set or a `format` whose grammar excludes every number and boolean text, so a text spelling a scalar is that scalar (OAS 3.2 §4.24.4.2: a subschema inspected leaves no ambiguity to resolve) and any other text is one of the strings.
@@ -3674,7 +3716,7 @@ fn closed_string_kind(
     matches!(projector.string_side(part), StringSide::Closed(_)).then_some(kind)
 }
 
-/// The string literals a part carrying `kind` admits that its scalar rule or the text `null` would otherwise take, in order: a JSON number token beside a number, `true` or `false` beside a boolean, and `null`, each of which the receiving side keeps as that string; empty for a kind that admits no string.
+/// The string literals a part carrying `kind` admits that its scalar rule or the text `null` would otherwise take, in order: a JSON number token beside a number, an integer token beside an int64, `true` or `false` beside a boolean, and `null`, each of which the receiving side keeps as that string; empty for a kind that admits no string.
 fn closed_string_literals(
     part: &SchemaNode,
     kind: Option<ScalarPartKind>,
@@ -3691,9 +3733,20 @@ fn closed_string_literals(
         .filter(|literal| {
             literal == "null"
                 || (kind.admits_number() && is_json_number_token(literal))
+                || (kind.admits_int64() && is_int64_token(literal))
                 || (kind.admits_boolean() && (literal == "true" || literal == "false"))
         })
         .collect()
+}
+
+/// Whether `text` is exactly an integer in the JSON number grammar, `-?(0|[1-9][0-9]*)`, the runtime's `SCALAR_PART_INT64`.
+fn is_int64_token(text: &str) -> bool {
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    match digits.as_bytes() {
+        [b'0'] => true,
+        [b'1'..=b'9', rest @ ..] => rest.iter().all(u8::is_ascii_digit),
+        _ => false,
+    }
 }
 
 /// Whether `text` is exactly the JSON number token (RFC 8259 §6), `-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?`, the runtime's `SCALAR_PART_NUMBER`.
@@ -7973,6 +8026,42 @@ pub(crate) struct PrimitiveDomainProjector<'ir> {
     domains: Vec<Projection>,
     /// The `string_side` of each `$ref` target the walk has reached, by schema index (`string_side_within`).
     string_sides: Mutex<HashMap<usize, Option<StringSide>>>,
+    /// How an int64 schema is represented, which decides whether a text part's number decodes to a bigint (`number_side_kind`).
+    integer: IntegerRepresentation,
+}
+
+/// The numbers a schema admits, as far as a text part's number reading needs (`PrimitiveDomainProjector::number_side`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NumberSide {
+    /// No number at all.
+    Absent,
+    /// Only numbers a JavaScript number carries.
+    Number,
+    /// Only int64 numbers under `types.integer: bigint`, which a bigint carries.
+    Int64,
+    /// Both, as in `anyOf: [{type: integer, format: int64}, {type: integer}]`, which no one reading of a text serves.
+    Mixed,
+}
+
+impl NumberSide {
+    /// The numbers either of two schemas admits, as `anyOf` and `oneOf` read their branches.
+    fn union(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Absent, side) | (side, Self::Absent) => side,
+            (left, right) if left == right => left,
+            _ => Self::Mixed,
+        }
+    }
+
+    /// The numbers both of two schemas admit, as `allOf` reads its branches: an int64 branch converts the merged value, whatever number the branches beside it admit.
+    fn intersect(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Mixed, _) | (_, Self::Mixed) => Self::Mixed,
+            (Self::Int64, _) | (_, Self::Int64) => Self::Int64,
+            (Self::Number, _) | (_, Self::Number) => Self::Number,
+            (Self::Absent, Self::Absent) => Self::Absent,
+        }
+    }
 }
 
 impl MultipartItemChecks for PrimitiveDomainProjector<'_> {
@@ -8118,7 +8207,7 @@ impl ResponseMediaProjector for PrimitiveDomainProjector<'_> {
 }
 
 impl<'ir> PrimitiveDomainProjector<'ir> {
-    pub(crate) fn new(ir: &'ir Ir) -> Self {
+    pub(crate) fn new(ir: &'ir Ir, integer: IntegerRepresentation) -> Self {
         let schemas = ir.schemas.as_slice();
         if schemas.is_empty() {
             return Self {
@@ -8126,6 +8215,7 @@ impl<'ir> PrimitiveDomainProjector<'ir> {
                 indices: HashMap::new(),
                 domains: Vec::new(),
                 string_sides: Mutex::new(HashMap::new()),
+                integer,
             };
         }
         let mut indices = HashMap::with_capacity(schemas.len());
@@ -8196,6 +8286,7 @@ impl<'ir> PrimitiveDomainProjector<'ir> {
             indices,
             domains,
             string_sides: Mutex::new(HashMap::new()),
+            integer,
         }
     }
 
@@ -8318,6 +8409,74 @@ impl<'ir> PrimitiveDomainProjector<'ir> {
             SchemaNode::Any { .. } | SchemaNode::Unknown { .. } => StringSide::Open,
         };
         Some(side.within_lengths(schema.meta().string_constraints.as_deref()))
+    }
+
+    /// `kind`, the scalar a text part of `part` carries, with its number read as an int64 where every number `part` admits is one under `types.integer: bigint` (`NumberSide::Int64`), as a JSON body of the same schema decodes it; a part admitting both kinds of number keeps reading a JavaScript number.
+    fn number_side_kind(&self, part: &SchemaNode, kind: ScalarPartKind) -> ScalarPartKind {
+        if self.integer == IntegerRepresentation::Bigint
+            && self.number_side(part, &mut HashSet::new()) == NumberSide::Int64
+        {
+            kind.int64_counterpart()
+        } else {
+            kind
+        }
+    }
+
+    /// The numbers `schema` admits (`NumberSide`), through `$ref`s and every composition, never into a property or an item: an int64 is the schema `types.integer: bigint` converts (`is_int64_site`), so an int64 `enum` or `const` and a typeless literal set are numbers. A `$ref` already on `path` adds nothing, since its numbers are the ones the walk is reading.
+    fn number_side(&self, schema: &SchemaNode, path: &mut HashSet<usize>) -> NumberSide {
+        match schema {
+            SchemaNode::Ref { target, .. } => {
+                let Some(index) =
+                    schema_index(&self.indices, &target.source_id, &target.json_pointer)
+                else {
+                    return NumberSide::Absent;
+                };
+                if !path.insert(index) {
+                    return NumberSide::Absent;
+                }
+                let side = self.schemas.get(index).map_or(NumberSide::Absent, |named| {
+                    self.number_side(&named.schema, path)
+                });
+                path.remove(&index);
+                side
+            }
+            _ if is_int64_site(schema) => NumberSide::Int64,
+            SchemaNode::Primitive {
+                ty: PrimitiveType::Integer | PrimitiveType::Number,
+                ..
+            } => NumberSide::Number,
+            SchemaNode::Finite {
+                enum_values,
+                const_value,
+                ..
+            } => {
+                if enum_values
+                    .iter()
+                    .flatten()
+                    .chain(const_value)
+                    .any(Value::is_number)
+                {
+                    NumberSide::Number
+                } else {
+                    NumberSide::Absent
+                }
+            }
+            SchemaNode::AllOf { branches, .. } => branches
+                .iter()
+                .map(|branch| self.number_side(branch, path))
+                .fold(NumberSide::Absent, NumberSide::intersect),
+            SchemaNode::OneOf { branches, .. } | SchemaNode::AnyOf { branches, .. } => branches
+                .iter()
+                .map(|branch| self.number_side(branch, path))
+                .fold(NumberSide::Absent, NumberSide::union),
+            SchemaNode::Primitive { .. }
+            | SchemaNode::Object { .. }
+            | SchemaNode::Array { .. }
+            | SchemaNode::Tuple { .. }
+            | SchemaNode::Never { .. }
+            | SchemaNode::Any { .. }
+            | SchemaNode::Unknown { .. } => NumberSide::Absent,
+        }
     }
 
     /// Whether the value may be an array or an object: true unless the schema is proven to admit only scalars, so a schema the projection cannot read counts as one that may.
@@ -9489,7 +9648,7 @@ mod tests {
             .as_ref()
             .expect("request body")
             .media_types[0];
-        let projector = PrimitiveDomainProjector::new(&analyzed.ir);
+        let projector = PrimitiveDomainProjector::new(&analyzed.ir, IntegerRepresentation::Number);
         let properties = collect_form_properties(&media.schema, &projector)
             .expect("composed form properties")
             .into_iter()
@@ -9548,7 +9707,7 @@ mod tests {
             .as_ref()
             .expect("request body")
             .media_types[0];
-        let projector = PrimitiveDomainProjector::new(&analyzed.ir);
+        let projector = PrimitiveDomainProjector::new(&analyzed.ir, IntegerRepresentation::Number);
         let mut properties = collect_form_properties(&media.schema, &projector)
             .expect("composed form properties")
             .into_iter()
@@ -9609,7 +9768,7 @@ mod tests {
             .as_ref()
             .expect("request body")
             .media_types[0];
-        let projector = PrimitiveDomainProjector::new(&analyzed.ir);
+        let projector = PrimitiveDomainProjector::new(&analyzed.ir, IntegerRepresentation::Number);
         let properties = collect_form_properties(&media.schema, &projector)
             .expect("composed form properties")
             .into_iter()
@@ -9648,7 +9807,7 @@ mod tests {
             .as_ref()
             .expect("request body")
             .media_types[0];
-        let projector = PrimitiveDomainProjector::new(&analyzed.ir);
+        let projector = PrimitiveDomainProjector::new(&analyzed.ir, IntegerRepresentation::Number);
         let properties = collect_form_properties(&media.schema, &projector)
             .expect("composed form properties")
             .into_iter()
@@ -9914,7 +10073,8 @@ mod tests {
             meta: SchemaMeta::default(),
         };
         let empty_ir = Ir::default();
-        let empty_projector = PrimitiveDomainProjector::new(&empty_ir);
+        let empty_projector =
+            PrimitiveDomainProjector::new(&empty_ir, IntegerRepresentation::Number);
         assert!(
             collect_form_properties_inner(&missing, &empty_projector, &mut HashSet::new())
                 .expect("missing refs are total")
@@ -9930,6 +10090,7 @@ mod tests {
             indices: invalid_indices,
             domains: Vec::new(),
             string_sides: Mutex::new(HashMap::new()),
+            integer: IntegerRepresentation::Number,
         };
         assert!(
             collect_form_properties_inner(&missing, &invalid_projector, &mut HashSet::new())
@@ -9954,7 +10115,8 @@ mod tests {
             }],
             ..Ir::default()
         };
-        let cycle_projector = PrimitiveDomainProjector::new(&cycle_ir);
+        let cycle_projector =
+            PrimitiveDomainProjector::new(&cycle_ir, IntegerRepresentation::Number);
         let mut visiting = HashSet::new();
         visiting.insert(0);
         assert!(
@@ -10939,6 +11101,178 @@ mod tests {
     }
 
     #[test]
+    fn an_int64_text_part_reads_its_number_as_an_int64_under_the_bigint_representation() {
+        let int64 = || json!({ "type": "integer", "format": "int64" });
+        let properties = json!({
+            "count": int64(),
+            "referenced": { "$ref": "#/components/schemas/Count" },
+            "nullable": { "type": ["integer", "null"], "format": "int64" },
+            "maybe": { "anyOf": [int64(), { "type": "null" }] },
+            "merged": { "allOf": [{ "$ref": "#/components/schemas/Count" }, { "type": "integer", "minimum": 0 }] },
+            "flag": { "anyOf": [int64(), { "type": "boolean" }] },
+            "mode": { "anyOf": [int64(), { "type": "string", "enum": ["auto", "5", "1.5", "true", "null"] }] },
+            "any": { "anyOf": [int64(), { "type": "boolean" }, { "type": "string", "enum": ["auto", "1", "false"] }] },
+            "counts": { "type": "array", "items": int64() },
+            "level": { "type": "integer", "format": "int64", "enum": [1, 2] },
+            "constant": { "type": "integer", "format": "int64", "const": 1 },
+            "typeless": { "enum": [1, 2] },
+            "int32": { "type": "integer", "format": "int32" },
+            "mixed": { "anyOf": [int64(), { "type": "number" }] },
+            "toggle": { "type": "boolean" }
+        });
+        let content = json!({ "schema": { "type": "object", "properties": properties } });
+        let document = json!({
+            "openapi": "3.1.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": { "/tally": { "post": {
+                "requestBody": { "content": { "multipart/form-data": content } },
+                "responses": { "200": { "description": "ok", "content": { "multipart/form-data": content } } }
+            } } },
+            "components": { "schemas": { "Count": int64() } }
+        });
+        let kinds = |integer: IntegerRepresentation| {
+            let (_temp, analyzed, mut config) = analyzed(
+                &document,
+                json!({ "authEnforcement": "types", "baseUrl": { "source": "runtime" } }),
+            );
+            config.types.integer = integer;
+            let mut sink = DiagnosticSink::new();
+            let model = build_client_model(&analyzed, &config, &mut sink);
+            assert!(!sink.has_errors(), "{:#?}", sink.as_slice());
+            let operation = &model.operations[0];
+            let sent = operation
+                .body_plan
+                .as_ref()
+                .and_then(BodyPlan::multipart_fields)
+                .expect("a multipart body")
+                .iter()
+                .map(|field| {
+                    (
+                        field.name.clone(),
+                        field.scalar,
+                        field.scalar_literals.clone(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let Some(MultipartResponsePlan::Named(received)) =
+                &operation.response_table[0].media[0].multipart
+            else {
+                panic!("a named multipart response");
+            };
+            let received = received
+                .parts
+                .iter()
+                .map(|part| {
+                    (
+                        part.name.clone(),
+                        part.shape.scalar,
+                        part.shape.scalar_literals.clone(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            // The sending side's plan, which the MSW handlers decode by, and the receiving side's agree on every part.
+            assert_eq!(sent, received);
+            received
+        };
+        let expected = |int64: [ScalarPartKind; 4]| {
+            let [plain, or_boolean, or_string, or_both] = int64;
+            let none = Vec::<String>::new;
+            vec![
+                ("count".to_owned(), Some(plain), none()),
+                ("referenced".to_owned(), Some(plain), none()),
+                ("nullable".to_owned(), Some(plain), none()),
+                ("maybe".to_owned(), Some(plain), none()),
+                ("merged".to_owned(), Some(plain), none()),
+                ("flag".to_owned(), Some(or_boolean), none()),
+                (
+                    "mode".to_owned(),
+                    Some(or_string),
+                    if or_string == ScalarPartKind::Int64OrString {
+                        vec!["5".to_owned(), "null".to_owned()]
+                    } else {
+                        vec!["1.5".to_owned(), "5".to_owned(), "null".to_owned()]
+                    },
+                ),
+                (
+                    "any".to_owned(),
+                    Some(or_both),
+                    vec!["1".to_owned(), "false".to_owned()],
+                ),
+                ("counts".to_owned(), Some(plain), none()),
+                // An int64 `enum` or `const` and a typeless literal set are numbers under every representation, as their JSON bodies are.
+                ("level".to_owned(), Some(ScalarPartKind::Number), none()),
+                ("constant".to_owned(), Some(ScalarPartKind::Number), none()),
+                ("typeless".to_owned(), Some(ScalarPartKind::Number), none()),
+                ("int32".to_owned(), Some(ScalarPartKind::Number), none()),
+                // A part admitting both kinds of number has no one reading, and its union is refused (OASTS4301).
+                ("mixed".to_owned(), Some(ScalarPartKind::Number), none()),
+                ("toggle".to_owned(), Some(ScalarPartKind::Boolean), none()),
+            ]
+        };
+        assert_eq!(
+            kinds(IntegerRepresentation::Bigint),
+            expected([
+                ScalarPartKind::Int64,
+                ScalarPartKind::Int64OrBoolean,
+                ScalarPartKind::Int64OrString,
+                ScalarPartKind::Int64OrBooleanOrString,
+            ])
+        );
+        assert_eq!(
+            kinds(IntegerRepresentation::Number),
+            expected([
+                ScalarPartKind::Number,
+                ScalarPartKind::NumberOrBoolean,
+                ScalarPartKind::NumberOrString,
+                ScalarPartKind::NumberOrBooleanOrString,
+            ])
+        );
+    }
+
+    #[test]
+    fn int64_kinds_spell_their_runtime_names() {
+        assert_eq!(
+            [
+                ScalarPartKind::Int64,
+                ScalarPartKind::Int64OrBoolean,
+                ScalarPartKind::Int64OrString,
+                ScalarPartKind::Int64OrBooleanOrString,
+            ]
+            .map(ScalarPartKind::as_str),
+            [
+                "int64",
+                "int64|boolean",
+                "int64|string",
+                "int64|boolean|string"
+            ]
+        );
+        // A kind with no number has no int64 counterpart.
+        for kind in [
+            ScalarPartKind::Boolean,
+            ScalarPartKind::BooleanOrString,
+            ScalarPartKind::Never,
+        ] {
+            assert_eq!(kind.int64_counterpart(), kind);
+        }
+        for (text, accepted) in [
+            ("0", true),
+            ("-0", true),
+            ("9223372036854775808", true),
+            ("-12", true),
+            ("007", false),
+            ("+1", false),
+            ("1.5", false),
+            ("1e3", false),
+            ("-", false),
+            ("", false),
+            (" 1", false),
+            ("0x1f", false),
+        ] {
+            assert_eq!(is_int64_token(text), accepted, "{text:?}");
+        }
+    }
+
+    #[test]
     fn a_multipart_part_carried_as_bytes_keeps_its_schema_type_when_received() {
         // A typeless part admitting only null is carried as bytes, never as text, so it converts no text and keeps `null` in its type.
         let document = json!({
@@ -11826,7 +12160,7 @@ mod tests {
     #[test]
     fn a_positional_part_carries_a_whole_array_value() {
         let ir = Ir::default();
-        let projector = PrimitiveDomainProjector::new(&ir);
+        let projector = PrimitiveDomainProjector::new(&ir, IntegerRepresentation::Number);
         let array = |items: SchemaNode| SchemaNode::Array {
             items: Box::new(items),
             finite: None,
@@ -11946,7 +12280,7 @@ mod tests {
     #[test]
     fn client_model_helper_edges_are_total() {
         let empty_ir = Ir::default();
-        let projector = PrimitiveDomainProjector::new(&empty_ir);
+        let projector = PrimitiveDomainProjector::new(&empty_ir, IntegerRepresentation::Number);
         assert!(build_body_plan(&[], &projector).is_none());
         let any_media = classifier_media("multipart/form-data", false);
         assert!(form_fields(&any_media, FieldFraming::ByName, &projector).is_empty());
@@ -12261,7 +12595,8 @@ mod tests {
             ],
             ..Ir::default()
         };
-        let cycle_projector = PrimitiveDomainProjector::new(&cycle_ir);
+        let cycle_projector =
+            PrimitiveDomainProjector::new(&cycle_ir, IntegerRepresentation::Number);
         assert_eq!(
             cycle_projector.project(&cycle_ir.schemas[0].schema),
             Projection::Known(Domain::FULL)
@@ -12441,7 +12776,7 @@ mod tests {
             if reversed {
                 ir.schemas.reverse();
             }
-            let projector = PrimitiveDomainProjector::new(&ir);
+            let projector = PrimitiveDomainProjector::new(&ir, IntegerRepresentation::Number);
 
             assert_eq!(projector.domains.len(), LENGTH);
             assert!(
@@ -12457,7 +12792,7 @@ mod tests {
     fn primitive_projection_worklist_propagates_unsupported_targets() {
         const LENGTH: usize = 4096;
         let ir = projection_chain(LENGTH, true);
-        let projector = PrimitiveDomainProjector::new(&ir);
+        let projector = PrimitiveDomainProjector::new(&ir, IntegerRepresentation::Number);
 
         assert!(
             projector
@@ -12497,7 +12832,7 @@ mod tests {
             ],
             ..Ir::default()
         };
-        let projector = PrimitiveDomainProjector::new(&ir);
+        let projector = PrimitiveDomainProjector::new(&ir, IntegerRepresentation::Number);
 
         assert!(
             projector
@@ -12577,7 +12912,7 @@ mod tests {
             ],
             ..Ir::default()
         };
-        let projector = PrimitiveDomainProjector::new(&ir);
+        let projector = PrimitiveDomainProjector::new(&ir, IntegerRepresentation::Number);
 
         assert_eq!(
             projector.domains,
@@ -12628,7 +12963,7 @@ mod tests {
         );
         let response_schema = &analyzed.ir.operations[0].responses[0].media_types[0].schema;
         assert!(matches!(response_schema, SchemaNode::Ref { .. }));
-        let projector = PrimitiveDomainProjector::new(&analyzed.ir);
+        let projector = PrimitiveDomainProjector::new(&analyzed.ir, IntegerRepresentation::Number);
 
         assert_eq!(
             projector.project(response_schema),
@@ -12660,7 +12995,7 @@ mod tests {
     #[test]
     fn response_classifier_matches_every_frozen_classifier_class() {
         let ir = Ir::default();
-        let projector = PrimitiveDomainProjector::new(&ir);
+        let projector = PrimitiveDomainProjector::new(&ir, IntegerRepresentation::Number);
         for (media, marked, expected) in [
             (
                 "text/event-stream",
@@ -24691,7 +25026,7 @@ mod tests {
     #[test]
     fn closed_string_literals_are_none_where_the_schema_closes_no_string() {
         let ir = Ir::default();
-        let projector = PrimitiveDomainProjector::new(&ir);
+        let projector = PrimitiveDomainProjector::new(&ir, IntegerRepresentation::Number);
         let string = |enum_values: Option<Vec<Value>>| SchemaNode::Primitive {
             ty: PrimitiveType::String,
             format: None,

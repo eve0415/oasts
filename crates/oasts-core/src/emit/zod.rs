@@ -116,7 +116,7 @@ pub(crate) fn emit_zod_from_model(
     // Built once per document, never per operation: this indexes every schema in the IR and
     // walks each one's projection dependencies, so constructing it inside the operation loop
     // would make request-body planning cost O(operations x schemas).
-    let projector = PrimitiveDomainProjector::new(&analyzed.ir);
+    let projector = PrimitiveDomainProjector::new(&analyzed.ir, model.config.types.integer);
     let mut rejects = Vec::new();
     let target = DescriptorTarget {
         dir: model.dirs.zod,
