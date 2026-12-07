@@ -13449,11 +13449,17 @@ mod tests {
         json!({
             "openapi": "3.2.0",
             "info": { "title": "t", "version": "1" },
-            "components": { "schemas": { "Event": {
-                "type": "object",
-                "required": ["data"],
-                "properties": { "data": { "type": "string" }, "id": { "type": "integer" } }
-            } } },
+            "components": { "schemas": {
+                "Event": {
+                    "type": "object",
+                    "required": ["data"],
+                    "properties": { "data": { "type": "string" }, "id": { "type": "integer" } }
+                },
+                "Chain": { "anyOf": [
+                    { "properties": { "id": { "type": "integer" } } },
+                    { "$ref": "#/components/schemas/Chain" }
+                ] }
+            } },
             "paths": paths
         })
     }
@@ -13512,6 +13518,24 @@ mod tests {
                 string_id(json!({ "type": "integer", "format": "int64" })),
                 Some("\"number\""),
             ),
+            // One `allOf` branch declaring the `id` decides it, and none leaves it the field text.
+            (
+                json!({ "allOf": [
+                    { "$ref": "#/components/schemas/Event" },
+                    { "required": ["data"] }
+                ] }),
+                Some("\"number\""),
+            ),
+            (
+                json!({ "allOf": [{ "required": ["data"] }, { "properties": { "data": { "type": "string" } } }] }),
+                None,
+            ),
+            // A branch admitting no object, or one that only reaches its own schema again, declares no `id`.
+            (
+                json!({ "anyOf": [{ "properties": { "id": { "type": "integer" } } }, { "type": "null" }] }),
+                None,
+            ),
+            (json!({ "$ref": "#/components/schemas/Chain" }), None),
         ];
         let items = rows
             .iter()
