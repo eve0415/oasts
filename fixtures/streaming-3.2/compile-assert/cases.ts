@@ -141,12 +141,19 @@ type AssertStampsHandlerBody = Expect<
 >;
 
 // 7. A text-data event whose item schema types its `id` yields that `id` as the schema types it, and a sender, the client or an MSW resolver, supplies it so rather than as a string.
-type TypedIdEventShape = { data: string; event?: string; retry?: number };
+type TypedIdEventShape = {
+  data: string;
+  event?: string;
+  id?: string | number | boolean | bigint;
+  retry?: number;
+};
 type AssertTypedIdEvent = Expect<Equal<WatchCountersResponse200, AsyncIterable<Counter>>>;
 type AssertTypedIdNumber = Expect<Equal<Counter["id"], number | undefined>>;
 export const publishesANumberedEvent: PublishCountersInput["body"] = [{ data: "x", id: 7 }];
 // @ts-expect-error A typed `id` takes the number, not its text.
 export const publishesATextId: PublishCountersInput["body"] = [{ data: "x", id: "7" }];
+// @ts-expect-error Nor `null`, which its schema admits but no event text carries.
+export const publishesANullId: PublishCountersInput["body"] = [{ data: "x", id: null }];
 type AssertTypedIdHandlerBody = Expect<
   Equal<
     WatchCountersResponse["body"],

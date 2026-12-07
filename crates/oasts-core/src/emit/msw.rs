@@ -9117,7 +9117,7 @@ paths:
         assert!(diagnostics.is_empty(), "{diagnostics:#?}");
         let counters = generated(&files, "msw/handlers/watchcounters.ts");
         assert!(
-            counters.contains("AsyncIterable<({\n      data: string;\n      id?: number;\n    }) & { data: string; event?: string; retry?: number }> | Iterable<({\n      data: string;\n      id?: number;\n    }) & { data: string; event?: string; retry?: number }> }"),
+            counters.contains("AsyncIterable<({\n      data: string;\n      id?: number;\n    }) & { data: string; event?: string; id?: string | number | boolean | bigint; retry?: number }> | Iterable<({\n      data: string;\n      id?: number;\n    }) & { data: string; event?: string; id?: string | number | boolean | bigint; retry?: number }> }"),
             "{counters}"
         );
     }

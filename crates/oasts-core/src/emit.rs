@@ -549,8 +549,9 @@ pub(super) enum SequenceSide {
 
 /// The event members the text-data frame encoders check: a string `data`, and `event`, `id` and `retry` of their framed types when present.
 const SSE_TEXT_EVENT_SHAPE: &str = "{ data: string; event?: string; id?: string; retry?: number }";
-/// The same members for an event whose item schema types its `id`, which the encoders write as the text of that scalar, so the item schema alone types it.
-const SSE_TYPED_ID_EVENT_SHAPE: &str = "{ data: string; event?: string; retry?: number }";
+/// The same members for an event whose item schema types its `id`, which the encoders write as the text of that scalar: joined with the schema's own `id`, it keeps only the scalars they write, so a `null` the schema admits is refused.
+const SSE_TYPED_ID_EVENT_SHAPE: &str =
+    "{ data: string; event?: string; id?: string | number | boolean | bigint; retry?: number }";
 
 /// The discriminators, by source, whose property an `allOf` sibling of their union requires.
 struct ConjoinedRequirements(HashSet<SourceRef>);
@@ -14825,14 +14826,14 @@ mod tests {
         let inline = file("sendinline");
         assert!(
             inline.contains(
-                "  body: ReadableStream<Uint8Array> | AsyncIterable<({\n    id?: number;\n  }) & { data: string; event?: string; retry?: number }> | Iterable<({\n    id?: number;\n  }) & { data: string; event?: string; retry?: number }>;\n"
+                "  body: ReadableStream<Uint8Array> | AsyncIterable<({\n    id?: number;\n  }) & { data: string; event?: string; id?: string | number | boolean | bigint; retry?: number }> | Iterable<({\n    id?: number;\n  }) & { data: string; event?: string; id?: string | number | boolean | bigint; retry?: number }>;\n"
             ),
             "{inline}"
         );
         let referenced = file("sendreferenced");
         assert!(
             referenced.contains(
-                "  body: ReadableStream<Uint8Array> | AsyncIterable<(Counter) & { data: string; event?: string; retry?: number }> | Iterable<(Counter) & { data: string; event?: string; retry?: number }>;\n"
+                "  body: ReadableStream<Uint8Array> | AsyncIterable<(Counter) & { data: string; event?: string; id?: string | number | boolean | bigint; retry?: number }> | Iterable<(Counter) & { data: string; event?: string; id?: string | number | boolean | bigint; retry?: number }>;\n"
             ),
             "{referenced}"
         );

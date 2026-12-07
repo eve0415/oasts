@@ -191,7 +191,7 @@ paths:
             text/event-stream:
               itemSchema:
                 $ref: '#/components/schemas/Counter'
-  # The same events as a request body, whose caller supplies each `id` as a number.
+  # Text-data events as a request body, whose caller supplies each `id` as a number and never as `null`, which the encoder cannot write although the schema admits it.
   /counters/publish:
     post:
       operationId: publishCounters
@@ -200,7 +200,16 @@ paths:
         content:
           text/event-stream:
             itemSchema:
-              $ref: '#/components/schemas/Counter'
+              type: object
+              required:
+                - data
+              properties:
+                data:
+                  type: string
+                id:
+                  type:
+                    - integer
+                    - 'null'
       responses:
         '204':
           description: Accepted.
