@@ -250,6 +250,7 @@ A `boundary` declared on any of these media types is left out of the type and ig
 In every OpenAPI version, a part whose `contentType` names a `multipart/*` type that a `multipart/*` or `*/*` range matches needs a boundary RFC 2046 §5.1.1 allows as well, or the call fails with `outcome: "request-encode"`; the `multipart/*` range is typed `` `multipart/${string}; boundary=${string}` ``, while a `*/*` member stays a `string`, so there only the call checks it.
 This is stricter than a request body's `multipart/*` or `*/*` key described above, where a selected type with no boundary is still sent.
 An MSW handler streaming a response holds each part its resolver frames to the same rules.
+On a part sent by position, nested or streamed whose schema constrains nothing, under a list such as `multipart/mixed, */*` or `multipart/mixed, multipart/*`, a `contentType` naming `multipart/mixed` selects the concrete media, which carries bytes, so a string body sent under it fails with `outcome: "request-encode"`; the type cannot exclude that pairing, because the range's member admits the same `contentType` with a string body.
 
 ## One module per operation, or one object
 
