@@ -12,16 +12,17 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::composition::lower_uninhabitable_all_ofs;
 use crate::config::{
-    EnumExtensions, EnumMemberCase, EnumRepresentation, FileCase, NamingConfig, OperationCase,
-    ResolvedConfig, TypesConfig,
+    EnumExtensions, EnumMemberCase, EnumRepresentation, FileCase, IntegerRepresentation,
+    NamingConfig, OperationCase, ResolvedConfig, TypesConfig,
 };
 use crate::diag::{
     Diagnostic, DiagnosticSink, NamingOverrideNamespace, NamingOverrideSuggestion, Severity,
 };
 use crate::ir::{
     AdditionalMethod, AdditionalProperties, Callback, ExclusiveBound, FixedMethod, Ir, LinkTarget,
-    MethodKind, NamedSchema, OasVersion, Operation, ParamLocation, SchemaMeta, SchemaNode,
-    SegmentPart, SourceRef, TupleRest, Webhook, finite_parts, is_root_component_pointer,
+    MethodKind, NamedSchema, OasVersion, Operation, ParamLocation, PrimitiveType, SchemaMeta,
+    SchemaNode, SegmentPart, SourceRef, TupleRest, Webhook, finite_parts,
+    is_root_component_pointer,
 };
 use crate::num::{finite_binary64, first_number_outside_binary64, render_number};
 
@@ -1910,16 +1911,41 @@ fn analyze_schema_enums(schema: &SchemaNode, analysis: &mut EnumAnalysis<'_, '_>
     validate_annotation_domain(schema.meta(), analysis.sink);
     match schema {
         SchemaNode::Primitive {
+            ty,
+            format,
             enum_values,
             const_value,
             meta,
             ..
-        } => analyze_finite_values(enum_values.as_deref(), const_value.as_ref(), meta, analysis),
+        } => {
+            // An int64 enum or const is no transform site, so its members stay numbers under the bigint representation too, and a member binary64 cannot hold is refused under both.
+            let numbers = if *ty == PrimitiveType::Integer
+                && format.as_deref() == Some("int64")
+                && analysis.types.integer == IntegerRepresentation::Bigint
+            {
+                NumericMembers::Int64UnderBigint
+            } else {
+                NumericMembers::Binary64
+            };
+            analyze_finite_values(
+                enum_values.as_deref(),
+                const_value.as_ref(),
+                meta,
+                numbers,
+                analysis,
+            );
+        }
         SchemaNode::Finite {
             enum_values,
             const_value,
             meta,
-        } => analyze_finite_values(enum_values.as_deref(), const_value.as_ref(), meta, analysis),
+        } => analyze_finite_values(
+            enum_values.as_deref(),
+            const_value.as_ref(),
+            meta,
+            NumericMembers::Binary64,
+            analysis,
+        ),
         SchemaNode::Object {
             properties,
             additional_properties,
@@ -1928,7 +1954,13 @@ fn analyze_schema_enums(schema: &SchemaNode, analysis: &mut EnumAnalysis<'_, '_>
             ..
         } => {
             let (enum_values, const_value) = finite_parts(finite);
-            analyze_finite_values(enum_values, const_value, meta, analysis);
+            analyze_finite_values(
+                enum_values,
+                const_value,
+                meta,
+                NumericMembers::Binary64,
+                analysis,
+            );
             for (_, property, _) in properties {
                 analyze_schema_enums(property, analysis);
             }
@@ -1947,7 +1979,13 @@ fn analyze_schema_enums(schema: &SchemaNode, analysis: &mut EnumAnalysis<'_, '_>
             ..
         } => {
             let (enum_values, const_value) = finite_parts(finite);
-            analyze_finite_values(enum_values, const_value, meta, analysis);
+            analyze_finite_values(
+                enum_values,
+                const_value,
+                meta,
+                NumericMembers::Binary64,
+                analysis,
+            );
             analyze_schema_enums(items, analysis);
         }
         SchemaNode::Tuple {
@@ -1957,7 +1995,13 @@ fn analyze_schema_enums(schema: &SchemaNode, analysis: &mut EnumAnalysis<'_, '_>
             meta,
         } => {
             let (enum_values, const_value) = finite_parts(finite);
-            analyze_finite_values(enum_values, const_value, meta, analysis);
+            analyze_finite_values(
+                enum_values,
+                const_value,
+                meta,
+                NumericMembers::Binary64,
+                analysis,
+            );
             for item in prefix_items {
                 analyze_schema_enums(item, analysis);
             }
@@ -2073,10 +2117,20 @@ fn validate_annotation_domain(meta: &SchemaMeta, sink: &mut DiagnosticSink) {
     }
 }
 
+/// What a schema's numeric `enum` and `const` members render as, which decides how a member
+/// binary64 cannot hold is explained.
+#[derive(Clone, Copy)]
+enum NumericMembers {
+    Binary64,
+    /// An int64 schema under `types.integer: bigint`, whose members are still numbers.
+    Int64UnderBigint,
+}
+
 fn analyze_finite_values(
     enum_values: Option<&[Value]>,
     const_value: Option<&Value>,
     meta: &SchemaMeta,
+    numbers: NumericMembers,
     analysis: &mut EnumAnalysis<'_, '_>,
 ) {
     if enum_values.is_none() && const_value.is_none() && meta.enum_extensions.is_none() {
@@ -2099,10 +2153,16 @@ fn analyze_finite_values(
                 ),
             }
         }
-        validate_numeric_members(values, meta, true, analysis.sink);
+        validate_numeric_members(values, meta, numbers, true, analysis.sink);
     }
     if let Some(value) = const_value {
-        validate_numeric_members(std::slice::from_ref(value), meta, false, analysis.sink);
+        validate_numeric_members(
+            std::slice::from_ref(value),
+            meta,
+            numbers,
+            false,
+            analysis.sink,
+        );
     }
 
     let selected = finite_intersection(enum_values, const_value);
@@ -2415,18 +2475,20 @@ fn validate_explicit_enum_name_allocation(name: String) -> Result<NameAllocation
 fn validate_numeric_members(
     values: &[Value],
     meta: &SchemaMeta,
+    numbers: NumericMembers,
     detect_collisions: bool,
     sink: &mut DiagnosticSink,
 ) {
     let mut seen = HashMap::new();
     for value in values {
-        validate_numeric_value(value, meta, detect_collisions, &mut seen, sink);
+        validate_numeric_value(value, meta, numbers, detect_collisions, &mut seen, sink);
     }
 }
 
 fn validate_numeric_value(
     value: &Value,
     meta: &SchemaMeta,
+    numbers: NumericMembers,
     detect_collision: bool,
     seen: &mut HashMap<u64, String>,
     sink: &mut DiagnosticSink,
@@ -2458,10 +2520,16 @@ fn validate_numeric_value(
             }
             let rendered = render_number(binary64);
             if Decimal::parse(&rendered).as_ref() != Some(&original) {
+                let reason = match numbers {
+                    NumericMembers::Binary64 => "",
+                    NumericMembers::Int64UnderBigint => {
+                        "; an int64 enum or const stays a number under the bigint representation"
+                    }
+                };
                 enum_error(
                     meta,
                     format!(
-                        "numeric member {raw} does not round-trip through binary64 (renders as {rendered})"
+                        "numeric member {raw} does not round-trip through binary64 (renders as {rendered}){reason}"
                     ),
                     sink,
                 );
@@ -2481,12 +2549,12 @@ fn validate_numeric_value(
         }
         Value::Array(values) => {
             for value in values {
-                validate_numeric_value(value, meta, false, seen, sink);
+                validate_numeric_value(value, meta, numbers, false, seen, sink);
             }
         }
         Value::Object(values) => {
             for value in values.values() {
-                validate_numeric_value(value, meta, false, seen, sink);
+                validate_numeric_value(value, meta, numbers, false, seen, sink);
             }
         }
         Value::Null | Value::Bool(_) | Value::String(_) => {}
@@ -6445,6 +6513,7 @@ mod tests {
                 source: source("/numbers"),
                 ..SchemaMeta::default()
             },
+            NumericMembers::Binary64,
             true,
             &mut sink,
         );
@@ -6464,6 +6533,7 @@ mod tests {
                 source: source("/outside-binary64"),
                 ..SchemaMeta::default()
             },
+            NumericMembers::Binary64,
             true,
             &mut domain_sink,
         );

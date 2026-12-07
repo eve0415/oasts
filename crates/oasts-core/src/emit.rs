@@ -10053,6 +10053,54 @@ mod tests {
     }
 
     #[test]
+    fn an_int64_member_binary64_cannot_hold_names_why_it_stays_a_number_under_bigint() {
+        let document = openapi(json!({
+            "Int64Enum": { "type": "integer", "format": "int64", "enum": [9_007_199_254_740_993_u64, 1] },
+            "Int64Const": { "type": "integer", "format": "int64", "const": 9_007_199_254_740_993_u64 },
+            "Int32Enum": { "type": "integer", "format": "int32", "enum": [9_007_199_254_740_993_u64] },
+            "NumberEnum": { "type": "number", "enum": [9_007_199_254_740_993_u64] },
+            "TypelessEnum": { "enum": [9_007_199_254_740_993_u64] }
+        }));
+        let round_trips = |integer: &str| {
+            let (_files, diagnostics) = compile(
+                document.clone(),
+                json!({
+                    "artifacts": { "types": true, "client": true },
+                    "client": {},
+                    "validation": { "engine": "off", "unchecked": "allow" },
+                    "types": { "integer": integer }
+                }),
+            );
+            let mut messages = diagnostics
+                .into_iter()
+                .filter(|diagnostic| diagnostic.code == "OASTS3101")
+                .map(|diagnostic| {
+                    (
+                        diagnostic.json_pointer.unwrap_or_default().into_string(),
+                        diagnostic.message,
+                    )
+                })
+                .collect::<Vec<_>>();
+            messages.sort();
+            messages
+        };
+        let plain = "numeric member 9007199254740993 does not round-trip through binary64 (renders as 9007199254740992)";
+        let explained = "numeric member 9007199254740993 does not round-trip through binary64 (renders as 9007199254740992); an int64 enum or const stays a number under the bigint representation";
+        let expected = |int64: &str| {
+            [
+                ("/components/schemas/Int32Enum", plain),
+                ("/components/schemas/Int64Const", int64),
+                ("/components/schemas/Int64Enum", int64),
+                ("/components/schemas/NumberEnum", plain),
+                ("/components/schemas/TypelessEnum", plain),
+            ]
+            .map(|(pointer, message)| (pointer.to_owned(), message.to_owned()))
+        };
+        assert_eq!(round_trips("bigint"), expected(explained));
+        assert_eq!(round_trips("number"), expected(plain));
+    }
+
+    #[test]
     fn literally_empty_enum_warns_and_emits_never_in_openapi_31() {
         let (files, diagnostics) = compile(
             openapi(json!({
