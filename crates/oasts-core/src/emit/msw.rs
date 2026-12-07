@@ -4225,6 +4225,56 @@ paths:
         );
     }
 
+    /// A form querystring field whose schema admits only objects, arrays or null is decoded from its form text, as on the client, so its operation keeps its handler.
+    #[test]
+    fn a_form_querystring_field_admitting_only_objects_arrays_or_null_is_decoded_as_text() {
+        let document = r##"
+openapi: 3.2.0
+info: { title: Structured form fields, version: 1.0.0 }
+components:
+  schemas:
+    Obj:
+      type: object
+      properties:
+        a: { type: integer }
+paths:
+  /search:
+    get:
+      operationId: search
+      parameters:
+        - name: q
+          in: querystring
+          required: true
+          content:
+            application/x-www-form-urlencoded:
+              schema:
+                type: object
+                properties:
+                  both:
+                    anyOf:
+                      - { type: object, properties: { a: { type: integer } } }
+                      - { type: array, items: { type: integer } }
+                  maybe:
+                    oneOf:
+                      - $ref: '#/components/schemas/Obj'
+                      - { type: 'null' }
+      responses: { "204": { description: ok } }
+"##;
+        let (files, diagnostics) = generate_with_diagnostics(document, MSW_CONFIG);
+        assert_eq!(
+            diagnostics
+                .iter()
+                .map(|diagnostic| diagnostic.code)
+                .collect::<Vec<_>>(),
+            Vec::<&str>::new()
+        );
+        let search = generated(&files, "msw/handlers/search.ts");
+        assert!(
+            search.contains("          { name: \"both\", required: false, sourcePointer: { logicalSourceId: \"workspace/openapi.yaml\", jsonPointer: \"/paths/~1search/get/parameters/0/content/application~1x-www-form-urlencoded/schema/properties/both\" }, decoder: \"text\", shape: { kind: \"union\", variants: [{ kind: \"object\", properties: {[\"a\"]: { required: false, shape: { kind: \"integer\" } }, }, additional: true }, { kind: \"array\", items: { kind: \"integer\" } }] } },\n          { name: \"maybe\", required: false, sourcePointer: { logicalSourceId: \"workspace/openapi.yaml\", jsonPointer: \"/paths/~1search/get/parameters/0/content/application~1x-www-form-urlencoded/schema/properties/maybe\" }, decoder: \"text\", shape: { kind: \"union\", variants: [{ kind: \"object\", properties: {[\"a\"]: { required: false, shape: { kind: \"integer\" } }, }, additional: true }, { kind: \"null\" }] } },\n"),
+            "{search}"
+        );
+    }
+
     #[test]
     fn a_json_or_text_querystring_beside_a_query_api_key_gets_no_handler() {
         let document = r#"

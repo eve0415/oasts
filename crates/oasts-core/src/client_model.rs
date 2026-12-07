@@ -1773,6 +1773,7 @@ fn form_data_slot_encoding<'a>(
             value,
             version,
             PartPosition::ByPosition,
+            FieldFraming::PerMedia,
             projector,
             &mut HashSet::new(),
         )
@@ -3814,8 +3815,14 @@ fn content_field_parts(
         .and_then(|encoding| encoding.content_type.as_ref())
     {
         None => {
-            let (media, binary) =
-                default_part_media(schema, version, position, projector, &mut HashSet::new());
+            let (media, binary) = default_part_media(
+                schema,
+                version,
+                position,
+                framing,
+                projector,
+                &mut HashSet::new(),
+            );
             (
                 vec![media.to_owned()],
                 true,
@@ -4084,6 +4091,7 @@ fn default_part_media(
     schema: &SchemaNode,
     version: OasVersion,
     position: PartPosition,
+    framing: FieldFraming,
     projector: &PrimitiveDomainProjector<'_>,
     visited: &mut HashSet<(String, String)>,
 ) -> (&'static str, bool) {
@@ -4093,12 +4101,23 @@ fn default_part_media(
     default_part_media_impl(
         schema,
         version,
-        encoding,
-        nested,
+        PartMediaScope {
+            encoding,
+            nested,
+            framing,
+        },
         projector,
         visited,
         &mut HashSet::new(),
     )
+}
+
+/// Where a default part media walk stands: the part's effective `contentEncoding`, whether the schema is already an array's item, the value one part carries, and the framing of the body the part travels in.
+#[derive(Clone, Copy)]
+struct PartMediaScope<'e> {
+    encoding: Option<&'e str>,
+    nested: bool,
+    framing: FieldFraming,
 }
 
 // `encoding` is the part's effective `contentEncoding`, resolved once through `$ref`/conjunction branches so it reaches the shape branch even when `split_for_conjunction` moved it to a sibling.
@@ -4107,8 +4126,7 @@ fn default_part_media(
 fn default_part_media_impl<'e>(
     schema: &'e SchemaNode,
     version: OasVersion,
-    encoding: Option<&'e str>,
-    nested: bool,
+    scope: PartMediaScope<'e>,
     projector: &'e PrimitiveDomainProjector<'_>,
     visited: &mut HashSet<(String, String)>,
     path: &mut HashSet<PartMediaWalk<'e>>,
@@ -4116,12 +4134,10 @@ fn default_part_media_impl<'e>(
     projector.walk_resolved(
         schema,
         path,
-        |index| (index, nested, encoding),
+        |index| (index, scope.nested, scope.encoding),
         |resolved, path| {
             let resolved = resolved.unwrap_or(schema);
-            default_part_media_of(
-                resolved, version, encoding, nested, projector, visited, path,
-            )
+            default_part_media_of(resolved, version, scope, projector, visited, path)
         },
     )
 }
@@ -4145,12 +4161,14 @@ fn below_items<'p, K>(
 fn default_part_media_of<'e>(
     resolved: &'e SchemaNode,
     version: OasVersion,
-    encoding: Option<&'e str>,
-    nested: bool,
+    scope: PartMediaScope<'e>,
     projector: &'e PrimitiveDomainProjector<'_>,
     visited: &mut HashSet<(String, String)>,
     path: &mut HashSet<PartMediaWalk<'e>>,
 ) -> (&'static str, bool) {
+    let PartMediaScope {
+        encoding, nested, ..
+    } = scope;
     match resolved {
         SchemaNode::Ref { .. } => ("application/octet-stream", false),
         SchemaNode::Primitive {
@@ -4182,8 +4200,11 @@ fn default_part_media_of<'e>(
             default_part_media_impl(
                 items,
                 version,
-                items_encoding,
-                true,
+                PartMediaScope {
+                    encoding: items_encoding,
+                    nested: true,
+                    ..scope
+                },
                 projector,
                 visited,
                 below_items(items, path, &mut HashSet::new()),
@@ -4205,15 +4226,24 @@ fn default_part_media_of<'e>(
             branches
                 .iter()
                 .map(|branch| {
-                    default_part_media_impl(
-                        branch, version, encoding, nested, projector, visited, path,
-                    )
+                    default_part_media_impl(branch, version, scope, projector, visited, path)
                 })
                 .find(|(media, _)| *media != "text/plain")
                 .unwrap_or(("text/plain", false))
         }
-        // A value that is only ever an object or an array, perhaps null, has no text form, so it takes the table's `object` row, as a `oneOf` of an object and null or an `anyOf` of an object and an array does.
-        _ if structured_only(projector.project(resolved)) => ("application/json", false),
+        // A multipart part whose value is only ever an object or an array, perhaps null, has no text form, so it takes the table's `object` row, as a `oneOf` of an object and null or an `anyOf` of an object and an array does.
+        // A urlencoded field takes that row only for a value that is always an object, and sends any other value through the form serializer.
+        _ if match scope.framing {
+            FieldFraming::Urlencoded => {
+                projector.project(resolved) == Projection::Known(Domain::OBJECT)
+            }
+            FieldFraming::ByName | FieldFraming::PerMedia => {
+                structured_only(projector.project(resolved))
+            }
+        } =>
+        {
+            ("application/json", false)
+        }
         _ => ("text/plain", false),
     }
 }
@@ -5169,8 +5199,14 @@ fn multipart_response_payload(
             MultipartResponsePayload::Binary
         }
         _ => {
-            let (media, _) =
-                default_part_media(resolved, version, PartPosition::ByName, projector, visited);
+            let (media, _) = default_part_media(
+                resolved,
+                version,
+                PartPosition::ByName,
+                FieldFraming::ByName,
+                projector,
+                visited,
+            );
             match content_payload_kind(resolved, media, PartPosition::ByName, projector, visited) {
                 PayloadKind::Json => MultipartResponsePayload::Json,
                 PayloadKind::Text | PayloadKind::Binary => MultipartResponsePayload::Text,
@@ -6084,6 +6120,7 @@ fn multipart_style_admission_rejected(
             schema,
             version,
             PartPosition::ByName,
+            FieldFraming::ByName,
             projector,
             &mut HashSet::new(),
         )
@@ -6106,8 +6143,11 @@ fn array_item_media(
             default_part_media_impl(
                 items,
                 version,
-                resolved_content_encoding(items, projector, &mut HashSet::new()),
-                true,
+                PartMediaScope {
+                    encoding: resolved_content_encoding(items, projector, &mut HashSet::new()),
+                    nested: true,
+                    framing: FieldFraming::ByName,
+                },
                 projector,
                 &mut HashSet::new(),
                 &mut HashSet::new(),
@@ -6383,6 +6423,7 @@ fn diagnose_form_field(
                 schema,
                 media.oas_version,
                 PartPosition::ByName,
+                FieldFraming::Urlencoded,
                 projector,
                 &mut HashSet::new(),
             )
@@ -6412,6 +6453,7 @@ fn diagnose_form_field(
                 schema,
                 media.oas_version,
                 PartPosition::ByName,
+                FieldFraming::Urlencoded,
                 projector,
                 &mut HashSet::new(),
             )
@@ -7516,6 +7558,7 @@ fn stream_part_media(
                         &value,
                         media.oas_version,
                         PartPosition::ByPosition,
+                        FieldFraming::PerMedia,
                         projector,
                         &mut HashSet::new(),
                     )
@@ -11279,6 +11322,7 @@ mod tests {
                     &strings,
                     OasVersion::V3_2,
                     position,
+                    FieldFraming::ByName,
                     &projector,
                     &mut HashSet::new()
                 )
@@ -11390,6 +11434,7 @@ mod tests {
                 &unresolved,
                 OasVersion::V3_1,
                 PartPosition::ByName,
+                FieldFraming::ByName,
                 &projector,
                 &mut HashSet::new()
             ),
@@ -11416,6 +11461,7 @@ mod tests {
                 &object_composition,
                 OasVersion::V3_1,
                 PartPosition::ByName,
+                FieldFraming::ByName,
                 &projector,
                 &mut HashSet::new()
             ),

@@ -13086,6 +13086,88 @@ mod tests {
         assert!(!raw.contains("requestIssues"), "{raw}");
     }
 
+    /// A urlencoded field whose schema admits only objects, arrays or null, which a multipart part sends as JSON, is a form field like any other: it goes through the form serializer, in a body of every version and in an OpenAPI 3.2 form querystring, and a declared `text/plain` on it is no error.
+    #[test]
+    fn a_urlencoded_field_admitting_only_objects_arrays_or_null_keeps_the_form_serializer() {
+        let obj = || json!({ "$ref": "#/components/schemas/Obj" });
+        for version in ["3.0.4", "3.1.2", "3.2.0"] {
+            let maybe = if version == "3.0.4" {
+                json!({ "allOf": [obj()], "nullable": true })
+            } else {
+                json!({ "oneOf": [obj(), { "type": "null" }] })
+            };
+            let form = json!({
+                "type": "object",
+                "properties": {
+                    "both": { "anyOf": [
+                        { "type": "object", "properties": { "a": { "type": "integer" } } },
+                        { "type": "array", "items": { "type": "integer" } }
+                    ] },
+                    "maybe": maybe,
+                    "maybes": { "type": "array", "items": maybe },
+                    "maybeText": maybe
+                }
+            });
+            let mut paths = json!({ "/form": { "post": {
+                "operationId": "sendForm",
+                "requestBody": { "required": true, "content": {
+                    "application/x-www-form-urlencoded": {
+                        "schema": form,
+                        "encoding": { "maybeText": { "contentType": "text/plain" } }
+                    }
+                } },
+                "responses": { "204": { "description": "ok" } }
+            } } });
+            if version == "3.2.0" {
+                paths["/search"] = json!({ "get": {
+                    "operationId": "search",
+                    "parameters": [{
+                        "name": "q",
+                        "in": "querystring",
+                        "required": true,
+                        "content": { "application/x-www-form-urlencoded": { "schema": form } }
+                    }],
+                    "responses": { "204": { "description": "ok" } }
+                } });
+            }
+            let document = json!({
+                "openapi": version,
+                "info": { "title": "t", "version": "1" },
+                "paths": paths,
+                "components": { "schemas": {
+                    "Obj": { "type": "object", "properties": { "a": { "type": "integer" } } }
+                } }
+            });
+            let (files, diagnostics) = emit_validation_files(&document, false, false, "off");
+            assert_eq!(
+                diagnostics
+                    .iter()
+                    .map(|diagnostic| diagnostic.code)
+                    .collect::<Vec<_>>(),
+                Vec::<&str>::new(),
+                "{version}"
+            );
+            let fields = "    { name: \"both\", required: false, payloads: [\"text\"] },\n    { name: \"maybe\", required: false, payloads: [\"text\"] },\n    { name: \"maybes\", required: false, payloads: [\"text\"] },\n    { name: \"maybeText\", required: false, payloads: [\"text\"] },\n";
+            let body = operation_file(&files, "sendform");
+            assert_eq!(
+                block(&body, "  body: urlencodedBody(", "  ]),"),
+                format!(
+                    "  body: urlencodedBody(\"application/x-www-form-urlencoded\", [\n{fields}  ]),"
+                ),
+                "{version}"
+            );
+            if version == "3.2.0" {
+                let search = operation_file(&files, "search");
+                assert_eq!(
+                    block(&search, "  querystring: { required", "  ]) },"),
+                    format!(
+                        "  querystring: {{ required: true, encode: urlencodedQuerystring([\n{fields}  ]) }},"
+                    )
+                );
+            }
+        }
+    }
+
     // --- OpenAPI 3.2 sequential media ------------------------------------------------------------
 
     /// One operation per OpenAPI 3.2 sequential framing, as a response and as a request body.
