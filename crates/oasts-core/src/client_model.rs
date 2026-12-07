@@ -8026,6 +8026,8 @@ pub(crate) struct PrimitiveDomainProjector<'ir> {
     domains: Vec<Projection>,
     /// The `string_side` of each `$ref` target the walk has reached, by schema index (`string_side_within`).
     string_sides: Mutex<HashMap<usize, Option<StringSide>>>,
+    /// The `number_side` of each `$ref` target the walk has reached, by schema index (`number_side_within`).
+    number_sides: Mutex<HashMap<usize, Option<NumberSide>>>,
     /// How an int64 schema is represented, which decides whether a text part's number decodes to a bigint (`number_side_kind`).
     integer: IntegerRepresentation,
 }
@@ -8215,6 +8217,7 @@ impl<'ir> PrimitiveDomainProjector<'ir> {
                 indices: HashMap::new(),
                 domains: Vec::new(),
                 string_sides: Mutex::new(HashMap::new()),
+                number_sides: Mutex::new(HashMap::new()),
                 integer,
             };
         }
@@ -8286,6 +8289,7 @@ impl<'ir> PrimitiveDomainProjector<'ir> {
             indices,
             domains,
             string_sides: Mutex::new(HashMap::new()),
+            number_sides: Mutex::new(HashMap::new()),
             integer,
         }
     }
@@ -8414,7 +8418,7 @@ impl<'ir> PrimitiveDomainProjector<'ir> {
     /// `kind`, the scalar a text part of `part` carries, with its number read as an int64 where every number `part` admits is one under `types.integer: bigint` (`NumberSide::Int64`), as a JSON body of the same schema decodes it; a part admitting both kinds of number keeps reading a JavaScript number.
     fn number_side_kind(&self, part: &SchemaNode, kind: ScalarPartKind) -> ScalarPartKind {
         if self.integer == IntegerRepresentation::Bigint
-            && self.number_side(part, &mut HashSet::new()) == NumberSide::Int64
+            && self.number_side_within(part, &mut HashSet::new()) == Some(NumberSide::Int64)
         {
             kind.int64_counterpart()
         } else {
@@ -8422,23 +8426,41 @@ impl<'ir> PrimitiveDomainProjector<'ir> {
         }
     }
 
-    /// The numbers `schema` admits (`NumberSide`), through `$ref`s and every composition, never into a property or an item: an int64 is the schema `types.integer: bigint` converts (`is_int64_site`), so an int64 `enum` or `const` and a typeless literal set are numbers. A `$ref` already on `path` adds nothing, since its numbers are the ones the walk is reading.
-    fn number_side(&self, schema: &SchemaNode, path: &mut HashSet<usize>) -> NumberSide {
-        match schema {
+    /// The `$ref` targets' sides `number_side_within` has kept; a walk that panicked leaves every side it kept complete, so a poisoned lock still holds sound entries.
+    fn known_number_sides(&self) -> std::sync::MutexGuard<'_, HashMap<usize, Option<NumberSide>>> {
+        self.number_sides
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The numbers `schema` admits (`NumberSide`) through the `$ref` targets on `path`, through `$ref`s and every composition, never into a property or an item, or `None` once the walk reaches a `$ref` cycle or a `$ref` that resolves to nothing, which keeps a part reading a JavaScript number.
+    /// An int64 is the schema `types.integer: bigint` converts (`is_int64_site`), so an int64 `enum` or `const` and a typeless literal set are numbers.
+    /// Each `$ref` target's side is kept once computed, as `string_side_within` keeps its own, so a target shared by many branches is walked once rather than once per route.
+    fn number_side_within(
+        &self,
+        schema: &SchemaNode,
+        path: &mut HashSet<usize>,
+    ) -> Option<NumberSide> {
+        let side = match schema {
             SchemaNode::Ref { target, .. } => {
-                let Some(index) =
-                    schema_index(&self.indices, &target.source_id, &target.json_pointer)
-                else {
-                    return NumberSide::Absent;
-                };
-                if !path.insert(index) {
-                    return NumberSide::Absent;
+                let index = schema_index(&self.indices, &target.source_id, &target.json_pointer)?;
+                let known = self.known_number_sides().get(&index).copied();
+                if let Some(side) = known {
+                    side?
+                } else {
+                    let side = Some(index)
+                        .filter(|index| path.insert(*index))
+                        .and_then(|index| {
+                            let side = self
+                                .schemas
+                                .get(index)
+                                .and_then(|named| self.number_side_within(&named.schema, path));
+                            path.remove(&index);
+                            side
+                        });
+                    self.known_number_sides().insert(index, side);
+                    side?
                 }
-                let side = self.schemas.get(index).map_or(NumberSide::Absent, |named| {
-                    self.number_side(&named.schema, path)
-                });
-                path.remove(&index);
-                side
             }
             _ if is_int64_site(schema) => NumberSide::Int64,
             SchemaNode::Primitive {
@@ -8461,14 +8483,20 @@ impl<'ir> PrimitiveDomainProjector<'ir> {
                     NumberSide::Absent
                 }
             }
-            SchemaNode::AllOf { branches, .. } => branches
-                .iter()
-                .map(|branch| self.number_side(branch, path))
-                .fold(NumberSide::Absent, NumberSide::intersect),
-            SchemaNode::OneOf { branches, .. } | SchemaNode::AnyOf { branches, .. } => branches
-                .iter()
-                .map(|branch| self.number_side(branch, path))
-                .fold(NumberSide::Absent, NumberSide::union),
+            SchemaNode::AllOf { branches, .. } => {
+                let mut side = NumberSide::Absent;
+                for branch in branches {
+                    side = side.intersect(self.number_side_within(branch, path)?);
+                }
+                side
+            }
+            SchemaNode::OneOf { branches, .. } | SchemaNode::AnyOf { branches, .. } => {
+                let mut side = NumberSide::Absent;
+                for branch in branches {
+                    side = side.union(self.number_side_within(branch, path)?);
+                }
+                side
+            }
             SchemaNode::Primitive { .. }
             | SchemaNode::Object { .. }
             | SchemaNode::Array { .. }
@@ -8476,7 +8504,8 @@ impl<'ir> PrimitiveDomainProjector<'ir> {
             | SchemaNode::Never { .. }
             | SchemaNode::Any { .. }
             | SchemaNode::Unknown { .. } => NumberSide::Absent,
-        }
+        };
+        Some(side)
     }
 
     /// Whether the value may be an array or an object: true unless the schema is proven to admit only scalars, so a schema the projection cannot read counts as one that may.
@@ -10090,6 +10119,7 @@ mod tests {
             indices: invalid_indices,
             domains: Vec::new(),
             string_sides: Mutex::new(HashMap::new()),
+            number_sides: Mutex::new(HashMap::new()),
             integer: IntegerRepresentation::Number,
         };
         assert!(
@@ -11118,7 +11148,11 @@ mod tests {
             "typeless": { "enum": [1, 2] },
             "int32": { "type": "integer", "format": "int32" },
             "mixed": { "anyOf": [int64(), { "type": "number" }] },
-            "toggle": { "type": "boolean" }
+            "toggle": { "type": "boolean" },
+            "label": { "anyOf": [int64(), { "enum": ["auto", "7"] }] },
+            "measured": { "allOf": [{ "type": "integer" }, { "type": "number", "minimum": 0 }] },
+            "wide": { "allOf": [{ "anyOf": [int64(), { "type": "number" }] }, int64()] },
+            "checked": { "allOf": [{ "type": "boolean" }, { "enum": [true, false] }] }
         });
         let content = json!({ "schema": { "type": "object", "properties": properties } });
         let document = json!({
@@ -11154,12 +11188,11 @@ mod tests {
                     )
                 })
                 .collect::<Vec<_>>();
-            let Some(MultipartResponsePlan::Named(received)) =
-                &operation.response_table[0].media[0].multipart
-            else {
-                panic!("a named multipart response");
-            };
-            let received = received
+            let received = operation.response_table[0].media[0]
+                .multipart
+                .as_ref()
+                .and_then(MultipartResponsePlan::as_named)
+                .expect("a named multipart response")
                 .parts
                 .iter()
                 .map(|part| {
@@ -11207,6 +11240,11 @@ mod tests {
                 // A part admitting both kinds of number has no one reading, and its union is refused (OASTS4301).
                 ("mixed".to_owned(), Some(ScalarPartKind::Number), none()),
                 ("toggle".to_owned(), Some(ScalarPartKind::Boolean), none()),
+                ("label".to_owned(), Some(or_string), vec!["7".to_owned()]),
+                // `allOf` branches that admit only JavaScript numbers, both kinds of number, or none.
+                ("measured".to_owned(), Some(ScalarPartKind::Number), none()),
+                ("wide".to_owned(), Some(ScalarPartKind::Number), none()),
+                ("checked".to_owned(), Some(ScalarPartKind::Boolean), none()),
             ]
         };
         assert_eq!(
@@ -11226,6 +11264,55 @@ mod tests {
                 ScalarPartKind::NumberOrString,
                 ScalarPartKind::NumberOrBooleanOrString,
             ])
+        );
+    }
+
+    #[test]
+    fn an_int64_text_part_reads_each_shared_ref_target_once() {
+        // `D40` reaches `D0` through 2^40 routes, so a walk that reads a target once per route never ends.
+        let mut schemas = serde_json::Map::new();
+        schemas.insert(
+            "D0".to_owned(),
+            json!({ "type": "integer", "format": "int64" }),
+        );
+        for depth in 1..=40 {
+            let below = json!({ "$ref": format!("#/components/schemas/D{}", depth - 1) });
+            schemas.insert(
+                format!("D{depth}"),
+                json!({ "anyOf": [below.clone(), below] }),
+            );
+        }
+        let content = json!({ "schema": { "type": "object", "properties": {
+            "count": { "$ref": "#/components/schemas/D40" }
+        } } });
+        let document = json!({
+            "openapi": "3.1.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": { "/tally": { "get": {
+                "responses": { "200": { "description": "ok", "content": { "multipart/form-data": content } } }
+            } } },
+            "components": { "schemas": schemas }
+        });
+        let (_temp, analyzed, mut config) = analyzed(
+            &document,
+            json!({ "authEnforcement": "types", "baseUrl": { "source": "runtime" } }),
+        );
+        config.types.integer = IntegerRepresentation::Bigint;
+        let mut sink = DiagnosticSink::new();
+        let model = build_client_model(&analyzed, &config, &mut sink);
+        assert!(!sink.has_errors(), "{:#?}", sink.as_slice());
+        let parts = &model.operations[0].response_table[0].media[0]
+            .multipart
+            .as_ref()
+            .and_then(MultipartResponsePlan::as_named)
+            .expect("a named multipart response")
+            .parts;
+        assert_eq!(
+            parts
+                .iter()
+                .map(|part| (part.name.as_str(), part.shape.scalar))
+                .collect::<Vec<_>>(),
+            [("count", Some(ScalarPartKind::Int64))]
         );
     }
 
