@@ -331,6 +331,10 @@ generate_and_verify anchors-3.1 oasts.yaml "$work/anchors-3.1" types "anchors-3.
 # component, the client artifact in the operation module that imports one as a parameter type.
 generate_and_verify builtin-name-shadow-3.0 oasts.yaml "$work/builtin-name-shadow-3.0" types "builtin-name-shadow-3.0"
 generate_and_verify builtin-name-shadow-3.0 oasts-client.yaml "$work/client-builtin-name-shadow-3.0" client "builtin-name-shadow-3.0 (client)"
+# The handler modules type request and response bytes with `Uint8Array` beside a component of that name, and the date representation renders `Date` inside the module declaring a component named `Date`. The compile assertions read the handler tree beside the client one.
+generate_and_verify builtin-name-shadow-3.0 oasts-msw.yaml "$work/msw-builtin-name-shadow-3.0" msw "builtin-name-shadow-3.0 (msw)" link
+generate_and_verify builtin-name-shadow-3.0 oasts-date.yaml "$work/date-builtin-name-shadow-3.0" client "builtin-name-shadow-3.0 (date)"
+ln -s "$work/msw-builtin-name-shadow-3.0/generated-msw" "$work/client-builtin-name-shadow-3.0/generated-msw"
 # The composition-identity matrix: one probe pair in every shape that can carry a `$ref`. The
 # 3.1 row also carries a component reached only through an `allOf`, which is the orphan the
 # import walk used to leave behind; the 3.0 row exists for `nullable`, which 3.1 does not have.

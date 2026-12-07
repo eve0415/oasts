@@ -1,0 +1,19 @@
+schemaVersion: 1
+input:
+  path: ./openapi.json
+output: ./generated-date
+artifacts:
+  types: true
+  client: true
+  validators: true
+client:
+  baseUrl:
+    source: server
+    index: 0
+types:
+  dateTime: date
+validation:
+  engine: generated
+  request: true
+  response: true
+  unchecked: allow
