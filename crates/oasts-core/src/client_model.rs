@@ -3505,8 +3505,7 @@ fn part_forms(part: &SchemaNode, projector: &PrimitiveDomainProjector<'_>) -> Pa
             let text_side = Domain(domain.0 & !structured.0);
             PartForms::Mixed {
                 text_scalar: scalar_kind_of(text_side)
-                    .or_else(|| closed_string_kind(part, text_side, projector))
-                    .map(|kind| projector.number_side_kind(part, kind)),
+                    .or_else(|| closed_string_kind(part, text_side, projector)),
             }
         }
         Projection::Known(_) | Projection::Unsupported => PartForms::Other,
@@ -8046,22 +8045,12 @@ enum NumberSide {
 }
 
 impl NumberSide {
-    /// The numbers either of two schemas admits, as `anyOf` and `oneOf` read their branches.
-    fn union(self, other: Self) -> Self {
+    /// The numbers a composition of two schemas admits, whether `anyOf` and `oneOf` read their branches or `allOf` does: an `allOf` of an int64 and another number renders as their intersection, which no one reading of a text serves.
+    fn combine(self, other: Self) -> Self {
         match (self, other) {
             (Self::Absent, side) | (side, Self::Absent) => side,
             (left, right) if left == right => left,
             _ => Self::Mixed,
-        }
-    }
-
-    /// The numbers both of two schemas admit, as `allOf` reads its branches: an int64 branch converts the merged value, whatever number the branches beside it admit.
-    fn intersect(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::Mixed, _) | (_, Self::Mixed) => Self::Mixed,
-            (Self::Int64, _) | (_, Self::Int64) => Self::Int64,
-            (Self::Number, _) | (_, Self::Number) => Self::Number,
-            (Self::Absent, Self::Absent) => Self::Absent,
         }
     }
 }
@@ -8483,17 +8472,12 @@ impl<'ir> PrimitiveDomainProjector<'ir> {
                     NumberSide::Absent
                 }
             }
-            SchemaNode::AllOf { branches, .. } => {
+            SchemaNode::AllOf { branches, .. }
+            | SchemaNode::OneOf { branches, .. }
+            | SchemaNode::AnyOf { branches, .. } => {
                 let mut side = NumberSide::Absent;
                 for branch in branches {
-                    side = side.intersect(self.number_side_within(branch, path)?);
-                }
-                side
-            }
-            SchemaNode::OneOf { branches, .. } | SchemaNode::AnyOf { branches, .. } => {
-                let mut side = NumberSide::Absent;
-                for branch in branches {
-                    side = side.union(self.number_side_within(branch, path)?);
+                    side = side.combine(self.number_side_within(branch, path)?);
                 }
                 side
             }
@@ -11215,7 +11199,8 @@ mod tests {
                 ("referenced".to_owned(), Some(plain), none()),
                 ("nullable".to_owned(), Some(plain), none()),
                 ("maybe".to_owned(), Some(plain), none()),
-                ("merged".to_owned(), Some(plain), none()),
+                // An `allOf` of an int64 and another number renders as their intersection, `Count & number`, which no bigint inhabits.
+                ("merged".to_owned(), Some(ScalarPartKind::Number), none()),
                 ("flag".to_owned(), Some(or_boolean), none()),
                 (
                     "mode".to_owned(),
@@ -11241,7 +11226,7 @@ mod tests {
                 ("mixed".to_owned(), Some(ScalarPartKind::Number), none()),
                 ("toggle".to_owned(), Some(ScalarPartKind::Boolean), none()),
                 ("label".to_owned(), Some(or_string), vec!["7".to_owned()]),
-                // `allOf` branches that admit only JavaScript numbers, both kinds of number, or none.
+                // `allOf` branches that admit only JavaScript numbers, an int64 among both kinds of number, or none.
                 ("measured".to_owned(), Some(ScalarPartKind::Number), none()),
                 ("wide".to_owned(), Some(ScalarPartKind::Number), none()),
                 ("checked".to_owned(), Some(ScalarPartKind::Boolean), none()),
