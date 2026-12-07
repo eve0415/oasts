@@ -2,13 +2,13 @@ use foldhash::{HashMap, HashMapExt, HashSet};
 
 use crate::client_model::{
     PrimitiveDomainProjector, QuerystringMediaClass, classify_querystring_media,
-    querystring_excludes_null,
+    querystring_excludes_null, sse_event_id_text,
 };
 use crate::config::ResolvedConfig;
 use crate::diag::DiagnosticSink;
 use crate::ir::{
     AdditionalProperties, MediaType, OasVersion, Operation, QuerystringParam, SchemaNode, Sequence,
-    SourceRef, TupleRest,
+    SourceRef, SseData, TupleRest,
 };
 use crate::response_media::MultipartItemChecks;
 use crate::semantic::Analyzed;
@@ -81,6 +81,8 @@ pub(crate) struct EmissionModel<'input> {
     null_excluding_querystrings: Vec<SourceRef>,
     /// The source of every OpenAPI 3.2 multipart response stream whose parts are checked against its item schema (`multipart_item_checked`), classified once, and only for a document that streams one, for the reason the querystrings are.
     checked_multipart_streams: Vec<SourceRef>,
+    /// The item schema source of every OpenAPI 3.2 text-data event stream whose item schema types the event's `id` (`sse_event_id_text`), classified once, and only for a document that declares one, for the reason the querystrings are.
+    typed_event_ids: Vec<SourceRef>,
 }
 
 /// The two mutable side-channels emission writes: the diagnostic sink and the case-folded
@@ -154,12 +156,14 @@ impl<'input> EmissionModel<'input> {
             caller_serialized_querystrings: Vec::new(),
             null_excluding_querystrings: Vec::new(),
             checked_multipart_streams: Vec::new(),
+            typed_event_ids: Vec::new(),
         };
         (
             model.caller_serialized_querystrings,
             model.null_excluding_querystrings,
         ) = model.classify_querystrings();
         model.checked_multipart_streams = model.classify_multipart_streams();
+        model.typed_event_ids = model.classify_event_ids();
         model.allocate_paths(registrar);
         model.resolve_variant_shapes(registrar);
         // After variance, because a wire name composes onto `variant_name(position)` — including the
@@ -235,6 +239,46 @@ impl<'input> EmissionModel<'input> {
             .filter(|media| projector.multipart_item_checked(media))
             .map(|media| media.source.clone())
             .collect()
+    }
+
+    fn classify_event_ids(&self) -> Vec<SourceRef> {
+        if self.analyzed.ir.version < OasVersion::V3_2 {
+            return Vec::new();
+        }
+        let streams = self
+            .every_operation()
+            .into_iter()
+            .flat_map(|operation| {
+                operation
+                    .request_body
+                    .iter()
+                    .flat_map(|body| &body.media_types)
+                    .chain(
+                        operation
+                            .responses
+                            .iter()
+                            .flat_map(|response| &response.media_types),
+                    )
+            })
+            .filter(|media| {
+                media.schema_present
+                    && matches!(media.sequence, Some(Sequence::EventStream(SseData::Text)))
+            })
+            .collect::<Vec<_>>();
+        if streams.is_empty() {
+            return Vec::new();
+        }
+        let projector = PrimitiveDomainProjector::new(&self.analyzed.ir, self.config.types.integer);
+        streams
+            .into_iter()
+            .filter(|media| sse_event_id_text(&media.schema, &projector).is_some())
+            .map(|media| media.schema.meta().source.clone())
+            .collect()
+    }
+
+    /// Whether a text-data event stream's item schema types the event's `id`, so a sender supplies the `id` as that type rather than as a string (`sse_event_id_text`).
+    pub(crate) fn event_id_typed(&self, item: &SchemaNode) -> bool {
+        self.typed_event_ids.contains(&item.meta().source)
     }
 
     /// Names each transforming component's wire twins, one per declaring position.
