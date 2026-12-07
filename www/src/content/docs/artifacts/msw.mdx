@@ -35,6 +35,7 @@ const server = setupServer(
 `respond` is the whole surface.
 `match` picks a declared response key, and `status`, `contentType` and `body` have to agree with what that key declares.
 Responding `404` from an operation that documents no `4XX`, or handing a `text/plain` arm a JSON object, is a compile error rather than a mock that quietly lies.
+A number in a `text/plain` body is written as `String(value)` writes it, and a `NaN`, `Infinity` or `-Infinity` there makes `respond` throw, since no receiver reads it back as a number; a JSON body writes them as `null`, as `JSON.stringify` does.
 
 A response the document declares with no content takes `respond({ match, status })` and nothing else — passing even `body: undefined` is rejected, under `exactOptionalPropertyTypes` either way.
 
@@ -80,7 +81,7 @@ A part whose listed media is a concrete `multipart/*` type with nothing for the 
 A number or boolean text part is written as `String(value)`, as the client writes one.
 A part whose item schema admits a string, a number or a boolean and an object or an array, and whose `itemEncoding` declares no `contentType` or one concrete `text/*` one, is sent by its value, as the client sends it: an object or an array as JSON under `application/json`, and anything else as text under `text/plain` or that `text/*` media type, while under several media types or a range you name the `contentType` as for any other listed part, `application/json` among them; a part whose item schema admits only objects or arrays is sent as JSON, never under a `text/*` media type it declares, but under the media types left once those are dropped, or `application/json` when none is.
 An item schema that is an `enum` or `const` with no `type` keeps the plan of earlier releases, as the client decodes it: JSON under a JSON media type, and text under any other, `text/*` included, so an object or an array there errors the response body.
-A source with no part, a part carrying the boundary, a part whose `contentType` for a multipart body you framed names no boundary, or one RFC 2046 §5.1.1 does not allow, a part missing a required header, a `NaN`, `Infinity` or `-Infinity` in a text part and bytes for a part sent by its value error the response body after the parts before it, and an `itemSchema` that admits no part, or only `null` under any media, JSON included, gets an `OASTS6210` warning.
+A source with no part, a part carrying the boundary, a part whose `contentType` for a multipart body you framed names no boundary, or one RFC 2046 §5.1.1 does not allow, a part missing a required header, a `NaN`, `Infinity` or `-Infinity` in a text part or a part header and bytes for a part sent by its value error the response body after the parts before it, and an `itemSchema` that admits no part, or only `null` under any media, JSON included, gets an `OASTS6210` warning.
 
 ## No mock data
 

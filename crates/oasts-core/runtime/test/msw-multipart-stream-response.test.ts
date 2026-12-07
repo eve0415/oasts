@@ -419,6 +419,19 @@ describe("the MSW multipart stream encoder", () => {
       encoded(part, [{ body: "a", headers: { "X-Count": { n: 3 } } }]),
       /part 0 header X-Count must be a string, number, boolean or bigint/u,
     );
+    assert.equal(
+      await encoded(part, [
+        { body: "a", headers: { "X-Count": -0, "X-Flag": 1e21 } },
+        { body: "b", headers: { "X-Count": 9007199254740993n } },
+      ]),
+      "--frame\r\nX-Count: 0\r\nX-Flag: 1e+21\r\n\r\na\r\n--frame\r\nX-Count: 9007199254740993\r\n\r\nb\r\n--frame--",
+    );
+    for (const value of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      await assert.rejects(
+        encoded(part, [{ body: "a" }, { body: "b", headers: { "X-Count": value } }]),
+        new TypeError("multipart stream part 1 header X-Count must be a finite number"),
+      );
+    }
     const badName = {
       ...part,
       headers: [{ name: "X Count", required: true }],

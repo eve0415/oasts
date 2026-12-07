@@ -134,12 +134,20 @@ export function respondWith(
         : payload === "binary"
           ? bytesOf(body)
           : payload === "text"
-            ? String(body)
+            ? textOf(body)
             : sequenceOf(body, payload);
   return new HttpResponse(responseBody, {
     status,
     headers: { "Content-Type": contentType },
   });
+}
+
+// No receiver reads `NaN` or an infinity back as the number it was, so neither is sent.
+function textOf(body: unknown): string {
+  if (typeof body === "number" && !Number.isFinite(body)) {
+    throw new TypeError("text body must be a finite number");
+  }
+  return String(body);
 }
 
 // No declared return type: a narrowed `Uint8Array` carries an `ArrayBufferLike` buffer, which is
@@ -808,6 +816,11 @@ function streamPartHeaders(
     ) {
       throw new TypeError(
         `multipart stream part ${index} header ${header.name} must be a string, number, boolean or bigint`,
+      );
+    }
+    if (typeof value === "number" && !Number.isFinite(value)) {
+      throw new TypeError(
+        `multipart stream part ${index} header ${header.name} must be a finite number`,
       );
     }
     lines.push([header.name, String(value)]);
