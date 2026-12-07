@@ -53,6 +53,8 @@ const jsonParseHasSource =
 const NONZERO_DIGIT = /[1-9]/u;
 const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 const MIN_SAFE_BIGINT = BigInt(Number.MIN_SAFE_INTEGER);
+// The most decimal digits an integer token is read exactly at, above int64's 19 and the 309 of the largest double.
+const MAX_INTEGER_DIGITS = 400;
 
 function jsonIntegerToken(source: string): bigint | null {
   // `context.source` for a numeric reviver value is always a valid JSON number token.
@@ -65,24 +67,26 @@ function jsonIntegerToken(source: string): bigint | null {
   const whole = decimalIndex === -1 ? unsignedMantissa : unsignedMantissa.slice(0, decimalIndex);
   const fraction = decimalIndex === -1 ? "" : unsignedMantissa.slice(decimalIndex + 1);
   const digits = `${whole}${fraction}`;
+  // Counted from the token's text before any BigInt arithmetic, so a token such as `1e100000000` costs no exponentiation: an integer past the bound is past both int64 and the double range, where the plain parse is already plus or minus Infinity, and the plain value is kept.
+  const leadingZeros = digits.search(NONZERO_DIGIT);
+  const significant = leadingZeros === -1 ? 0 : digits.length - leadingZeros;
+  if (significant + Number(exponent) - fraction.length > MAX_INTEGER_DIGITS) {
+    return null;
+  }
   const scale = BigInt(exponent) - BigInt(fraction.length);
   let magnitude: bigint;
-  try {
-    if (scale >= 0n) {
-      magnitude = BigInt(digits) * 10n ** scale;
-    } else {
-      const decimalPlaces = -scale;
-      if (decimalPlaces >= BigInt(digits.length)) {
-        return NONZERO_DIGIT.test(digits) ? null : 0n;
-      }
-      const retainedLength = digits.length - Number(decimalPlaces);
-      if (NONZERO_DIGIT.test(digits.slice(retainedLength))) {
-        return null;
-      }
-      magnitude = BigInt(digits.slice(0, retainedLength));
+  if (scale >= 0n) {
+    magnitude = BigInt(digits) * 10n ** scale;
+  } else {
+    const decimalPlaces = -scale;
+    if (decimalPlaces >= BigInt(digits.length)) {
+      return NONZERO_DIGIT.test(digits) ? null : 0n;
     }
-  } catch {
-    return null;
+    const retainedLength = digits.length - Number(decimalPlaces);
+    if (NONZERO_DIGIT.test(digits.slice(retainedLength))) {
+      return null;
+    }
+    magnitude = BigInt(digits.slice(0, retainedLength));
   }
   return sign === "-" ? -magnitude : magnitude;
 }

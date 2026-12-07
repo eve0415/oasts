@@ -17,6 +17,7 @@ import {
   isPlainDate,
   isRawJsonValue,
   losslessInt64,
+  losslessInt64Reviver,
   omit,
   pushPath,
   withLosslessJson,
@@ -139,6 +140,55 @@ describe("lossless JSON paths", () => {
     assert.throws(
       () => withLosslessJson({ value: "42" }, () => losslessInt64(["value"])),
       /path is not an integer/u,
+    );
+  });
+});
+
+// The parse the reviver makes of one document, read at `key`.
+function revived(text: string, key: string): unknown {
+  const reviver = losslessInt64Reviver;
+  assert.ok(reviver !== null, "this runtime passes the reviver its token");
+  const parsed: unknown = JSON.parse(text, reviver);
+  assert.ok(typeof parsed === "object" && parsed !== null && key in parsed);
+  return Reflect.get(parsed, key);
+}
+
+// The int64 a document's `pets[0].bornAt` token decodes to, read from the reviver's parse as a `revive*` codec reads it.
+function decodedAtPath(token: string): bigint {
+  const reviver = losslessInt64Reviver;
+  assert.ok(reviver !== null, "this runtime passes the reviver its token");
+  const lossless: unknown = JSON.parse(`{"pets":[{"bornAt":${token}}]}`, reviver);
+  return withLosslessJson(lossless, () => decodeInt64(losslessInt64(PATH), POINTER, PATH));
+}
+
+describe("the lossless reviver's digit bound", () => {
+  test("keeps a number token past the bound as its plain parse beside an exact int64", () => {
+    const text = '{"r":1e100000000,"id":9007199254740993}';
+    const r = revived(text, "r");
+    assert.equal(typeof r, "number");
+    assert.equal(r, Number.POSITIVE_INFINITY);
+    assert.equal(revived(text, "id"), 9_007_199_254_740_993n);
+  });
+
+  test("reads a token of 400 integer digits exactly and keeps one of 401 as its plain parse", () => {
+    assert.equal(revived('{"n":1e399}', "n"), 10n ** 399n);
+    assert.equal(revived('{"n":1e400}', "n"), Number.POSITIVE_INFINITY);
+    const fourHundred = "9".repeat(400);
+    assert.equal(revived(`{"n":${fourHundred}}`, "n"), BigInt(fourHundred));
+    assert.equal(decodedAtPath(fourHundred), BigInt(fourHundred));
+    assert.equal(revived(`{"n":${"9".repeat(401)}.0}`, "n"), Number.POSITIVE_INFINITY);
+    assertRejects(
+      () => decodedAtPath("9".repeat(401)),
+      "invalid-wire-value",
+      "response",
+      "a 401-digit token at an int64 path",
+    );
+  });
+
+  test("counts the digits of the integer a token spells, not its leading zeros", () => {
+    assert.equal(
+      revived(`{"n":0.${"0".repeat(450)}9007199254740993e466}`, "n"),
+      9_007_199_254_740_993n,
     );
   });
 });
