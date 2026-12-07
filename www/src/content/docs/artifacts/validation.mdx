@@ -49,6 +49,9 @@ validation:
 There is no default — with the client artifact enabled, `validation.engine` is required, so the choice is always written down.
 `request` and `response` choose the positions.
 
+A request body is checked as its media type describes it: a JSON body as one value, form-data and urlencoded fields one by one, and an OpenAPI 3.2 multipart body [ordered by position](/artifacts/client#multipart-by-position) part by part, while text, binary and streamed bodies are not checked.
+A body that offers several media types is checked under the one you select with `contentType`, exactly as that media type would be if it were the only one, except that the client does not check a form-data, urlencoded or ordered multipart media type when another of the body's media types is a range such as `image/*`, because `contentType` is then typed `string`, which does not tie the payload's type to the media type you name; the validators for that media type are still generated for you to call.
+
 A failed check comes back as a result, not a throw — a `request-validation` or `response-validation` outcome carrying its issues, branched in the same `switch` as everything else.
 See [Client](/artifacts/client#failure-complete-results).
 
