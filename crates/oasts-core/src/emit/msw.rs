@@ -42,8 +42,8 @@ use super::{
 };
 use crate::client_model::{
     BodyPlan, FieldFraming, FieldSerializationPlan, FormFieldPlan, FormPropertiesError, HelperId,
-    NestedPartsPlan, ParameterPlan, PartDecodedType, PartMediaPlan, PartNaming, PartPosition,
-    PartValueType, PayloadKind, PositionalPartPlan, PositionalPartsPlan, PrimitiveDomainProjector,
+    NestedPartsPlan, ParameterPlan, PartDecodedType, PartNaming, PartPosition, PartValueType,
+    PayloadKind, PositionalPartPlan, PositionalPartsPlan, PrimitiveDomainProjector,
     QuerystringMediaClass, body_plan_for_media, build_body_plan, classify_querystring_media,
     collect_form_properties, dead_stream_part, dead_stream_slot, encodes_by_position, form_fields,
     handler_stream_part, parameter_plan, reachable_api_key_names,
@@ -1853,14 +1853,29 @@ fn write_part_content_descriptor(
     output.push_str(", contentType: ");
     match &field.serialization {
         FieldSerializationPlan::Style { .. } => output.push_str("{ kind: \"none\" }"),
-        FieldSerializationPlan::Content { media, .. } if field.wrapper.wrapped => {
+        // A sender following the document may label a part with a `text/*` media type it declares although its value has no text form, so that media decodes its JSON too.
+        FieldSerializationPlan::Content {
+            media,
+            json_aliases,
+            ..
+        } if field.wrapper.wrapped || !json_aliases.is_empty() => {
             output.push_str("{ kind: \"selected\", admitted: [");
-            output.push_str(&rendered_media_values(media));
+            output.push_str(
+                &media
+                    .values
+                    .iter()
+                    .chain(json_aliases)
+                    .map(|value| render_ts_string(value))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
             output.push_str("] }, payloads: [");
             output.push_str(
                 &media
                     .payloads
                     .iter()
+                    .copied()
+                    .chain(json_aliases.iter().map(|_| PayloadKind::Json))
                     .map(|payload| render_ts_string(payload.as_str()))
                     .collect::<Vec<_>>()
                     .join(", "),
@@ -1894,15 +1909,6 @@ fn write_part_scalar(output: &mut String, field: &FormFieldPlan) {
         output.push_str(", scalar: ");
         output.push_str(&render_ts_string(scalar.as_str()));
     }
-}
-
-fn rendered_media_values(media: &PartMediaPlan) -> String {
-    media
-        .values
-        .iter()
-        .map(|value| render_ts_string(value))
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 fn write_source_pointer_literal(output: &mut String, source: &SourceRef) {
@@ -6839,7 +6845,7 @@ paths:
             required: true,
             schema: string_schema.clone(),
             serialization: FieldSerializationPlan::Content {
-                media: PartMediaPlan {
+                media: crate::client_model::PartMediaPlan {
                     values: vec!["application/octet-stream".to_owned()],
                     payloads: vec![PayloadKind::Binary],
                     all_concrete: true,
@@ -6848,6 +6854,7 @@ paths:
                     caller_boundary: Vec::new(),
                 },
                 encoding_source: None,
+                json_aliases: Vec::new(),
             },
             wrapper,
             position: PartPosition::ByName,
@@ -6862,7 +6869,7 @@ paths:
             required: false,
             schema: string_schema,
             serialization: FieldSerializationPlan::Content {
-                media: PartMediaPlan {
+                media: crate::client_model::PartMediaPlan {
                     values: Vec::new(),
                     payloads: Vec::new(),
                     all_concrete: true,
@@ -6871,6 +6878,7 @@ paths:
                     caller_boundary: Vec::new(),
                 },
                 encoding_source: None,
+                json_aliases: Vec::new(),
             },
             wrapper,
             position: PartPosition::ByName,
@@ -9240,6 +9248,78 @@ paths:
         format!(
             "{{ name: \"{name}\", required: false, sourcePointer: {{ logicalSourceId: \"workspace/openapi.yaml\", jsonPointer: \"/paths/~1upload/post/requestBody/content/multipart~1form-data/schema/properties/{name}\" }}, repeated: {repeated}, {content} }},"
         )
+    }
+
+    #[test]
+    fn a_part_admitting_only_objects_declared_as_text_is_decoded_as_json_under_that_text_and_streamed_as_json()
+     {
+        let document = r#"
+openapi: 3.2.0
+info: { title: Object parts declared as text, version: 1.0.0 }
+paths:
+  /send:
+    post:
+      operationId: sendParts
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                meta: { $ref: '#/components/schemas/Obj' }
+                left: { $ref: '#/components/schemas/Obj' }
+                plain: { $ref: '#/components/schemas/Obj' }
+            encoding:
+              meta: { contentType: text/plain }
+              left: { contentType: "text/plain, application/json, application/xml" }
+      responses: { "204": { description: ok } }
+  /stream:
+    get:
+      operationId: streamParts
+      responses:
+        "200":
+          description: ok
+          content:
+            multipart/mixed:
+              itemSchema: { $ref: '#/components/schemas/Obj' }
+              itemEncoding: { contentType: text/plain }
+components:
+  schemas:
+    Obj: { type: object, properties: { a: { type: integer } } }
+"#;
+        let files = generate(document, MSW_CONFIG);
+        let send = generated(&files, "msw/handlers/sendparts.ts");
+        let pointer = |name: &str| {
+            format!(
+                "sourcePointer: {{ logicalSourceId: \"workspace/openapi.yaml\", jsonPointer: \"/paths/~1send/post/requestBody/content/multipart~1form-data/schema/properties/{name}\" }}"
+            )
+        };
+        for expected in [
+            format!(
+                "{{ name: \"meta\", required: false, {}, repeated: false, payload: \"json\", contentType: {{ kind: \"selected\", admitted: [\"application/json\", \"text/plain\"] }}, payloads: [\"json\", \"json\"], filename: false }},",
+                pointer("meta")
+            ),
+            format!(
+                "{{ name: \"left\", required: false, {}, repeated: false, payload: \"json\", contentType: {{ kind: \"selected\", admitted: [\"application/json\", \"application/xml\", \"text/plain\"] }}, payloads: [\"json\", \"json\", \"json\"], filename: false }},",
+                pointer("left")
+            ),
+            format!(
+                "{{ name: \"plain\", required: false, {}, repeated: false, payload: \"json\", contentType: {{ kind: \"fixed\", value: \"application/json\" }}, filename: false }},",
+                pointer("plain")
+            ),
+            "    meta?: Obj;\n    left?: Obj;\n    plain?: Obj;\n".to_owned(),
+        ] {
+            assert!(send.contains(&expected), "{expected}\n{send}");
+        }
+        // The handler sends the part as the client decodes it, as JSON, and never under the text media its value has no form for.
+        let stream = generated(&files, "msw/handlers/streamparts.ts");
+        for expected in [
+            "type StreamPartsResponseBody = SendableBody<AsyncIterable<Obj> | Iterable<Obj>>;",
+            "part: { naming: { kind: \"unnamed\" }, payload: \"json\", contentType: { kind: \"fixed\", value: \"application/json\" }, wrapper: false }",
+        ] {
+            assert!(stream.contains(expected), "{expected}\n{stream}");
+        }
     }
 
     #[test]

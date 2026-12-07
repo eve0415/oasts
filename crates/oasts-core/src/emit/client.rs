@@ -7975,6 +7975,7 @@ mod tests {
             serialization: FieldSerializationPlan::Content {
                 media,
                 encoding_source: None,
+                json_aliases: Vec::new(),
             },
             wrapper,
             position: PartPosition::ByName,
@@ -16088,11 +16089,95 @@ mod tests {
     }
 
     #[test]
+    fn a_request_part_admitting_only_objects_declared_as_text_is_described_as_json() {
+        let obj = || json!({ "$ref": "#/components/schemas/Obj" });
+        let form = |encoding: Value| {
+            json!({ "multipart/form-data": {
+                "schema": { "type": "object", "properties": {
+                    "meta": obj(),
+                    "left": obj(),
+                    "tags": { "type": "array", "items": obj() }
+                } },
+                "encoding": encoding
+            } })
+        };
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": {
+                "/send": { "post": {
+                    "operationId": "sendParts",
+                    "requestBody": { "required": true, "content": form(json!({
+                        "meta": { "contentType": "text/plain" },
+                        "left": { "contentType": "text/plain, application/json, application/xml" },
+                        "tags": { "contentType": "text/plain" }
+                    })) },
+                    "responses": { "200": { "description": "ok", "content": form(json!({
+                        "meta": { "contentType": "text/plain" }
+                    })) } }
+                } },
+                "/pos": { "post": {
+                    "operationId": "sendPositional",
+                    "requestBody": { "required": true, "content": { "multipart/mixed": {
+                        "schema": { "type": "array", "prefixItems": [
+                            { "type": "array", "items": obj() }
+                        ], "items": false },
+                        "prefixEncoding": [{ "contentType": "text/plain" }]
+                    } } },
+                    "responses": { "204": { "description": "ok" } }
+                } }
+            },
+            "components": { "schemas": {
+                "Obj": { "type": "object", "properties": { "a": { "type": "integer" } } }
+            } }
+        });
+        let (files, diagnostics) = emit_files_with_types(document, false, json!({}));
+        assert_eq!(
+            diagnostics
+                .iter()
+                .map(|diagnostic| diagnostic.code)
+                .collect::<Vec<_>>(),
+            [
+                "OASTS5114",
+                "OASTS5122",
+                "OASTS5122",
+                "OASTS5122",
+                "OASTS5122"
+            ]
+        );
+        let send = operation_file(&files, "sendparts");
+        for expected in [
+            "export type SendPartsInput = {\n  body: {\n    meta?: Obj;\n    left?: { body: Obj; contentType: \"application/json\" | \"application/xml\" };\n    tags?: Obj[];\n  };\n};",
+            "  body: multipartBody([\n    { name: \"meta\", required: false, repeated: false, wrapper: false, payload: \"json\", contentType: { kind: \"fixed\", value: \"application/json\" }, filename: false },\n    { name: \"left\", required: false, repeated: false, wrapper: true, payload: \"json\", contentType: { kind: \"selected\", admitted: [\"application/json\", \"application/xml\"] }, payloads: [\"json\", \"json\"], filename: false },\n    { name: \"tags\", required: false, repeated: true, wrapper: false, payload: \"json\", contentType: { kind: \"fixed\", value: \"application/json\" }, filename: false },\n  ]),",
+            "plan: { parts: [{ name: \"meta\", payload: \"json\", repeated: false }, { name: \"left\", payload: \"json\", repeated: false }, { name: \"tags\", payload: \"json\", repeated: true }], additional: { payload: \"wire\", repeated: false } }",
+        ] {
+            assert!(send.contains(expected), "{expected}\n{send}");
+        }
+        let positional = operation_file(&files, "sendpositional");
+        for expected in [
+            "  body: [Obj[]];",
+            "prefix: [\n      { naming: { kind: \"unnamed\" }, payload: \"json\", contentType: { kind: \"fixed\", value: \"application/json\" }, wrapper: false },\n    ],",
+        ] {
+            assert!(positional.contains(expected), "{expected}\n{positional}");
+        }
+    }
+
+    #[test]
     fn a_part_admitting_a_scalar_and_an_object_is_described_by_its_value() {
         for version in ["3.0.4", "3.1.2", "3.2.0"] {
             let (files, diagnostics) =
                 emit_files_with_types(by_value_part_document(version), false, json!({}));
-            assert!(diagnostics.is_empty(), "{version}: {diagnostics:#?}");
+            assert_eq!(
+                diagnostics
+                    .iter()
+                    .map(|diagnostic| (diagnostic.code, diagnostic.message.as_str()))
+                    .collect::<Vec<_>>(),
+                [(
+                    "OASTS5122",
+                    "multipart request part 'csv' declares contentType \"text/csv\", but its schema also admits objects or arrays, which have no text form, so such a value is sent as application/json instead"
+                )],
+                "{version}"
+            );
             let send = operation_file(&files, "sendparts");
             // Before OpenAPI 3.2 a response part's Encoding Object is not read, so its text media is `text/plain`.
             let response_csv = if version == "3.2.0" {

@@ -1,6 +1,7 @@
 // A `multipart/form-data` part whose schema admits only objects or arrays (perhaps null), or both a value with a text form and an object or array, is planned by its value.
 // Where no `contentType` is declared, an object or array travels as `application/json` and a string, number or boolean as `text/plain`, on the request and on the response, in every OpenAPI version.
 // A response part is read under its own Content-Type, which a 3.2 Encoding Object restricts to the media it lists plus `application/json`, and a 3.2 multipart stream plans each of its parts the same way.
+// A request part admitting only objects whose Encoding Object declares `text/plain` is sent as `application/json`, and the MSW handler still reads one labelled `text/plain` as JSON.
 // One 3.2 and one 3.0 document carry every operation, generated once per version for the client and once for the MSW handlers.
 //
 // Generated modules cross the dynamic-import boundary as `unknown` and are narrowed with the harness guards, so no generated symbol is imported at type-check time.
@@ -80,6 +81,17 @@ const RECEIVE_EXTRA_PROPERTIES = `
                       - 1
                       - a: 1`;
 
+// A request part admitting only objects, declared as text, which has no form for them.
+const SEND_META = `
+                meta:
+                  type: object
+                  properties:
+                    a:
+                      type: string
+            encoding:
+              meta:
+                contentType: text/plain`;
+
 const STREAM_PATH = `
   /stream:
     get:
@@ -92,7 +104,19 @@ const STREAM_PATH = `
               itemSchema:
                 anyOf:
                   - type: integer
-                  - $ref: '#/components/schemas/Obj'`;
+                  - $ref: '#/components/schemas/Obj'
+  /stream-meta:
+    get:
+      operationId: streamMeta
+      responses:
+        '200':
+          description: Streamed objects declared as text.
+          content:
+            multipart/mixed:
+              itemSchema:
+                $ref: '#/components/schemas/Obj'
+              itemEncoding:
+                contentType: text/plain`;
 
 function document(version: Version): string {
   return `openapi: ${OPENAPI_VERSION[version]}
@@ -109,7 +133,7 @@ paths:
             schema:
               type: object
               properties:
-${partProperties(version, "                ")}
+${partProperties(version, "                ")}${SEND_META}
       responses:
         '204':
           description: Sent.
@@ -169,6 +193,8 @@ type Operations = {
 type StreamOperations = {
   readonly streamParts: ExportedFunction;
   readonly streamPartsHandler: ExportedFunction;
+  readonly streamMeta: ExportedFunction;
+  readonly streamMetaHandler: ExportedFunction;
 };
 
 const harness = createScriptedServer();
@@ -265,6 +291,11 @@ before(async () => {
               streamPartsHandler: requiredFunction(
                 await load(`v${version}/generated-msw/msw/handlers/streamparts.ts`),
                 "streamPartsHandler",
+              ),
+              streamMeta: requiredFunction(await load(`${client}/streammeta.ts`), "streamMeta"),
+              streamMetaHandler: requiredFunction(
+                await load(`v${version}/generated-msw/msw/handlers/streammeta.ts`),
+                "streamMetaHandler",
               ),
             }
           : undefined,
@@ -422,8 +453,30 @@ function isAsyncIterable(value: unknown): value is AsyncIterable<unknown> {
   return typeof value === "object" && value !== null && Symbol.asyncIterator in value;
 }
 
-function framedRequest(part: string): string {
-  return `--${BOUNDARY}\r\nContent-Disposition: form-data; name="mixed"\r\n${part}\r\n--${BOUNDARY}--\r\n`;
+function framedRequest(part: string, name = "mixed"): string {
+  return `--${BOUNDARY}\r\nContent-Disposition: form-data; name="${name}"\r\n${part}\r\n--${BOUNDARY}--\r\n`;
+}
+
+// Posts one hand-framed part to a generated handler and answers its status.
+async function postFramed(handler: unknown, part: string, name: string): Promise<number> {
+  const response = await serve(handler)(
+    new Request(`${MSW_BASE}/send`, {
+      method: "POST",
+      headers: { "Content-Type": `multipart/form-data; boundary=${BOUNDARY}` },
+      body: framedRequest(part, name),
+    }),
+  );
+  return response.status;
+}
+
+// Reads every item a streamed multipart response resolves.
+async function streamedItems(data: unknown): Promise<unknown[]> {
+  assert.ok(isAsyncIterable(data), "a streamed multipart response resolves an async iterable");
+  const items: unknown[] = [];
+  for await (const item of data) {
+    items.push(item);
+  }
+  return items;
 }
 
 for (const version of VERSIONS) {
@@ -578,4 +631,74 @@ test("3.2: a multipart stream of numbers and objects resolves from MSW to the cl
   assert.deepEqual(items, [5, { a: 1 }]);
   assert.match(raw, /content-type: text\/plain\r\n\r\n5\r\n/iu);
   assert.match(raw, /content-type: application\/json\r\n\r\n\{"a":1\}\r\n/iu);
+});
+
+for (const version of VERSIONS) {
+  test(`${version}: an object part declared text/plain is sent as application/json`, async () => {
+    const { createTransport, sendParts } = operationsFor(version);
+    scriptRoute("POST", "/send", { status: 204 });
+
+    const result = requiredRecord(
+      await sendParts(createTransport({ baseUrl }), { body: { meta: { a: "x" } } }),
+      "sendParts result",
+    );
+
+    assert.equal(result.outcome, 204);
+    assert.equal(requests.length, 1);
+    assert.deepEqual(parseParts(harness.requiredRequest(0)), [
+      { name: "meta", contentType: "application/json", body: '{"a":"x"}' },
+    ]);
+  });
+
+  test(`${version}: the generated MSW handler decodes an object part declared text/plain as JSON under either label`, async () => {
+    const { createTransport, sendParts } = operationsFor(version);
+    const bodies: unknown[] = [];
+    const handler = recordingSendHandler(version, bodies);
+
+    const sent = await sendParts(createTransport({ baseUrl: MSW_BASE, fetch: serve(handler) }), {
+      body: { meta: { a: "x" } },
+    });
+    const labelled = await postFramed(handler, 'Content-Type: text/plain\r\n\r\n{"a":"x"}', "meta");
+    const unlabelled = await postFramed(handler, '\r\n{"a":"y"}', "meta");
+    await assert.rejects(
+      postFramed(handler, 'Content-Type: text/csv\r\n\r\n{"a":"z"}', "meta"),
+      (error: unknown) => requiredRecord(error, "handler error")["code"] === "multipart-decode",
+    );
+
+    assert.equal(requiredRecord(sent, "sendParts result").outcome, 204);
+    assert.equal(labelled, 204);
+    assert.equal(unlabelled, 204);
+    assert.deepEqual(bodies, [{ meta: { a: "x" } }, { meta: { a: "x" } }, { meta: { a: "y" } }]);
+  });
+}
+
+test("3.2: a multipart stream of objects declared text/plain is sent by MSW as application/json and reaches the client", async () => {
+  const { createTransport } = operationsFor("3.2");
+  const { streamMeta, streamMetaHandler } = streamOperations();
+  const handler = streamMetaHandler(
+    (input: unknown) =>
+      requiredFunction(
+        input,
+        "respond",
+      )({
+        match: 200,
+        status: 200,
+        contentType: "multipart/mixed",
+        body: [{ a: 1 }, { a: 2 }],
+      }),
+    { baseUrl: MSW_BASE },
+  );
+
+  const served = serve(handler);
+  const result = requiredRecord(
+    await streamMeta(createTransport({ baseUrl: MSW_BASE, fetch: served }), {}),
+    "streamMeta result",
+  );
+  assert.equal(result.outcome, 200);
+  const items = await streamedItems(result.data);
+  const raw = await (await served(new Request(`${MSW_BASE}/stream-meta`))).text();
+
+  assert.deepEqual(items, [{ a: 1 }, { a: 2 }]);
+  assert.match(raw, /content-type: application\/json\r\n\r\n\{"a":1\}\r\n/iu);
+  assert.doesNotMatch(raw, /text\/plain/iu);
 });

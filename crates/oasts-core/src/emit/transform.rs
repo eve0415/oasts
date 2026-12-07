@@ -3454,6 +3454,7 @@ mod tests {
                         caller_boundary: Vec::new(),
                     },
                     encoding_source: None,
+                    json_aliases: Vec::new(),
                 },
                 wrapper: FieldWrapperPlan {
                     wrapped: false,
