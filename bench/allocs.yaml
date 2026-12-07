@@ -424,10 +424,10 @@ keys:
         deallocs: 71
         allocBytes: 8381
       - stage: "clientModel"
-        allocs: 758
+        allocs: 841
         reallocs: 34
-        deallocs: 209
-        allocBytes: 89003
+        deallocs: 292
+        allocBytes: 98845
       - stage: "emit"
         allocs: 4050
         reallocs: 1016
