@@ -7,6 +7,44 @@ use crate::media::{is_json, is_xml};
 /// OpenAPI 3.2 array-modelled `multipart/form-data` response whose item schema names no part, which keeps its by-name decoding.
 pub(crate) const CODE_ARRAY_FORM_DATA_RESPONSE_DECODED_BY_NAME: &str = "OASTS5207";
 
+/// Who names the part of a caller-named slot of `multipart/form-data`: the caller of a request body, the server of a response.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FormDataNamer {
+    Caller,
+    Server,
+}
+
+impl FormDataNamer {
+    fn noun(self) -> &'static str {
+        match self {
+            Self::Caller => "caller",
+            Self::Server => "server",
+        }
+    }
+}
+
+/// The rule an item schema of array-modelled `multipart/form-data` must meet to name its part, as the diagnostics for an item that does not state it.
+/// `rest` adds what only the items past `prefixItems` may be.
+pub(crate) fn array_form_data_rule(namer: FormDataNamer, rest: bool) -> String {
+    format!(
+        "needs each item schema to name its part, as an object with exactly one property, which names the part, or as an object with no properties, an additionalProperties schema (not true) and maxProperties: 1, which lets the {} name it{}",
+        namer.noun(),
+        if rest {
+            ", and the items past prefixItems may instead constrain nothing (items: {})"
+        } else {
+            ""
+        }
+    )
+}
+
+/// The rule the item schema of `multipart/form-data` streamed by `itemSchema` must meet to name each part.
+pub(crate) fn stream_form_data_rule(namer: FormDataNamer) -> String {
+    format!(
+        "needs its item schema to name each part: an object with exactly one property names it, since the property name of each item populates its part's Content-Disposition name (OpenAPI 3.2 §4.14.5.3), and an item schema that constrains nothing ({{}}) or an object with no properties, an additionalProperties schema (not true) and maxProperties: 1 lets the {} name it",
+        namer.noun()
+    )
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ResponseMediaKind {
     /// A streaming branch, decoded at the runtime per item or per chunk rather than buffered.
@@ -222,8 +260,8 @@ pub(crate) enum MultipartLayout {
     Positional,
     /// An OpenAPI 3.2 media type whose schema decoding by position cannot read: for `multipart/form-data` anything but an array schema, and for any other multipart media type a schema that is neither an array schema nor unconstrained.
     NotArray,
-    /// Array-modelled `multipart/form-data` whose item `index` (the first position of the rest, for the items after `prefixItems`) is neither an object with exactly one property nor a caller-named slot.
-    UnnamedFormDataItem { index: usize },
+    /// Array-modelled `multipart/form-data` whose item `index` (the first position of the rest, for the items after `prefixItems`, which `rest` marks) is neither an object with exactly one property nor a caller-named slot.
+    UnnamedFormDataItem { index: usize, rest: bool },
 }
 
 pub(crate) trait ResponseMediaProjector {
@@ -340,7 +378,8 @@ fn response_media_diagnostic(
         return Some(source_diagnostic(
             "OASTS5202",
             format!(
-                "OpenAPI 3.2 multipart/form-data streamed by itemSchema needs its item schema to be an object with exactly one property, since the property name of each item populates its part's Content-Disposition name (OpenAPI 3.2 §4.14.5.3); the itemSchema of response media '{}' is not, so no part of the stream can be decoded",
+                "OpenAPI 3.2 multipart/form-data streamed by itemSchema {}; the itemSchema of response media '{}' is none of these, so no part of the stream can be decoded",
+                stream_form_data_rule(FormDataNamer::Server),
                 media.essence
             ),
             &media.source,
@@ -348,12 +387,20 @@ fn response_media_diagnostic(
         ));
     }
     if kind == ResponseMediaKind::Multipart
-        && let MultipartLayout::UnnamedFormDataItem { index } = projector.multipart_layout(media)
+        && let MultipartLayout::UnnamedFormDataItem { index, rest } =
+            projector.multipart_layout(media)
     {
+        let rule = array_form_data_rule(FormDataNamer::Server, rest);
+        let subject = if rest {
+            format!("the item schema of the items from item {index} on")
+        } else {
+            format!("item {index}")
+        };
+        let verdict = if rest { "none of these" } else { "neither" };
         return Some(source_diagnostic(
             CODE_ARRAY_FORM_DATA_RESPONSE_DECODED_BY_NAME,
             format!(
-                "OpenAPI 3.2 array-modelled multipart/form-data needs each item schema to be an object with exactly one property, which names the part; item {index} of response media '{}' is not, so the response is decoded by part name into an object instead",
+                "OpenAPI 3.2 array-modelled multipart/form-data {rule}; {subject} of response media '{}' is {verdict}, so the response is decoded by part name into an object instead",
                 media.essence
             ),
             &media.source,
