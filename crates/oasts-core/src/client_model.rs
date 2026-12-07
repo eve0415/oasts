@@ -5836,13 +5836,18 @@ fn diagnose_form_media(
         }
         return;
     }
+    // Only `multipart/form-data` frames named parts, so no property of another multipart body names one: oasts sends it as the caller's bytes, or, under a `+json` key, as one JSON value.
+    if multipart && media.essence != "multipart/form-data" {
+        if !matches!(plan, Some(BodyPlan::Json { .. })) {
+            sink.push(unframed_multipart_diagnostic(media, projector));
+        }
+        return;
+    }
     if media.essence == "multipart/form-data" && media_stream_kind(media).is_none() {
         diagnose_named_inhabitance(media, checks, projector, sink);
     }
     let properties = match collect_form_properties(&media.schema, projector) {
         Ok(properties) => properties,
-        // A `+json` multipart key is planned as a JSON body, which says nothing about an absent schema either.
-        Err(FormPropertiesError::Unconstrained) if multipart && is_json(&media.essence) => return,
         Err(error) => {
             sink.push(form_properties_diagnostic(media, error));
             return;
@@ -6568,20 +6573,13 @@ fn form_properties_diagnostic(media: &MediaType, error: FormPropertiesError) -> 
         // A warning, not an error: the document is valid OpenAPI — `schema` is an optional field of
         // the Media Type Object — so refusing would reject a document that is merely underspecified.
         // It still has to be said: a form encoder that comes out of it carries no fields and
-        // therefore sends an empty body, and another multipart type is not framed at all.
+        // therefore sends an empty body.
         FormPropertiesError::Unconstrained => source_diagnostic(
             CODE_FORM_SCHEMA_UNCONSTRAINED,
-            if media.essence.starts_with("multipart/") && media.essence != "multipart/form-data" {
-                format!(
-                    "request media '{}' declares no schema, or one that constrains nothing, so oasts frames no parts and sends the caller's bytes as the body",
-                    media.essence
-                )
-            } else {
-                format!(
-                    "request media '{}' declares no schema properties, so its encoder carries no fields and sends an empty body",
-                    media.essence
-                )
-            },
+            format!(
+                "request media '{}' declares no schema properties, so its encoder carries no fields and sends an empty body",
+                media.essence
+            ),
             &media.source,
             Severity::Warning,
         ),
@@ -6595,6 +6593,44 @@ fn form_properties_diagnostic(media: &MediaType, error: FormPropertiesError) -> 
             Severity::Error,
         ),
     }
+}
+
+/// The one diagnostic of a multipart request body other than `multipart/form-data` that oasts sends as the caller's bytes, a range or a body marked `x-oasts-streaming` included.
+/// A warning, since the bytes are sent whatever the schema says, except for a constrained schema that admits an array, which stays refused (OASTS5106): its items read as parts in order, which oasts frames only for an OpenAPI 3.2 concrete media type with an array schema.
+fn unframed_multipart_diagnostic(
+    media: &MediaType,
+    projector: &PrimitiveDomainProjector<'_>,
+) -> Diagnostic {
+    let (code, severity, reason) = match collect_form_properties(&media.schema, projector) {
+        Ok(_) => (
+            CODE_FORM_SCHEMA_UNCONSTRAINED,
+            Severity::Warning,
+            "declares an object schema, whose properties oasts frames as parts only for multipart/form-data, so oasts sends the caller's bytes as the body",
+        ),
+        Err(FormPropertiesError::Unconstrained) => (
+            CODE_FORM_SCHEMA_UNCONSTRAINED,
+            Severity::Warning,
+            "declares no schema, or one that constrains nothing, so oasts frames no parts and sends the caller's bytes as the body",
+        ),
+        Err(FormPropertiesError::NotObject) if matches!(projector.project(&media.schema), Projection::Known(domain) if domain.contains(Domain::ARRAY)) => {
+            (
+                CODE_FORM_SCHEMA_PROPERTIES,
+                Severity::Error,
+                "declares a schema that admits an array, whose items oasts frames as parts only for an OpenAPI 3.2 array schema on a concrete media type not marked x-oasts-streaming, so the body is refused rather than sent as the caller's bytes",
+            )
+        }
+        Err(FormPropertiesError::NotObject) => (
+            CODE_FORM_SCHEMA_UNCONSTRAINED,
+            Severity::Warning,
+            "declares a schema that is neither an object schema nor an array schema, so oasts frames no parts and sends the caller's bytes as the body",
+        ),
+    };
+    source_diagnostic(
+        code,
+        format!("request media '{}' {reason}", media.essence),
+        &media.source,
+        severity,
+    )
 }
 
 fn contains_control(value: &str) -> bool {
@@ -17033,6 +17069,222 @@ mod tests {
     }
 
     #[test]
+    fn a_multipart_body_sent_as_the_callers_bytes_gets_one_diagnostic_naming_its_schema() {
+        let object = json!({ "type": "object", "properties": { "a": { "type": "string" } } });
+        for version in ["3.0.3", "3.1.0", "3.2.0"] {
+            let nullable_object = if version == "3.0.3" {
+                json!({ "type": "object", "nullable": true, "properties": { "a": { "type": "string" } } })
+            } else {
+                json!({ "type": ["object", "null"], "properties": { "a": { "type": "string" } } })
+            };
+            let mut document = operation_document(&[
+                (
+                    "binary",
+                    json!({ "multipart/mixed": { "schema": { "type": "string", "format": "binary" } } }),
+                ),
+                (
+                    "reference",
+                    json!({ "multipart/mixed": { "schema": { "$ref": "#/components/schemas/Bytes" } } }),
+                ),
+                (
+                    "alternatives",
+                    json!({ "multipart/mixed": { "schema": { "oneOf": [object, { "type": "string" }] } } }),
+                ),
+                (
+                    "object",
+                    json!({ "multipart/related": {
+                        "schema": object,
+                        "encoding": { "a": { "headers": { "X-Rev": { "schema": { "type": "string" } } } } }
+                    } }),
+                ),
+                (
+                    "nullableObject",
+                    json!({ "multipart/mixed": { "schema": nullable_object } }),
+                ),
+                (
+                    "range",
+                    json!({ "multipart/*": { "schema": { "type": "string" } } }),
+                ),
+                (
+                    "streamed",
+                    json!({ "multipart/mixed": { "schema": object, "x-oasts-streaming": true } }),
+                ),
+                (
+                    "array",
+                    json!({ "multipart/mixed": { "schema": { "type": "array", "items": { "type": "string" } } } }),
+                ),
+                // A schema that admits an array among other values is refused in every version: it is not an array schema, so even OpenAPI 3.2 does not encode it by position.
+                (
+                    "partialArray",
+                    json!({ "multipart/mixed": { "schema": { "oneOf": [
+                        { "type": "string" },
+                        { "type": "array", "items": { "type": "string" } }
+                    ] } } }),
+                ),
+                (
+                    "discriminated",
+                    json!({
+                        "multipart/mixed": { "schema": { "type": "string" } },
+                        "application/json": { "schema": object }
+                    }),
+                ),
+            ]);
+            document["openapi"] = json!(version);
+            document["components"] =
+                json!({ "schemas": { "Bytes": { "type": "string", "format": "binary" } } });
+            let (bodies, diagnostics) = positional_bodies(&document);
+            for id in [
+                "binary",
+                "reference",
+                "alternatives",
+                "object",
+                "nullableObject",
+            ] {
+                assert!(
+                    matches!(&bodies[id], Some(BodyPlan::TopLevelBinary { .. })),
+                    "{version} {id}: {:#?}",
+                    bodies[id]
+                );
+            }
+            assert!(
+                matches!(&bodies["streamed"], Some(BodyPlan::TopLevelStream { .. })),
+                "{version}: {:#?}",
+                bodies["streamed"]
+            );
+            for id in ["range", "discriminated"] {
+                let arm = bodies[id].as_ref().and_then(|plan| {
+                    plan.plan_for(if id == "range" {
+                        "multipart/*"
+                    } else {
+                        "multipart/mixed"
+                    })
+                });
+                assert!(
+                    matches!(arm, Some(BodyPlan::TopLevelBinary { .. })),
+                    "{version} {id}: {arm:#?}"
+                );
+            }
+            let neither = |media: &str| {
+                format!(
+                    "request media '{media}' declares a schema that is neither an object schema nor an array schema, so oasts frames no parts and sends the caller's bytes as the body"
+                )
+            };
+            let object_schema = |media: &str| {
+                format!(
+                    "request media '{media}' declares an object schema, whose properties oasts frames as parts only for multipart/form-data, so oasts sends the caller's bytes as the body"
+                )
+            };
+            let warning = |path: &str, media: &str, message: String| {
+                (
+                    CODE_FORM_SCHEMA_UNCONSTRAINED.to_owned(),
+                    Severity::Warning,
+                    format!(
+                        "/paths/~1{path}/post/requestBody/content/{}",
+                        media.replace('/', "~1")
+                    ),
+                    message,
+                )
+            };
+            let mut expected = vec![
+                warning("binary", "multipart/mixed", neither("multipart/mixed")),
+                warning("reference", "multipart/mixed", neither("multipart/mixed")),
+                warning(
+                    "alternatives",
+                    "multipart/mixed",
+                    neither("multipart/mixed"),
+                ),
+                warning(
+                    "object",
+                    "multipart/related",
+                    object_schema("multipart/related"),
+                ),
+                warning(
+                    "nullableObject",
+                    "multipart/mixed",
+                    object_schema("multipart/mixed"),
+                ),
+                warning("range", "multipart/*", neither("multipart/*")),
+                warning(
+                    "streamed",
+                    "multipart/mixed",
+                    object_schema("multipart/mixed"),
+                ),
+            ];
+            // Only OpenAPI 3.2 encodes an array schema by position; before it the array is refused as it was.
+            if version != "3.2.0" {
+                expected.push((
+                    CODE_FORM_SCHEMA_PROPERTIES.to_owned(),
+                    Severity::Error,
+                    "/paths/~1array/post/requestBody/content/multipart~1mixed".to_owned(),
+                    "request media 'multipart/mixed' declares a schema that admits an array, whose items oasts frames as parts only for an OpenAPI 3.2 array schema on a concrete media type not marked x-oasts-streaming, so the body is refused rather than sent as the caller's bytes".to_owned(),
+                ));
+            }
+            expected.push((
+                CODE_FORM_SCHEMA_PROPERTIES.to_owned(),
+                Severity::Error,
+                "/paths/~1partialArray/post/requestBody/content/multipart~1mixed".to_owned(),
+                "request media 'multipart/mixed' declares a schema that admits an array, whose items oasts frames as parts only for an OpenAPI 3.2 array schema on a concrete media type not marked x-oasts-streaming, so the body is refused rather than sent as the caller's bytes".to_owned(),
+            ));
+            expected.push(warning(
+                "discriminated",
+                "multipart/mixed",
+                neither("multipart/mixed"),
+            ));
+            assert_eq!(diagnostics, expected, "{version}");
+        }
+    }
+
+    #[test]
+    fn a_json_multipart_body_is_not_diagnosed_as_parts() {
+        let string = json!({ "type": "string" });
+        for version in ["3.0.3", "3.1.0", "3.2.0"] {
+            let mut document = operation_document(&[
+                ("text", json!({ "multipart/x+json": { "schema": string } })),
+                (
+                    "object",
+                    json!({ "multipart/x+json": {
+                        "schema": { "type": "object", "properties": { "a": string } },
+                        "encoding": { "a": { "headers": { "X-Rev": { "schema": string } } } }
+                    } }),
+                ),
+                (
+                    "array",
+                    json!({ "multipart/x+json": { "schema": { "type": "array", "items": string } } }),
+                ),
+                // Marked as a stream, the same key is the caller's bytes.
+                (
+                    "streamed",
+                    json!({ "multipart/x+json": { "schema": string, "x-oasts-streaming": true } }),
+                ),
+            ]);
+            document["openapi"] = json!(version);
+            let (bodies, diagnostics) = positional_bodies(&document);
+            for id in ["text", "object", "array"] {
+                assert!(
+                    matches!(&bodies[id], Some(BodyPlan::Json { .. })),
+                    "{version} {id}: {:#?}",
+                    bodies[id]
+                );
+            }
+            assert!(
+                matches!(&bodies["streamed"], Some(BodyPlan::TopLevelStream { .. })),
+                "{version}: {:#?}",
+                bodies["streamed"]
+            );
+            assert_eq!(
+                diagnostics,
+                [(
+                    CODE_FORM_SCHEMA_UNCONSTRAINED.to_owned(),
+                    Severity::Warning,
+                    "/paths/~1streamed/post/requestBody/content/multipart~1x+json".to_owned(),
+                    "request media 'multipart/x+json' declares a schema that is neither an object schema nor an array schema, so oasts frames no parts and sends the caller's bytes as the body".to_owned(),
+                )],
+                "{version}"
+            );
+        }
+    }
+
+    #[test]
     fn array_modelled_form_data_parts_are_diagnosed_as_form_fields() {
         let document = operation_document(&[
             (
@@ -17219,7 +17471,7 @@ mod tests {
                 ),
                 (
                     "/paths/~1anyMultipart/post/requestBody/content/multipart~1*",
-                    "request media 'multipart/*' schema declares no object properties to correlate with encoded field names"
+                    "request media 'multipart/*' declares a schema that admits an array, whose items oasts frames as parts only for an OpenAPI 3.2 array schema on a concrete media type not marked x-oasts-streaming, so the body is refused rather than sent as the caller's bytes"
                 ),
             ]
         );
