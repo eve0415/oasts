@@ -1873,39 +1873,39 @@ async function positionalPart(
   if (element === undefined) {
     throw new TypeError(`positional multipart part ${index} is missing but part ${last} is present`);
   }
-  return positionalPartOf(plan, index, element);
+  return positionalPartOf(plan, `positional multipart part ${index}`, element);
 }
 
-// One element as its part, read as the element at `index` of a body encoded by position, whether the body is the caller's whole array or a stream of its parts.
+// One element as its part, named in a refusal by `label`: the element's index in a body encoded by position, or its place in a stream of parts.
 async function positionalPartOf(
   plan: PositionalPartPlan,
-  index: number,
+  label: string,
   element: unknown,
 ): Promise<MultipartPart> {
   if (element === null) {
-    throw new TypeError(`positional multipart part ${index} cannot be null`);
+    throw new TypeError(`${label} cannot be null`);
   }
-  const { name, value } = positionalPartName(plan.naming, element, index);
+  const { name, value } = positionalPartName(plan.naming, element, label);
   let wrapper: Readonly<Record<string, unknown>> | undefined;
   if (plan.wrapper) {
     if (!isRecord(value)) {
-      throw new TypeError(`positional multipart part ${index} wrapper must be an object`);
+      throw new TypeError(`${label} wrapper must be an object`);
     }
     wrapper = value;
   }
   const body = wrapper === undefined ? value : wrapper.body;
   if (body === null || body === undefined) {
-    throw new TypeError(`positional multipart part ${index} has no body`);
+    throw new TypeError(`${label} has no body`);
   }
   const rawFilename = wrapper?.filename;
   if (rawFilename !== undefined && typeof rawFilename !== 'string') {
-    throw new TypeError(`positional multipart part ${index} filename must be a string`);
+    throw new TypeError(`${label} filename must be a string`);
   }
   const content =
     plan.payload === 'multipart'
       ? await nestedMultipartContent(plan, body)
-      : await valueMultipartContent(plan.payloads, positionalMedia(plan, wrapper?.contentType, body, index), body, `positional multipart part ${index}`);
-  const headers = positionalHeaders(plan, wrapper?.headers, index);
+      : await valueMultipartContent(plan.payloads, positionalMedia(plan, wrapper?.contentType, body, label), body, label);
+  const headers = positionalHeaders(plan, wrapper?.headers, label);
   const filename =
     plan.filename === true
       ? typeof rawFilename === 'string'
@@ -1936,33 +1936,33 @@ function containsControlCharacter(value: string): boolean {
 function positionalPartName(
   naming: PositionalPartNaming,
   element: unknown,
-  index: number,
+  label: string,
 ): { readonly name: string | undefined; readonly value: unknown } {
   if (naming.kind === 'unnamed') {
     return { name: undefined, value: element };
   }
   if (!isRecord(element)) {
-    throw new TypeError(`positional multipart part ${index} must be an object with one member, which names the part`);
+    throw new TypeError(`${label} must be an object with one member, which names the part`);
   }
   const keys = Reflect.ownKeys(element).filter((key) => Object.prototype.propertyIsEnumerable.call(element, key));
   const [key] = keys;
   if (keys.length !== 1) {
     throw new TypeError(
-      `positional multipart part ${index} must have exactly one member, which names the part; it has ${keys.length}`,
+      `${label} must have exactly one member, which names the part; it has ${keys.length}`,
     );
   }
   if (typeof key !== 'string') {
-    throw new TypeError(`positional multipart part ${index} is keyed by a symbol, which cannot name a part`);
+    throw new TypeError(`${label} is keyed by a symbol, which cannot name a part`);
   }
   if (naming.kind === 'named' && key !== naming.name) {
     throw new TypeError(
-      `positional multipart part ${index} must be named ${JSON.stringify(naming.name)}, not ${JSON.stringify(key)}`,
+      `${label} must be named ${JSON.stringify(naming.name)}, not ${JSON.stringify(key)}`,
     );
   }
   // A caller's part name is written into Content-Disposition, so it may hold no control character at all, C1 controls included, which the field-name escaping would write as UTF-8.
   if (naming.kind === 'caller' && containsControlCharacter(key)) {
     // The name is left out of the message, which would otherwise carry the control character itself.
-    throw new TypeError(`positional multipart part ${index} has a name that contains a control character`);
+    throw new TypeError(`${label} has a name that contains a control character`);
   }
   return { name: key, value: element[key] };
 }
@@ -1971,13 +1971,13 @@ function positionalMedia(
   plan: PositionalPartPlan & MultipartValueContent,
   selected: unknown,
   body: unknown,
-  index: number,
+  label: string,
 ): { readonly contentType: string | undefined; readonly payload: MultipartValueContent['payload'] } {
   if (plan.contentType.kind === 'none') {
     return { contentType: undefined, payload: plan.payload };
   }
   if (plan.contentType.kind === 'by-value') {
-    return byValueMedia(plan.contentType, body, `positional multipart part ${index}`);
+    return byValueMedia(plan.contentType, body, label);
   }
   if (plan.contentType.kind === 'fixed') {
     return { contentType: plan.contentType.value, payload: plan.payload };
@@ -1986,7 +1986,7 @@ function positionalMedia(
   const payload = plan.payloads === undefined ? plan.payload : plan.payloads[chosen.index];
   if (payload === undefined) {
     throw new TypeError(
-      `positional multipart part ${index} has no payload kind for the selected media type`,
+      `${label} has no payload kind for the selected media type`,
     );
   }
   return { contentType: chosen.concrete, payload };
@@ -1996,14 +1996,14 @@ function positionalMedia(
 function positionalHeaders(
   plan: PositionalPartPlan,
   supplied: unknown,
-  index: number,
+  label: string,
 ): (readonly [string, string])[] {
   const declared = plan.headers ?? [];
   if (declared.length === 0) {
     return [];
   }
   if (supplied !== undefined && !isRecord(supplied)) {
-    throw new TypeError(`positional multipart part ${index} headers must be an object`);
+    throw new TypeError(`${label} headers must be an object`);
   }
   const lines: (readonly [string, string])[] = [];
   for (const header of declared) {
@@ -2012,7 +2012,7 @@ function positionalHeaders(
     if (value === undefined) {
       if (header.required) {
         throw new TypeError(
-          `positional multipart part ${index} is missing required header ${header.name}`,
+          `${label} is missing required header ${header.name}`,
         );
       }
       continue;
@@ -2024,11 +2024,11 @@ function positionalHeaders(
       typeof value !== 'bigint'
     ) {
       throw new TypeError(
-        `positional multipart part ${index} header ${header.name} must be a string, number, boolean or bigint`,
+        `${label} header ${header.name} must be a string, number, boolean or bigint`,
       );
     }
     if (typeof value === 'number' && !Number.isFinite(value)) {
-      throw new TypeError(`positional multipart part ${index} header ${header.name} must be a finite number`);
+      throw new TypeError(`${label} header ${header.name} must be a finite number`);
     }
     lines.push([header.name, String(value)]);
   }
@@ -2189,7 +2189,7 @@ function streamedParts(plan: PositionalPartPlan, source: ClosableItems): AsyncIt
       const position = index;
       index += 1;
       try {
-        return { done: false, value: await positionalPartOf(plan, position, step.value) };
+        return { done: false, value: await positionalPartOf(plan, `multipart stream part ${position}`, step.value) };
       } catch (cause) {
         await source.close(cause).catch(IGNORE_SOURCE_CLOSE_FAILURE);
         throw cause;
