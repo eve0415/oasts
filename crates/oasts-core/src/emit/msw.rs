@@ -7296,11 +7296,7 @@ paths:
         let (files, diagnostics) = generate_with_config(document, |config| {
             config.types.integer = IntegerRepresentation::Bigint;
         });
-        assert!(
-            !diagnostics
-                .iter()
-                .any(|diagnostic| diagnostic.code == CODE_BODY_PROJECTION)
-        );
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
         let json = generated(&files, "msw/handlers/sendjsonint64.ts");
         assert!(
             json.contains(", json: { lossless: $losslessInt64Reviver, revive: reviveSendJsonInt64Body0, decode: decodeSendJsonInt64Body0 } },\n"),
@@ -7372,11 +7368,7 @@ paths:
         let (files, diagnostics) = generate_with_config(document, |config| {
             config.types.integer = IntegerRepresentation::Bigint;
         });
-        assert!(
-            !diagnostics
-                .iter()
-                .any(|diagnostic| diagnostic.code == CODE_BODY_PROJECTION)
-        );
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
         let items = generated(&files, "msw/handlers/senditems.ts");
         assert!(
             items.contains("kind: \"json-lines\", sourcePointer: { logicalSourceId: \"workspace/openapi.yaml\", jsonPointer: \"/paths/~1items/post/requestBody/content/application~1jsonl\" }, json: { lossless: $losslessInt64Reviver, revive: reviveSendItemsBodyItem0, decode: decodeSendItemsBodyItem0 } },\n"),
@@ -7387,7 +7379,7 @@ paths:
             parts
                 .lines()
                 .find(|line| line.contains(&format!("{{ name: \"{name}\"")))
-                .unwrap_or_else(|| panic!("no descriptor for part {name}: {parts}"))
+                .expect("every part has a descriptor line")
                 .to_owned()
         };
         assert!(
@@ -7559,6 +7551,53 @@ components:
     }
 
     #[test]
+    fn each_streamed_json_item_and_event_data_encodes_through_its_own_handler_codec() {
+        let document = r#"
+openapi: 3.2.0
+info: { title: Streams, version: 1.0.0 }
+paths:
+  /entries:
+    get:
+      operationId: watchEntries
+      responses:
+        "200":
+          description: ok
+          content:
+            application/jsonl:
+              itemSchema: { $ref: '#/components/schemas/Entry' }
+            application/json-seq:
+              itemSchema: { $ref: '#/components/schemas/Entry' }
+            text/event-stream:
+              itemSchema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    contentMediaType: application/json
+                    contentSchema: { $ref: '#/components/schemas/Entry' }
+components:
+  schemas:
+    Entry:
+      type: object
+      properties: { id: { type: integer, format: int64 } }
+"#;
+        let (files, diagnostics) = generate_with_config(document, |config| {
+            config.types.integer = IntegerRepresentation::Bigint;
+        });
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let handler = generated(&files, "msw/handlers/watchentries.ts");
+        assert!(
+            handler.contains("  const responseEncoders: ResponseEncoders = { [\"200\"]: { [\"application/jsonl\"]: encodeWatchEntriesResponseItem0, [\"application/json-seq\"]: encodeWatchEntriesResponseItem1, [\"text/event-stream\"]: encodeWatchEntriesResponseEvent0 } };\n"),
+            "{handler}"
+        );
+        let codecs = generated(&files, "msw/transform/watchentries.ts");
+        assert!(
+            codecs.contains("export function encodeWatchEntriesResponseEvent0(value: Entry, path: ApplicationPath = []): EntryWire {\n  return guarded(() => (encodeEntry(value, path)), \"request\", P2);\n}\n"),
+            "{codecs}"
+        );
+    }
+
+    #[test]
     fn a_text_event_response_writes_an_int64_id_but_refuses_an_int64_data_field() {
         // The kernel writes a text event's fields itself, with `String` for a typed `id`, so only an int64 in `data`, `event` or `retry` lacks a form it writes as the client reads it back.
         let document = r#"
@@ -7659,11 +7698,7 @@ paths:
             config.types.integer = IntegerRepresentation::Bigint;
             config.types.date_time = DateTimeRepresentation::Date;
         });
-        assert!(
-            !diagnostics
-                .iter()
-                .any(|diagnostic| diagnostic.code == CODE_BODY_PROJECTION)
-        );
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
         let value = generated(&files, "msw/handlers/getvalue.ts");
         assert!(
             value.contains("  const responseEncoders: ResponseEncoders = { [\"200\"]: { [\"application/json\"]: encodeGetValueResponse0 } };\n"),
@@ -8583,11 +8618,7 @@ paths:
         let (files, diagnostics) = generate_with_config(document, |config| {
             config.types.integer = IntegerRepresentation::Bigint;
         });
-        assert!(
-            !diagnostics
-                .iter()
-                .any(|diagnostic| diagnostic.code == CODE_PARAMETER_PROJECTION)
-        );
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
         let value = generated(&files, "msw/handlers/getvalue.ts");
         // A text parameter is read from its digits alone; only the JSON one is parsed a second time.
         assert!(
