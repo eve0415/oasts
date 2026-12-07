@@ -3429,7 +3429,7 @@ fn text_part_decoded_type(
 }
 
 /// Whether a part schema is known to admit every JSON value because it constrains nothing, such as `{}`.
-/// A typeless `enum` or `const` listing a value of every JSON type projects to the same domain but admits only the values it lists, so it is planned by them, as any other literal set is.
+/// A typeless `enum` or `const` listing a value of every JSON type, written as the schema itself or reached through `$ref`, projects to the same domain but admits only the values it lists, so it is planned by them, as any other literal set is.
 fn constrains_nothing(schema: &SchemaNode, projector: &PrimitiveDomainProjector<'_>) -> bool {
     projector.project(schema) == Projection::Known(Domain::FULL)
         && !matches!(
@@ -5502,11 +5502,11 @@ fn declared_response_payload(
 /// request encoder's classifier does — a part carries one element of a repeated property, so the
 /// item schema, not the array, is what decides.
 ///
-/// The two arms that diverge from `default_part_media` are deliberate, because that function answers
+/// The arms that diverge from `default_part_media` are deliberate, because that function answers
 /// "what may a caller hand in", and this one answers "what does the decoder produce":
 ///   - an unconstrained schema is `Wire` rather than a binary upload, since its rendered type is
 ///     `unknown` and a `Uint8Array` claim would be unfounded;
-///   - a bare `enum`/`const` without a declared type stays a value, never bytes.
+///   - a bare `enum`/`const` without a declared type admitting nothing but `null`, which a request sends as bytes, decodes as text, where its text refuses every value.
 fn multipart_response_payload(
     schema: &SchemaNode,
     version: OasVersion,
@@ -6431,7 +6431,7 @@ fn has_relative_server_url(base_url: &BaseUrlPlan) -> bool {
 ///   - An allOf-of-objects schema lowers to a synthetic `AllOf` node, never a `SchemaNode::Object`;
 ///     `default_part_media`'s catch-all (`projector.project(resolved) == Known(OBJECT)`) already
 ///     handles it, so this stays caught as object-shaped instead of falling through as unclassified.
-///   - A schemaless 3.1 field (`SchemaNode::Any`) is the *only* way to express a binary
+///   - A schemaless 3.1 field (`SchemaNode::Any`) is the usual way to express a binary
 ///     upload in 3.1 (`default_part_media`'s dedicated arm), but projects to `Domain::FULL` — which
 ///     includes the `OBJECT` bit. A domain-bit test would misclassify it as object-shaped and
 ///     reject the binary-passthrough case the admission matrix must support; `default_part_media`
@@ -8911,8 +8911,7 @@ mod tests {
             part_payload("3.1.0", json!({ "type": "integer" })),
             MultipartResponsePayload::Text
         );
-        // A bare enum without a declared type is a value, never bytes — the arm where this
-        // classifier deliberately parts company with `default_part_media`.
+        // A bare enum without a declared type is a value, never bytes, as `default_part_media` plans it.
         assert_eq!(
             part_payload("3.1.0", json!({ "enum": ["a", "b"] })),
             MultipartResponsePayload::Text
