@@ -2544,7 +2544,7 @@ fn diagnose_positional_inhabitance(
 /// How a top-level request body frames its parts, which decides whether the nested bodies of those parts are warned about (OASTS5119, OASTS5121) and which calls those warnings name.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum NestedScope<'a> {
-    /// No part is framed with its nested body as those warnings word it: a `+json` key planned as one JSON value frames no part, and a stream frames each part once it is read, whose failure ends the stream.
+    /// No part is framed with its nested body as those warnings word it: a body planned as anything but multipart parts, such as a `+json` key planned as one JSON value or a body marked as a byte stream, frames no part, and a stream of parts frames each part once it is read, whose failure ends the stream.
     Unframed,
     /// Every part is framed when the call encodes the body, from a payload of the media type's own type.
     Framed,
@@ -2554,9 +2554,9 @@ enum NestedScope<'a> {
 
 impl<'a> NestedScope<'a> {
     /// The scope of the parts of `media`, planned as `plan`, whose checks the client calls as `checks`; the planner decides it, so a body is diagnosed exactly as it is sent.
+    /// Only a body encoded by position, array-modelled form data included, and form data encoded by name frame their parts when the call encodes them.
     fn of(media: &'a MediaType, plan: &BodyPlan, checks: MemberChecks) -> Self {
         match (plan, checks) {
-            (BodyPlan::Json { .. } | BodyPlan::MultipartSequence { .. }, _) => Self::Unframed,
             (BodyPlan::PositionalMultipart { .. }, MemberChecks::Declared) => Self::BesideRange {
                 media: &media.full,
                 shape: ARRAY_PAYLOAD,
@@ -2565,7 +2565,21 @@ impl<'a> NestedScope<'a> {
                 media: &media.full,
                 shape: OBJECT_PAYLOAD,
             },
-            _ => Self::Framed,
+            (
+                BodyPlan::PositionalMultipart { .. } | BodyPlan::Multipart { .. },
+                MemberChecks::Called,
+            ) => Self::Framed,
+            (
+                BodyPlan::Json { .. }
+                | BodyPlan::TopLevelText { .. }
+                | BodyPlan::TopLevelBinary { .. }
+                | BodyPlan::TopLevelStream { .. }
+                | BodyPlan::Sequence { .. }
+                | BodyPlan::FormUrlencoded { .. }
+                | BodyPlan::MultipartSequence { .. }
+                | BodyPlan::ContentTypeDiscriminated { .. },
+                _,
+            ) => Self::Unframed,
         }
     }
 
@@ -18150,8 +18164,8 @@ mod tests {
     }
 
     #[test]
-    fn a_multipart_json_key_planned_as_one_json_value_gets_no_nested_body_warning() {
-        // A `+json` key is sent as one JSON value, so a nested body under one of its parts is never framed either; the same parts under a key that frames them warn.
+    fn a_body_planned_as_anything_but_multipart_parts_gets_no_nested_body_warning() {
+        // A `+json` key is sent as one JSON value, and a body marked `x-oasts-streaming` as the caller's byte stream, so a nested body under one of its parts is never framed either; the same parts under a key that frames them warn.
         // A by-name `encoding` on a `+json` key is ignored before it is planned (OASTS2126), so its nested bodies are never diagnosed.
         let text = json!({ "contentType": "text/plain" });
         let null_slot = json!({ "type": "array", "prefixItems": [{ "type": "null" }] });
@@ -18184,9 +18198,21 @@ mod tests {
                 }
             } })
         };
+        let marked = |mut content: Value, media: &str| {
+            content[media]["x-oasts-streaming"] = json!(true);
+            content
+        };
         let operations = [
             ("jsonPositional", positional("multipart/mixed+json")),
             ("jsonFormPositional", positional("multipart/form-data+json")),
+            (
+                "markedPositional",
+                marked(positional("multipart/mixed"), "multipart/mixed"),
+            ),
+            (
+                "markedNamed",
+                marked(named("multipart/form-data"), "multipart/form-data"),
+            ),
             ("jsonNamed", named("multipart/form-data+json")),
             ("mixedPositional", positional("multipart/mixed")),
             ("formNamed", named("multipart/form-data")),
