@@ -3965,11 +3965,18 @@ fn default_part_media_of<'e>(
                 .find(|(media, _)| *media != "text/plain")
                 .unwrap_or(("text/plain", false))
         }
-        _ if projector.project(resolved) == Projection::Known(Domain::OBJECT) => {
-            ("application/json", false)
-        }
+        // A value that is only ever an object or an array, perhaps null, has no text form, so it takes the table's `object` row, as a `oneOf` of an object and null or an `anyOf` of an object and an array does.
+        _ if structured_only(projector.project(resolved)) => ("application/json", false),
         _ => ("text/plain", false),
     }
+}
+
+/// Whether a projected part value admits an object or an array and nothing with a text form, a string, a number or a boolean, beside perhaps `null`.
+fn structured_only(projection: Projection) -> bool {
+    let structured = Domain::OBJECT.union(Domain::ARRAY);
+    matches!(projection, Projection::Known(domain)
+        if domain.intersect(structured) != Domain::EMPTY
+            && structured.union(Domain::NULL).contains(domain))
 }
 
 /// Plans how each property of a `multipart/form-data` response object decodes.
@@ -21981,5 +21988,141 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    /// A one-operation document of `version` whose `multipart/form-data` request body and 200 response both carry `properties`, with `encoding` on both, and `Obj` an object schema with an integer `a`.
+    fn form_parts_document(version: &str, properties: Value, encoding: Value) -> Value {
+        let media = json!({ "multipart/form-data": {
+            "schema": { "type": "object", "properties": properties },
+            "encoding": encoding
+        } });
+        json!({
+            "openapi": version,
+            "info": { "title": "t", "version": "1" },
+            "paths": { "/parts": { "post": {
+                "operationId": "sendParts",
+                "requestBody": { "required": true, "content": media.clone() },
+                "responses": { "200": { "description": "ok", "content": media } }
+            } } },
+            "components": { "schemas": {
+                "Obj": { "type": "object", "properties": { "a": { "type": "integer" } } }
+            } }
+        })
+    }
+
+    /// The request part plans and the response part shapes of `form_parts_document`'s operation, by part name, and every diagnostic the client model reported.
+    fn form_part_plans(
+        document: &Value,
+    ) -> (
+        std::collections::BTreeMap<String, FormFieldPlan>,
+        std::collections::BTreeMap<String, MultipartResponseShape>,
+        Vec<ReportedDiagnostic>,
+    ) {
+        let (bodies, diagnostics) = positional_bodies(document);
+        let Some(Some(BodyPlan::Multipart { fields, .. })) = bodies.get("sendParts") else {
+            panic!("a multipart/form-data body by name: {bodies:#?}");
+        };
+        let requests = fields
+            .iter()
+            .map(|field| (field.name.clone(), field.clone()))
+            .collect();
+        let (plans, _) = response_plans(document);
+        let responses = plans["sendParts"]
+            .multipart
+            .as_ref()
+            .and_then(MultipartResponsePlan::as_named)
+            .expect("a multipart/form-data response by name")
+            .parts
+            .iter()
+            .map(|part| (part.name.clone(), part.shape.clone()))
+            .collect();
+        (requests, responses, diagnostics)
+    }
+
+    #[test]
+    fn a_part_admitting_only_objects_arrays_or_null_defaults_to_json() {
+        let obj = || json!({ "$ref": "#/components/schemas/Obj" });
+        for version in ["3.0.4", "3.1.2", "3.2.0"] {
+            let nullable_object = if version == "3.0.4" {
+                json!({ "allOf": [obj()], "nullable": true })
+            } else {
+                json!({ "oneOf": [obj(), { "type": "null" }] })
+            };
+            let nullable_count = if version == "3.0.4" {
+                json!({ "type": "integer", "nullable": true })
+            } else {
+                json!({ "type": ["integer", "null"] })
+            };
+            let document = form_parts_document(
+                version,
+                json!({
+                    "nullableObject": nullable_object,
+                    "objectOrList": { "anyOf": [
+                        { "type": "object", "properties": { "a": { "type": "integer" } } },
+                        { "type": "array", "items": { "type": "integer" } }
+                    ] },
+                    "nullableCount": nullable_count
+                }),
+                json!({}),
+            );
+            let (requests, responses, diagnostics) = form_part_plans(&document);
+            let sent = requests
+                .iter()
+                .map(|(name, field)| {
+                    let (values, payloads, _, _) = part_media_summary(field);
+                    (name.as_str(), values, payloads, field.wrapper.wrapped)
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                sent,
+                vec![
+                    (
+                        "nullableCount",
+                        strings(&["text/plain"]),
+                        vec![PayloadKind::Text],
+                        false
+                    ),
+                    (
+                        "nullableObject",
+                        strings(&["application/json"]),
+                        vec![PayloadKind::Json],
+                        false
+                    ),
+                    (
+                        "objectOrList",
+                        strings(&["application/json"]),
+                        vec![PayloadKind::Json],
+                        false
+                    ),
+                ],
+                "{version}"
+            );
+            let received = responses
+                .iter()
+                .map(|(name, shape)| (name.as_str(), shape.payload, shape.decoded))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                received,
+                vec![
+                    (
+                        "nullableCount",
+                        MultipartResponsePayload::Text,
+                        PartDecodedType::WithoutNull
+                    ),
+                    (
+                        "nullableObject",
+                        MultipartResponsePayload::Json,
+                        PartDecodedType::Schema
+                    ),
+                    (
+                        "objectOrList",
+                        MultipartResponsePayload::Json,
+                        PartDecodedType::Schema
+                    ),
+                ],
+                "{version}"
+            );
+            assert_eq!(diagnostics, vec![], "{version}");
+        }
     }
 }

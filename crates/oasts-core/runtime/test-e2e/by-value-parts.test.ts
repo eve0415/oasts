@@ -1,0 +1,361 @@
+// A `multipart/form-data` part whose schema admits only objects or arrays, perhaps null, and that declares no `contentType` is sent and decoded as `application/json`, on the request and on the response, in every OpenAPI version.
+// One 3.2 and one 3.0 document carry every operation, generated once per version for the client and once for the MSW handlers.
+//
+// Generated modules cross the dynamic-import boundary as `unknown` and are narrowed with the harness guards, so no generated symbol is imported at type-check time.
+
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { constants } from "node:fs";
+import { access, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { registerHooks, type ModuleHooks } from "node:module";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { after, before, beforeEach, test } from "node:test";
+import { pathToFileURL } from "node:url";
+
+import { getResponse, RequestHandler } from "msw";
+
+import {
+  createScriptedServer,
+  requestHeader,
+  requiredFunction,
+  requiredRecord,
+  type CapturedRequest,
+  type ExportedFunction,
+} from "./harness.ts";
+
+const repoRoot = path.resolve(import.meta.dirname, "../../../..");
+const binary = path.join(repoRoot, "target/debug/oasts");
+const BOUNDARY = "by-value-boundary";
+const MSW_BASE = "https://parts.test";
+
+type Version = "3.2" | "3.0";
+
+const VERSIONS = ["3.2", "3.0"] as const satisfies Version[];
+
+const NULLABLE_OBJECT: Readonly<Record<Version, string>> = {
+  "3.2": `
+                    oneOf:
+                      - $ref: '#/components/schemas/Obj'
+                      - type: 'null'`,
+  "3.0": `
+                    allOf:
+                      - $ref: '#/components/schemas/Obj'
+                    nullable: true`,
+};
+
+const OPENAPI_VERSION: Readonly<Record<Version, string>> = { "3.2": "3.2.0", "3.0": "3.0.4" };
+
+function partProperties(version: Version, indent: string): string {
+  return `${indent}nullableObject:${NULLABLE_OBJECT[version].replaceAll("\n    ", `\n${indent}`)}
+${indent}objectOrList:
+${indent}  anyOf:
+${indent}    - type: object
+${indent}      properties:
+${indent}        a:
+${indent}          type: integer
+${indent}    - type: array
+${indent}      items:
+${indent}        type: integer`;
+}
+
+function document(version: Version): string {
+  return `openapi: ${OPENAPI_VERSION[version]}
+info:
+  title: Parts planned by value
+  version: 1.0.0
+paths:
+  /send:
+    post:
+      operationId: sendParts
+      requestBody:
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+${partProperties(version, "                ")}
+      responses:
+        '204':
+          description: Sent.
+  /receive:
+    get:
+      operationId: receiveParts
+      responses:
+        '200':
+          description: Received.
+          content:
+            multipart/form-data:
+              schema:
+                type: object
+                properties:
+${partProperties(version, "                  ")}
+components:
+  schemas:
+    Obj:
+      type: object
+      properties:
+        a:
+          type: integer
+`;
+}
+
+const CLIENT_CONFIG = `schemaVersion: 1
+input:
+  path: ./openapi.yaml
+output: ./generated
+artifacts:
+  types: true
+  client: true
+validation:
+  engine: "off"
+  request: false
+  response: false
+  unchecked: allow
+`;
+
+const MSW_CONFIG = `schemaVersion: 1
+input:
+  path: ./openapi.yaml
+output: ./generated-msw
+artifacts:
+  types: true
+  msw: true
+`;
+
+type Operations = {
+  readonly createTransport: ExportedFunction;
+  readonly sendParts: ExportedFunction;
+  readonly receiveParts: ExportedFunction;
+  readonly sendPartsHandler: ExportedFunction;
+};
+
+const harness = createScriptedServer();
+const { routes, requests, scriptRoute } = harness;
+const operations = new Map<Version, Operations>();
+
+let baseUrl: string;
+let temporaryRoot: string;
+
+function operationsFor(version: Version): Operations {
+  const found = operations.get(version);
+  assert.ok(found !== undefined, `the ${version} client is generated before the tests`);
+  return found;
+}
+
+async function load(file: string): Promise<unknown> {
+  return import(pathToFileURL(path.join(temporaryRoot, file)).href);
+}
+
+let generatedHooks: ModuleHooks | undefined;
+
+// Generated modules import their siblings as `.js` while the files are `.ts`.
+// `resolve-generated.mjs` keeps one module-level root that every suite registering it overwrites, so a suite that is not the last to register in a shared process loses its imports.
+// An in-thread hook closes over this suite's own root instead.
+function registerGeneratedTsResolution(rootUrl: string): ModuleHooks {
+  const prefix = `${rootUrl}/`;
+  return registerHooks({
+    resolve(specifier, context, nextResolve) {
+      const { parentURL } = context;
+      const isGeneratedRelativeJs =
+        parentURL !== undefined &&
+        parentURL.startsWith(prefix) &&
+        (specifier.startsWith("./") || specifier.startsWith("../")) &&
+        specifier.endsWith(".js");
+      if (!isGeneratedRelativeJs) {
+        return nextResolve(specifier, context);
+      }
+      try {
+        return nextResolve(specifier, context);
+      } catch (originalError) {
+        const typescriptSpecifier = `${specifier.slice(0, -3)}.ts`;
+        if (!new URL(typescriptSpecifier, parentURL).href.startsWith(prefix)) {
+          throw originalError;
+        }
+        try {
+          return nextResolve(typescriptSpecifier, context);
+        } catch {
+          throw originalError;
+        }
+      }
+    },
+  });
+}
+
+before(async () => {
+  await access(binary, constants.X_OK);
+  temporaryRoot = await mkdtemp(path.join(tmpdir(), "oasts-by-value-parts-e2e-"));
+  await symlink(
+    path.join(repoRoot, "crates/oasts-core/runtime/node_modules"),
+    path.join(temporaryRoot, "node_modules"),
+  );
+  generatedHooks = registerGeneratedTsResolution(pathToFileURL(temporaryRoot).href);
+  for (const version of VERSIONS) {
+    const root = path.join(temporaryRoot, `v${version}`);
+    await mkdir(root);
+    await writeFile(path.join(root, "openapi.yaml"), document(version));
+    await writeFile(path.join(root, "oasts.yaml"), CLIENT_CONFIG);
+    await writeFile(path.join(root, "oasts-msw.yaml"), MSW_CONFIG);
+    for (const config of ["oasts.yaml", "oasts-msw.yaml"]) {
+      execFileSync(binary, ["generate", "--config", config], { cwd: root, stdio: "pipe" });
+    }
+    const client = `v${version}/generated/client/operations`;
+    operations.set(version, {
+      createTransport: requiredFunction(
+        await load(`v${version}/generated/runtime/transport.ts`),
+        "createTransport",
+      ),
+      sendParts: requiredFunction(await load(`${client}/sendparts.ts`), "sendParts"),
+      receiveParts: requiredFunction(await load(`${client}/receiveparts.ts`), "receiveParts"),
+      sendPartsHandler: requiredFunction(
+        await load(`v${version}/generated-msw/msw/handlers/sendparts.ts`),
+        "sendPartsHandler",
+      ),
+    });
+  }
+  baseUrl = await harness.start();
+});
+
+beforeEach(() => {
+  routes.clear();
+  requests.length = 0;
+});
+
+after(async () => {
+  generatedHooks?.deregister();
+  await harness.stop();
+  await rm(temporaryRoot, { recursive: true, force: true });
+});
+
+type ParsedPart = {
+  readonly name: string | undefined;
+  readonly contentType: string | undefined;
+  readonly body: string;
+};
+
+function headerValue(lines: readonly string[], name: string): string | undefined {
+  const prefix = `${name.toLowerCase()}:`;
+  const line = lines.find((candidate) => candidate.toLowerCase().startsWith(prefix));
+  return line?.slice(prefix.length).trim();
+}
+
+function partName(disposition: string | undefined): string | undefined {
+  return disposition === undefined ? undefined : /\bname="([^"]*)"/u.exec(disposition)?.[1];
+}
+
+// Splits a recorded multipart request into its parts, which the harness leaves as raw bytes.
+function parseParts(request: CapturedRequest): ParsedPart[] {
+  const contentType = requestHeader(request, "content-type");
+  assert.ok(contentType !== undefined, "the request carries a Content-Type");
+  const boundary = /boundary=("?)([^";]+)\1/u.exec(contentType)?.[2];
+  assert.ok(boundary !== undefined, "the request Content-Type names a boundary");
+  assert.ok(contentType.startsWith("multipart/form-data;"), contentType);
+  const text = request.body.toString("utf8");
+  const segments = text.split(`--${boundary}`);
+  assert.equal(segments.shift(), "", "the body opens with the first delimiter");
+  assert.equal(segments.pop(), "--", "the body closes with the close delimiter");
+  return segments.map((segment) => {
+    assert.ok(
+      segment.startsWith("\r\n") && segment.endsWith("\r\n"),
+      "a part sits on its own lines",
+    );
+    const inner = segment.slice(2, -2);
+    const split = inner.indexOf("\r\n\r\n");
+    assert.notEqual(split, -1, "a part separates its headers from its body");
+    const lines = inner.slice(0, split).split("\r\n");
+    return {
+      name: partName(headerValue(lines, "content-disposition")),
+      contentType: headerValue(lines, "content-type"),
+      body: inner.slice(split + 4),
+    };
+  });
+}
+
+type ScriptedPart = {
+  readonly name: string;
+  readonly contentType: string;
+  readonly body: string;
+};
+
+function scriptReceive(parts: readonly ScriptedPart[]): void {
+  const body = parts.map(
+    (part) =>
+      `--${BOUNDARY}\r\nContent-Disposition: form-data; name="${part.name}"\r\nContent-Type: ${part.contentType}\r\n\r\n${part.body}\r\n`,
+  );
+  scriptRoute("GET", "/receive", {
+    status: 200,
+    headers: [["Content-Type", `multipart/form-data; boundary=${BOUNDARY}`]],
+    body: Buffer.from(`${body.join("")}--${BOUNDARY}--\r\n`),
+  });
+}
+
+const SENT = { nullableObject: { a: 1 }, objectOrList: [1, 2] } as const;
+
+for (const version of VERSIONS) {
+  test(`${version}: the client sends an object part and a list part as application/json`, async () => {
+    const { createTransport, sendParts } = operationsFor(version);
+    scriptRoute("POST", "/send", { status: 204 });
+
+    const result = requiredRecord(
+      await sendParts(createTransport({ baseUrl }), { body: SENT }),
+      "sendParts result",
+    );
+
+    assert.equal(result.outcome, 204);
+    assert.equal(requests.length, 1);
+    assert.deepEqual(parseParts(harness.requiredRequest(0)), [
+      { name: "nullableObject", contentType: "application/json", body: '{"a":1}' },
+      { name: "objectOrList", contentType: "application/json", body: "[1,2]" },
+    ]);
+  });
+
+  test(`${version}: the client decodes object, list and null parts labelled application/json`, async () => {
+    const { createTransport, receiveParts } = operationsFor(version);
+    const transport = createTransport({ baseUrl });
+
+    scriptReceive([
+      { name: "nullableObject", contentType: "application/json", body: '{"a":1}' },
+      { name: "objectOrList", contentType: "application/json", body: "[1,2]" },
+    ]);
+    const decoded = requiredRecord(await receiveParts(transport, {}), "receiveParts result");
+    assert.equal(decoded.outcome, 200);
+    assert.deepEqual(decoded.data, { nullableObject: { a: 1 }, objectOrList: [1, 2] });
+
+    scriptReceive([{ name: "nullableObject", contentType: "application/json", body: "null" }]);
+    const nulled = requiredRecord(await receiveParts(transport, {}), "null receiveParts result");
+    assert.equal(nulled.outcome, 200);
+    assert.deepEqual(nulled.data, { nullableObject: null });
+  });
+
+  test(`${version}: the generated MSW handler resolves the client's parts to decoded values`, async () => {
+    const { createTransport, sendParts } = operationsFor(version);
+    const bodies: unknown[] = [];
+    const handler = recordingSendHandler(version, bodies);
+
+    const result = await sendParts(createTransport({ baseUrl: MSW_BASE, fetch: serve(handler) }), {
+      body: SENT,
+    });
+
+    assert.equal(requiredRecord(result, "sendParts result").outcome, 204);
+    assert.deepEqual(bodies, [{ nullableObject: { a: 1 }, objectOrList: [1, 2] }]);
+  });
+}
+
+// Joins the generated client to a generated handler through MSW's own `getResponse`, which is how a browser's service worker hands a request to the same handlers.
+// No server is started: `setupServer` patches the global fetch, and closing it would restore that fetch under every other suite that shares the process.
+function serve(handler: unknown): (request: Request) => Promise<Response> {
+  assert.ok(handler instanceof RequestHandler, "the factory returns an MSW request handler");
+  return async (request) =>
+    (await getResponse([handler], request)) ?? new Response("unhandled", { status: 599 });
+}
+
+// A `sendParts` handler that records each resolved body and answers 204.
+function recordingSendHandler(version: Version, bodies: unknown[]): unknown {
+  return operationsFor(version).sendPartsHandler(
+    (input: unknown) => {
+      bodies.push(requiredRecord(input, "resolver input")["body"]);
+      return requiredFunction(input, "respond")({ match: 204, status: 204 });
+    },
+    { baseUrl: MSW_BASE },
+  );
+}

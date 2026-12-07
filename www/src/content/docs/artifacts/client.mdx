@@ -171,6 +171,9 @@ Earlier releases sent an unconstrained part declared with byte media as text, so
 Urlencoded bodies and querystrings are text formats, so their fields are never uploads, whatever `contentType` they declare.
 A `multipart/form-data` key with parameters, such as `multipart/form-data; charset=utf-8`, is sent with them, followed by the encoder's boundary.
 
+A part with no `contentType` whose schema admits only objects or arrays, perhaps with `null`, such as `oneOf: [{ $ref: "#/components/schemas/Meta" }, { type: "null" }]`, OpenAPI 3.0's `allOf: [{ $ref: "#/components/schemas/Meta" }]` with `nullable: true`, or an `anyOf` of an object and an array, is sent as `application/json` and decodes as JSON on a response, `null` included, in every OpenAPI version, as an object part does.
+Earlier releases sent such a part as text, so a call passing an object or an array for it failed with `outcome: "request-encode"`, and a response part decoded to the text received.
+
 OpenAPI 3.2 also reads Encoding Objects on responses, and there an unconstrained part whose `contentType` carries only bytes decodes to a `Uint8Array`, or an array of them for an array property.
 
 A part sent as text whose schema admits `integer`, `number` or `boolean` values and no string, `enum` and `const` values of those types included, takes and decodes to its declared type, in every OpenAPI version and in every shape: by name, repeated, [by position](#multipart-by-position), nested and [streamed](/guides/streaming#openapi-32-multipart-streams).
