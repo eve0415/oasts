@@ -1694,6 +1694,38 @@ mod tests {
     }
 
     #[test]
+    fn root_sites_lists_each_codec_a_value_converts_with_once_in_first_reached_order() {
+        let fx = fixture(
+            doc(json!({
+                "Id": { "type": "integer", "format": "int64" },
+                "Loop": {
+                    "anyOf": [
+                        { "$ref": "#/components/schemas/Loop" },
+                        { "type": "string", "format": "date-time" },
+                        { "type": "integer", "format": "int64" },
+                        { "$ref": "#/components/schemas/Id" },
+                        {
+                            "type": "object",
+                            "properties": { "at": { "type": "string", "format": "date" } }
+                        }
+                    ]
+                }
+            })),
+            TypesConfig {
+                date_time: DateTimeRepresentation::Date,
+                date: DateRepresentation::Temporal,
+                integer: IntegerRepresentation::Bigint,
+                ..TypesConfig::default()
+            },
+        );
+        let computed = fx.facts();
+        assert_eq!(
+            computed.root_sites(fx.root("Loop")),
+            [TransformKind::DateTimeDate, TransformKind::IntegerBigInt]
+        );
+    }
+
+    #[test]
     fn reaches_kind_memoizes_shared_ref_dags() {
         let mut schemas = Map::new();
         schemas.insert("Leaf".to_owned(), json!({ "type": "string" }));
