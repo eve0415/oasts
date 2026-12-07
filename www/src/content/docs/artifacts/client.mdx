@@ -124,6 +124,9 @@ A cookie parameter whose schema admits or may admit an array or an object ignore
 A 3.2 cookie parameter declaring `explode: false` is refused (`OASTS5007`) in both the `form` and the `cookie` style, because a non-exploded value joins with a comma.
 The [MSW artifact](/artifacts/msw) runs the same matrix backwards to decode request values.
 
+A request body the document does not mark `required` is optional: leaving `body` out, or passing `undefined`, sends no content and no `Content-Type` header, whatever the body's media type, while `null` is a value and is sent, as `null` for a JSON body.
+A required body left `undefined`, which only a cast or plain JavaScript can do, is never sent: without request validation the call fails with `outcome: "request-encode"` and the message `required request body is missing`.
+
 ### Cookie style
 
 An OpenAPI 3.2 cookie parameter can declare `style: cookie`, which follows the Cookie header's own syntax instead of form encoding.
