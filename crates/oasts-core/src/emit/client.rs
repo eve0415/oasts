@@ -2776,9 +2776,19 @@ pub(super) fn collect_positional_part_import(
         renderer.collect_operation_imports(
             &header.schema,
             sender.position(),
-            TypeAxis::Wire,
+            part_header_axis(renderer.model, header),
             imports,
         );
+    }
+}
+
+/// The surface a part header's value takes. No codec runs on a part header: the encoder writes the value with `String()`, which writes a bigint's digits exactly, so an int64 header takes its application type, as every other text position does.
+/// A date/time transform would make that type an object the encoder refuses, so a header reaching one keeps its wire type.
+fn part_header_axis(model: &EmissionModel<'_>, header: &PartHeaderPlan) -> TypeAxis {
+    if reaches_non_integer_transform(model, &header.schema) {
+        TypeAxis::Wire
+    } else {
+        TypeAxis::Application
     }
 }
 
@@ -3777,7 +3787,6 @@ fn render_part_headers_member(
 ) -> String {
     let mut output = String::new();
     if !part.headers.is_empty() {
-        // A header value is sent as its string form, so it renders its wire type.
         let headers = part
             .headers
             .iter()
@@ -3786,7 +3795,12 @@ fn render_part_headers_member(
                     "{}{}: {}",
                     render_property_key(&header.name),
                     if header.required { "" } else { "?" },
-                    renderer.render_type(&header.schema, sender.position(), TypeAxis::Wire, indent)
+                    renderer.render_type(
+                        &header.schema,
+                        sender.position(),
+                        part_header_axis(renderer.model, header),
+                        indent
+                    )
                 )
             })
             .collect::<Vec<_>>()

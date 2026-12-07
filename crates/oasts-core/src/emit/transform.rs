@@ -8249,6 +8249,69 @@ mod operation_pair_tests {
     }
 
     #[test]
+    fn a_part_header_takes_its_application_type_unless_a_date_transform_reaches_it() {
+        // No codec runs on a part header and the encoder writes it with `String()`: a bigint's digits go out exactly, while a `Date` would be refused, so a date/time header keeps its wire `string`.
+        let headers = json!({
+            "X-Idx": { "required": true, "schema": { "type": "integer", "format": "int64" } },
+            "X-At": { "schema": { "type": "string", "format": "date-time" } },
+            "X-Ref": { "schema": { "$ref": "#/components/schemas/Id" } }
+        });
+        let (files, diagnostics, has_errors) = compile_document(
+            json!({
+                "openapi": "3.2.0",
+                "info": { "title": "t", "version": "1" },
+                "paths": {
+                    "/pos": { "post": {
+                        "operationId": "postPos",
+                        "requestBody": { "required": true, "content": { "multipart/mixed": {
+                            "schema": { "type": "array", "prefixItems": [{ "type": "string" }], "items": false },
+                            "prefixEncoding": [{ "contentType": "text/plain", "headers": headers }]
+                        } } },
+                        "responses": { "204": { "description": "done" } }
+                    } },
+                    "/stream": { "post": {
+                        "operationId": "postStream",
+                        "requestBody": { "required": true, "content": { "multipart/mixed": {
+                            "itemSchema": { "type": "string" },
+                            "itemEncoding": { "contentType": "text/plain", "headers": headers }
+                        } } },
+                        "responses": { "204": { "description": "done" } }
+                    } }
+                },
+                "components": { "schemas": { "Id": { "type": "integer", "format": "int64" } } }
+            }),
+            date_and_bigint_mode,
+        );
+        assert!(!has_errors, "{diagnostics:#?}");
+        let client = |stem: &str| {
+            &files
+                .iter()
+                .find(|file| file.relative_path == format!("client/operations/{stem}.ts"))
+                .expect("client operation")
+                .content
+        };
+        let part =
+            "{ body: string; headers: { \"X-Idx\": bigint; \"X-At\"?: string; \"X-Ref\"?: Id } }";
+        let positional = client("postpos");
+        assert!(
+            positional.contains(&format!("  body: [{part}];\n")),
+            "{positional}"
+        );
+        assert!(
+            positional.contains("import type { Id } from \"../../types/components/id.js\";\n"),
+            "{positional}"
+        );
+        let streamed = client("poststream");
+        assert!(
+            streamed.contains(&format!(
+                "  body: AsyncIterable<{part}> | Iterable<{part}>;\n"
+            )),
+            "{streamed}"
+        );
+        assert!(!streamed.contains("rawJSON"), "{streamed}");
+    }
+
+    #[test]
     fn non_json_parameters_and_form_fields_encode_dates_without_encoding_int64() {
         let (files, diagnostics, has_errors) = compile_document(
             operation_document(

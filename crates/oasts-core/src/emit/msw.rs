@@ -5288,6 +5288,43 @@ paths:
     }
 
     #[test]
+    fn a_handler_sent_part_header_takes_its_application_type_under_bigint() {
+        // The kernel writes a part header with `String()`, which writes a bigint's digits exactly, so an int64 header is the `bigint` it is in the application, not the wire union with `{ rawJSON }` the kernel refuses.
+        let document = r#"
+openapi: 3.2.0
+info: { title: Parts, version: 1.0.0 }
+paths:
+  /parts:
+    get:
+      operationId: readParts
+      responses:
+        "200":
+          description: ok
+          content:
+            multipart/mixed:
+              itemSchema: { type: string }
+              itemEncoding:
+                contentType: text/plain
+                headers:
+                  X-Idx: { required: true, schema: { type: integer, format: int64 } }
+                  X-At: { schema: { type: string, format: date-time } }
+"#;
+        let (files, diagnostics) = generate_with_config(document, |config| {
+            config.types.integer = IntegerRepresentation::Bigint;
+            config.types.date_time = crate::config::DateTimeRepresentation::Date;
+        });
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let handler = generated(&files, "msw/handlers/readparts.ts");
+        let part = "{ body: string; headers: { \"X-Idx\": bigint; \"X-At\"?: string } }";
+        assert!(
+            handler.contains(&format!(
+                "| {{ match: 200; status: 200; contentType: \"multipart/mixed\"; body: AsyncIterable<{part}> | Iterable<{part}> }};"
+            )),
+            "{handler}"
+        );
+    }
+
+    #[test]
     fn a_multipart_response_streamed_by_item_schema_frames_each_range_with_its_headers() {
         // OAS 3.2 §4.15.4.9: the resolver returns each range with its Content-Range, and the kernel frames them under a boundary it chooses.
         let document = r#"
