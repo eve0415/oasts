@@ -6138,11 +6138,10 @@ pub(super) fn positional_part_positions<'a>(
 ) -> Vec<RequestBodyPosition<'a>> {
     let checked = |part: &PositionalPartPlan| {
         let key = match &part.naming {
-            PartNaming::Unnamed => None,
             PartNaming::Named(name) => Some(name.clone()),
-            PartNaming::Caller => return None,
+            PartNaming::Unnamed | PartNaming::Caller => None,
         };
-        (!part.value.is_binary_upload() && part.value.nested.is_none()).then(|| {
+        part.checked().then(|| {
             // An unnamed element is a wrapper when the caller selects its media or supplies part headers; a named part's value wraps only to select its media.
             let wrapped = part.value.wrapper.wrapped || !part.headers.is_empty();
             (key, wrapped)

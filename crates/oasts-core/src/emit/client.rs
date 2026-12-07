@@ -5,12 +5,13 @@ use std::sync::OnceLock;
 
 use crate::client_model::{
     AuthAlternative, AuthKind, AuthSchemeUse, BaseUrlPlan, BodyPlan, ClientModel, DecoderClass,
-    FieldSerializationPlan, FormFieldPlan, HelperId, MultipartResponsePayload,
-    MultipartResponsePlan, MultipartResponseShape, NamedMultipartResponsePlan, NestedPartsPlan,
-    OperationPlan, ParameterPlan, PartDecodedType, PartHeaderPlan, PartMediaPlan, PartNaming,
-    PartPosition, PartValueType, PayloadDisposition, PayloadKind, PositionalPartPlan,
-    PositionalPartsPlan, PositionalResponsePart, PositionalResponsePlan, QuerystringEncoding,
-    QuerystringPlan, ResponseMatchKind, ResponseMediaPlan, ResponsePlan, ScalarPartKind,
+    FieldSerializationPlan, FormFieldPlan, HelperId, MAX_FOLDED_REST_ELEMENTS,
+    MultipartResponsePayload, MultipartResponsePlan, MultipartResponseShape,
+    NamedMultipartResponsePlan, NestedPartsPlan, OperationPlan, ParameterPlan, PartDecodedType,
+    PartHeaderPlan, PartMediaPlan, PartNaming, PartPosition, PartValueType, PayloadDisposition,
+    PayloadKind, PositionalPartPlan, PositionalPartsPlan, PositionalResponsePart,
+    PositionalResponsePlan, QuerystringEncoding, QuerystringPlan, ResponseMatchKind,
+    ResponseMediaPlan, ResponsePlan, ScalarPartKind,
 };
 use crate::config::{
     AuthEnforcement, CacheMode, CredentialsMode, DocumentationConfig, FetchDefaults, RedirectMode,
@@ -3561,9 +3562,6 @@ fn render_positional_input(
     }
     format!("[{}]", slots.join(", "))
 }
-
-/// The most rest elements a body's `minItems` adds to its tuple type ahead of the repeated rest; the request validators check any count beyond them.
-const MAX_FOLDED_REST_ELEMENTS: usize = 8;
 
 /// A tuple slot type ready for a `?` or `[]` suffix, which binds tighter than `|` and `&`: a slot rendering a top-level union or intersection (a nullable or composed schema included) is parenthesized.
 pub(super) fn parenthesize_slot(rendered: String) -> String {

@@ -56,10 +56,12 @@ const CODE_POSITIONAL_ENCODING_IGNORED: &str = "OASTS5116";
 const CODE_MULTIPART_BOUNDARY_IGNORED: &str = "OASTS5117";
 /// By-name `encoding`, and RFC 6570 fields on an array or object value, on OpenAPI 3.2 array-modelled `multipart/form-data`, which encoding by position ignores.
 const CODE_ARRAY_FORM_DATA_ENCODING_IGNORED: &str = "OASTS5118";
-/// An OpenAPI 3.2 request body encoded by position whose schema admits no part, so no call can send it.
-const CODE_POSITIONAL_BODY_ADMITS_NO_PART: &str = "OASTS5119";
+/// A multipart request body no call can send: an OpenAPI 3.2 body encoded by position, streamed or nested whose schema admits no part, or whose every body needs a part admitting only null, which the client never sends, or a `multipart/form-data` body encoded by name, in any version, with a required part admitting only null.
+const CODE_MULTIPART_BODY_UNSENDABLE: &str = "OASTS5119";
 /// A multipart part declaring a concrete `multipart/*` media type without the nested fields that frame its parts, which is carried as bytes instead.
 const CODE_MULTIPART_PART_UNFRAMED: &str = "OASTS5120";
+/// An OpenAPI 3.2 request body encoded by position, or nested, that the client can send but whose schema no body the client can send satisfies: a part count no array meets, or a part every body needs admitting no value.
+const CODE_POSITIONAL_BODY_UNSATISFIABLE: &str = "OASTS5121";
 /// An OpenAPI 3.2 multipart response streamed by `itemSchema` whose key differs from another streamed key of the same response only by its `boundary` parameter, so the client selects the other entry for it.
 const CODE_STREAM_KEY_SHADOWED_BY_BOUNDARY: &str = "OASTS5208";
 const CODE_OAUTH2_EMPTY_FLOWS: &str = "OASTS5403";
@@ -1855,6 +1857,546 @@ fn positional_array_checks(
         },
     };
     (min_parts, Some(checks))
+}
+
+/// The most rest elements a body's `minItems` adds to its tuple type ahead of the repeated rest; the request validators check any count beyond them.
+pub(crate) const MAX_FOLDED_REST_ELEMENTS: usize = 8;
+
+/// What one part of a multipart body admits on the side that frames it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PartAdmits {
+    /// Some value that side can carry.
+    Value,
+    /// Only null: the sending side refuses a null part, and a part decoded as text never decodes to null.
+    OnlyNull,
+    /// No value at all.
+    Nothing,
+}
+
+/// What a schema admits by its projection alone, before the way its part is carried is considered.
+fn projected_admits(schema: &SchemaNode, projector: &PrimitiveDomainProjector<'_>) -> PartAdmits {
+    match projector.project(schema) {
+        Projection::Known(Domain::EMPTY) => PartAdmits::Nothing,
+        Projection::Known(Domain::NULL) => PartAdmits::OnlyNull,
+        _ => PartAdmits::Value,
+    }
+}
+
+impl FormFieldPlan {
+    /// What this part admits on the side that sends it, the client or an MSW handler.
+    /// A part carried as bytes under some media it admits, an upload or a `multipart/*` media oasts does not frame, takes the caller's bytes whatever its schema says, and a nested part's value is checked at its own nested level, so both admit a value.
+    pub(crate) fn sent_admits(&self, projector: &PrimitiveDomainProjector<'_>) -> PartAdmits {
+        let bytes = self.serialization.content_media().is_some_and(|media| {
+            media.payloads.contains(&PayloadKind::Binary) || media.caller_boundary.contains(&true)
+        });
+        if bytes || self.nested.is_some() {
+            PartAdmits::Value
+        } else {
+            projected_admits(&self.schema, projector)
+        }
+    }
+}
+
+impl PositionalPartPlan {
+    /// Whether request validation checks this part's value against its schema: a caller-named part of array-modelled form data, whose member key is the caller's, an upload and a nested part, whose value carries its own parts' wrappers and uploads, are not checked.
+    pub(crate) fn checked(&self) -> bool {
+        !matches!(self.naming, PartNaming::Caller)
+            && !self.value.is_binary_upload()
+            && self.value.nested.is_none()
+    }
+}
+
+/// The array keywords and the closure of a multipart body ordered by position that decide how many parts its schema admits.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PositionalCounts {
+    /// The `prefixItems` count, every entry of which oasts makes required.
+    prefix_items: usize,
+    min_items: usize,
+    max_items: Option<usize>,
+    /// Whether the schema admits no item past `prefixItems` (`items: false`), as opposed to a rest the client only leaves unsent because no `itemEncoding` describes it.
+    closed: bool,
+}
+
+impl PositionalCounts {
+    /// A stream of parts: one slot repeated, constrained by no count.
+    const STREAM: Self = Self {
+        prefix_items: 0,
+        min_items: 0,
+        max_items: None,
+        closed: false,
+    };
+
+    /// How many parts every body carries, and why.
+    fn needs(self) -> Needs {
+        if self.min_items > 0 && self.min_items >= self.prefix_items {
+            Needs {
+                count: self.min_items,
+                reason: NeedReason::MinItems,
+            }
+        } else if self.prefix_items > 0 {
+            Needs {
+                count: self.prefix_items,
+                reason: NeedReason::PrefixItems,
+            }
+        } else {
+            Needs {
+                count: 1,
+                reason: NeedReason::OnePart,
+            }
+        }
+    }
+}
+
+/// The counts of a multipart body ordered by position, read from the same array keywords `positional_array_checks` turns into the parts check.
+fn positional_counts(
+    media: &MediaType,
+    prefix_items: usize,
+    projector: &PrimitiveDomainProjector<'_>,
+) -> PositionalCounts {
+    let constraints = projector
+        .resolve_schema(&media.schema)
+        .unwrap_or(&media.schema)
+        .meta()
+        .array_constraints
+        .as_deref();
+    let count = |value: u64| usize::try_from(value).unwrap_or(usize::MAX);
+    PositionalCounts {
+        prefix_items,
+        min_items: constraints
+            .and_then(|constraints| constraints.min_items)
+            .map_or(0, count),
+        max_items: constraints
+            .and_then(|constraints| constraints.max_items)
+            .map(count),
+        closed: matches!(
+            positional_shape(&media.schema, projector),
+            PositionalShape::Slots {
+                rest: PositionalRest::Forbidden,
+                ..
+            }
+        ),
+    }
+}
+
+/// How many parts every body carries (`count`), and why (`reason`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Needs {
+    count: usize,
+    reason: NeedReason,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NeedReason {
+    MinItems,
+    PrefixItems,
+    /// RFC 2046 §5.1.1: a multipart body carries at least one part.
+    OnePart,
+}
+
+impl NeedReason {
+    fn text(self) -> &'static str {
+        match self {
+            Self::MinItems => "minItems",
+            Self::PrefixItems => "one per prefixItems entry, each required here",
+            Self::OnePart => "a multipart body carries at least one part, per RFC 2046 §5.1.1",
+        }
+    }
+}
+
+impl Needs {
+    fn text(self) -> String {
+        let parts = if self.count == 1 { "part" } else { "parts" };
+        format!(
+            "it needs at least {} {parts} ({})",
+            self.count,
+            self.reason.text()
+        )
+    }
+}
+
+/// What caps the parts a body ordered by position may carry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CountLimit {
+    MaxItems,
+    Closed,
+}
+
+/// Why no body the client can send, or decode, satisfies the schema of a body ordered by position.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Refusal {
+    /// The body needs more parts than it admits.
+    Count {
+        needs: Needs,
+        most: usize,
+        limit: CountLimit,
+    },
+    /// The schema admits later parts, but no `itemEncoding` describes one, so the client sends at most `sent`, fewer than the body needs.
+    Unsendable { needs: Needs, sent: usize },
+    /// Part `index` admits no value and every body needs it.
+    Nothing { index: usize, needs: Needs },
+}
+
+impl Refusal {
+    fn text(self) -> String {
+        match self {
+            Self::Count { needs, most, limit } => format!(
+                "{} and takes at most {most} ({})",
+                needs.text(),
+                match limit {
+                    CountLimit::MaxItems => "maxItems",
+                    CountLimit::Closed => "its prefixItems with no later item admitted",
+                }
+            ),
+            Self::Unsendable { needs, sent } => format!(
+                "{}, and the client sends at most {sent}, since no itemEncoding describes a later part",
+                needs.text()
+            ),
+            Self::Nothing { index, needs } => format!(
+                "part {index} admits no value and every body needs it ({})",
+                needs.reason.text()
+            ),
+        }
+    }
+}
+
+/// A part no call can carry: its value admits only null, or it is a caller-named part of array-modelled form data, which is not validated, whose member value admits only null or nothing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DeadPart {
+    OnlyNull,
+    CallerNamedOnlyNull,
+    CallerNamedNothing,
+}
+
+impl DeadPart {
+    /// The clause naming part `index` as dead, `never` saying why null cannot be carried.
+    fn text(self, index: usize, never: &str) -> String {
+        match self {
+            Self::OnlyNull => format!("part {index} admits only null, which {never}"),
+            Self::CallerNamedOnlyNull => format!(
+                "part {index} takes its name from a member the caller supplies, and that member's value admits only null, which {never}"
+            ),
+            Self::CallerNamedNothing => format!(
+                "part {index} takes its name from a member the caller supplies, and that member's value admits no value"
+            ),
+        }
+    }
+}
+
+/// The clause naming the part a stream of parts carries as dead, `never` saying why null cannot be carried.
+pub(crate) fn dead_stream_part(naming: &PartNaming, dead: DeadPart, never: &str) -> String {
+    match (dead, naming) {
+        (DeadPart::OnlyNull, PartNaming::Named(name)) => {
+            format!("the part '{name}' its items carry admits only null, which {never}")
+        }
+        (DeadPart::OnlyNull, _) => format!("its item schema admits only null, which {never}"),
+        (DeadPart::CallerNamedOnlyNull, _) => {
+            format!("the member each item names its part by admits only null, which {never}")
+        }
+        (DeadPart::CallerNamedNothing, _) => {
+            "the member each item names its part by admits no value".to_owned()
+        }
+    }
+}
+
+/// What one slot of a multipart body ordered by position admits, and whether a value it refuses is refused by validation (`checked`) or reaches the encoder.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SlotFact {
+    admits: PartAdmits,
+    checked: bool,
+}
+
+impl SlotFact {
+    fn sent(part: &PositionalPartPlan, projector: &PrimitiveDomainProjector<'_>) -> Self {
+        Self {
+            admits: part.value.sent_admits(projector),
+            checked: part.checked(),
+        }
+    }
+
+    /// The way no call can carry this slot, if none can: only null, which is never sent, or, for a slot validation does not check, nothing at all.
+    fn dead(self) -> Option<DeadPart> {
+        match (self.admits, self.checked) {
+            (PartAdmits::OnlyNull, true) => Some(DeadPart::OnlyNull),
+            (PartAdmits::OnlyNull, false) => Some(DeadPart::CallerNamedOnlyNull),
+            (PartAdmits::Nothing, false) => Some(DeadPart::CallerNamedNothing),
+            (PartAdmits::Value | PartAdmits::Nothing, true) | (PartAdmits::Value, false) => None,
+        }
+    }
+
+    /// Whether the slot's schema admits no value, which its validator refuses.
+    fn refused(self) -> bool {
+        self.admits == PartAdmits::Nothing && self.checked
+    }
+}
+
+/// Which type-correct calls request validation refuses for their part count before the encoder runs: a `minItems` above the tuple type's folded length leaves shorter tuples type-correct, and `maxItems` never bounds the tuple type.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct CountEscapes {
+    fewer_than: Option<usize>,
+    more_than: Option<usize>,
+}
+
+impl CountEscapes {
+    /// The tail of a warning whose every type-correct call fails with outcome `request-encode` once request validation passes it.
+    fn request_encode_tail(self) -> String {
+        let refused = match (self.fewer_than, self.more_than) {
+            (None, None) => {
+                return "every call with this body fails with outcome \"request-encode\""
+                    .to_owned();
+            }
+            (Some(fewer), None) => format!("fewer than {fewer}"),
+            (None, Some(more)) => format!("more than {more}"),
+            (Some(fewer), Some(more)) => format!("fewer than {fewer} or more than {more}"),
+        };
+        format!(
+            "request validation refuses a call with {refused} parts first, and every other call with this body fails with outcome \"request-encode\""
+        )
+    }
+}
+
+/// Whether a multipart body ordered by position admits a body its side can frame and its schema accepts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Inhabitance {
+    Inhabited,
+    /// No slot at all, so no part can be framed and a multipart body carries at least one (RFC 2046 §5.1.1).
+    NoPart,
+    /// Part `index` is dead and every body needs it; `refusal` says whether no body satisfies the schema either, and `escapes` which type-correct calls validation refuses first when it does not.
+    Dead {
+        index: usize,
+        part: DeadPart,
+        needs: Needs,
+        refusal: Option<Refusal>,
+        escapes: CountEscapes,
+    },
+    /// Every slot every body needs can be framed, but no body that can be framed satisfies the schema.
+    Refused(Refusal),
+}
+
+/// Classifies a multipart body ordered by position, or a stream of parts, from its counts and the facts of its planned slots, the rest slot at the first position past the prefix.
+/// Every body needs `counts.needs()` parts, which is what the tuple type makes required, as far as it folds a `minItems`; so a slot is needed exactly when its position is below that count.
+fn positional_inhabitance(
+    counts: PositionalCounts,
+    prefix: &[SlotFact],
+    rest: Option<SlotFact>,
+) -> Inhabitance {
+    let sent = prefix.len();
+    if sent == 0 && rest.is_none() {
+        return Inhabitance::NoPart;
+    }
+    let needs = counts.needs();
+    let needed = || {
+        prefix
+            .iter()
+            .copied()
+            .chain(rest)
+            .enumerate()
+            .take_while(|(index, _)| *index < needs.count)
+    };
+    let most = counts
+        .max_items
+        .into_iter()
+        .map(|max| (max, CountLimit::MaxItems))
+        .chain(counts.closed.then_some((sent, CountLimit::Closed)))
+        .min_by_key(|(most, _)| *most);
+    let refusal = most
+        .filter(|(most, _)| needs.count > *most)
+        .map(|(most, limit)| Refusal::Count { needs, most, limit })
+        .or_else(|| {
+            needed()
+                .find(|(_, slot)| slot.refused())
+                .map(|(index, _)| Refusal::Nothing { index, needs })
+        })
+        .or_else(|| {
+            (rest.is_none() && !counts.closed && needs.count > sent)
+                .then_some(Refusal::Unsendable { needs, sent })
+        });
+    let dead = needed().find_map(|(index, slot)| slot.dead().map(|part| (index, part)));
+    match dead {
+        Some((index, part)) => Inhabitance::Dead {
+            index,
+            part,
+            needs,
+            refusal,
+            escapes: CountEscapes {
+                fewer_than: (rest.is_some() && counts.min_items > sent + MAX_FOLDED_REST_ELEMENTS)
+                    .then_some(counts.min_items),
+                more_than: counts.max_items.filter(|max| rest.is_some() || sent > *max),
+            },
+        },
+        None => refusal.map_or(Inhabitance::Inhabited, Inhabitance::Refused),
+    }
+}
+
+/// Why the client never carries a null part it sends.
+const CLIENT_NEVER_SENDS: &str = "the client never sends as a part";
+
+/// Warns on a request body encoded by position, from its planned parts, that no call can send (OASTS5119) or that no body the client can send satisfies (OASTS5121).
+fn diagnose_positional_inhabitance(
+    media: &MediaType,
+    parts: &PositionalPartsPlan,
+    projector: &PrimitiveDomainProjector<'_>,
+    sink: &mut DiagnosticSink,
+) {
+    let counts = positional_counts(media, parts.required, projector);
+    let prefix = parts
+        .prefix
+        .iter()
+        .map(|part| SlotFact::sent(part, projector))
+        .collect::<Vec<_>>();
+    let rest = parts
+        .rest
+        .as_ref()
+        .map(|part| SlotFact::sent(part, projector));
+    let lead = format!(
+        "request body media '{}' is encoded by position but",
+        media.full
+    );
+    let (code, message) = match positional_inhabitance(counts, &prefix, rest) {
+        Inhabitance::Inhabited => return,
+        Inhabitance::NoPart if counts.min_items == 0 => (
+            CODE_MULTIPART_BODY_UNSENDABLE,
+            format!(
+                "{lead} its schema admits no part, and a multipart body carries at least one part (RFC 2046 §5.1.1), so every call with this body fails with outcome \"request-encode\""
+            ),
+        ),
+        Inhabitance::NoPart => (
+            CODE_MULTIPART_BODY_UNSENDABLE,
+            format!(
+                "{lead} its schema admits no part, and a multipart body carries at least one part (RFC 2046 §5.1.1), so request validation refuses every call with this body (minItems {}), and without it every call fails with outcome \"request-encode\"",
+                counts.min_items
+            ),
+        ),
+        Inhabitance::Dead {
+            index,
+            part,
+            needs,
+            refusal: Some(refusal),
+            ..
+        } => (
+            CODE_MULTIPART_BODY_UNSENDABLE,
+            format!(
+                "{lead} {}, and every body needs part {index} ({}), while no body the client can send satisfies its schema: {}, so request validation refuses every call with this body, and without it every call fails with outcome \"request-encode\"",
+                part.text(index, CLIENT_NEVER_SENDS),
+                needs.reason.text(),
+                refusal.text()
+            ),
+        ),
+        Inhabitance::Dead {
+            index,
+            part,
+            needs,
+            refusal: None,
+            escapes,
+        } => (
+            CODE_MULTIPART_BODY_UNSENDABLE,
+            format!(
+                "{lead} {}, and every body needs part {index} ({}), so {}",
+                part.text(index, CLIENT_NEVER_SENDS),
+                needs.reason.text(),
+                escapes.request_encode_tail()
+            ),
+        ),
+        Inhabitance::Refused(refusal) => (
+            CODE_POSITIONAL_BODY_UNSATISFIABLE,
+            format!(
+                "{lead} no body the client can send satisfies its schema: {}, so request validation refuses every call with this body, and without it the call sends parts its schema refuses",
+                refusal.text()
+            ),
+        ),
+    };
+    sink.push(source_diagnostic(
+        code,
+        message,
+        &media.source,
+        Severity::Warning,
+    ));
+}
+
+/// Warns on the nested body of request part `label` (§4.15.2), framed under `nested`, that no call sending the part can send (OASTS5119) or whose every body the client can send its schema refuses (OASTS5121); nested parts are never validated, so the warning names what the encoder does, scoped to the calls that send the part.
+fn diagnose_nested_inhabitance(
+    nested: &MediaType,
+    parts: &PositionalPartsPlan,
+    label: &str,
+    source: &SourceRef,
+    projector: &PrimitiveDomainProjector<'_>,
+    sink: &mut DiagnosticSink,
+) {
+    let counts = positional_counts(nested, parts.required, projector);
+    let prefix = parts
+        .prefix
+        .iter()
+        .map(|part| SlotFact::sent(part, projector))
+        .collect::<Vec<_>>();
+    let rest = parts
+        .rest
+        .as_ref()
+        .map(|part| SlotFact::sent(part, projector));
+    let lead = format!("multipart part {label}'s nested '{}'", nested.full);
+    let encode =
+        format!("so every call that sends part {label} fails with outcome \"request-encode\"");
+    let (code, message) = match positional_inhabitance(counts, &prefix, rest) {
+        Inhabitance::Inhabited => return,
+        Inhabitance::NoPart => (
+            CODE_MULTIPART_BODY_UNSENDABLE,
+            format!(
+                "{lead} admits no part, and a multipart body carries at least one part (RFC 2046 §5.1.1), {encode}"
+            ),
+        ),
+        Inhabitance::Dead {
+            index, part, needs, ..
+        } => (
+            CODE_MULTIPART_BODY_UNSENDABLE,
+            format!(
+                "{lead} is encoded by position but {}, and every nested body needs part {index} ({}), {encode}",
+                part.text(index, CLIENT_NEVER_SENDS),
+                needs.reason.text()
+            ),
+        ),
+        Inhabitance::Refused(refusal) => (
+            CODE_POSITIONAL_BODY_UNSATISFIABLE,
+            format!(
+                "{lead} is encoded by position but no body the client can send satisfies its schema: {}, and nested parts are not validated, so every call that sends part {label} sends a nested body its schema refuses",
+                refusal.text()
+            ),
+        ),
+    };
+    push_once(
+        sink,
+        source_diagnostic(code, message, source, Severity::Warning),
+    );
+}
+
+/// Warns on a `multipart/form-data` body encoded by name, in any OpenAPI version, whose required part admits only null, which the client never sends, so no call can send it (OASTS5119); where a required part also admits no value, request validation refuses every call first.
+fn diagnose_named_inhabitance(
+    media: &MediaType,
+    projector: &PrimitiveDomainProjector<'_>,
+    sink: &mut DiagnosticSink,
+) {
+    let fields = form_fields(media, FieldFraming::ByName, projector);
+    let required = |admits: PartAdmits| {
+        fields
+            .iter()
+            .find(|field| field.required && field.sent_admits(projector) == admits)
+    };
+    let Some(null) = required(PartAdmits::OnlyNull) else {
+        return;
+    };
+    let tail = match required(PartAdmits::Nothing) {
+        Some(nothing) => format!(
+            "and part '{}' admits no value, so request validation refuses every call with this body, and without it every call fails with outcome \"request-encode\"",
+            nothing.name
+        ),
+        None => "so every call with this body fails with outcome \"request-encode\"".to_owned(),
+    };
+    sink.push(source_diagnostic(
+        CODE_MULTIPART_BODY_UNSENDABLE,
+        format!(
+            "request body media '{}' requires part '{}', whose value admits only null, which {CLIENT_NEVER_SENDS}, {tail}",
+            media.full, null.name
+        ),
+        &media.source,
+        Severity::Warning,
+    ));
 }
 
 /// Why a declared part header of a positional part is never sent.
@@ -4711,10 +5253,27 @@ fn diagnose_form_media(
             SchemaNode::Never { .. }
         ) {
             sink.push(source_diagnostic(
-                CODE_POSITIONAL_BODY_ADMITS_NO_PART,
+                CODE_MULTIPART_BODY_UNSENDABLE,
                 format!(
                     "request body media '{}' streams its parts by itemSchema but its item schema admits no part, and a multipart body carries at least one part (RFC 2046 §5.1.1), so every call with this body fails with outcome \"network\" once its stream is read",
                     media.full
+                ),
+                &media.source,
+                Severity::Warning,
+            ));
+        } else if let Some(part) = positional_request_part(media, &slot, projector)
+            && let Inhabitance::Dead { part: dead, .. } = positional_inhabitance(
+                PositionalCounts::STREAM,
+                &[],
+                Some(SlotFact::sent(&part, projector)),
+            )
+        {
+            sink.push(source_diagnostic(
+                CODE_MULTIPART_BODY_UNSENDABLE,
+                format!(
+                    "request body media '{}' streams its parts by itemSchema but {}, and a multipart body carries at least one part (RFC 2046 §5.1.1), so every call with this body fails with outcome \"network\" once its stream is read",
+                    media.full,
+                    dead_stream_part(&part.naming, dead, CLIENT_NEVER_SENDS)
                 ),
                 &media.source,
                 Severity::Warning,
@@ -4731,21 +5290,17 @@ fn diagnose_form_media(
     }
     // A body encoded by position has no properties to name its parts by: array-modelled form data is diagnosed slot by slot, and the parts of any other multipart body by `diagnose_positional_media`.
     if let Some(slots) = positional_slots(media, projector) {
-        if slots.prefix.is_empty() && slots.rest.is_none() {
-            sink.push(source_diagnostic(
-                CODE_POSITIONAL_BODY_ADMITS_NO_PART,
-                format!(
-                    "request body media '{}' is encoded by position but its schema admits no part, and a multipart body carries at least one part (RFC 2046 §5.1.1), so every call with this body fails with outcome \"request-encode\"",
-                    media.full
-                ),
-                &media.source,
-                Severity::Warning,
-            ));
+        // A form-data slot that names no part is refused (OASTS5106), and its body is never planned.
+        if let Some(parts) = positional_parts_from(media, &slots, projector) {
+            diagnose_positional_inhabitance(media, &parts, projector, sink);
         }
         if media.essence == "multipart/form-data" {
             diagnose_array_form_data(media, &slots, false, projector, deep_object, sink);
         }
         return;
+    }
+    if media.essence == "multipart/form-data" && media_stream_kind(media).is_none() {
+        diagnose_named_inhabitance(media, projector, sink);
     }
     let properties = match collect_form_properties(&media.schema, projector) {
         Ok(properties) => properties,
@@ -5051,6 +5606,16 @@ fn diagnose_nested_part(
                 report_ignored_nesting(source, NotNested::UnnamedItem(index), label, sink);
                 return;
             }
+            if let Some(parts) = positional_parts_from(&nested, &slots, projector) {
+                diagnose_nested_inhabitance(
+                    &nested,
+                    &parts,
+                    label,
+                    &source.source,
+                    projector,
+                    sink,
+                );
+            }
             for (index, slot) in slots.indexed() {
                 if !form_data {
                     for skipped in part_headers(slot.encoding, projector).skipped {
@@ -5098,6 +5663,25 @@ fn diagnose_nested_part(
         }
         Err(reason) => match collect_form_properties(&nested.schema, projector) {
             Ok(properties) if form_data => {
+                if let Some(null) = form_fields(&nested, FieldFraming::PerMedia, projector)
+                    .into_iter()
+                    .find(|field| {
+                        field.required && field.sent_admits(projector) == PartAdmits::OnlyNull
+                    })
+                {
+                    push_once(
+                        sink,
+                        source_diagnostic(
+                            CODE_MULTIPART_BODY_UNSENDABLE,
+                            format!(
+                                "multipart part {label}'s nested 'multipart/form-data' requires part '{}', whose value admits only null, which {CLIENT_NEVER_SENDS}, so every call that sends part {label} fails with outcome \"request-encode\"",
+                                null.name
+                            ),
+                            &source.source,
+                            Severity::Warning,
+                        ),
+                    );
+                }
                 for property in properties {
                     let encoding = nested
                         .encodings
@@ -15159,7 +15743,7 @@ mod tests {
                 .map(|(code, _, pointer, _)| (code.as_str(), pointer.as_str()))
                 .collect::<Vec<_>>(),
             [(
-                CODE_POSITIONAL_BODY_ADMITS_NO_PART,
+                CODE_MULTIPART_BODY_UNSENDABLE,
                 "/paths/~1noItems/post/requestBody/content/multipart~1mixed"
             )]
         );
@@ -16316,7 +16900,7 @@ mod tests {
                     pointer.as_str(),
                     message.as_str()
                 ))
-                .filter(|(code, ..)| *code == CODE_POSITIONAL_BODY_ADMITS_NO_PART
+                .filter(|(code, ..)| *code == CODE_MULTIPART_BODY_UNSENDABLE
                     || *code == CODE_FORM_SCHEMA_PROPERTIES)
                 .map(|(code, severity, pointer, message)| (
                     code,
@@ -16333,13 +16917,13 @@ mod tests {
                     false
                 ),
                 (
-                    CODE_POSITIONAL_BODY_ADMITS_NO_PART,
+                    CODE_MULTIPART_BODY_UNSENDABLE,
                     Severity::Warning,
                     "/paths/~1form/post/requestBody/content/multipart~1form-data",
                     true
                 ),
                 (
-                    CODE_POSITIONAL_BODY_ADMITS_NO_PART,
+                    CODE_MULTIPART_BODY_UNSENDABLE,
                     Severity::Warning,
                     "/paths/~1mixed/post/requestBody/content/multipart~1mixed",
                     true
@@ -16348,13 +16932,628 @@ mod tests {
         );
         let no_part = diagnostics
             .iter()
-            .filter(|(code, ..)| code == CODE_POSITIONAL_BODY_ADMITS_NO_PART)
+            .filter(|(code, ..)| code == CODE_MULTIPART_BODY_UNSENDABLE)
             .map(|(.., message)| message.clone())
             .collect::<Vec<_>>();
         assert_eq!(
             no_part,
             [message("multipart/form-data"), message("multipart/mixed")]
         );
+    }
+
+    /// The OASTS5119 and OASTS5121 warnings of a document as (code, severity, pointer, message), ordered by pointer.
+    fn inhabitance_warnings(document: &Value) -> Vec<ReportedDiagnostic> {
+        let (_, mut diagnostics) = positional_bodies(document);
+        diagnostics.retain(|(code, ..)| {
+            code == CODE_MULTIPART_BODY_UNSENDABLE || code == CODE_POSITIONAL_BODY_UNSATISFIABLE
+        });
+        diagnostics.sort_by(|left, right| left.2.cmp(&right.2));
+        diagnostics
+    }
+
+    fn warning(code: &str, pointer: &str, message: &str) -> ReportedDiagnostic {
+        (
+            code.to_owned(),
+            Severity::Warning,
+            pointer.to_owned(),
+            message.to_owned(),
+        )
+    }
+
+    fn mixed(schema: Value) -> Value {
+        json!({ "multipart/mixed": { "schema": schema } })
+    }
+
+    #[test]
+    fn a_positional_request_body_whose_every_body_needs_a_part_no_call_can_send_warns_with_the_outcomes_it_has()
+     {
+        let operations = [
+            // No slot: `items: false` with `minItems` is also refused by validation; with `maxItems: 0` it is not, since `[]` satisfies its schema.
+            (
+                "emptyMin",
+                mixed(json!({ "type": "array", "items": false, "minItems": 1 })),
+            ),
+            (
+                "falseMaxZero",
+                mixed(json!({ "type": "array", "items": false, "maxItems": 0 })),
+            ),
+            // A required slot, a rest every body reaches, and a rest `minItems` reaches, each admitting only null.
+            (
+                "nullSlot",
+                mixed(
+                    json!({ "type": "array", "prefixItems": [{ "type": "null" }, { "type": "string" }], "items": false }),
+                ),
+            ),
+            (
+                "nullRest",
+                mixed(json!({ "type": "array", "items": { "type": "null" } })),
+            ),
+            (
+                "nullRestMin",
+                mixed(
+                    json!({ "type": "array", "prefixItems": [{ "type": "string" }], "items": { "type": "null" }, "minItems": 2 }),
+                ),
+            ),
+            // `minItems` above the folded tuple leaves shorter tuples type-correct, and `maxItems` never bounds the tuple.
+            (
+                "nullRestFar",
+                mixed(
+                    json!({ "type": "array", "prefixItems": [{ "type": "string" }], "items": { "type": "null" }, "minItems": 12 }),
+                ),
+            ),
+            (
+                "nullSlotMax",
+                mixed(
+                    json!({ "type": "array", "prefixItems": [{ "type": "null" }], "items": { "type": "string" }, "maxItems": 3 }),
+                ),
+            ),
+            (
+                "nullSlotFarMax",
+                mixed(
+                    json!({ "type": "array", "prefixItems": [{ "type": "string" }], "items": { "type": "null" }, "minItems": 10, "maxItems": 20 }),
+                ),
+            ),
+            // A null slot beside a contradiction no body satisfies: a count, a slot admitting no value, and a count only the unsent rest could meet.
+            (
+                "nullSlotCount",
+                mixed(
+                    json!({ "type": "array", "prefixItems": [{ "type": "null" }, { "type": "string" }], "maxItems": 1 }),
+                ),
+            ),
+            (
+                "nullAndNever",
+                mixed(
+                    json!({ "type": "array", "prefixItems": [false, { "type": "null" }], "items": false }),
+                ),
+            ),
+            (
+                "nullUnsendable",
+                mixed(
+                    json!({ "type": "array", "prefixItems": [{ "type": "null" }], "minItems": 2 }),
+                ),
+            ),
+            // A null-only slot under JSON fails the same way.
+            (
+                "nullJson",
+                json!({ "multipart/mixed": {
+                "schema": { "type": "array", "prefixItems": [{ "type": "null" }] },
+                "prefixEncoding": [{ "contentType": "application/json" }]
+            } }),
+            ),
+            // A caller-named slot is not validated, so a member value admitting nothing leaves only a member the encoder refuses.
+            (
+                "callerNothing",
+                json!({ "multipart/form-data": { "schema": {
+                "type": "array",
+                "prefixItems": [{ "type": "object", "additionalProperties": { "not": {} }, "maxProperties": 1 }],
+                "items": false
+            } } }),
+            ),
+            (
+                "callerNull",
+                json!({ "multipart/form-data": { "schema": {
+                "type": "array",
+                "items": { "type": "object", "additionalProperties": { "type": "null" }, "maxProperties": 1 }
+            } } }),
+            ),
+            // Calls that can send something: a null slot carried as bytes, typeless or under an unframed multipart media; a nullable slot; an optional null-only slot; a count the slots meet.
+            (
+                "constNull",
+                mixed(json!({ "type": "array", "prefixItems": [{ "const": null }] })),
+            ),
+            (
+                "unframedNull",
+                json!({ "multipart/mixed": {
+                "schema": { "type": "array", "prefixItems": [{ "type": "null" }] },
+                "prefixEncoding": [{ "contentType": "multipart/mixed" }]
+            } }),
+            ),
+            (
+                "nullable",
+                mixed(json!({ "type": "array", "prefixItems": [{ "type": ["string", "null"] }] })),
+            ),
+            (
+                "optionalNull",
+                json!({ "multipart/mixed": {
+                "schema": { "type": "array", "prefixItems": [{ "type": "string" }], "items": { "type": "null" } },
+                "prefixEncoding": [{}, {}]
+            } }),
+            ),
+            (
+                "sendTriple",
+                json!({ "multipart/mixed": {
+                "schema": { "type": "array", "items": { "type": "string" }, "minItems": 3, "maxItems": 3 },
+                "itemEncoding": { "contentType": "text/plain" }
+            } }),
+            ),
+        ];
+        let pointer = |id: &str, key: &str| format!("/paths/~1{id}/post/requestBody/content/{key}");
+        let unsendable = |id: &str, message: &str| {
+            warning(
+                CODE_MULTIPART_BODY_UNSENDABLE,
+                &pointer(id, "multipart~1mixed"),
+                &format!(
+                    "request body media 'multipart/mixed' is encoded by position but {message}"
+                ),
+            )
+        };
+        let form = |id: &str, message: &str| {
+            warning(
+                CODE_MULTIPART_BODY_UNSENDABLE,
+                &pointer(id, "multipart~1form-data"),
+                &format!(
+                    "request body media 'multipart/form-data' is encoded by position but {message}"
+                ),
+            )
+        };
+        let mut expected = vec![
+            form(
+                "callerNothing",
+                "part 0 takes its name from a member the caller supplies, and that member's value admits no value, and every body needs part 0 (one per prefixItems entry, each required here), so every call with this body fails with outcome \"request-encode\"",
+            ),
+            form(
+                "callerNull",
+                "part 0 takes its name from a member the caller supplies, and that member's value admits only null, which the client never sends as a part, and every body needs part 0 (a multipart body carries at least one part, per RFC 2046 §5.1.1), so every call with this body fails with outcome \"request-encode\"",
+            ),
+            unsendable(
+                "emptyMin",
+                "its schema admits no part, and a multipart body carries at least one part (RFC 2046 §5.1.1), so request validation refuses every call with this body (minItems 1), and without it every call fails with outcome \"request-encode\"",
+            ),
+            unsendable(
+                "falseMaxZero",
+                "its schema admits no part, and a multipart body carries at least one part (RFC 2046 §5.1.1), so every call with this body fails with outcome \"request-encode\"",
+            ),
+            unsendable(
+                "nullAndNever",
+                "part 1 admits only null, which the client never sends as a part, and every body needs part 1 (one per prefixItems entry, each required here), while no body the client can send satisfies its schema: part 0 admits no value and every body needs it (one per prefixItems entry, each required here), so request validation refuses every call with this body, and without it every call fails with outcome \"request-encode\"",
+            ),
+            unsendable(
+                "nullJson",
+                "part 0 admits only null, which the client never sends as a part, and every body needs part 0 (one per prefixItems entry, each required here), so every call with this body fails with outcome \"request-encode\"",
+            ),
+            unsendable(
+                "nullRest",
+                "part 0 admits only null, which the client never sends as a part, and every body needs part 0 (a multipart body carries at least one part, per RFC 2046 §5.1.1), so every call with this body fails with outcome \"request-encode\"",
+            ),
+            unsendable(
+                "nullRestFar",
+                "part 1 admits only null, which the client never sends as a part, and every body needs part 1 (minItems), so request validation refuses a call with fewer than 12 parts first, and every other call with this body fails with outcome \"request-encode\"",
+            ),
+            unsendable(
+                "nullRestMin",
+                "part 1 admits only null, which the client never sends as a part, and every body needs part 1 (minItems), so every call with this body fails with outcome \"request-encode\"",
+            ),
+            unsendable(
+                "nullSlot",
+                "part 0 admits only null, which the client never sends as a part, and every body needs part 0 (one per prefixItems entry, each required here), so every call with this body fails with outcome \"request-encode\"",
+            ),
+            unsendable(
+                "nullSlotCount",
+                "part 0 admits only null, which the client never sends as a part, and every body needs part 0 (one per prefixItems entry, each required here), while no body the client can send satisfies its schema: it needs at least 2 parts (one per prefixItems entry, each required here) and takes at most 1 (maxItems), so request validation refuses every call with this body, and without it every call fails with outcome \"request-encode\"",
+            ),
+            unsendable(
+                "nullSlotFarMax",
+                "part 1 admits only null, which the client never sends as a part, and every body needs part 1 (minItems), so request validation refuses a call with fewer than 10 or more than 20 parts first, and every other call with this body fails with outcome \"request-encode\"",
+            ),
+            unsendable(
+                "nullSlotMax",
+                "part 0 admits only null, which the client never sends as a part, and every body needs part 0 (one per prefixItems entry, each required here), so request validation refuses a call with more than 3 parts first, and every other call with this body fails with outcome \"request-encode\"",
+            ),
+            unsendable(
+                "nullUnsendable",
+                "part 0 admits only null, which the client never sends as a part, and every body needs part 0 (minItems), while no body the client can send satisfies its schema: it needs at least 2 parts (minItems), and the client sends at most 1, since no itemEncoding describes a later part, so request validation refuses every call with this body, and without it every call fails with outcome \"request-encode\"",
+            ),
+        ];
+        expected.sort_by(|left, right| left.2.cmp(&right.2));
+        assert_eq!(
+            inhabitance_warnings(&operation_document(&operations)),
+            expected
+        );
+    }
+
+    #[test]
+    fn a_positional_request_body_no_body_the_client_can_send_satisfies_warns_that_validation_refuses_every_call()
+     {
+        let operations = [
+            (
+                "closedMinOver",
+                mixed(
+                    json!({ "type": "array", "prefixItems": [{ "type": "string" }, { "type": "string" }], "items": false, "minItems": 3 }),
+                ),
+            ),
+            (
+                "minOverMax",
+                mixed(
+                    json!({ "type": "array", "items": { "type": "string" }, "minItems": 4, "maxItems": 2 }),
+                ),
+            ),
+            (
+                "maxZero",
+                mixed(json!({ "type": "array", "items": { "type": "string" }, "maxItems": 0 })),
+            ),
+            (
+                "maxUnderRequired",
+                mixed(
+                    json!({ "type": "array", "prefixItems": [{ "type": "string" }, { "type": "string" }, { "type": "string" }], "maxItems": 2 }),
+                ),
+            ),
+            // Both caps apply, and the lower one is named.
+            (
+                "closedUnderMax",
+                mixed(
+                    json!({ "type": "array", "prefixItems": [{ "type": "string" }], "items": false, "minItems": 3, "maxItems": 2 }),
+                ),
+            ),
+            (
+                "neverSlot",
+                mixed(json!({ "type": "array", "prefixItems": [false, { "type": "string" }] })),
+            ),
+            // `items` absent without `itemEncoding`: the schema admits a second part, which the client never sends.
+            (
+                "unsendable",
+                mixed(
+                    json!({ "type": "array", "prefixItems": [{ "type": "string" }], "minItems": 2 }),
+                ),
+            ),
+            // A slot admitting no value that no body needs, and a count the slots meet.
+            (
+                "optionalNever",
+                json!({ "multipart/mixed": {
+                "schema": { "type": "array", "prefixItems": [{ "type": "string" }], "items": false },
+                "prefixEncoding": [{}]
+            } }),
+            ),
+            (
+                "neverRest",
+                mixed(
+                    json!({ "type": "array", "prefixItems": [{ "type": "string" }], "items": { "not": {} } }),
+                ),
+            ),
+        ];
+        let lead = |id: &str, reason: &str| {
+            warning(
+                CODE_POSITIONAL_BODY_UNSATISFIABLE,
+                &format!("/paths/~1{id}/post/requestBody/content/multipart~1mixed"),
+                &format!(
+                    "request body media 'multipart/mixed' is encoded by position but no body the client can send satisfies its schema: {reason}, so request validation refuses every call with this body, and without it the call sends parts its schema refuses"
+                ),
+            )
+        };
+        let mut expected = vec![
+            lead(
+                "closedMinOver",
+                "it needs at least 3 parts (minItems) and takes at most 2 (its prefixItems with no later item admitted)",
+            ),
+            lead(
+                "closedUnderMax",
+                "it needs at least 3 parts (minItems) and takes at most 1 (its prefixItems with no later item admitted)",
+            ),
+            lead(
+                "maxUnderRequired",
+                "it needs at least 3 parts (one per prefixItems entry, each required here) and takes at most 2 (maxItems)",
+            ),
+            lead(
+                "maxZero",
+                "it needs at least 1 part (a multipart body carries at least one part, per RFC 2046 §5.1.1) and takes at most 0 (maxItems)",
+            ),
+            lead(
+                "minOverMax",
+                "it needs at least 4 parts (minItems) and takes at most 2 (maxItems)",
+            ),
+            lead(
+                "neverSlot",
+                "part 0 admits no value and every body needs it (one per prefixItems entry, each required here)",
+            ),
+            lead(
+                "unsendable",
+                "it needs at least 2 parts (minItems), and the client sends at most 1, since no itemEncoding describes a later part",
+            ),
+        ];
+        expected.sort_by(|left, right| left.2.cmp(&right.2));
+        assert_eq!(
+            inhabitance_warnings(&operation_document(&operations)),
+            expected
+        );
+    }
+
+    #[test]
+    fn a_streamed_multipart_request_body_whose_item_admits_only_null_fails_every_call() {
+        let operations = [
+            (
+                "text",
+                json!({ "multipart/mixed": { "itemSchema": { "type": "null" } } }),
+            ),
+            (
+                "json",
+                json!({ "multipart/mixed": {
+                "itemSchema": { "type": "null" },
+                "itemEncoding": { "contentType": "application/json" }
+            } }),
+            ),
+            (
+                "named",
+                json!({ "multipart/form-data": {
+                "itemSchema": { "type": "object", "properties": { "note": { "type": "null" } } }
+            } }),
+            ),
+            (
+                "caller",
+                json!({ "multipart/form-data": {
+                "itemSchema": { "type": "object", "additionalProperties": { "type": "null" }, "maxProperties": 1 }
+            } }),
+            ),
+            (
+                "callerNothing",
+                json!({ "multipart/form-data": {
+                "itemSchema": { "type": "object", "additionalProperties": { "not": {} }, "maxProperties": 1 }
+            } }),
+            ),
+            // Carried as bytes, and admitting a string as well.
+            (
+                "constNull",
+                json!({ "multipart/mixed": { "itemSchema": { "const": null } } }),
+            ),
+            (
+                "nullable",
+                json!({ "multipart/mixed": { "itemSchema": { "type": ["string", "null"] } } }),
+            ),
+        ];
+        let message = |id: &str, key: &str, media: &str, subject: &str| {
+            warning(
+                CODE_MULTIPART_BODY_UNSENDABLE,
+                &format!("/paths/~1{id}/post/requestBody/content/{key}"),
+                &format!(
+                    "request body media '{media}' streams its parts by itemSchema but {subject}, and a multipart body carries at least one part (RFC 2046 §5.1.1), so every call with this body fails with outcome \"network\" once its stream is read"
+                ),
+            )
+        };
+        assert_eq!(
+            inhabitance_warnings(&operation_document(&operations)),
+            [
+                message(
+                    "caller",
+                    "multipart~1form-data",
+                    "multipart/form-data",
+                    "the member each item names its part by admits only null, which the client never sends as a part"
+                ),
+                message(
+                    "callerNothing",
+                    "multipart~1form-data",
+                    "multipart/form-data",
+                    "the member each item names its part by admits no value"
+                ),
+                message(
+                    "json",
+                    "multipart~1mixed",
+                    "multipart/mixed",
+                    "its item schema admits only null, which the client never sends as a part"
+                ),
+                message(
+                    "named",
+                    "multipart~1form-data",
+                    "multipart/form-data",
+                    "the part 'note' its items carry admits only null, which the client never sends as a part"
+                ),
+                message(
+                    "text",
+                    "multipart~1mixed",
+                    "multipart/mixed",
+                    "its item schema admits only null, which the client never sends as a part"
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_nested_multipart_request_part_that_no_call_can_send_warns_for_the_calls_that_send_it() {
+        let nested = |schema: Value, nested: Value| {
+            json!({ "multipart/mixed": {
+                "schema": { "type": "array", "prefixItems": [{ "type": "string" }, schema] },
+                "prefixEncoding": [{}, nested]
+            } })
+        };
+        let mixed_nested = json!({ "contentType": "multipart/mixed", "prefixEncoding": [{}] });
+        let operations = [
+            (
+                "nestedNull",
+                nested(
+                    json!({ "type": "array", "prefixItems": [{ "type": "null" }] }),
+                    mixed_nested.clone(),
+                ),
+            ),
+            (
+                "nestedNone",
+                nested(
+                    json!({ "type": "array", "items": false, "minItems": 1 }),
+                    mixed_nested.clone(),
+                ),
+            ),
+            (
+                "nestedMinOver",
+                nested(
+                    json!({ "type": "array", "prefixItems": [{ "type": "string" }], "items": false, "minItems": 2 }),
+                    mixed_nested.clone(),
+                ),
+            ),
+            (
+                "nestedNever",
+                nested(
+                    json!({ "type": "array", "prefixItems": [false] }),
+                    mixed_nested.clone(),
+                ),
+            ),
+            // Array-modelled form data names its part after the item's property; named form data requires its property.
+            (
+                "nestedArrayForm",
+                nested(
+                    json!({ "type": "array", "prefixItems": [{ "type": "object", "properties": { "a": { "type": "null" } } }] }),
+                    json!({ "contentType": "multipart/form-data", "prefixEncoding": [{}] }),
+                ),
+            ),
+            (
+                "nestedNamed",
+                nested(
+                    json!({ "type": "object", "required": ["a"], "properties": { "a": { "type": "null" }, "b": { "type": "string" } } }),
+                    json!({ "contentType": "multipart/form-data", "encoding": { "b": {} } }),
+                ),
+            ),
+            (
+                "nestedNamedOptional",
+                nested(
+                    json!({ "type": "object", "properties": { "a": { "type": "null" } } }),
+                    json!({ "contentType": "multipart/form-data", "encoding": { "a": {} } }),
+                ),
+            ),
+            // An optional outer slot: only the calls that send it fail.
+            (
+                "optionalOuter",
+                json!({ "multipart/mixed": {
+                "schema": { "type": "array", "prefixItems": [{ "type": "string" }], "items": { "type": "array", "prefixItems": [{ "type": "null" }] } },
+                "itemEncoding": mixed_nested.clone()
+            } }),
+            ),
+            (
+                "nestedNullable",
+                nested(
+                    json!({ "type": "array", "prefixItems": [{ "type": ["string", "null"] }] }),
+                    mixed_nested,
+                ),
+            ),
+        ];
+        let at = |id: &str, encoding: &str| {
+            format!("/paths/~1{id}/post/requestBody/content/multipart~1mixed/{encoding}")
+        };
+        let mut expected = vec![
+            warning(
+                CODE_MULTIPART_BODY_UNSENDABLE,
+                &at("nestedArrayForm", "prefixEncoding/1"),
+                "multipart part 1's nested 'multipart/form-data' is encoded by position but part 0 admits only null, which the client never sends as a part, and every nested body needs part 0 (one per prefixItems entry, each required here), so every call that sends part 1 fails with outcome \"request-encode\"",
+            ),
+            warning(
+                CODE_MULTIPART_BODY_UNSENDABLE,
+                &at("nestedNamed", "prefixEncoding/1"),
+                "multipart part 1's nested 'multipart/form-data' requires part 'a', whose value admits only null, which the client never sends as a part, so every call that sends part 1 fails with outcome \"request-encode\"",
+            ),
+            warning(
+                CODE_MULTIPART_BODY_UNSENDABLE,
+                &at("nestedNone", "prefixEncoding/1"),
+                "multipart part 1's nested 'multipart/mixed' admits no part, and a multipart body carries at least one part (RFC 2046 §5.1.1), so every call that sends part 1 fails with outcome \"request-encode\"",
+            ),
+            warning(
+                CODE_MULTIPART_BODY_UNSENDABLE,
+                &at("nestedNull", "prefixEncoding/1"),
+                "multipart part 1's nested 'multipart/mixed' is encoded by position but part 0 admits only null, which the client never sends as a part, and every nested body needs part 0 (one per prefixItems entry, each required here), so every call that sends part 1 fails with outcome \"request-encode\"",
+            ),
+            warning(
+                CODE_POSITIONAL_BODY_UNSATISFIABLE,
+                &at("nestedMinOver", "prefixEncoding/1"),
+                "multipart part 1's nested 'multipart/mixed' is encoded by position but no body the client can send satisfies its schema: it needs at least 2 parts (minItems) and takes at most 1 (its prefixItems with no later item admitted), and nested parts are not validated, so every call that sends part 1 sends a nested body its schema refuses",
+            ),
+            warning(
+                CODE_POSITIONAL_BODY_UNSATISFIABLE,
+                &at("nestedNever", "prefixEncoding/1"),
+                "multipart part 1's nested 'multipart/mixed' is encoded by position but no body the client can send satisfies its schema: part 0 admits no value and every body needs it (one per prefixItems entry, each required here), and nested parts are not validated, so every call that sends part 1 sends a nested body its schema refuses",
+            ),
+            warning(
+                CODE_MULTIPART_BODY_UNSENDABLE,
+                &at("optionalOuter", "itemEncoding"),
+                "multipart part 1's nested 'multipart/mixed' is encoded by position but part 0 admits only null, which the client never sends as a part, and every nested body needs part 0 (one per prefixItems entry, each required here), so every call that sends part 1 fails with outcome \"request-encode\"",
+            ),
+        ];
+        expected.sort_by(|left, right| left.2.cmp(&right.2));
+        assert_eq!(
+            inhabitance_warnings(&operation_document(&operations)),
+            expected
+        );
+    }
+
+    #[test]
+    fn a_form_data_body_by_name_requiring_a_part_that_admits_only_null_fails_every_call_in_every_version()
+     {
+        let form = |required: Value, properties: Value| json!({ "multipart/form-data": { "schema": { "type": "object", "required": required, "properties": properties } } });
+        let operations = [
+            (
+                "requiredNull",
+                form(
+                    json!(["a", "b"]),
+                    json!({ "a": { "type": "null" }, "b": { "type": "string" } }),
+                ),
+            ),
+            (
+                "alsoNothing",
+                form(
+                    json!(["a", "b"]),
+                    json!({ "a": { "type": "null" }, "b": false }),
+                ),
+            ),
+            // An empty array sends no part, a typeless `const: null` is an upload, an optional part may be left out, and a lone part admitting nothing is typed `never` already.
+            (
+                "nullItems",
+                form(
+                    json!(["a"]),
+                    json!({ "a": { "type": "array", "items": { "type": "null" } } }),
+                ),
+            ),
+            (
+                "constNull",
+                form(json!(["a"]), json!({ "a": { "const": null } })),
+            ),
+            (
+                "optionalNull",
+                form(json!([]), json!({ "a": { "type": "null" } })),
+            ),
+            ("onlyNothing", form(json!(["b"]), json!({ "b": false }))),
+        ];
+        let at = |id: &str| format!("/paths/~1{id}/post/requestBody/content/multipart~1form-data");
+        let expected = vec![
+            warning(
+                CODE_MULTIPART_BODY_UNSENDABLE,
+                &at("alsoNothing"),
+                "request body media 'multipart/form-data' requires part 'a', whose value admits only null, which the client never sends as a part, and part 'b' admits no value, so request validation refuses every call with this body, and without it every call fails with outcome \"request-encode\"",
+            ),
+            warning(
+                CODE_MULTIPART_BODY_UNSENDABLE,
+                &at("requiredNull"),
+                "request body media 'multipart/form-data' requires part 'a', whose value admits only null, which the client never sends as a part, so every call with this body fails with outcome \"request-encode\"",
+            ),
+        ];
+        assert_eq!(
+            inhabitance_warnings(&operation_document(&operations)),
+            expected
+        );
+        // OpenAPI 3.0 and 3.1 encode the body by name too; 3.0 admits only null through `nullable` with `enum: [null]`.
+        let mut earlier = operation_document(&operations[..1]);
+        earlier["openapi"] = json!("3.1.0");
+        assert_eq!(inhabitance_warnings(&earlier), expected[1..]);
+        let mut oldest = operation_document(&[(
+            "requiredNull",
+            form(
+                json!(["a", "b"]),
+                json!({ "a": { "type": "string", "nullable": true, "enum": [null] }, "b": { "type": "string" } }),
+            ),
+        )]);
+        oldest["openapi"] = json!("3.0.3");
+        assert_eq!(inhabitance_warnings(&oldest), expected[1..]);
     }
 
     #[test]
@@ -17701,7 +18900,7 @@ mod tests {
         );
         let warned = diagnostics
             .iter()
-            .filter(|(code, ..)| code == CODE_POSITIONAL_BODY_ADMITS_NO_PART)
+            .filter(|(code, ..)| code == CODE_MULTIPART_BODY_UNSENDABLE)
             .map(|(_, severity, pointer, message)| (*severity, pointer.clone(), message.clone()))
             .collect::<Vec<_>>();
         assert_eq!(
@@ -17727,7 +18926,7 @@ mod tests {
         assert!(
             diagnostics
                 .iter()
-                .all(|(code, ..)| code != CODE_POSITIONAL_BODY_ADMITS_NO_PART),
+                .all(|(code, ..)| code != CODE_MULTIPART_BODY_UNSENDABLE),
             "{diagnostics:#?}"
         );
     }
