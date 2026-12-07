@@ -1737,23 +1737,7 @@ fn collect_hooked_shapes<'plan>(
     plan: &'plan MultipartResponsePlan,
     shapes: &mut Vec<(&'plan MultipartResponseShape, SchemaNode)>,
 ) {
-    let parts: Vec<&MultipartResponseShape> = match plan {
-        MultipartResponsePlan::Named(plan) => plan
-            .parts
-            .iter()
-            .map(|part| &part.shape)
-            .chain([&plan.additional])
-            .collect(),
-        MultipartResponsePlan::Positional(plan) => plan
-            .prefix
-            .iter()
-            .chain(&plan.rest)
-            .map(|part| &part.shape)
-            .collect(),
-        // A part stream checks each part through its per-item hook instead.
-        MultipartResponsePlan::Stream { .. } => Vec::new(),
-    };
-    for shape in parts {
+    for shape in plan.slots() {
         if let Some(nested) = &shape.nested {
             collect_hooked_shapes(model, nested, shapes);
         } else if let Some(schema) = hooked_part_schema(model, shape) {
@@ -4097,20 +4081,7 @@ fn body_has_part(plan: &BodyPlan, matches: fn(&FormFieldPlan) -> bool) -> bool {
 /// Whether some multipart response part decodes to bytes, alone or as one member of a part whose media mix text and bytes (`render_multipart_part_type`), so its module names the global `Uint8Array`, which a component import of that name must not shadow.
 fn responses_decode_bytes(responses: &[ResponsePlan]) -> bool {
     fn plan_decodes_bytes(plan: &MultipartResponsePlan) -> bool {
-        match plan {
-            MultipartResponsePlan::Named(plan) => plan
-                .parts
-                .iter()
-                .map(|part| &part.shape)
-                .chain([&plan.additional])
-                .any(shape_decodes_bytes),
-            MultipartResponsePlan::Positional(plan) => plan
-                .prefix
-                .iter()
-                .chain(&plan.rest)
-                .any(|part| shape_decodes_bytes(&part.shape)),
-            MultipartResponsePlan::Stream { slot, .. } => shape_decodes_bytes(&slot.shape),
-        }
+        plan.slots().into_iter().any(shape_decodes_bytes)
     }
     fn shape_decodes_bytes(shape: &MultipartResponseShape) -> bool {
         match &shape.nested {
@@ -4131,20 +4102,7 @@ fn responses_decode_bytes(responses: &[ResponsePlan]) -> bool {
 /// Whether some multipart response part decodes to its schema's type without `null` (`PartDecodedType::WithoutNull`), so its module names the global `NonNullable`, which a component import of that name must not shadow.
 fn responses_exclude_null(responses: &[ResponsePlan]) -> bool {
     fn plan_excludes_null(plan: &MultipartResponsePlan) -> bool {
-        match plan {
-            MultipartResponsePlan::Named(plan) => plan
-                .parts
-                .iter()
-                .map(|part| &part.shape)
-                .chain([&plan.additional])
-                .any(shape_excludes_null),
-            MultipartResponsePlan::Positional(plan) => plan
-                .prefix
-                .iter()
-                .chain(&plan.rest)
-                .any(|part| shape_excludes_null(&part.shape)),
-            MultipartResponsePlan::Stream { slot, .. } => shape_excludes_null(&slot.shape),
-        }
+        plan.slots().into_iter().any(shape_excludes_null)
     }
     fn shape_excludes_null(shape: &MultipartResponseShape) -> bool {
         shape.decoded == PartDecodedType::WithoutNull
@@ -4863,7 +4821,7 @@ fn collect_response_shape_imports<'a>(
 }
 
 /// Every part shape a multipart response plan renders: the declared parts and, where the type is open, the fallback; or every slot.
-fn response_plan_shapes(plan: &MultipartResponsePlan) -> Vec<&MultipartResponseShape> {
+pub(super) fn response_plan_shapes(plan: &MultipartResponsePlan) -> Vec<&MultipartResponseShape> {
     match plan {
         MultipartResponsePlan::Named(multipart) => multipart
             .parts

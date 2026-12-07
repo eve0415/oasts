@@ -753,7 +753,7 @@ fn multipart_response_transform_terms(
 ) -> Option<(String, String)> {
     let (shapes, buffered) = match entry.multipart.as_ref()? {
         plan @ (MultipartResponsePlan::Named(_) | MultipartResponsePlan::Positional(_)) => {
-            (buffered_plan_shapes(plan), true)
+            (super::client::response_plan_shapes(plan), true)
         }
         // A converting stream converts each part through its own codec, and only the int64 it cannot preserve is refused, above; an unchecked one binds no per-part hook at all, and a part decoded otherwise than its media type writes it is no value of its item schema.
         MultipartResponsePlan::Stream { converts: true, .. } => return None,
@@ -862,30 +862,11 @@ impl RefusedTransforms {
     }
 }
 
-/// The parts of a multipart response decoded by name or by position, or of a nested part's body: the declared ones, and the undeclared ones where the schema admits them.
-fn buffered_plan_shapes(plan: &MultipartResponsePlan) -> Vec<&MultipartResponseShape> {
-    match plan {
-        MultipartResponsePlan::Named(multipart) => multipart
-            .parts
-            .iter()
-            .map(|part| &part.shape)
-            .chain(multipart.open.then_some(&multipart.additional))
-            .collect(),
-        MultipartResponsePlan::Positional(plan) => plan
-            .prefix
-            .iter()
-            .chain(&plan.rest)
-            .map(|part| &part.shape)
-            .collect(),
-        MultipartResponsePlan::Stream { slot, .. } => vec![&slot.shape],
-    }
-}
-
 /// Whether a part of a multipart response decoded by name or by position loses an int64 whatever its date/time values do: a part that may decode as JSON (`part_may_decode_json`) is parsed again with the lossless reviver and takes a hook wherever it reaches no date/time transform (`hooked_part_schema`), so its int64 alone would convert, and a nested part loses one where a part of its own body does.
 /// A part reaching a date/time is refused for that, and this decides only whether the refusal names the int64 transform too.
 fn buffered_part_loses_int64(model: &EmissionModel<'_>, shape: &MultipartResponseShape) -> bool {
     match &shape.nested {
-        Some(nested) => buffered_plan_shapes(nested)
+        Some(nested) => super::client::response_plan_shapes(nested)
             .into_iter()
             .filter(|shape| shape.payload != MultipartResponsePayload::Binary)
             .any(|shape| buffered_part_loses_int64(model, shape)),
@@ -908,15 +889,18 @@ fn loses_int64(
 
 /// Whether a part decodes its int64 exactly, under every media it may arrive as.
 /// A text part does where its scalar reads an int64 as the bigint its digits spell (`ScalarPartKind::admits_int64`), and a JSON part does only where `json_revived`, since a plain `JSON.parse` rounds an unsafe integer.
-/// A part selecting among its declared media, or classified by its own Content-Type, does where its JSON side is revived and its text side, if it has one, reads an int64; a classified part can always arrive as text.
-/// A binary part carries no number, and a nested part is judged by the parts of its own body (`buffered_part_loses_int64`), or refused through its outer slot in a part stream.
+/// A part selecting among its declared media does where its JSON side is revived and its text side, if it has one, reads an int64.
+/// A binary part carries no number, a wire part reaches none, and a nested part is judged by the parts of its own body (`buffered_part_loses_int64`), or refused through its outer slot in a part stream.
 fn decodes_int64_exactly(shape: &MultipartResponseShape, json_revived: bool) -> bool {
     if shape.nested.is_some() {
         return false;
     }
     let text_reads_int64 = shape.scalar.is_some_and(ScalarPartKind::admits_int64);
     match shape.payload {
-        MultipartResponsePayload::Text => text_reads_int64,
+        // A wire part's schema is unconstrained and a binary part carries bytes, so neither has a scalar to read an int64 from.
+        MultipartResponsePayload::Text
+        | MultipartResponsePayload::Wire
+        | MultipartResponsePayload::Binary => text_reads_int64,
         MultipartResponsePayload::Json => json_revived,
         MultipartResponsePayload::Selected => {
             json_revived
@@ -926,8 +910,6 @@ fn decodes_int64_exactly(shape: &MultipartResponseShape, json_revived: bool) -> 
                         .iter()
                         .all(|(_, payload)| *payload != PayloadKind::Text))
         }
-        MultipartResponsePayload::Wire => json_revived && text_reads_int64,
-        MultipartResponsePayload::Binary => false,
     }
 }
 
@@ -8032,6 +8014,35 @@ mod operation_pair_tests {
     }
 
     #[test]
+    fn a_nested_part_stream_slot_is_refused_for_its_int64_through_its_outer_slot() {
+        // A streamed nested part decodes to the tuple of its own parts, which no hook converts, so its int64 is refused through the stream slot whatever its text part reads.
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": { "/parts": { "get": {
+                "operationId": "readParts",
+                "responses": { "200": { "description": "ok", "content": { "multipart/mixed": {
+                    "itemSchema": { "type": "array", "prefixItems": [{ "type": "integer", "format": "int64" }], "items": false },
+                    "itemEncoding": { "contentType": "multipart/mixed", "prefixEncoding": [{ "contentType": "text/plain" }] }
+                } } } }
+            } } }
+        });
+        let (_files, diagnostics, has_errors) = compile_document(document.clone(), bigint_mode);
+        assert!(has_errors, "{diagnostics:#?}");
+        assert_eq!(
+            refused(&diagnostics),
+            [
+                "response '200' entry 'multipart/mixed' applies an int64 transform, but its payload is the stream of items its parts decode to rather than the shape its schema renders, and no emitted codec converts that stream of items; set the integer representation back to number"
+            ],
+            "{diagnostics:#?}"
+        );
+        let (_files, diagnostics, has_errors) =
+            compile_document(document, |_: &mut ResolvedConfig| {});
+        assert!(!has_errors, "{diagnostics:#?}");
+        assert!(refused(&diagnostics).is_empty(), "{diagnostics:#?}");
+    }
+
+    #[test]
     fn an_int64_multipart_part_stream_revives_a_json_part_and_reads_a_text_part_as_digits() {
         let streamed = |media: &str, item: Value, encoding: Value| {
             json!({
@@ -10068,10 +10079,9 @@ mod slot_codec_tests {
     }
 
     fn file<'files>(files: &'files [GeneratedFile], path: &str) -> &'files str {
-        files
-            .iter()
-            .find(|file| file.relative_path == path)
-            .map_or_else(|| panic!("{path} is emitted"), |file| file.content.as_str())
+        let found = files.iter().find(|file| file.relative_path == path);
+        assert!(found.is_some(), "{path} is emitted");
+        found.map_or("", |file| file.content.as_str())
     }
 
     fn post(operation_id: &str, content: Value) -> Value {
@@ -10278,6 +10288,42 @@ mod slot_codec_tests {
                     .contains("iterableBody(\"text/event-stream\", encodeSseEvents),\n"),
             );
         }
+    }
+
+    #[test]
+    fn a_styled_int64_part_is_written_as_text_and_plans_no_codec() {
+        let int64 = json!({ "type": "integer", "format": "int64" });
+        let counter = json!({ "type": "object", "properties": { "n": int64 } });
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": { "/styled": post("postStyled", json!({ "multipart/form-data": {
+                "schema": { "type": "object", "properties": {
+                    "inner": { "type": "object", "properties": {
+                        "a": counter,
+                        "id": int64,
+                        "ids": { "type": "array", "items": int64 }
+                    } }
+                } },
+                "encoding": { "inner": {
+                    "contentType": "multipart/form-data",
+                    "encoding": {
+                        "a": { "contentType": "application/json" },
+                        "id": { "style": "form" },
+                        "ids": { "style": "form" }
+                    }
+                } }
+            } })) }
+        });
+        let (files, diagnostics, has_errors) = compile_document(document, bigint_mode);
+        assert!(!has_errors, "{diagnostics:#?}");
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let client = file(&files, "client/operations/poststyled.ts");
+        assert!(
+            client.contains("nested: [{ name: \"a\", required: false, repeated: false, wrapper: false, payload: \"json\", contentType: { kind: \"fixed\", value: \"application/json\" }, filename: false, encode: encodePostStyledInputPart0 }, { name: \"id\", required: false, repeated: false, wrapper: false, payload: \"text\", contentType: { kind: \"none\" }, filename: false }, { name: \"ids\", required: false, repeated: true, wrapper: false, payload: \"text\", contentType: { kind: \"none\" }, filename: false }] },\n"),
+            "{client}"
+        );
+        assert!(!client.contains("InputPart1"), "{client}");
     }
 
     #[test]
@@ -10949,10 +10995,9 @@ mod response_part_codec_tests {
     }
 
     fn file<'files>(files: &'files [GeneratedFile], path: &str) -> &'files str {
-        files
-            .iter()
-            .find(|file| file.relative_path == path)
-            .map_or_else(|| panic!("{path} is emitted"), |file| file.content.as_str())
+        let found = files.iter().find(|file| file.relative_path == path);
+        assert!(found.is_some(), "{path} is emitted");
+        found.map_or("", |file| file.content.as_str())
     }
 
     fn refused(diagnostics: &[crate::diag::Diagnostic]) -> Vec<&str> {
@@ -11096,14 +11141,86 @@ mod response_part_codec_tests {
         );
         assert!(!has_errors, "{diagnostics:#?}");
         let client = file(&files, "client/operations/reada.ts");
-        let wire = &client[client
-            .find("export type ReadAResultWire =")
-            .unwrap_or_else(|| panic!("{client}"))..];
+        let wire = client
+            .split_once("export type ReadAResultWire =")
+            .map(|(_, wire)| wire);
         assert!(
-            wire.starts_with(
-                "export type ReadAResultWire =\n  | { outcome: 200; ok: true; status: 200; data: {\n    doc?: {\n      n?: bigint;\n      x?: number;\n    };\n"
+            wire.is_some_and(|wire| wire.starts_with(
+                "\n  | { outcome: 200; ok: true; status: 200; data: {\n    doc?: {\n      n?: bigint;\n      x?: number;\n    };\n"
+            )),
+            "{client}"
+        );
+    }
+
+    #[test]
+    fn a_component_named_like_a_part_codec_is_imported_under_an_alias() {
+        // The module declares the pair `ReadAResponse200Part0` for the hooked part, so a component of that name the part references gives way.
+        let mut document = document(json!({
+            "/a": get("readA", "multipart/form-data", json!({
+                "schema": { "type": "object", "properties": {
+                    "doc": { "$ref": "#/components/schemas/ReadAResponse200Part0" }
+                } },
+                "encoding": { "doc": { "contentType": "application/json" } }
+            }))
+        }));
+        document["components"] = json!({ "schemas": { "ReadAResponse200Part0": counter() } });
+        let (files, diagnostics, has_errors) = compile_document(document, bigint_mode);
+        assert!(!has_errors, "{diagnostics:#?}");
+        let client = file(&files, "client/operations/reada.ts");
+        assert!(
+            client.contains("import type { ReadAResponse200Part0 as ReadAResponse200Part0Body, ReadAResponse200Part0Wire as ReadAResponse200Part0WireBody } from \"../../types/components/readaresponse200part0.js\";\n"),
+            "{client}"
+        );
+    }
+
+    #[test]
+    fn a_selected_part_whose_media_include_no_text_revives_its_json_and_one_with_text_is_refused() {
+        let int64 = json!({ "type": "integer", "format": "int64" });
+        let selected = |schema: Value, content_type: &str| {
+            document(json!({
+                "/a": get("readA", "multipart/mixed", json!({
+                    "schema": { "type": "array", "prefixItems": [schema], "items": false },
+                    "prefixEncoding": [{ "contentType": content_type }]
+                }))
+            }))
+        };
+        // No media is text, so no text arrives to round an unsafe integer and the hook revives the JSON side; the union still fails on its own conversion, which is the only error.
+        let (files, diagnostics, has_errors) = compile_document(
+            selected(
+                json!({ "anyOf": [int64, {}] }),
+                "application/json, image/png",
             ),
-            "{wire}"
+            bigint_mode,
+        );
+        assert!(has_errors, "{diagnostics:#?}");
+        assert!(refused(&diagnostics).is_empty(), "{diagnostics:#?}");
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:#?}");
+        assert!(
+            diagnostics[0]
+                .message
+                .starts_with("branches 0 and 1 of this union convert int64 values differently"),
+            "{diagnostics:#?}"
+        );
+        let client = file(&files, "client/operations/reada.ts");
+        assert!(
+            client.contains("payload: \"selected\", admitted: [\"application/json\", \"image/png\"], payloads: [\"json\", \"binary\"], hook: checkReadAResponse200Part0 }"),
+            "{client}"
+        );
+        // A text media the part may arrive under reads an open string beside the int64 as that string, which keeps no int64 exact.
+        let (_files, diagnostics, has_errors) = compile_document(
+            selected(
+                json!({ "anyOf": [int64, { "type": "string" }] }),
+                "application/json, text/plain",
+            ),
+            bigint_mode,
+        );
+        assert!(has_errors, "{diagnostics:#?}");
+        assert_eq!(
+            refused(&diagnostics),
+            [
+                "response '200' entry 'multipart/mixed' applies an int64 transform, but its payload is the array its parts decode to rather than the shape its schema renders, and no emitted codec converts that array; set the integer representation back to number"
+            ],
+            "{diagnostics:#?}"
         );
     }
 

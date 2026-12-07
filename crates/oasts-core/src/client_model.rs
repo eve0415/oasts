@@ -841,6 +841,27 @@ pub enum MultipartResponsePlan {
     },
 }
 
+impl MultipartResponsePlan {
+    /// Every slot a part decodes under, the shape of a part naming no declared property included.
+    pub fn slots(&self) -> Vec<&MultipartResponseShape> {
+        match self {
+            Self::Named(plan) => plan
+                .parts
+                .iter()
+                .map(|part| &part.shape)
+                .chain([&plan.additional])
+                .collect(),
+            Self::Positional(plan) => plan
+                .prefix
+                .iter()
+                .chain(&plan.rest)
+                .map(|part| &part.shape)
+                .collect(),
+            Self::Stream { slot, .. } => vec![&slot.shape],
+        }
+    }
+}
+
 /// The bytes a streamed multipart part body may hold when its slot sets no bound of its own: 64 MiB.
 pub const MULTIPART_STREAM_PART_LIMIT: u64 = 67_108_864;
 
