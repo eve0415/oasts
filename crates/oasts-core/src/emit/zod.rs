@@ -4815,6 +4815,7 @@ mod tests {
             "URI_IPVFUTURE",
             "HEX_PAIR",
             "INT64_WIRE_INTEGER",
+            "isRawJson",
         ] {
             assert_eq!(
                 extract_const(ZOD_RUNTIME_TS, name),

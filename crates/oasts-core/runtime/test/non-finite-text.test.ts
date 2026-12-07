@@ -380,7 +380,7 @@ describe("a multipart part header", () => {
       assert.ok(failure.outcome === "network");
       assert.equal(
         failure.cause.message,
-        "positional multipart part 1 header X-Idx must be a finite number",
+        "multipart stream part 1 header X-Idx must be a finite number",
       );
     }
   });

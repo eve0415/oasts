@@ -27,6 +27,13 @@ import {
   isUuid,
 } from "../validators-runtime.ts";
 
+// A genuine raw JSON value, which only `JSON.rawJSON` makes.
+function rawJson(text: string): unknown {
+  const make = JSON.rawJSON;
+  assert.ok(make !== undefined);
+  return make(text);
+}
+
 describe("exact bigint constraints", () => {
   test("compares integers against binary64 rationals without coercion", () => {
     assert.equal(compareBigIntToNumber(42n, 42), 0);
@@ -48,14 +55,21 @@ describe("int64WireValue", () => {
   test("normalizes each lossless int64 wire representation", () => {
     assert.equal(int64WireValue(42), 42n);
     assert.equal(int64WireValue(12_345_678_901_234_567_890n), 12_345_678_901_234_567_890n);
-    assert.equal(int64WireValue({ rawJSON: "12345678901234567890" }), 12_345_678_901_234_567_890n);
+    assert.equal(int64WireValue(rawJson("12345678901234567890")), 12_345_678_901_234_567_890n);
   });
 
-  test("rejects rounded numbers and noncanonical raw tokens", () => {
+  test("rejects rounded numbers and raw tokens that are no integer", () => {
     assert.equal(int64WireValue(Number.MAX_SAFE_INTEGER + 1), null);
-    assert.equal(int64WireValue({ rawJSON: "01" }), null);
-    assert.equal(int64WireValue({ rawJSON: "1.5" }), null);
+    assert.equal(int64WireValue(rawJson("1.5")), null);
+    assert.equal(int64WireValue(rawJson("1e3")), null);
+    assert.equal(int64WireValue(rawJson('"42"')), null);
     assert.equal(int64WireValue(null), null);
+  });
+
+  test("rejects a plain record shaped like a raw JSON value", () => {
+    assert.equal(int64WireValue({ rawJSON: "12345678901234567890" }), null);
+    assert.equal(int64WireValue({ rawJSON: "42" }), null);
+    assert.equal(int64WireValue({ rawJSON: "01" }), null);
   });
 });
 

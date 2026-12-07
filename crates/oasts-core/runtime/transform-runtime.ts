@@ -21,11 +21,13 @@ type RawJson = Readonly<{ rawJSON: string }>;
 declare global {
   interface JSON {
     rawJSON?: (text: string) => RawJson;
+    isRawJSON?: (value: unknown) => boolean;
   }
 }
 
 // Captured once: a missing API is a runtime capability, not a value-by-value decision.
 const rawJson = typeof JSON.rawJSON === "function" ? JSON.rawJSON : null;
+const isRawJson = typeof JSON.isRawJSON === "function" ? JSON.isRawJSON : null;
 
 /** Extend a path without mutating the parent, so each nested transform forks its own child path. */
 export function pushPath(path: ApplicationPath, key: string | number): ApplicationPath {
@@ -170,10 +172,13 @@ export function decodeInt64(
   if (typeof value === "bigint") {
     return value;
   }
+  // Only a genuine raw JSON value carries a token: a plain record shaped like one is no wire value, and a runtime without raw JSON has none.
   if (typeof value === "object" && value !== null) {
-    const token = Reflect.get(value, "rawJSON");
-    if (typeof token === "string" && INT64_WIRE_INTEGER.test(token)) {
-      return BigInt(token);
+    if (isRawJson !== null && isRawJson(value)) {
+      const token = Reflect.get(value, "rawJSON");
+      if (typeof token === "string" && INT64_WIRE_INTEGER.test(token)) {
+        return BigInt(token);
+      }
     }
     throw wireFailure(value, pointer, path);
   }

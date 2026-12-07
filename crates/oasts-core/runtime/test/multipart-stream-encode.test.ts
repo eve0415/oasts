@@ -50,6 +50,12 @@ const BYTE_RANGE_PART = {
   contentType: { kind: "fixed", value: "video/mp4" },
 } as const satisfies PositionalPartPlan;
 
+function rawJson(text: string): unknown {
+  const make = JSON.rawJSON;
+  assert.ok(make !== undefined);
+  return make(text);
+}
+
 /** The stream encoder under a fixed boundary, whatever boundary the wrapper drew. */
 function fixedBoundary(boundary: string): MultipartStreamEncoder {
   return (parts) => encodeMultipartStream(parts, boundary);
@@ -343,7 +349,13 @@ describe("multipartStreamBody", () => {
         { body: ENCODER.encode("efgh"), headers: {} },
       ],
       BYTE_RANGE_PART,
-      /part 1 is missing required header Content-Range/u,
+      /^TypeError: multipart stream part 1 is missing required header Content-Range$/u,
+    ],
+    [
+      "a part whose header is a raw JSON value",
+      [{ body: ENCODER.encode("abcd"), headers: { "Content-Range": rawJson("9007199254740993") } }],
+      BYTE_RANGE_PART,
+      /^TypeError: multipart stream part 0 header Content-Range must be a string, number, boolean or bigint$/u,
     ],
     ["a null part", [null], JSON_PART, /cannot be null/u],
     [
@@ -657,19 +669,19 @@ describe("a streamed multipart/form-data request body", () => {
       "a second item named after another property",
       NOTE_PART,
       [{ note: "a" }, { other: "b" }],
-      'positional multipart part 1 must be named "note", not "other"',
+      'multipart stream part 1 must be named "note", not "other"',
     ],
     [
       "a second caller-named item with two members",
       CALLER_PART,
       [{ first: "x" }, { second: "y", third: "z" }],
-      "positional multipart part 1 must have exactly one member, which names the part; it has 2",
+      "multipart stream part 1 must have exactly one member, which names the part; it has 2",
     ],
     [
       "an item that is no object",
       NOTE_PART,
       ["a"],
-      "positional multipart part 0 must be an object with one member, which names the part",
+      "multipart stream part 0 must be an object with one member, which names the part",
     ],
   ] as const) {
     test(`${label} errors the body and closes the source once`, async () => {
@@ -836,15 +848,12 @@ describe("a ReadableStream of parts as a streamed multipart request body", () =>
         DECODER.decode((await reader.read()).value),
         "--frame\r\nContent-Type: image/jpeg\r\n\r\na\r\n--frame",
       );
-      await assert.rejects(
-        reader.read(),
-        /^TypeError: positional multipart part 1 cannot be null$/u,
-      );
+      await assert.rejects(reader.read(), /^TypeError: multipart stream part 1 cannot be null$/u);
       assert.deepEqual(cancelled(), []);
       // The stream is cancelled once both branches are, with both reasons: the refusal for the passed branch, then this one.
       await kept.cancel("done");
       assert.deepEqual(cancelled(), [
-        [new TypeError("positional multipart part 1 cannot be null"), "done"],
+        [new TypeError("multipart stream part 1 cannot be null"), "done"],
       ]);
     },
   );

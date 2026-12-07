@@ -241,7 +241,7 @@ describe("a by-value part sent", () => {
     assert.ok(failure instanceof TypeError);
     assert.equal(
       failure.message,
-      "positional multipart part 2 takes no upload, since it is sent as text or JSON by its value",
+      "multipart stream part 2 takes no upload, since it is sent as text or JSON by its value",
     );
     assert.equal(closed, 1);
   });

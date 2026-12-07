@@ -511,9 +511,18 @@ export function isInt32(v: number): boolean {
 
 const INT64_WIRE_INTEGER = /^-?(?:0|[1-9]\d*)$/;
 
+declare global {
+  interface JSON {
+    isRawJSON?: (value: unknown) => boolean;
+  }
+}
+
+// Captured once: a runtime without raw JSON makes no genuine raw JSON value, so it accepts none.
+const isRawJson = typeof JSON.isRawJSON === "function" ? JSON.isRawJSON : null;
+
 // The bigint representation validates the pre-transform wire surface: safe JSON integers remain
 // numbers, unsafe ones are restored as bigints by the transport, and request encoders contribute a
-// raw-JSON token before request validation runs.
+// genuine raw JSON value before request validation runs; a plain record shaped like one is refused.
 export function int64WireValue(value: unknown): bigint | null {
   if (typeof value === "bigint") {
     return value;
@@ -522,6 +531,8 @@ export function int64WireValue(value: unknown): bigint | null {
     return BigInt(value);
   }
   if (
+    isRawJson !== null &&
+    isRawJson(value) &&
     isRecord(value) &&
     typeof value.rawJSON === "string" &&
     INT64_WIRE_INTEGER.test(value.rawJSON)
