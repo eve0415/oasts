@@ -2253,6 +2253,21 @@ struct CountEscapes {
 /// The tail of a warning whose every type-correct call fails with outcome `request-encode`, request validation refusing none of them first.
 const ENCODE_TAIL: &str = "every call with this body fails with outcome \"request-encode\"";
 
+/// What the encoder does with a payload typed for another media type of the body, which a call can pass beside a media range because every `contentType` is then typed `string`: it refuses one that is not `shape`, the shape it reads parts from, and may send one that is.
+fn other_payload(shape: &str) -> String {
+    format!(
+        "a payload typed for another of the body's media types fails with outcome \"request-encode\" unless it is {shape}, which may be sent"
+    )
+}
+
+/// The tail of a warning beside a media range whose every call passing this media type's own payload fails with outcome `request-encode`, `shape` the shape the encoder reads parts from.
+fn range_encode_tail(shape: &str) -> String {
+    format!(
+        "every call that selects this media type with a payload of its type fails with outcome \"request-encode\", and since its contentType is typed string beside a media range, {}",
+        other_payload(shape)
+    )
+}
+
 /// The tail of a warning whose every type-correct call request validation may refuse, and whose every call it passes fails with outcome `request-encode`.
 const VALIDATION_OR_ENCODE_TAIL: &str = "every call with this body fails with outcome \"request-validation\" where request validation refuses it first, and otherwise with outcome \"request-encode\"";
 
@@ -2389,6 +2404,12 @@ fn without_nested_inhabitance(item: DiagnosticSink) -> impl Iterator<Item = Diag
     })
 }
 
+/// The shape the encoder of a body ordered by position reads parts from.
+const ARRAY_PAYLOAD: &str = "an array";
+
+/// The shape the encoder of a body encoded by name reads parts from.
+const OBJECT_PAYLOAD: &str = "an object";
+
 /// Why the client never carries a null part it sends.
 const CLIENT_NEVER_SENDS: &str = "the client never sends as a part";
 
@@ -2418,14 +2439,20 @@ fn diagnose_positional_inhabitance(
     );
     let (code, message) = match (positional_inhabitance(counts, &prefix, rest), checks) {
         (Inhabitance::Inhabited, _) => return,
-        // Request validation refuses a body of fewer parts than `minItems` only where the client calls the body's checks.
-        (Inhabitance::NoPart, _) if counts.min_items == 0 || checks == MemberChecks::Declared => (
+        (Inhabitance::NoPart, MemberChecks::Declared) => (
+            CODE_MULTIPART_BODY_UNSENDABLE,
+            format!(
+                "{lead} its schema admits no part, and a multipart body carries at least one part (RFC 2046 §5.1.1), so {}",
+                range_encode_tail(ARRAY_PAYLOAD)
+            ),
+        ),
+        (Inhabitance::NoPart, MemberChecks::Called) if counts.min_items == 0 => (
             CODE_MULTIPART_BODY_UNSENDABLE,
             format!(
                 "{lead} its schema admits no part, and a multipart body carries at least one part (RFC 2046 §5.1.1), so every call with this body fails with outcome \"request-encode\""
             ),
         ),
-        (Inhabitance::NoPart, _) => (
+        (Inhabitance::NoPart, MemberChecks::Called) => (
             CODE_MULTIPART_BODY_UNSENDABLE,
             format!(
                 "{lead} its schema admits no part, and a multipart body carries at least one part (RFC 2046 §5.1.1), so request validation refuses every call with this body (minItems {}), and without it every call fails with outcome \"request-encode\"",
@@ -2477,9 +2504,10 @@ fn diagnose_positional_inhabitance(
         ) => (
             CODE_MULTIPART_BODY_UNSENDABLE,
             format!(
-                "{lead} {}, and every body needs part {index} ({}), so {ENCODE_TAIL}",
+                "{lead} {}, and every body needs part {index} ({}), so {}",
                 part.text(index, CLIENT_NEVER_SENDS),
-                needs.reason.text()
+                needs.reason.text(),
+                range_encode_tail(ARRAY_PAYLOAD)
             ),
         ),
         (Inhabitance::Refused(refusal), MemberChecks::Called) => (
@@ -2492,8 +2520,9 @@ fn diagnose_positional_inhabitance(
         (Inhabitance::Refused(refusal), MemberChecks::Declared) => (
             CODE_POSITIONAL_BODY_UNSATISFIABLE,
             format!(
-                "{lead} no body the client can send satisfies its schema: {}, and request validation does not check this media type beside a media range, so every call that selects it sends parts its schema refuses where its payload is an array, and otherwise fails with outcome \"request-encode\"",
-                refusal.text()
+                "{lead} no body the client can send satisfies its schema: {}, and request validation does not check this media type beside a media range, so every call that selects it with a payload of its type sends parts its schema refuses, and since its contentType is typed string there, {}",
+                refusal.text(),
+                other_payload(ARRAY_PAYLOAD)
             ),
         ),
     };
@@ -2588,9 +2617,8 @@ fn diagnose_named_inhabitance(
             nothing.name
         ),
         (MemberChecks::Called, None, Some(_)) => format!("so {VALIDATION_OR_ENCODE_TAIL}"),
-        (MemberChecks::Called, None, None) | (MemberChecks::Declared, _, _) => {
-            format!("so {ENCODE_TAIL}")
-        }
+        (MemberChecks::Called, None, None) => format!("so {ENCODE_TAIL}"),
+        (MemberChecks::Declared, _, _) => format!("so {}", range_encode_tail(OBJECT_PAYLOAD)),
     };
     sink.push(source_diagnostic(
         CODE_MULTIPART_BODY_UNSENDABLE,
@@ -18060,6 +18088,7 @@ mod tests {
     fn a_multipart_arm_beside_a_media_range_warns_without_saying_request_validation_refuses_a_call()
     {
         // Beside `application/json` the client calls a multipart arm's checks; beside a range such as `*/*` or `image/*` it calls none, so a call request validation would refuse is encoded and sent as it is.
+        // Beside a range every `contentType` is typed `string`, so a call can also pass another media type's payload, which the encoder may send when it has the shape it reads parts from, whether or not another media type takes that shape (`AnyList`, whose JSON arm takes an array).
         let text = |items: Value| json!({ "type": "array", "prefixItems": items });
         let shapes = [
             (
@@ -18110,16 +18139,17 @@ mod tests {
             ),
         ];
         let siblings = [
-            ("Json", None),
-            ("Any", Some("*/*")),
-            ("Image", Some("image/*")),
+            ("Json", None, "object"),
+            ("Any", Some("*/*"), "object"),
+            ("AnyList", Some("*/*"), "array"),
+            ("Image", Some("image/*"), "object"),
         ];
         let operations = shapes
             .iter()
             .flat_map(|(shape, content)| {
-                siblings.iter().map(move |(sibling, range)| {
+                siblings.iter().map(move |(sibling, range, json_type)| {
                     let mut content = content.clone();
-                    content["application/json"] = json!({ "schema": { "type": "object" } });
+                    content["application/json"] = json!({ "schema": { "type": json_type } });
                     if let Some(range) = range {
                         content[*range] =
                             json!({ "schema": { "type": "string", "format": "binary" } });
@@ -18134,7 +18164,21 @@ mod tests {
             .collect::<Vec<_>>();
         let mixed_lead = "request body media 'multipart/mixed' is encoded by position but";
         let named_lead = "request body media 'multipart/form-data' requires part 'a',";
-        let encode = "every call with this body fails with outcome \"request-encode\"";
+        let other = |shape: &str| {
+            format!(
+                "a payload typed for another of the body's media types fails with outcome \"request-encode\" unless it is {shape}, which may be sent"
+            )
+        };
+        let range_encode = |shape: &str| {
+            format!(
+                "every call that selects this media type with a payload of its type fails with outcome \"request-encode\", and since its contentType is typed string beside a media range, {}",
+                other(shape)
+            )
+        };
+        let range_refused = format!(
+            "and request validation does not check this media type beside a media range, so every call that selects it with a payload of its type sends parts its schema refuses, and since its contentType is typed string there, {}",
+            other("an array")
+        );
         // Each shape's code and message beside `application/json`, then beside a range.
         let messages = [
             (
@@ -18145,7 +18189,7 @@ mod tests {
                 ),
                 CODE_POSITIONAL_BODY_UNSATISFIABLE,
                 format!(
-                    "{mixed_lead} no body the client can send satisfies its schema: it needs at least 4 parts (minItems) and takes at most 2 (maxItems), and request validation does not check this media type beside a media range, so every call that selects it sends parts its schema refuses where its payload is an array, and otherwise fails with outcome \"request-encode\""
+                    "{mixed_lead} no body the client can send satisfies its schema: it needs at least 4 parts (minItems) and takes at most 2 (maxItems), {range_refused}"
                 ),
             ),
             (
@@ -18156,7 +18200,8 @@ mod tests {
                 ),
                 CODE_MULTIPART_BODY_UNSENDABLE,
                 format!(
-                    "{mixed_lead} part 0 admits only null, which the client never sends as a part, and every body needs part 0 (one per prefixItems entry, each required here), so {encode}"
+                    "{mixed_lead} part 0 admits only null, which the client never sends as a part, and every body needs part 0 (one per prefixItems entry, each required here), so {}",
+                    range_encode("an array")
                 ),
             ),
             (
@@ -18167,7 +18212,8 @@ mod tests {
                 ),
                 CODE_MULTIPART_BODY_UNSENDABLE,
                 format!(
-                    "{mixed_lead} part 1 admits only null, which the client never sends as a part, and every body needs part 1 (minItems), so {encode}"
+                    "{mixed_lead} part 1 admits only null, which the client never sends as a part, and every body needs part 1 (minItems), so {}",
+                    range_encode("an array")
                 ),
             ),
             (
@@ -18178,7 +18224,8 @@ mod tests {
                 ),
                 CODE_MULTIPART_BODY_UNSENDABLE,
                 format!(
-                    "{mixed_lead} part 0 admits only null, which the client never sends as a part, and every body needs part 0 (one per prefixItems entry, each required here), so {encode}"
+                    "{mixed_lead} part 0 admits only null, which the client never sends as a part, and every body needs part 0 (one per prefixItems entry, each required here), so {}",
+                    range_encode("an array")
                 ),
             ),
             (
@@ -18189,7 +18236,8 @@ mod tests {
                 ),
                 CODE_MULTIPART_BODY_UNSENDABLE,
                 format!(
-                    "{mixed_lead} part 0 admits no value other than null, which the client never sends as a part, and every body needs part 0 (one per prefixItems entry, each required here), so {encode}"
+                    "{mixed_lead} part 0 admits no value other than null, which the client never sends as a part, and every body needs part 0 (one per prefixItems entry, each required here), so {}",
+                    range_encode("an array")
                 ),
             ),
             (
@@ -18200,7 +18248,8 @@ mod tests {
                 ),
                 CODE_MULTIPART_BODY_UNSENDABLE,
                 format!(
-                    "{mixed_lead} its schema admits no part, and a multipart body carries at least one part (RFC 2046 §5.1.1), so {encode}"
+                    "{mixed_lead} its schema admits no part, and a multipart body carries at least one part (RFC 2046 §5.1.1), so {}",
+                    range_encode("an array")
                 ),
             ),
             (
@@ -18210,9 +18259,10 @@ mod tests {
                     "{mixed_lead} no body the client can send satisfies its schema: part 0 admits no value and every body needs it (one per prefixItems entry, each required here), so request validation refuses every call with this body, and without it the call sends parts its schema refuses"
                 ),
                 CODE_MULTIPART_BODY_UNSENDABLE,
-                // Unchecked, the slot is typed `never`, so no array of the body's parts type-checks.
+                // Unchecked, the slot is typed `never`, so no payload of the media type's own type type-checks.
                 format!(
-                    "{mixed_lead} part 0 admits no value, and every body needs part 0 (one per prefixItems entry, each required here), so {encode}"
+                    "{mixed_lead} part 0 admits no value, and every body needs part 0 (one per prefixItems entry, each required here), so {}",
+                    range_encode("an array")
                 ),
             ),
             (
@@ -18223,7 +18273,8 @@ mod tests {
                 ),
                 CODE_MULTIPART_BODY_UNSENDABLE,
                 format!(
-                    "{named_lead} whose value admits only null, which the client never sends as a part, so {encode}"
+                    "{named_lead} whose value admits only null, which the client never sends as a part, so {}",
+                    range_encode("an object")
                 ),
             ),
             (
@@ -18234,7 +18285,8 @@ mod tests {
                 ),
                 CODE_MULTIPART_BODY_UNSENDABLE,
                 format!(
-                    "{named_lead} whose schema admits no value other than null, which the client never sends as a part, so {encode}"
+                    "{named_lead} whose schema admits no value other than null, which the client never sends as a part, so {}",
+                    range_encode("an object")
                 ),
             ),
         ];
@@ -18246,7 +18298,7 @@ mod tests {
                 } else {
                     "multipart~1mixed"
                 };
-                siblings.iter().map(move |(sibling, range)| {
+                siblings.iter().map(move |(sibling, range, _)| {
                     let (code, message) = if range.is_some() {
                         (declared_code, declared)
                     } else {
