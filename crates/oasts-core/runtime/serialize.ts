@@ -2681,13 +2681,18 @@ function sseIdValue(
   throw new SyntaxError(`SSE id field is not the ${scalar} text its schema declares`);
 }
 
+// Declared as a method so its parameter is compared bivariantly, as the descriptor's own `onEvent` slot is: a converting pipeline names its event's wire type while the parser hands it what it framed.
+type SseEventIdHookHost = {
+  hook(event: unknown): unknown;
+};
+
 /**
  * The per-event pipeline of a text-data event stream whose item schema types the event's `id` (OpenAPI 3.2 §4.14.4: only a field given no explicit value type is a string).
  * Each event's `id` field text decodes by `scalar` before `onEvent` checks and converts the event, and an event with no `id` is passed on unchanged.
  * A text that is not that scalar throws a `SyntaxError`, which fails the stream as a `data` that is not JSON does.
  */
 export function decodeSseEventId(
-  onEvent: ((event: unknown) => unknown) | null,
+  onEvent: SseEventIdHookHost["hook"] | null,
   scalar: ScalarPartKind,
   literals: readonly string[] = [],
 ): (event: unknown) => unknown {

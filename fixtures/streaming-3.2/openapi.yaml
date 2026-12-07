@@ -61,7 +61,7 @@ components:
         id:
           type: string
           format: date-time
-    # A text-data event whose `id` is typed as an integer.
+    # A text-data event whose `id` is typed as an integer, beside a field that converts under a date/time representation, so its pipeline names the event's wire type.
     Counter:
       type: object
       required:
@@ -71,6 +71,9 @@ components:
           type: string
         id:
           type: integer
+        at:
+          type: string
+          format: date-time
   mediaTypes:
     # One Media Type Object shared by reference: a request body and a response both read it.
     TickLines:
