@@ -28,7 +28,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::client::{
     PartSender, collect_positional_part_import, field_payload, parenthesize_slot,
-    render_positional_part_input, schema_array_items, write_part_headers, write_positional_part,
+    render_positional_part_input, repeated_item_type, schema_array_items, write_part_headers,
+    write_positional_part,
 };
 use super::paths::relative_import;
 use super::{
@@ -2085,14 +2086,16 @@ fn render_decoded_part_type(
     field: &FormFieldPlan,
     indent: usize,
 ) -> String {
-    let render =
-        |schema| renderer.render_type(schema, TypePosition::Request, TypeAxis::Application, indent);
+    let render = |schema: &SchemaNode| {
+        renderer.render_type(schema, TypePosition::Request, TypeAxis::Application, indent)
+    };
     match field.decoded {
         PartDecodedType::Schema => render(&field.schema),
         PartDecodedType::WithoutNull if field_repeats(model, field) => {
-            let item = schema_array_items(model, &field.schema, &mut HashSet::new())
-                .unwrap_or(&field.schema);
-            format!("{NULL_EXCLUDING_GENERIC}<{}>[]", render(item))
+            format!(
+                "{NULL_EXCLUDING_GENERIC}<{}>[]",
+                repeated_item_type(&field.schema, render)
+            )
         }
         PartDecodedType::WithoutNull => {
             format!("{NULL_EXCLUDING_GENERIC}<{}>", render(&field.schema))
@@ -9602,6 +9605,51 @@ components:
                 module.contains("choice?: NonNullable<NonNullableBody>;\n"),
                 "{module}"
             );
+        }
+    }
+
+    #[test]
+    fn a_repeated_text_request_part_whose_array_is_a_component_drops_null_through_the_component() {
+        // The item type is read through the component the module imports, never inlined from inside it.
+        let document = r#"
+openapi: 3.1.0
+info: { title: Repeated components, version: 1.0.0 }
+paths:
+  /upload:
+    post:
+      operationId: upload
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                refs: { $ref: '#/components/schemas/Refs' }
+                tags: { $ref: '#/components/schemas/Tags' }
+      responses: { "204": { description: ok } }
+components:
+  schemas:
+    Item: { type: [string, "null"] }
+    Refs: { type: array, items: { $ref: '#/components/schemas/Item' } }
+    Tags: { type: array, items: { type: [string, "null"] } }
+"#;
+        let files = generate(document, MSW_CONFIG);
+        for (path, components) in [
+            ("msw/handlers/upload.ts", "../../types/components"),
+            ("msw/paths.ts", "../types/components"),
+        ] {
+            let module = generated(&files, path);
+            assert!(
+                module.contains("refs?: NonNullable<Refs[number]>[];\n")
+                    && module.contains("tags?: NonNullable<Tags[number]>[];\n"),
+                "{module}"
+            );
+            assert!(
+                module.contains(&format!("import type {{ Refs }} from \"{components}/refs.js\";\nimport type {{ Tags }} from \"{components}/tags.js\";\n")),
+                "{module}"
+            );
+            assert!(!module.contains("Item"), "{module}");
         }
     }
 }

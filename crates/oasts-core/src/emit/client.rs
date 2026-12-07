@@ -4288,17 +4288,26 @@ fn render_multipart_part_type(
         }
         // A text part never decodes to `null`; a part repeated by name drops it from each item, as the array itself always arrives.
         PartDecodedType::WithoutNull if shape.repeated => {
-            let item = schema_array_items(renderer.model, &shape.schema, &mut HashSet::new())
-                .unwrap_or(&shape.schema);
-            format!(
-                "{NULL_EXCLUDING_GENERIC}<{}>[]",
-                renderer.render_type(item, TypePosition::Response, axis, indent)
-            )
+            let item = repeated_item_type(&shape.schema, |schema| {
+                renderer.render_type(schema, TypePosition::Response, axis, indent)
+            });
+            format!("{NULL_EXCLUDING_GENERIC}<{item}>[]")
         }
         PartDecodedType::WithoutNull => format!(
             "{NULL_EXCLUDING_GENERIC}<{}>",
             renderer.render_type(&shape.schema, TypePosition::Response, axis, indent)
         ),
+    }
+}
+
+/// The type of one item of a part repeated by name, from its array schema: the items' own type for an inline array, and otherwise the rendered schema indexed by `number`, so a `$ref` to an array component keeps naming the component the module imports.
+pub(super) fn repeated_item_type(
+    schema: &SchemaNode,
+    render: impl Fn(&SchemaNode) -> String,
+) -> String {
+    match schema {
+        SchemaNode::Array { items, .. } => render(items),
+        _ => format!("{}[number]", parenthesize_slot(render(schema))),
     }
 }
 
@@ -16241,5 +16250,37 @@ mod tests {
             "{picked}"
         );
         assert!(!picked.contains("A number or boolean part"), "{picked}");
+    }
+
+    #[test]
+    fn a_repeated_text_response_part_whose_array_is_a_component_drops_null_through_the_component() {
+        // The item type is read through the component the module imports, never inlined from inside it.
+        let mut document = scalar_part_response_document(
+            "3.1.0",
+            json!({ "schema": {
+                "type": "object",
+                "properties": {
+                    "refs": { "$ref": "#/components/schemas/Refs" },
+                    "tags": { "$ref": "#/components/schemas/Tags" }
+                }
+            } }),
+        );
+        document["components"]["schemas"] = json!({
+            "Item": { "type": ["string", "null"] },
+            "Refs": { "type": "array", "items": { "$ref": "#/components/schemas/Item" } },
+            "Tags": { "type": "array", "items": { "type": ["string", "null"] } }
+        });
+        let (files, diagnostics) = emit_files_with_types(document, false, json!({}));
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let module = operation_file(&files, "getbundle");
+        assert_eq!(
+            read_data_type(&module),
+            "{\n    refs?: NonNullable<Refs[number]>[];\n    tags?: NonNullable<Tags[number]>[];\n    [key: string]: unknown;\n  }"
+        );
+        assert!(
+            module.contains("import type { Refs } from \"../../types/components/refs.js\";\nimport type { Tags } from \"../../types/components/tags.js\";\n"),
+            "{module}"
+        );
+        assert!(!module.contains("Item"), "{module}");
     }
 }
