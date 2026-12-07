@@ -131,6 +131,13 @@ In the order they happen. The first two are refused before a request is made; th
 | `OASTS2216` | warning | A `$dynamicRef` or `$recursiveRef` whose target genuinely depends on the path evaluation took to reach it |
 | `OASTS2221` | warning | A discriminator `mapping` or `defaultMapping` value that is not a JSON string, so it cannot name a schema |
 
+### Value domains
+
+| Code | Severity | Meaning |
+| --- | --- | --- |
+| `OASTS3101` | error | An `enum` or `const` that cannot be emitted as written: an empty `enum` in OpenAPI 3.0, an `enum` and a `const` with no value in common, a member name that is invalid or collides with another after case folding, an enum name or description extension that `types.enumExtensions: reject` refuses or that disagrees with its other spelling, or a numeric member binary64 cannot hold exactly, because it is out of range, is `-0`, renders as a different number, or collides with another member once converted. An int64 `enum` or `const` is not converted under `types.integer: bigint` and keeps its number literals, so a member past 2^53 is refused under both representations. It is a warning instead for an empty `enum` in OpenAPI 3.1 or later, a member or `const` outside the declared type, which is dropped and lowers the schema to `never` once nothing is left, a member name escaped from a reserved word, and an enum extension malformed enough to be ignored |
+| `OASTS3102` | error | A `minimum`, `maximum`, `exclusiveMinimum` or `exclusiveMaximum` outside the binary64 range, such as `1e999` |
+
 ### Names the compiler will not invent
 
 These are the [naming](/guides/naming) refusals.
@@ -153,7 +160,7 @@ Each has a remedy in `naming.overrides`, and the run prints a ready-made block o
 | `OASTS4206` | warning | A property two `allOf` branches declare with schemas that intersect to nothing |
 | `OASTS4207` | warning | A discriminator that can select branches, but whose union lacks unit-literal tags on every branch |
 | `OASTS4208` | error | An OpenAPI 3.2 discriminator whose property some branch leaves optional, with no `defaultMapping` or with one that names no branch of its union (that case also carries `OASTS4204`), so nothing names the schema a payload without the property selects |
-| `OASTS4301` | error | A union whose date/time conversions cannot be told apart — branches converting the same values differently, or disagreeing on which of those properties they require |
+| `OASTS4301` | error | A union whose date/time or int64 conversions cannot be told apart — branches converting the same values differently, or disagreeing on which of those properties they require |
 | `OASTS4302` | error | A date/time or `bigint` conversion the client cannot carry through, for example an index signature or pattern property typing a key differently from a declared property or from another branch of an `allOf`, an `allOf` branch converted as a whole value that leaves a converting property optional, a form field mixing JSON and non-JSON media under an int64 conversion, a content-type-discriminated request body whose media ranges cannot select one conversion, a multipart response other than a part stream, a part of an OpenAPI 3.2 multipart request body ordered by position, other than an int64 text part, which takes a `bigint` sent as its digits, or a part of a nested multipart part, whose parts are sent as the caller supplies them, an int64 in a stream whose items `JSON.parse` reads (server-sent events with JSON data, JSON Lines, JSON text sequences), or an int64 in an OpenAPI 3.2 sequential request body, whose items are framed after dispatch without conversion. On an OpenAPI 3.2 [multipart part stream](/guides/streaming#openapi-32-multipart-streams): an int64 in a response, which the part decoder reads with `JSON.parse`, keeps as the string a text part carries or, where the part admits no string, converts from its text to a `number`, a date/time conversion in a response unless every media type a part admits is JSON, or every one is `text/*`, so that the part decodes as written, and any conversion in a request body other than an int64 text part, whose parts are framed as the caller supplies them |
 
 ### Client model
@@ -202,7 +209,7 @@ The severity column below is the authority. Read that, not the artifact name.
 | `OASTS6102` | zod | error | A schema degraded to an unknown leaf, so no faithful Zod schema exists |
 | `OASTS6202` | msw | warning | A `TRACE`, `CONNECT` or `TRACK` operation, which Fetch forbids sending, so it gets no handler |
 | `OASTS6203` | msw | warning | A parameter's wire form cannot be projected into its TypeScript type |
-| `OASTS6204` | msw | warning | A request or response body cannot be projected between wire form and TypeScript type, such as an OpenAPI 3.2 [multipart part stream](/guides/streaming#openapi-32-multipart-streams) whose parts apply a date/time or int64 conversion the handler does not reproduce (an int64 in a text part keeps its digits and is not refused), a `multipart/form-data` response stream whose item names no part, or a response stream whose parts carry multipart bodies of their own. The operation gets no handler |
+| `OASTS6204` | msw | warning | A request or response body cannot be projected between wire form and TypeScript type, such as an OpenAPI 3.2 [multipart part stream](/guides/streaming#openapi-32-multipart-streams) whose parts apply a date/time or int64 conversion the handler does not reproduce, a `multipart/form-data` response stream whose item names no part, or a response stream whose parts carry multipart bodies of their own. The operation gets no handler |
 | `OASTS6205` | msw | warning | A parameter serialization loses boundaries before the handler can invert it |
 | `OASTS6206` | msw | warning | A streaming request body with no value to project — raw bytes, or server-sent events in any OpenAPI version — so its operation gets no handler. An OpenAPI 3.2 JSON Lines or JSON text sequence request body is decoded item by item instead |
 | `OASTS6207` | msw | warning | A form body whose schema declares no properties — the handler is emitted projecting no body fields. A `multipart/form-data` body [streamed by `itemSchema`](/guides/streaming#openapi-32-multipart-streams) is decoded part by part and never gets it |
