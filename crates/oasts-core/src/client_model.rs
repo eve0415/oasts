@@ -2078,7 +2078,7 @@ impl DeadPart {
                 "part {index} takes its name from a member the caller supplies, and that member's value admits only null, which {never}"
             ),
             Self::CallerNamedNothing => format!(
-                "part {index} takes its name from a member the caller supplies, and that member's value admits no value"
+                "part {index} takes its name from a member the caller supplies, and that member admits no value"
             ),
         }
     }
@@ -2154,20 +2154,49 @@ struct CountEscapes {
 }
 
 impl CountEscapes {
-    /// The tail of a warning whose every type-correct call fails with outcome `request-encode` once request validation passes it.
-    fn request_encode_tail(self) -> String {
-        let refused = match (self.fewer_than, self.more_than) {
+    /// The tail of a warning whose every type-correct call fails with outcome `request-encode` once request validation passes it; `compared` names the body's keywords comparing part values, which request validation also refuses a call for first.
+    fn request_encode_tail(self, compared: Option<&str>) -> String {
+        let parts = |last: usize| if last == 1 { "part" } else { "parts" };
+        let count = match (self.fewer_than, self.more_than) {
+            (None, None) => None,
+            (Some(fewer), None) => Some(format!("with fewer than {fewer} {}", parts(fewer))),
+            (None, Some(more)) => Some(format!("with more than {more} {}", parts(more))),
+            (Some(fewer), Some(more)) => Some(format!(
+                "with fewer than {fewer} or more than {more} {}",
+                parts(more)
+            )),
+        };
+        let values = compared.map(|keywords| format!("whose parts fail {keywords}"));
+        let refused = match (count, values) {
             (None, None) => {
                 return "every call with this body fails with outcome \"request-encode\""
                     .to_owned();
             }
-            (Some(fewer), None) => format!("fewer than {fewer}"),
-            (None, Some(more)) => format!("more than {more}"),
-            (Some(fewer), Some(more)) => format!("fewer than {fewer} or more than {more}"),
+            (Some(clause), None) | (None, Some(clause)) => clause,
+            (Some(count), Some(values)) => format!("{count} or {values}"),
         };
         format!(
-            "request validation refuses a call with {refused} parts first, and every other call with this body fails with outcome \"request-encode\""
+            "request validation refuses a call {refused} first, and every other call with this body fails with outcome \"request-encode\""
         )
+    }
+}
+
+/// The keywords of a body's parts check that compare part values, `uniqueItems` and `contains`, which `positional_array_checks` keeps only where every part value can be compared.
+fn compared_keywords(checks: Option<&SchemaNode>) -> Option<&'static str> {
+    let meta = checks?.meta();
+    let unique = meta
+        .array_constraints
+        .as_deref()
+        .is_some_and(|constraints| constraints.unique_items);
+    let contains = meta
+        .validation_applicators
+        .as_deref()
+        .is_some_and(|applicators| applicators.contains.is_some());
+    match (unique, contains) {
+        (true, true) => Some("uniqueItems or contains"),
+        (true, false) => Some("uniqueItems"),
+        (false, true) => Some("contains"),
+        (false, false) => None,
     }
 }
 
@@ -2322,7 +2351,7 @@ fn diagnose_positional_inhabitance(
                 "{lead} {}, and every body needs part {index} ({}), so {}",
                 part.text(index, CLIENT_NEVER_SENDS),
                 needs.reason.text(),
-                escapes.request_encode_tail()
+                escapes.request_encode_tail(compared_keywords(parts.checks.as_ref()))
             ),
         ),
         Inhabitance::Refused(refusal) => (
@@ -2360,7 +2389,10 @@ fn diagnose_nested_inhabitance(
         .rest
         .as_ref()
         .map(|part| SlotFact::sent(part, projector));
-    let lead = format!("multipart part {label}'s nested '{}'", nested.full);
+    let lead = format!(
+        "the nested '{}' body of multipart part {label} is encoded by position but",
+        nested.full
+    );
     let encode =
         format!("so every call that sends part {label} fails with outcome \"request-encode\"");
     let (code, message) = match positional_inhabitance(counts, &prefix, rest) {
@@ -2368,7 +2400,7 @@ fn diagnose_nested_inhabitance(
         Inhabitance::NoPart => (
             CODE_MULTIPART_BODY_UNSENDABLE,
             format!(
-                "{lead} admits no part, and a multipart body carries at least one part (RFC 2046 §5.1.1), {encode}"
+                "{lead} its schema admits no part, and a multipart body carries at least one part (RFC 2046 §5.1.1), {encode}"
             ),
         ),
         Inhabitance::Dead {
@@ -2376,7 +2408,7 @@ fn diagnose_nested_inhabitance(
         } => (
             CODE_MULTIPART_BODY_UNSENDABLE,
             format!(
-                "{lead} is encoded by position but {}, and every nested body needs part {index} ({}), {encode}",
+                "{lead} {}, and every nested body needs part {index} ({}), {encode}",
                 part.text(index, CLIENT_NEVER_SENDS),
                 needs.reason.text()
             ),
@@ -2384,7 +2416,7 @@ fn diagnose_nested_inhabitance(
         Inhabitance::Refused(refusal) => (
             CODE_POSITIONAL_BODY_UNSATISFIABLE,
             format!(
-                "{lead} is encoded by position but no body the client can send satisfies its schema: {}, and nested parts are not validated, so every call that sends part {label} sends a nested body its schema refuses",
+                "{lead} no body the client can send satisfies its schema: {}, and nested parts are not validated, so every call that sends part {label} sends a nested body its schema refuses",
                 refusal.text()
             ),
         ),
@@ -5844,7 +5876,7 @@ fn diagnose_nested_part(
                         source_diagnostic(
                             CODE_MULTIPART_BODY_UNSENDABLE,
                             format!(
-                                "multipart part {label}'s nested 'multipart/form-data' requires part '{}', whose value admits only null, which {CLIENT_NEVER_SENDS}, so every call that sends part {label} fails with outcome \"request-encode\"",
+                                "the nested 'multipart/form-data' body of multipart part {label} requires part '{}', whose value admits only null, which {CLIENT_NEVER_SENDS}, so every call that sends part {label} fails with outcome \"request-encode\"",
                                 null.name
                             ),
                             &source.source,
@@ -17204,6 +17236,31 @@ mod tests {
                     json!({ "type": "array", "prefixItems": [{ "type": "null" }], "minItems": 2 }),
                 ),
             ),
+            // `maxItems: 1` refuses a call with more than one part, and `uniqueItems` and `contains` compare part values, which validation refuses a call for first.
+            (
+                "nullSlotMaxOne",
+                mixed(
+                    json!({ "type": "array", "prefixItems": [{ "type": "null" }], "items": { "type": "string" }, "maxItems": 1 }),
+                ),
+            ),
+            (
+                "uniqueNull",
+                mixed(
+                    json!({ "type": "array", "items": { "type": "null" }, "minItems": 2, "uniqueItems": true }),
+                ),
+            ),
+            (
+                "containsNull",
+                mixed(
+                    json!({ "type": "array", "prefixItems": [{ "type": "null" }, { "type": "string" }], "items": false, "contains": { "type": "integer" } }),
+                ),
+            ),
+            (
+                "comparedMax",
+                mixed(
+                    json!({ "type": "array", "prefixItems": [{ "type": "null" }], "items": { "type": "string" }, "maxItems": 3, "uniqueItems": true, "contains": { "type": "string" } }),
+                ),
+            ),
             // A null-only slot under JSON fails the same way.
             (
                 "nullJson",
@@ -17281,7 +17338,7 @@ mod tests {
         let mut expected = vec![
             form(
                 "callerNothing",
-                "part 0 takes its name from a member the caller supplies, and that member's value admits no value, and every body needs part 0 (one per prefixItems entry, each required here), so every call with this body fails with outcome \"request-encode\"",
+                "part 0 takes its name from a member the caller supplies, and that member admits no value, and every body needs part 0 (one per prefixItems entry, each required here), so every call with this body fails with outcome \"request-encode\"",
             ),
             form(
                 "callerNull",
@@ -17330,6 +17387,22 @@ mod tests {
             unsendable(
                 "nullSlotMax",
                 "part 0 admits only null, which the client never sends as a part, and every body needs part 0 (one per prefixItems entry, each required here), so request validation refuses a call with more than 3 parts first, and every other call with this body fails with outcome \"request-encode\"",
+            ),
+            unsendable(
+                "nullSlotMaxOne",
+                "part 0 admits only null, which the client never sends as a part, and every body needs part 0 (one per prefixItems entry, each required here), so request validation refuses a call with more than 1 part first, and every other call with this body fails with outcome \"request-encode\"",
+            ),
+            unsendable(
+                "uniqueNull",
+                "part 0 admits only null, which the client never sends as a part, and every body needs part 0 (minItems), so request validation refuses a call whose parts fail uniqueItems first, and every other call with this body fails with outcome \"request-encode\"",
+            ),
+            unsendable(
+                "containsNull",
+                "part 0 admits only null, which the client never sends as a part, and every body needs part 0 (one per prefixItems entry, each required here), so request validation refuses a call whose parts fail contains first, and every other call with this body fails with outcome \"request-encode\"",
+            ),
+            unsendable(
+                "comparedMax",
+                "part 0 admits only null, which the client never sends as a part, and every body needs part 0 (one per prefixItems entry, each required here), so request validation refuses a call with more than 3 parts or whose parts fail uniqueItems or contains first, and every other call with this body fails with outcome \"request-encode\"",
             ),
             unsendable(
                 "nullUnsendable",
@@ -17619,37 +17692,37 @@ mod tests {
             warning(
                 CODE_MULTIPART_BODY_UNSENDABLE,
                 &at("nestedArrayForm", "prefixEncoding/1"),
-                "multipart part 1's nested 'multipart/form-data' is encoded by position but part 0 admits only null, which the client never sends as a part, and every nested body needs part 0 (one per prefixItems entry, each required here), so every call that sends part 1 fails with outcome \"request-encode\"",
+                "the nested 'multipart/form-data' body of multipart part 1 is encoded by position but part 0 admits only null, which the client never sends as a part, and every nested body needs part 0 (one per prefixItems entry, each required here), so every call that sends part 1 fails with outcome \"request-encode\"",
             ),
             warning(
                 CODE_MULTIPART_BODY_UNSENDABLE,
                 &at("nestedNamed", "prefixEncoding/1"),
-                "multipart part 1's nested 'multipart/form-data' requires part 'a', whose value admits only null, which the client never sends as a part, so every call that sends part 1 fails with outcome \"request-encode\"",
+                "the nested 'multipart/form-data' body of multipart part 1 requires part 'a', whose value admits only null, which the client never sends as a part, so every call that sends part 1 fails with outcome \"request-encode\"",
             ),
             warning(
                 CODE_MULTIPART_BODY_UNSENDABLE,
                 &at("nestedNone", "prefixEncoding/1"),
-                "multipart part 1's nested 'multipart/mixed' admits no part, and a multipart body carries at least one part (RFC 2046 §5.1.1), so every call that sends part 1 fails with outcome \"request-encode\"",
+                "the nested 'multipart/mixed' body of multipart part 1 is encoded by position but its schema admits no part, and a multipart body carries at least one part (RFC 2046 §5.1.1), so every call that sends part 1 fails with outcome \"request-encode\"",
             ),
             warning(
                 CODE_MULTIPART_BODY_UNSENDABLE,
                 &at("nestedNull", "prefixEncoding/1"),
-                "multipart part 1's nested 'multipart/mixed' is encoded by position but part 0 admits only null, which the client never sends as a part, and every nested body needs part 0 (one per prefixItems entry, each required here), so every call that sends part 1 fails with outcome \"request-encode\"",
+                "the nested 'multipart/mixed' body of multipart part 1 is encoded by position but part 0 admits only null, which the client never sends as a part, and every nested body needs part 0 (one per prefixItems entry, each required here), so every call that sends part 1 fails with outcome \"request-encode\"",
             ),
             warning(
                 CODE_POSITIONAL_BODY_UNSATISFIABLE,
                 &at("nestedMinOver", "prefixEncoding/1"),
-                "multipart part 1's nested 'multipart/mixed' is encoded by position but no body the client can send satisfies its schema: it needs at least 2 parts (minItems) and takes at most 1 (its prefixItems with no later item admitted), and nested parts are not validated, so every call that sends part 1 sends a nested body its schema refuses",
+                "the nested 'multipart/mixed' body of multipart part 1 is encoded by position but no body the client can send satisfies its schema: it needs at least 2 parts (minItems) and takes at most 1 (its prefixItems with no later item admitted), and nested parts are not validated, so every call that sends part 1 sends a nested body its schema refuses",
             ),
             warning(
                 CODE_POSITIONAL_BODY_UNSATISFIABLE,
                 &at("nestedNever", "prefixEncoding/1"),
-                "multipart part 1's nested 'multipart/mixed' is encoded by position but no body the client can send satisfies its schema: part 0 admits no value and every body needs it (one per prefixItems entry, each required here), and nested parts are not validated, so every call that sends part 1 sends a nested body its schema refuses",
+                "the nested 'multipart/mixed' body of multipart part 1 is encoded by position but no body the client can send satisfies its schema: part 0 admits no value and every body needs it (one per prefixItems entry, each required here), and nested parts are not validated, so every call that sends part 1 sends a nested body its schema refuses",
             ),
             warning(
                 CODE_MULTIPART_BODY_UNSENDABLE,
                 &at("optionalOuter", "itemEncoding"),
-                "multipart part 1's nested 'multipart/mixed' is encoded by position but part 0 admits only null, which the client never sends as a part, and every nested body needs part 0 (one per prefixItems entry, each required here), so every call that sends part 1 fails with outcome \"request-encode\"",
+                "the nested 'multipart/mixed' body of multipart part 1 is encoded by position but part 0 admits only null, which the client never sends as a part, and every nested body needs part 0 (one per prefixItems entry, each required here), so every call that sends part 1 fails with outcome \"request-encode\"",
             ),
         ];
         expected.sort_by(|left, right| left.2.cmp(&right.2));
