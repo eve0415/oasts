@@ -4298,14 +4298,14 @@ fn render_multipart_part_type(
     }
 }
 
-/// The type of one item of a part repeated by name, from its array schema: the items' own type for an inline array, and otherwise the rendered schema indexed by `number`, so a `$ref` to an array component keeps naming the component the module imports.
+/// The type of one item of a part repeated by name, from its array schema: the items' own type for an inline array, and otherwise the rendered schema indexed by `number` once the `null` a component may admit beside its array is dropped, since `null` has no index signature, so a `$ref` to an array component keeps naming the component the module imports.
 pub(super) fn repeated_item_type(
     schema: &SchemaNode,
     render: impl Fn(&SchemaNode) -> String,
 ) -> String {
     match schema {
         SchemaNode::Array { items, .. } => render(items),
-        _ => format!("{}[number]", parenthesize_slot(render(schema))),
+        _ => format!("{NULL_EXCLUDING_GENERIC}<{}>[number]", render(schema)),
     }
 }
 
@@ -16280,24 +16280,29 @@ mod tests {
                 "type": "object",
                 "properties": {
                     "refs": { "$ref": "#/components/schemas/Refs" },
-                    "tags": { "$ref": "#/components/schemas/Tags" }
+                    "tags": { "$ref": "#/components/schemas/Tags" },
+                    "notes": { "$ref": "#/components/schemas/Notes" },
+                    "counts": { "$ref": "#/components/schemas/Counts" }
                 }
             } }),
         );
+        // `Notes` and `Counts` admit `null` beside their arrays, and `null` has no index signature.
         document["components"]["schemas"] = json!({
             "Item": { "type": ["string", "null"] },
             "Refs": { "type": "array", "items": { "$ref": "#/components/schemas/Item" } },
-            "Tags": { "type": "array", "items": { "type": ["string", "null"] } }
+            "Tags": { "type": "array", "items": { "type": ["string", "null"] } },
+            "Notes": { "type": ["array", "null"], "items": { "type": ["string", "null"] } },
+            "Counts": { "type": ["array", "null"], "items": { "type": ["integer", "null"] } }
         });
         let (files, diagnostics) = emit_files_with_types(document, false, json!({}));
         assert!(diagnostics.is_empty(), "{diagnostics:#?}");
         let module = operation_file(&files, "getbundle");
         assert_eq!(
             read_data_type(&module),
-            "{\n    refs?: NonNullable<Refs[number]>[];\n    tags?: NonNullable<Tags[number]>[];\n    [key: string]: unknown;\n  }"
+            "{\n    refs?: NonNullable<NonNullable<Refs>[number]>[];\n    tags?: NonNullable<NonNullable<Tags>[number]>[];\n    notes?: NonNullable<NonNullable<Notes>[number]>[];\n    counts?: NonNullable<NonNullable<Counts>[number]>[];\n    [key: string]: unknown;\n  }"
         );
         assert!(
-            module.contains("import type { Refs } from \"../../types/components/refs.js\";\nimport type { Tags } from \"../../types/components/tags.js\";\n"),
+            module.contains("import type { Counts } from \"../../types/components/counts.js\";\nimport type { Notes } from \"../../types/components/notes.js\";\nimport type { Refs } from \"../../types/components/refs.js\";\nimport type { Tags } from \"../../types/components/tags.js\";\n"),
             "{module}"
         );
         assert!(!module.contains("Item"), "{module}");

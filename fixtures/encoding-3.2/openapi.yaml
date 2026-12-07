@@ -23,6 +23,15 @@ components:
     RevisionTag:
       type: string
       pattern: '^r[0-9]+$'
+    # Arrays that admit `null` beside them, each repeated by name as a form-data part per item.
+    NullableNotes:
+      type: [array, 'null']
+      items:
+        type: [string, 'null']
+    NullableCounts:
+      type: [array, 'null']
+      items:
+        type: [integer, 'null']
   headers:
     # The two part headers of the ordered multipart example with a required header (§4.15.4.7).
     RFC2557NoContentId:
@@ -566,3 +575,35 @@ paths:
       responses:
         '204':
           description: Stored
+  /tallies:
+    # A form-data part repeated by name, whose array component admits `null`: each item is a text part, which never decodes to `null`.
+    post:
+      operationId: sendTallies
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                notes:
+                  $ref: '#/components/schemas/NullableNotes'
+                counts:
+                  $ref: '#/components/schemas/NullableCounts'
+      responses:
+        '204':
+          description: Stored
+    get:
+      operationId: readTallies
+      responses:
+        '200':
+          description: The tallies
+          content:
+            multipart/form-data:
+              schema:
+                type: object
+                properties:
+                  notes:
+                    $ref: '#/components/schemas/NullableNotes'
+                  counts:
+                    $ref: '#/components/schemas/NullableCounts'

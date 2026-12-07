@@ -9708,12 +9708,17 @@ paths:
               properties:
                 refs: { $ref: '#/components/schemas/Refs' }
                 tags: { $ref: '#/components/schemas/Tags' }
+                notes: { $ref: '#/components/schemas/Notes' }
+                counts: { $ref: '#/components/schemas/Counts' }
       responses: { "204": { description: ok } }
 components:
   schemas:
     Item: { type: [string, "null"] }
     Refs: { type: array, items: { $ref: '#/components/schemas/Item' } }
     Tags: { type: array, items: { type: [string, "null"] } }
+    # `Notes` and `Counts` admit `null` beside their arrays, and `null` has no index signature.
+    Notes: { type: [array, "null"], items: { type: [string, "null"] } }
+    Counts: { type: [array, "null"], items: { type: [integer, "null"] } }
 "#;
         let files = generate(document, MSW_CONFIG);
         for (path, components) in [
@@ -9722,12 +9727,14 @@ components:
         ] {
             let module = generated(&files, path);
             assert!(
-                module.contains("refs?: NonNullable<Refs[number]>[];\n")
-                    && module.contains("tags?: NonNullable<Tags[number]>[];\n"),
+                module.contains("refs?: NonNullable<NonNullable<Refs>[number]>[];\n")
+                    && module.contains("tags?: NonNullable<NonNullable<Tags>[number]>[];\n")
+                    && module.contains("notes?: NonNullable<NonNullable<Notes>[number]>[];\n")
+                    && module.contains("counts?: NonNullable<NonNullable<Counts>[number]>[];\n"),
                 "{module}"
             );
             assert!(
-                module.contains(&format!("import type {{ Refs }} from \"{components}/refs.js\";\nimport type {{ Tags }} from \"{components}/tags.js\";\n")),
+                module.contains(&format!("import type {{ Counts }} from \"{components}/counts.js\";\nimport type {{ Notes }} from \"{components}/notes.js\";\nimport type {{ Refs }} from \"{components}/refs.js\";\nimport type {{ Tags }} from \"{components}/tags.js\";\n")),
                 "{module}"
             );
             assert!(!module.contains("Item"), "{module}");
