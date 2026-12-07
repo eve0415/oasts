@@ -1318,7 +1318,11 @@ fn inspect_urlencoded_fields(
                     ));
                 }
             }
-            FieldSerializationPlan::Content { media, .. } => {
+            FieldSerializationPlan::Content { .. } | FieldSerializationPlan::ByValue { .. } => {
+                let media = field
+                    .serialization
+                    .content_media()
+                    .expect("a urlencoded field is text, so it is never sent by its value");
                 if field.wrapper.wrapped {
                     diagnostics.push(refuse(
                         &field.source,
@@ -1452,6 +1456,7 @@ fn handler_stream_part_of(
 /// Whether the kernel writes some value of a part as text: under a text media it admits, or as the text a styled primitive of form data is.
 fn part_writes_text(field: &FormFieldPlan) -> bool {
     field_payload(field) == "text"
+        || matches!(field.serialization, FieldSerializationPlan::ByValue { .. })
         || field
             .serialization
             .content_media()
@@ -1461,6 +1466,7 @@ fn part_writes_text(field: &FormFieldPlan) -> bool {
 /// Whether the kernel writes some value of a part with `JSON.stringify`: under a JSON media it admits, or as the JSON a styled part of form data is.
 fn part_writes_json(field: &FormFieldPlan) -> bool {
     field_payload(field) == "json"
+        || matches!(field.serialization, FieldSerializationPlan::ByValue { .. })
         || field
             .serialization
             .content_media()
@@ -1754,22 +1760,30 @@ fn write_urlencoded_field_descriptor(
             output.push_str(", shape: ");
             output.push_str(&render_body_field_shape(model, field, false)?);
         }
-        FieldSerializationPlan::Content { media, .. } => match media.payloads.first() {
-            Some(PayloadKind::Json) => output.push_str(", decoder: \"json\""),
-            Some(PayloadKind::Text) => {
-                output.push_str(", decoder: \"text\", shape: ");
-                output.push_str(&render_body_field_shape(model, field, false)?);
+        FieldSerializationPlan::Content { .. } | FieldSerializationPlan::ByValue { .. } => {
+            match field
+                .serialization
+                .content_media()
+                .expect("a urlencoded field is text, so it is never sent by its value")
+                .payloads
+                .first()
+            {
+                Some(PayloadKind::Json) => output.push_str(", decoder: \"json\""),
+                Some(PayloadKind::Text) => {
+                    output.push_str(", decoder: \"text\", shape: ");
+                    output.push_str(&render_body_field_shape(model, field, false)?);
+                }
+                Some(PayloadKind::Binary) | None => {
+                    return Err((
+                        field.source.clone(),
+                        format!(
+                            "form field '{}' has no form-urlencoded payload decoder",
+                            field.name
+                        ),
+                    ));
+                }
             }
-            Some(PayloadKind::Binary) | None => {
-                return Err((
-                    field.source.clone(),
-                    format!(
-                        "form field '{}' has no form-urlencoded payload decoder",
-                        field.name
-                    ),
-                ));
-            }
-        },
+        }
     }
     output.push_str(" }");
     Ok(())
@@ -1853,6 +1867,9 @@ fn write_part_content_descriptor(
             );
             output.push(']');
         }
+        FieldSerializationPlan::ByValue { media, .. } => {
+            super::client::write_by_value_content_type(output, media);
+        }
         FieldSerializationPlan::Content { media, .. } => {
             let Some(value) = media.values.first() else {
                 return Err((
@@ -1913,6 +1930,8 @@ fn multipart_field_payload(field: &FormFieldPlan) -> PayloadKind {
             .first()
             .copied()
             .unwrap_or(PayloadKind::Binary),
+        // Its value picks the payload, and a value with a text form takes text.
+        FieldSerializationPlan::ByValue { .. } => PayloadKind::Text,
         FieldSerializationPlan::Style { .. } => match &field.schema {
             SchemaNode::Primitive {
                 ty: PrimitiveType::String,
@@ -9221,6 +9240,70 @@ paths:
         format!(
             "{{ name: \"{name}\", required: false, sourcePointer: {{ logicalSourceId: \"workspace/openapi.yaml\", jsonPointer: \"/paths/~1upload/post/requestBody/content/multipart~1form-data/schema/properties/{name}\" }}, repeated: {repeated}, {content} }},"
         )
+    }
+
+    #[test]
+    fn a_part_admitting_a_scalar_and_an_object_is_decoded_and_streamed_by_its_value() {
+        let document = r#"
+openapi: 3.2.0
+info: { title: By-value parts, version: 1.0.0 }
+paths:
+  /send:
+    post:
+      operationId: sendParts
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                mixed: { anyOf: [{ type: integer }, { $ref: '#/components/schemas/Obj' }] }
+                csv: { anyOf: [{ type: boolean }, { type: array, items: { type: integer } }] }
+                list: { type: array, items: { anyOf: [{ type: integer }, { $ref: '#/components/schemas/Obj' }] } }
+            encoding:
+              csv: { contentType: text/csv }
+      responses: { "204": { description: ok } }
+  /stream:
+    get:
+      operationId: streamParts
+      responses:
+        "200":
+          description: ok
+          content:
+            multipart/mixed:
+              itemSchema: { anyOf: [{ type: integer }, { $ref: '#/components/schemas/Obj' }] }
+components:
+  schemas:
+    Obj: { type: object, properties: { a: { type: integer } } }
+"#;
+        let files = generate(document, MSW_CONFIG);
+        let send = generated(&files, "msw/handlers/sendparts.ts");
+        let pointer = |name: &str| {
+            format!(
+                "sourcePointer: {{ logicalSourceId: \"workspace/openapi.yaml\", jsonPointer: \"/paths/~1send/post/requestBody/content/multipart~1form-data/schema/properties/{name}\" }}"
+            )
+        };
+        let by_value = |text: &str| {
+            format!(
+                "contentType: {{ kind: \"by-value\", text: \"{text}\", json: \"application/json\" }}"
+            )
+        };
+        for expected in [
+            format!("{{ name: \"mixed\", required: false, {}, repeated: false, payload: \"text\", scalar: \"number\", {}, filename: false }},", pointer("mixed"), by_value("text/plain")),
+            format!("{{ name: \"csv\", required: false, {}, repeated: false, payload: \"text\", scalar: \"boolean\", {}, filename: false }},", pointer("csv"), by_value("text/csv")),
+            format!("{{ name: \"list\", required: false, {}, repeated: true, payload: \"text\", scalar: \"number\", {}, filename: false }},", pointer("list"), by_value("text/plain")),
+            "    mixed?: number | Obj;\n    csv?: boolean | number[];\n    list?: (number | Obj)[];\n".to_owned(),
+        ] {
+            assert!(send.contains(&expected), "{expected}\n{send}");
+        }
+        let stream = generated(&files, "msw/handlers/streamparts.ts");
+        for expected in [
+            "type StreamPartsResponseBody = SendableBody<AsyncIterable<number | Obj> | Iterable<number | Obj>>;",
+            "part: { naming: { kind: \"unnamed\" }, payload: \"text\", contentType: { kind: \"by-value\", text: \"text/plain\", json: \"application/json\" }, wrapper: false }",
+        ] {
+            assert!(stream.contains(expected), "{expected}\n{stream}");
+        }
     }
 
     #[test]

@@ -494,6 +494,20 @@ pub enum FieldSerializationPlan {
         media: PartMediaPlan,
         encoding_source: Option<SourceRef>,
     },
+    /// A multipart part whose schema admits both a value with a text form and an object or an array (`PartForms::Mixed`), sent by its value: an object or an array as JSON under its JSON media and any other value as text under its text media, so its sender never selects the media, never sends bytes and never wraps it.
+    ByValue {
+        media: ByValueMedia,
+        encoding_source: Option<SourceRef>,
+    },
+}
+
+/// The two media types a part sent by its value (`FieldSerializationPlan::ByValue`) is written under.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ByValueMedia {
+    /// The text media a value with a text form is sent under: the one `text/*` media type its Encoding Object declares, or `text/plain` when it declares none.
+    pub text: String,
+    /// The JSON media an object or an array is sent under.
+    pub json: String,
 }
 
 impl FieldSerializationPlan {
@@ -3166,7 +3180,8 @@ fn field_plan(
     let style_applicable = encoding.is_some_and(|encoding| {
         (!multipart || media.oas_version >= OasVersion::V3_1) && encoding.has_rfc6570_fields()
     });
-    let (serialization, wrapper) = if style_applicable {
+    // The scalar a part sent by its value carries in its text, which its whole schema, admitting an object or an array too, does not say.
+    let (serialization, wrapper, text_scalar) = if style_applicable {
         // `style_applicable` can be true only through `Option::is_some_and` above.
         let encoding = encoding.expect("style applicability requires an Encoding Object");
         let style = encoding.style.unwrap_or(ParamStyle::Form);
@@ -3182,6 +3197,7 @@ fn field_plan(
                 content_type_literal: true,
                 filename: false,
             },
+            None,
         )
     } else {
         let (part_media, encoding_source) = content_field_parts(
@@ -3192,24 +3208,53 @@ fn field_plan(
             position,
             projector,
         );
-        // A part whose caller names the boundary of its bytes is wrapped even under one media type, since the `contentType` carries that boundary.
-        let wrapped = part_media.values.len() > 1
-            || !part_media.all_concrete
-            || part_media.caller_boundary.contains(&true);
-        // A filename travels with an upload, so a part that admits one under some media can carry it.
-        let filename = part_media.payloads.contains(&PayloadKind::Binary);
-        let all_concrete = part_media.all_concrete;
-        (
-            FieldSerializationPlan::Content {
-                media: part_media,
-                encoding_source,
-            },
-            FieldWrapperPlan {
-                wrapped,
-                content_type_literal: all_concrete,
-                filename,
-            },
-        )
+        let forms = if multipart {
+            content_part_forms(
+                part_schema(schema, position, projector),
+                &part_media,
+                projector,
+            )
+        } else {
+            PartForms::Other
+        };
+        if let Some((text, text_scalar)) = by_value_text_media(forms, &part_media) {
+            // Its sender never selects the media and never sends bytes, so it is never wrapped and carries no filename.
+            (
+                FieldSerializationPlan::ByValue {
+                    media: ByValueMedia {
+                        text: text.to_owned(),
+                        json: JSON_PART_MEDIA.to_owned(),
+                    },
+                    encoding_source,
+                },
+                FieldWrapperPlan {
+                    wrapped: false,
+                    content_type_literal: true,
+                    filename: false,
+                },
+                text_scalar,
+            )
+        } else {
+            // A part whose caller names the boundary of its bytes is wrapped even under one media type, since the `contentType` carries that boundary.
+            let wrapped = part_media.values.len() > 1
+                || !part_media.all_concrete
+                || part_media.caller_boundary.contains(&true);
+            // A filename travels with an upload, so a part that admits one under some media can carry it.
+            let filename = part_media.payloads.contains(&PayloadKind::Binary);
+            let all_concrete = part_media.all_concrete;
+            (
+                FieldSerializationPlan::Content {
+                    media: part_media,
+                    encoding_source,
+                },
+                FieldWrapperPlan {
+                    wrapped,
+                    content_type_literal: all_concrete,
+                    filename,
+                },
+                None,
+            )
+        }
     };
     // A binary upload stays the caller's bytes under a multipart media type: its schema is a string, which never nests.
     let nested = match &serialization {
@@ -3219,7 +3264,9 @@ fn field_plan(
             media.oas_version,
             projector,
         ),
-        FieldSerializationPlan::Content { .. } | FieldSerializationPlan::Style { .. } => None,
+        FieldSerializationPlan::Content { .. }
+        | FieldSerializationPlan::Style { .. }
+        | FieldSerializationPlan::ByValue { .. } => None,
     };
     // A schema that constrains nothing is never typed without `null`: it is a string where every media sends text, and `unknown` otherwise.
     let text_only = serialization.content_media().is_some_and(|media| {
@@ -3243,18 +3290,25 @@ fn field_plan(
     };
     // A styled part is written as the text its value is, whatever `contentType` it declares.
     let writes_text = match &serialization {
-        FieldSerializationPlan::Style { .. } => true,
+        FieldSerializationPlan::Style { .. } | FieldSerializationPlan::ByValue { .. } => true,
         FieldSerializationPlan::Content { media, .. } => {
             media.payloads.contains(&PayloadKind::Text)
         }
     };
-    let scalar = (multipart && nested.is_none() && writes_text)
-        .then(|| scalar_part_kind(part_schema(schema, position, projector), projector))
-        .flatten();
+    let scalar = match &serialization {
+        FieldSerializationPlan::ByValue { .. } => text_scalar,
+        FieldSerializationPlan::Style { .. } | FieldSerializationPlan::Content { .. } => {
+            (multipart && nested.is_none() && writes_text)
+                .then(|| scalar_part_kind(part_schema(schema, position, projector), projector))
+                .flatten()
+        }
+    };
     // A part decodes as text only where every media it admits carries text, or where it is styled.
     let decodes_text = match &serialization {
         FieldSerializationPlan::Style { .. } => true,
         FieldSerializationPlan::Content { media, .. } => text_only && !lists_json(&media.values),
+        // An object, an array or `null` arrives as JSON, so it keeps its schema's `null`.
+        FieldSerializationPlan::ByValue { .. } => false,
     };
     let decoded = text_part_decoded_type(
         multipart && nested.is_none() && decodes_text,
@@ -3300,6 +3354,75 @@ fn text_part_decoded_type(
     }
 }
 
+/// Which values with and without a text form a multipart part admits, the one classification the planners on both sides and the request diagnoser read: a string, a number and a boolean have a text form, while an object and an array have none (OAS 3.2 Appendix B) and the Encoding Object's default table sends them as `application/json`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PartForms {
+    /// Both a value with a text form and an object or an array, such as `anyOf: [integer, object]`, with the scalar its text side carries (`ScalarPartKind`), `None` where that side admits a string.
+    Mixed { text_scalar: Option<ScalarPartKind> },
+    /// An object or an array, perhaps `null`, and nothing with a text form.
+    StructuredOnly,
+    /// Only values with a text form, perhaps `null`, or a schema that constrains nothing or that the projection cannot read.
+    Other,
+}
+
+/// The forms a part's value schema admits (`PartForms`), from its projection: `part` is one part's value, an item of a repeated property.
+fn part_forms(part: &SchemaNode, projector: &PrimitiveDomainProjector<'_>) -> PartForms {
+    let projection = projector.project(part);
+    if structured_only(projection) {
+        return PartForms::StructuredOnly;
+    }
+    let structured = Domain::OBJECT.union(Domain::ARRAY);
+    let text = Domain::STRING.union(Domain::NUMBER).union(Domain::BOOLEAN);
+    match projection {
+        Projection::Known(domain)
+            if domain != Domain::FULL
+                && domain.intersect(structured) != Domain::EMPTY
+                && domain.intersect(text) != Domain::EMPTY =>
+        {
+            let text_side = Domain(domain.0 & !structured.0);
+            PartForms::Mixed {
+                text_scalar: scalar_kind_of(text_side),
+            }
+        }
+        Projection::Known(_) | Projection::Unsupported => PartForms::Other,
+    }
+}
+
+/// The forms of a part a request sends, as `part_forms` reads them, with the bytes `content_field_parts` planned for it read first: a part carried as bytes, such as an OpenAPI 3.1 typeless `enum` request part, is the caller's bytes whatever values its schema admits.
+fn content_part_forms(
+    part: &SchemaNode,
+    media: &PartMediaPlan,
+    projector: &PrimitiveDomainProjector<'_>,
+) -> PartForms {
+    if media.binary_upload || media.payloads.contains(&PayloadKind::Binary) {
+        PartForms::Other
+    } else {
+        part_forms(part, projector)
+    }
+}
+
+/// The text media a part admitting both a text form and an object or an array is sent under by its value, with the scalar its text carries, or `None` where its sender selects the media instead: one concrete `text/*` media type, the default `text/plain` included, takes the value's text, and an object or an array goes out as JSON beside it.
+/// A list of media types and a range leave the media to the sender's choice, and a declared media type that is neither text nor JSON keeps the payload it takes.
+fn by_value_text_media(
+    forms: PartForms,
+    media: &PartMediaPlan,
+) -> Option<(&str, Option<ScalarPartKind>)> {
+    let PartForms::Mixed { text_scalar } = forms else {
+        return None;
+    };
+    match media.values.as_slice() {
+        [value]
+            if media.all_concrete
+                && media_essence(value)
+                    .to_ascii_lowercase()
+                    .starts_with("text/") =>
+        {
+            Some((value.as_str(), text_scalar))
+        }
+        _ => None,
+    }
+}
+
 /// The scalar a multipart part carried as text holds (`ScalarPartKind`): `part` is the schema of one part's value, an item of a repeated property, and its projection must admit a number or a boolean, perhaps `null`, and nothing else, or only null or nothing, which no text converts to.
 fn scalar_part_kind(
     part: &SchemaNode,
@@ -3308,6 +3431,11 @@ fn scalar_part_kind(
     let Projection::Known(domain) = projector.project(part) else {
         return None;
     };
+    scalar_kind_of(domain)
+}
+
+/// The scalar a text part whose value admits `domain` carries, as `scalar_part_kind` reads it.
+fn scalar_kind_of(domain: Domain) -> Option<ScalarPartKind> {
     let scalars = Domain::NUMBER.union(Domain::BOOLEAN);
     if !scalars.union(Domain::NULL).contains(domain) {
         return None;
@@ -4468,8 +4596,10 @@ fn multipart_response_shape(
     report_unframed_multipart(encoding, &unframed, label, sink);
     let whole_bytes = declared
         .is_some_and(|declared| unframed_multipart_bytes(part, declared, &unframed, projector));
-    let selected = match declared {
-        Some(declared) if !whole_bytes => {
+    let forms = part_forms(part, projector);
+    let selected = match (by_value_response_media(forms, declared), declared) {
+        (Some(selected), _) if !whole_bytes => selected,
+        (_, Some(declared)) if !whole_bytes => {
             per_media_response_payloads(part, declared, (position, framing), &unframed, projector)
         }
         _ => Vec::new(),
@@ -4503,12 +4633,16 @@ fn multipart_response_shape(
         label,
         sink,
     );
-    let scalar = (matches!(
-        payload,
-        MultipartResponsePayload::Text | MultipartResponsePayload::Selected
-    ) && nested.is_none())
-    .then(|| scalar_part_kind(part, projector))
-    .flatten();
+    let scalar = match (payload, forms) {
+        // A part admitting a text form and an object or an array decodes its text by the scalar its text side carries.
+        (MultipartResponsePayload::Selected, PartForms::Mixed { text_scalar }) => text_scalar,
+        _ => (matches!(
+            payload,
+            MultipartResponsePayload::Text | MultipartResponsePayload::Selected
+        ) && nested.is_none())
+        .then(|| scalar_part_kind(part, projector))
+        .flatten(),
+    };
     let decoded = text_part_decoded_type(
         payload == MultipartResponsePayload::Text
             && nested.is_none()
@@ -4526,6 +4660,31 @@ fn multipart_response_shape(
         decoded,
     };
     (shape, refused)
+}
+
+/// The media a received part admitting both a text form and an object or an array (`PartForms::Mixed`) decodes by, as its sender sends it by its value: its text under `text/plain`, or under each `text/*` media type or range its Encoding Object lists when it lists nothing else, and an object or an array under `application/json`, the part's own Content-Type picking one, in every OpenAPI version.
+/// `None` for any other part, and for a mixed part listing a media type that is not text, which decodes by `per_media_response_payloads` instead.
+fn by_value_response_media(
+    forms: PartForms,
+    declared: Option<&[String]>,
+) -> Option<Vec<(String, PayloadKind)>> {
+    if !matches!(forms, PartForms::Mixed { .. }) {
+        return None;
+    }
+    let mut selected = match declared {
+        None => vec![("text/plain".to_owned(), PayloadKind::Text)],
+        Some(declared) => declared
+            .iter()
+            .map(|value| {
+                crate::media::canonical_encoding_content_type(value)
+                    .ok()
+                    .filter(|parsed| media_essence(&parsed.full).starts_with("text/"))
+                    .map(|parsed| (parsed.full, PayloadKind::Text))
+            })
+            .collect::<Option<Vec<_>>>()?,
+    };
+    selected.push((JSON_PART_MEDIA.to_owned(), PayloadKind::Json));
+    Some(selected)
 }
 
 /// The payload each declared media type of a part decodes to, when the part decodes by the media it arrives under, and nothing otherwise.
@@ -4590,6 +4749,7 @@ fn json_text_media_payloads(
     projector: &PrimitiveDomainProjector<'_>,
 ) -> Vec<(String, PayloadKind)> {
     let text_decodes = scalar_part_kind(schema, projector).is_some()
+        || matches!(part_forms(schema, projector), PartForms::Mixed { .. })
         || matches!(projector.project(schema), Projection::Known(domain) if domain.contains(Domain::STRING));
     if !text_decodes
         || unconstrained_part(schema, projector)
@@ -15603,7 +15763,8 @@ mod tests {
                     FieldSerializationPlan::Style { style, explode, .. } => {
                         (field.name.as_str(), Some((*style, *explode)))
                     }
-                    FieldSerializationPlan::Content { .. } => (field.name.as_str(), None),
+                    FieldSerializationPlan::Content { .. }
+                    | FieldSerializationPlan::ByValue { .. } => (field.name.as_str(), None),
                 })
                 .collect::<Vec<_>>(),
             [("term", None), ("tags", Some((ParamStyle::Form, false)))]
@@ -22124,5 +22285,359 @@ mod tests {
             );
             assert_eq!(diagnostics, vec![], "{version}");
         }
+    }
+
+    /// How a request part is sent, as one line: by value with its text and JSON media, its listed media and payloads, or styled, with its wrapper, whether it is an upload and the scalar its text carries.
+    fn sent_summary(field: &FormFieldPlan) -> String {
+        match &field.serialization {
+            FieldSerializationPlan::ByValue { media, .. } => format!(
+                "by-value {} | {} wrapped={} scalar={:?}",
+                media.text, media.json, field.wrapper.wrapped, field.scalar
+            ),
+            FieldSerializationPlan::Content { media, .. } => format!(
+                "{:?} {:?} wrapped={} upload={} scalar={:?}",
+                media.values,
+                media.payloads,
+                field.wrapper.wrapped,
+                media.binary_upload,
+                field.scalar
+            ),
+            FieldSerializationPlan::Style { .. } => format!("styled scalar={:?}", field.scalar),
+        }
+    }
+
+    /// How a response part decodes, as one line: its payload, the media it selects among, the scalar its text carries and its decoded type.
+    fn received_summary(shape: &MultipartResponseShape) -> String {
+        format!(
+            "{} {:?} scalar={:?} decoded={:?}",
+            shape.payload.as_str(),
+            shape.selected,
+            shape.scalar,
+            shape.decoded
+        )
+    }
+
+    #[test]
+    fn a_part_admitting_a_scalar_and_an_object_is_sent_and_decoded_by_its_value() {
+        let obj = || json!({ "$ref": "#/components/schemas/Obj" });
+        let mixed = || json!({ "anyOf": [{ "type": "integer" }, obj()] });
+        for version in ["3.0.4", "3.1.2", "3.2.0"] {
+            let nullable_mixed = if version == "3.0.4" {
+                json!({ "anyOf": [{ "type": "integer" }, obj()], "nullable": true })
+            } else {
+                json!({ "anyOf": [{ "type": "integer" }, obj(), { "type": "null" }] })
+            };
+            let mut properties = json!({
+                "mixed": mixed(),
+                "flags": { "anyOf": [
+                    { "type": "boolean" },
+                    { "type": "array", "items": { "type": "integer" } }
+                ] },
+                "words": { "anyOf": [{ "type": "string" }, obj()] },
+                "either": { "anyOf": [{ "type": "integer" }, { "type": "boolean" }, obj()] },
+                "nullableMixed": nullable_mixed,
+                "mixedList": { "type": "array", "items": mixed() },
+                "declaredText": mixed(),
+                "declaredTextList": mixed(),
+                "declaredRange": mixed(),
+                "declaredList": mixed(),
+                "declaredImage": mixed(),
+                "typelessEnum": { "enum": [1, { "a": 1 }] }
+            });
+            let mut encoding = json!({
+                "declaredText": { "contentType": "text/csv" },
+                "declaredTextList": { "contentType": "text/plain, text/csv" },
+                "declaredRange": { "contentType": "text/*" },
+                "declaredList": { "contentType": "text/plain, application/json" },
+                "declaredImage": { "contentType": "image/png" }
+            });
+            if version != "3.0.4" {
+                properties["multiType"] = json!({ "type": ["integer", "object"] });
+                properties["styled"] = mixed();
+                encoding["styled"] = json!({ "style": "form" });
+            }
+            let document = form_parts_document(version, properties, encoding);
+            let (requests, responses, diagnostics) = form_part_plans(&document);
+            let sent = requests
+                .iter()
+                .map(|(name, field)| format!("{name}: {}", sent_summary(field)))
+                .collect::<Vec<_>>();
+            let received = responses
+                .iter()
+                .map(|(name, shape)| format!("{name}: {}", received_summary(shape)))
+                .collect::<Vec<_>>();
+            let by_value = |text: &str, scalar: &str| {
+                format!("by-value {text} | application/json wrapped=false scalar={scalar}")
+            };
+            let mut expected_sent = vec![
+                "declaredImage: [\"image/png\"] [Text] wrapped=false upload=false scalar=None"
+                    .to_owned(),
+                "declaredList: [\"text/plain\", \"application/json\"] [Text, Json] wrapped=true upload=false scalar=None".to_owned(),
+                "declaredRange: [\"text/*\"] [Text] wrapped=true upload=false scalar=None".to_owned(),
+                format!("declaredText: {}", by_value("text/csv", "Some(Number)")),
+                "declaredTextList: [\"text/plain\", \"text/csv\"] [Text, Text] wrapped=true upload=false scalar=None".to_owned(),
+                format!("either: {}", by_value("text/plain", "Some(NumberOrBoolean)")),
+                format!("flags: {}", by_value("text/plain", "Some(Boolean)")),
+                format!("mixed: {}", by_value("text/plain", "Some(Number)")),
+                format!("mixedList: {}", by_value("text/plain", "Some(Number)")),
+                format!("nullableMixed: {}", by_value("text/plain", "Some(Number)")),
+                // OpenAPI 3.0 has no absent-type row, so a typeless `enum` is a value; 3.1 and later send it as bytes.
+                format!("typelessEnum: {}", by_value("text/plain", "Some(Number)")),
+                format!("words: {}", by_value("text/plain", "None")),
+            ];
+            if version != "3.0.4" {
+                expected_sent.insert(
+                    9,
+                    "multiType: [\"text/plain\"] [Text] wrapped=false upload=false scalar=None"
+                        .to_owned(),
+                );
+                expected_sent.insert(11, "styled: styled scalar=None".to_owned());
+                expected_sent[12] = "typelessEnum: [\"application/octet-stream\"] [Binary] wrapped=false upload=true scalar=None".to_owned();
+            }
+            assert_eq!(sent, expected_sent, "{version}");
+            let selected = |text: &str, scalar: &str| {
+                format!(
+                    "selected [(\"{text}\", Text), (\"application/json\", Json)] scalar={scalar} decoded=Schema"
+                )
+            };
+            let plain = |scalar: &str| selected("text/plain", scalar);
+            // Before OpenAPI 3.2 a response part's Encoding Object is not read.
+            let declared = |text: &str| {
+                if version == "3.2.0" {
+                    selected(text, "Some(Number)")
+                } else {
+                    plain("Some(Number)")
+                }
+            };
+            let mut expected_received = vec![
+                if version == "3.2.0" {
+                    "declaredImage: text [] scalar=None decoded=Schema".to_owned()
+                } else {
+                    format!("declaredImage: {}", plain("Some(Number)"))
+                },
+                format!("declaredList: {}", plain("Some(Number)")),
+                format!("declaredRange: {}", declared("text/*")),
+                format!("declaredText: {}", declared("text/csv")),
+                if version == "3.2.0" {
+                    "declaredTextList: selected [(\"text/plain\", Text), (\"text/csv\", Text), (\"application/json\", Json)] scalar=Some(Number) decoded=Schema".to_owned()
+                } else {
+                    format!("declaredTextList: {}", plain("Some(Number)"))
+                },
+                format!("either: {}", plain("Some(NumberOrBoolean)")),
+                format!("flags: {}", plain("Some(Boolean)")),
+                format!("mixed: {}", plain("Some(Number)")),
+                format!("mixedList: {}", plain("Some(Number)")),
+                format!("nullableMixed: {}", plain("Some(Number)")),
+                format!("typelessEnum: {}", plain("Some(Number)")),
+                format!("words: {}", plain("None")),
+            ];
+            if version != "3.0.4" {
+                expected_received.insert(
+                    9,
+                    "multiType: text [] scalar=None decoded=Schema".to_owned(),
+                );
+                expected_received.insert(11, format!("styled: {}", plain("Some(Number)")));
+            }
+            assert_eq!(received, expected_received, "{version}");
+            assert_eq!(diagnostics, vec![], "{version}");
+        }
+    }
+
+    #[test]
+    fn an_openapi_3_2_part_admitting_a_scalar_and_an_object_is_sent_and_decoded_by_its_value_in_every_shape()
+     {
+        let obj = || json!({ "$ref": "#/components/schemas/Obj" });
+        let mixed = || json!({ "anyOf": [{ "type": "integer" }, obj()] });
+        let flags = || json!({ "anyOf": [{ "type": "boolean" }, { "type": "array", "items": { "type": "integer" } }] });
+        let positional = json!({ "multipart/mixed": {
+            "schema": { "type": "array", "prefixItems": [mixed(), mixed()], "items": flags() },
+            "prefixEncoding": [
+                { "contentType": "text/csv" },
+                { "contentType": "text/plain, text/csv" }
+            ]
+        } });
+        let stream = json!({ "multipart/mixed": { "itemSchema": mixed() } });
+        let listed_stream = json!({ "multipart/mixed": {
+            "itemSchema": mixed(),
+            "itemEncoding": { "contentType": "text/plain, text/csv" }
+        } });
+        let form_data = json!({ "multipart/form-data": {
+            "schema": { "type": "array", "prefixItems": [
+                { "type": "object", "properties": { "mixed": mixed() } }
+            ], "items": false }
+        } });
+        let nested = json!({ "multipart/form-data": {
+            "schema": { "type": "object", "properties": {
+                "bundle": { "type": "array", "prefixItems": [mixed()], "items": false }
+            } },
+            "encoding": { "bundle": {
+                "contentType": "multipart/mixed",
+                "prefixEncoding": [{}]
+            } }
+        } });
+        let mut document = operation_document(&[
+            ("sendPositional", positional.clone()),
+            ("sendStream", stream.clone()),
+            ("sendListedStream", listed_stream.clone()),
+            ("sendFormData", form_data.clone()),
+            ("sendNested", nested.clone()),
+        ]);
+        document["components"] = json!({ "schemas": {
+            "Obj": { "type": "object", "properties": { "a": { "type": "integer" } } }
+        } });
+        for (id, content) in [
+            ("sendPositional", positional),
+            ("sendStream", stream),
+            ("sendListedStream", listed_stream),
+            ("sendFormData", form_data),
+            ("sendNested", nested),
+        ] {
+            document["paths"][format!("/{id}")]["post"]["responses"] =
+                json!({ "200": { "description": "ok", "content": content } });
+        }
+        let (bodies, diagnostics) = positional_bodies(&document);
+        let positional_sent = |parts: &PositionalPartsPlan| {
+            parts
+                .prefix
+                .iter()
+                .chain(&parts.rest)
+                .map(|part| sent_summary(&part.value))
+                .collect::<Vec<_>>()
+        };
+        let sent = |id: &str| match bodies[id].as_ref() {
+            Some(BodyPlan::PositionalMultipart { parts, .. }) => positional_sent(parts),
+            Some(BodyPlan::MultipartSequence { part, .. }) => vec![sent_summary(&part.value)],
+            Some(BodyPlan::Multipart { fields, .. }) => match &fields[0].nested {
+                Some(NestedPartsPlan::Positional(parts)) => positional_sent(parts),
+                other => panic!("{other:#?}"),
+            },
+            other => panic!("{other:#?}"),
+        };
+        let by_value = |text: &str, scalar: &str| {
+            format!("by-value {text} | application/json wrapped=false scalar={scalar}")
+        };
+        // A list leaves the media to the caller's wrapper.
+        let listed =
+            "[\"text/plain\", \"text/csv\"] [Text, Text] wrapped=true upload=false scalar=None";
+        assert_eq!(
+            sent("sendPositional"),
+            [
+                by_value("text/csv", "Some(Number)"),
+                listed.to_owned(),
+                by_value("text/plain", "Some(Boolean)")
+            ]
+        );
+        assert_eq!(sent("sendStream"), [by_value("text/plain", "Some(Number)")]);
+        assert_eq!(sent("sendListedStream"), [listed]);
+        assert_eq!(
+            sent("sendFormData"),
+            [by_value("text/plain", "Some(Number)")]
+        );
+        assert_eq!(sent("sendNested"), [by_value("text/plain", "Some(Number)")]);
+        assert_eq!(diagnostics, vec![]);
+        let (plans, diagnostics) = response_plans(&document);
+        let received = |id: &str| -> Vec<String> {
+            match plans[id].multipart.as_ref() {
+                Some(MultipartResponsePlan::Positional(plan)) => plan
+                    .prefix
+                    .iter()
+                    .chain(&plan.rest)
+                    .map(|part| received_summary(&part.shape))
+                    .collect(),
+                Some(MultipartResponsePlan::Stream { slot, converts, .. }) => {
+                    vec![format!(
+                        "{} converts={converts}",
+                        received_summary(&slot.shape)
+                    )]
+                }
+                Some(MultipartResponsePlan::Named(plan)) => match &plan.parts[0].shape.nested {
+                    Some(MultipartResponsePlan::Positional(nested)) => nested
+                        .prefix
+                        .iter()
+                        .map(|part| received_summary(&part.shape))
+                        .collect(),
+                    other => panic!("{other:#?}"),
+                },
+                other => panic!("{other:#?}"),
+            }
+        };
+        let selected = |text: &str, scalar: &str| {
+            format!(
+                "selected [(\"{text}\", Text), (\"application/json\", Json)] scalar={scalar} decoded=Schema"
+            )
+        };
+        let listed = "selected [(\"text/plain\", Text), (\"text/csv\", Text), (\"application/json\", Json)] scalar=Some(Number) decoded=Schema";
+        assert_eq!(
+            received("sendPositional"),
+            [
+                selected("text/csv", "Some(Number)"),
+                listed.to_owned(),
+                selected("text/plain", "Some(Boolean)")
+            ]
+        );
+        assert_eq!(
+            received("sendListedStream"),
+            [format!("{listed} converts=true")]
+        );
+        assert_eq!(
+            received("sendStream"),
+            [format!(
+                "{} converts=true",
+                selected("text/plain", "Some(Number)")
+            )]
+        );
+        assert_eq!(
+            received("sendFormData"),
+            [selected("text/plain", "Some(Number)")]
+        );
+        assert_eq!(
+            received("sendNested"),
+            [selected("text/plain", "Some(Number)")]
+        );
+        assert_eq!(diagnostics, vec![]);
+    }
+
+    #[test]
+    fn a_response_part_admitting_only_objects_or_null_keeps_decoding_as_json_under_text_media() {
+        let nullable_object =
+            || json!({ "oneOf": [{ "$ref": "#/components/schemas/Obj" }, { "type": "null" }] });
+        let document = form_parts_document(
+            "3.2.0",
+            json!({ "listed": nullable_object(), "text": nullable_object() }),
+            json!({
+                "listed": { "contentType": "text/plain, application/json" },
+                "text": { "contentType": "text/plain" }
+            }),
+        );
+        let (plans, diagnostics) = response_plans(&document);
+        let parts = plans["sendParts"]
+            .multipart
+            .as_ref()
+            .and_then(MultipartResponsePlan::as_named)
+            .expect("a multipart/form-data response by name")
+            .parts
+            .iter()
+            .map(|part| format!("{}: {}", part.name, received_summary(&part.shape)))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            parts,
+            [
+                "listed: json [] scalar=None decoded=Schema",
+                "text: json [] scalar=None decoded=Schema"
+            ]
+        );
+        let ignored = |name: &str| {
+            (
+                CODE_RESPONSE_PART_CONTENT_TYPE_IGNORED.to_owned(),
+                Severity::Warning,
+                format!(
+                    "/paths/~1parts/post/responses/200/content/multipart~1form-data/encoding/{name}"
+                ),
+                format!(
+                    "multipart response part '{name}' declares contentType \"text/plain\", but its schema admits no string, so the part decodes as json instead"
+                ),
+            )
+        };
+        assert_eq!(diagnostics, vec![ignored("listed"), ignored("text")]);
     }
 }

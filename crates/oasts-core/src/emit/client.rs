@@ -4,14 +4,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use crate::client_model::{
-    AuthAlternative, AuthKind, AuthSchemeUse, BaseUrlPlan, BodyPlan, ClientModel, DecoderClass,
-    FieldFraming, FieldSerializationPlan, FormFieldPlan, HelperId, MAX_FOLDED_REST_ELEMENTS,
-    MemberChecks, MultipartResponsePayload, MultipartResponsePlan, MultipartResponseShape,
-    NamedMultipartResponsePlan, NestedPartsPlan, OperationPlan, ParameterPlan, PartDecodedType,
-    PartHeaderPlan, PartMediaPlan, PartNaming, PartPosition, PartValueType, PayloadDisposition,
-    PayloadKind, PositionalPartPlan, PositionalPartsPlan, PositionalResponsePart,
-    PositionalResponsePlan, QuerystringEncoding, QuerystringPlan, ResponseMatchKind,
-    ResponseMediaPlan, ResponsePlan, ScalarPartKind, binary_only_media,
+    AuthAlternative, AuthKind, AuthSchemeUse, BaseUrlPlan, BodyPlan, ByValueMedia, ClientModel,
+    DecoderClass, FieldFraming, FieldSerializationPlan, FormFieldPlan, HelperId,
+    MAX_FOLDED_REST_ELEMENTS, MemberChecks, MultipartResponsePayload, MultipartResponsePlan,
+    MultipartResponseShape, NamedMultipartResponsePlan, NestedPartsPlan, OperationPlan,
+    ParameterPlan, PartDecodedType, PartHeaderPlan, PartMediaPlan, PartNaming, PartPosition,
+    PartValueType, PayloadDisposition, PayloadKind, PositionalPartPlan, PositionalPartsPlan,
+    PositionalResponsePart, PositionalResponsePlan, QuerystringEncoding, QuerystringPlan,
+    ResponseMatchKind, ResponseMediaPlan, ResponsePlan, ScalarPartKind, binary_only_media,
 };
 use crate::config::{
     AuthEnforcement, CacheMode, CredentialsMode, DocumentationConfig, FetchDefaults, RedirectMode,
@@ -5250,9 +5250,11 @@ fn write_urlencoded_fields(output: &mut String, fields: &[FormFieldPlan], indent
                 output.push_str(", allowReserved: ");
                 output.push_str(if *allow_reserved { "true" } else { "false" });
             }
-            FieldSerializationPlan::Content {
-                media: part_media, ..
-            } => {
+            FieldSerializationPlan::Content { .. } | FieldSerializationPlan::ByValue { .. } => {
+                let part_media = field
+                    .serialization
+                    .content_media()
+                    .expect("a urlencoded field is text, so it is never sent by its value");
                 // A wrapped field carries the caller-selected media set; every content field carries per-media payload kinds so the descriptor is self-describing and never silently falls back to style serialization. The inner binding is the field's `PartMediaPlan`, distinct from the outer body-level `media` string.
                 if field.wrapper.wrapped {
                     output.push_str(", contentType: ");
@@ -5461,6 +5463,7 @@ fn write_part_content_type(output: &mut String, field: &FormFieldPlan) {
             output.push_str(", ");
             write_payloads_array(output, media);
         }
+        FieldSerializationPlan::ByValue { media, .. } => write_by_value_content_type(output, media),
         FieldSerializationPlan::Content { media, .. } => {
             output.push_str("{ kind: \"fixed\", value: ");
             // Content planning rejects an empty media selection before emission.
@@ -5473,6 +5476,15 @@ fn write_part_content_type(output: &mut String, field: &FormFieldPlan) {
             output.push_str(" }");
         }
     }
+}
+
+/// The `contentType` of a part sent by its value (`FieldSerializationPlan::ByValue`), whose media follow the value: `{ kind: "by-value", text, json }`.
+pub(super) fn write_by_value_content_type(output: &mut String, media: &ByValueMedia) {
+    output.push_str("{ kind: \"by-value\", text: ");
+    output.push_str(&render_ts_string(&media.text));
+    output.push_str(", json: ");
+    output.push_str(&render_ts_string(&media.json));
+    output.push_str(" }");
 }
 
 pub(super) fn schema_array_items<'a>(
@@ -5511,6 +5523,8 @@ pub(super) fn field_payload(field: &FormFieldPlan) -> &'static str {
     }
     match &field.serialization {
         FieldSerializationPlan::Content { media, .. } => media_payload(media),
+        // The runtime picks the payload from the value, and `text` names the one a value with a text form takes.
+        FieldSerializationPlan::ByValue { .. } => "text",
         FieldSerializationPlan::Style { .. } => match &field.schema {
             SchemaNode::Primitive {
                 ty: PrimitiveType::String,
@@ -16027,6 +16041,92 @@ mod tests {
                 }
             }
         })
+    }
+
+    /// A document of `version` sending and receiving `multipart/form-data` parts admitting an integer or boolean and an object or array, by name, with `Obj` an object schema; in OpenAPI 3.2 also a body by position and a part stream.
+    fn by_value_part_document(version: &str) -> Value {
+        let mixed =
+            || json!({ "anyOf": [{ "type": "integer" }, { "$ref": "#/components/schemas/Obj" }] });
+        let form = json!({ "multipart/form-data": {
+            "schema": { "type": "object", "properties": {
+                "mixed": mixed(),
+                "csv": { "anyOf": [
+                    { "type": "boolean" },
+                    { "type": "array", "items": { "type": "integer" } }
+                ] },
+                "list": { "type": "array", "items": mixed() }
+            } },
+            "encoding": { "csv": { "contentType": "text/csv" } }
+        } });
+        let mut paths = json!({ "/send": { "post": {
+            "operationId": "sendParts",
+            "requestBody": { "required": true, "content": form.clone() },
+            "responses": { "200": { "description": "ok", "content": form } }
+        } } });
+        if version == "3.2.0" {
+            paths["/pos"] = json!({ "post": {
+                "operationId": "sendPositional",
+                "requestBody": { "required": true, "content": { "multipart/mixed": {
+                    "schema": { "type": "array", "prefixItems": [mixed()], "items": false }
+                } } },
+                "responses": { "204": { "description": "ok" } }
+            } });
+            paths["/stream"] = json!({ "post": {
+                "operationId": "streamParts",
+                "requestBody": { "required": true, "content": { "multipart/mixed": { "itemSchema": mixed() } } },
+                "responses": { "200": { "description": "ok", "content": { "multipart/mixed": { "itemSchema": mixed() } } } }
+            } });
+        }
+        json!({
+            "openapi": version,
+            "info": { "title": "t", "version": "1" },
+            "paths": paths,
+            "components": { "schemas": {
+                "Obj": { "type": "object", "properties": { "a": { "type": "integer" } } }
+            } }
+        })
+    }
+
+    #[test]
+    fn a_part_admitting_a_scalar_and_an_object_is_described_by_its_value() {
+        for version in ["3.0.4", "3.1.2", "3.2.0"] {
+            let (files, diagnostics) =
+                emit_files_with_types(by_value_part_document(version), false, json!({}));
+            assert!(diagnostics.is_empty(), "{version}: {diagnostics:#?}");
+            let send = operation_file(&files, "sendparts");
+            // Before OpenAPI 3.2 a response part's Encoding Object is not read, so its text media is `text/plain`.
+            let response_csv = if version == "3.2.0" {
+                "text/csv"
+            } else {
+                "text/plain"
+            };
+            for expected in [
+                "export type SendPartsInput = {\n  body: {\n    mixed?: number | Obj;\n    csv?: boolean | number[];\n    list?: (number | Obj)[];\n  };\n};".to_owned(),
+                "  body: multipartBody([\n    { name: \"mixed\", required: false, repeated: false, wrapper: false, payload: \"text\", contentType: { kind: \"by-value\", text: \"text/plain\", json: \"application/json\" }, filename: false },\n    { name: \"csv\", required: false, repeated: false, wrapper: false, payload: \"text\", contentType: { kind: \"by-value\", text: \"text/csv\", json: \"application/json\" }, filename: false },\n    { name: \"list\", required: false, repeated: true, wrapper: false, payload: \"text\", contentType: { kind: \"by-value\", text: \"text/plain\", json: \"application/json\" }, filename: false },\n  ]),".to_owned(),
+                format!("plan: {{ parts: [{{ name: \"mixed\", payload: \"selected\", admitted: [\"text/plain\", \"application/json\"], payloads: [\"text\", \"json\"], scalar: \"number\", repeated: false }}, {{ name: \"csv\", payload: \"selected\", admitted: [\"{response_csv}\", \"application/json\"], payloads: [\"text\", \"json\"], scalar: \"boolean\", repeated: false }}, {{ name: \"list\", payload: \"selected\", admitted: [\"text/plain\", \"application/json\"], payloads: [\"text\", \"json\"], scalar: \"number\", repeated: true }}], additional: {{ payload: \"wire\", repeated: false }} }}"),
+                "Promise<{ data: {\n    mixed?: number | Obj;\n    csv?: boolean | number[];\n    list?: (number | Obj)[];\n    [key: string]: unknown;\n  }; meta: ResponseMeta }>".to_owned(),
+            ] {
+                assert!(send.contains(&expected), "{version}: {expected}\n{send}");
+            }
+        }
+        let (files, _) = emit_files_with_types(by_value_part_document("3.2.0"), false, json!({}));
+        let positional = operation_file(&files, "sendpositional");
+        assert!(
+            positional.contains(
+                "  body: [number | Obj];"
+            ) && positional.contains(
+                "prefix: [\n      { naming: { kind: \"unnamed\" }, payload: \"text\", contentType: { kind: \"by-value\", text: \"text/plain\", json: \"application/json\" }, wrapper: false },\n    ],"
+            ),
+            "{positional}"
+        );
+        let stream = operation_file(&files, "streamparts");
+        for expected in [
+            "  body: AsyncIterable<number | Obj> | Iterable<number | Obj>;",
+            "body: multipartStreamBody(\"multipart/mixed\", { naming: { kind: \"unnamed\" }, payload: \"text\", contentType: { kind: \"by-value\", text: \"text/plain\", json: \"application/json\" }, wrapper: false }, encodeMultipartStream),",
+            "plan: { slot: { naming: { kind: \"unnamed\" }, payload: \"selected\", admitted: [\"text/plain\", \"application/json\"], payloads: [\"text\", \"json\"], scalar: \"number\" }, limit: 67108864 }",
+        ] {
+            assert!(stream.contains(expected), "{expected}\n{stream}");
+        }
     }
 
     #[test]

@@ -174,6 +174,13 @@ A `multipart/form-data` key with parameters, such as `multipart/form-data; chars
 A part with no `contentType` whose schema admits only objects or arrays, perhaps with `null`, such as `oneOf: [{ $ref: "#/components/schemas/Meta" }, { type: "null" }]`, OpenAPI 3.0's `allOf: [{ $ref: "#/components/schemas/Meta" }]` with `nullable: true`, or an `anyOf` of an object and an array, is sent as `application/json` and decodes as JSON on a response, `null` included, in every OpenAPI version, as an object part does.
 Earlier releases sent such a part as text, so a call passing an object or an array for it failed with `outcome: "request-encode"`, and a response part decoded to the text received.
 
+A part whose schema admits both a value with a text form, a string, a number or a boolean, and an object or an array, such as `anyOf: [{ type: integer }, { $ref: "#/components/schemas/Meta" }]`, takes its schema's type and is sent by its value, in every OpenAPI version and in every shape: an object or an array goes out as JSON under `application/json`, and any other value as text under `text/plain`, or under the one concrete `text/*` media type its Encoding Object declares, written as a number or boolean part is below.
+`null`, and a `Blob`, `File` or `Uint8Array` reaching such a part, fail the call with `outcome: "request-encode"`.
+A list of media types or a range on such a request part leaves the media to the caller's `{ body, contentType }` wrapper, as for any other part.
+A response part of that kind decodes under the media its Content-Type matches, `text/plain` or the `text/*` media types an OpenAPI 3.2 Encoding Object lists, and `application/json`: under JSON it is parsed, `null` included, under text it converts to the number or boolean its schema admits where it admits no string, a part with no Content-Type is read as `text/plain`, and any other Content-Type fails the response with `outcome: "response-decode"`.
+An MSW handler decodes such a request part by the same match.
+Earlier releases sent such a part as text, so an object or an array failed the call with `outcome: "request-encode"`, and decoded a response part to the text received.
+
 OpenAPI 3.2 also reads Encoding Objects on responses, and there an unconstrained part whose `contentType` carries only bytes decodes to a `Uint8Array`, or an array of them for an array property.
 
 A part sent as text whose schema admits `integer`, `number` or `boolean` values and no string, `enum` and `const` values of those types included, takes and decodes to its declared type, in every OpenAPI version and in every shape: by name, repeated, [by position](#multipart-by-position), nested and [streamed](/guides/streaming#openapi-32-multipart-streams).
