@@ -230,6 +230,22 @@ export type PositionalMultipartPlan = {
 // A content-discriminated body passes the caller's selected concrete media type as `mediaType`; an encoder that frames the body itself builds its Content-Type from it, and every other encoder ignores it.
 export type BodyEncoder = (input: unknown, mediaType?: string) => Promise<SerializedBody>;
 
+// Only `undefined` is an absent body: `null` is a value, and a JSON body sends it as `null`.
+// Every encoder refuses an absent body, so a required body left out by a cast or plain JS fails here rather than inside the encoder's own check, and an optional body is the one `optionalBody` lets through.
+function assertBodyPresent(input: unknown): void {
+  if (input === undefined) {
+    throw new TypeError('required request body is missing');
+  }
+}
+
+const ABSENT_BODY: SerializedBody = { body: null, contentType: null };
+
+/** The body of an operation whose request body is optional: omitted, it sends no content and no Content-Type, and the encoder never runs. */
+export function optionalBody(encode: BodyEncoder): BodyEncoder {
+  return (input, mediaType) =>
+    input === undefined ? Promise.resolve(ABSENT_BODY) : encode(input, mediaType);
+}
+
 // The non-exact half of the response-key space, statically known to the runtime. Keeping it a
 // literal space rather than plain `string` is what keeps an `outcome` check narrowing: no failure
 // tag and no `'unmatched'` is assignable to it, so testing for one eliminates the HTTP arms.
@@ -1417,7 +1433,10 @@ export function urlencodedBody(
   contentType: string,
   fields: readonly UrlencodedFieldPlan[],
 ): BodyEncoder {
-  return (input) => Promise.resolve(serializeUrlencoded(contentType, fields, input));
+  return (input) => {
+    assertBodyPresent(input);
+    return Promise.resolve(serializeUrlencoded(contentType, fields, input));
+  };
 }
 
 function serializeUrlencoded(
@@ -1663,7 +1682,10 @@ export function multipartBody(
   fields: readonly MultipartFieldPlan[],
   declared?: string,
 ): BodyEncoder {
-  return (input, mediaType) => serializeMultipart(fields, input, mediaType ?? declared);
+  return (input, mediaType) => {
+    assertBodyPresent(input);
+    return serializeMultipart(fields, input, mediaType ?? declared);
+  };
 }
 
 // The encoder chooses the boundary, so a `boundary` parameter already on the selected media type is dropped rather than sent beside the encoder's own.
@@ -1736,7 +1758,10 @@ export function positionalMultipartBody(
   plan: PositionalMultipartPlan,
   declared: string,
 ): BodyEncoder {
-  return (input, mediaType) => serializePositionalMultipart(plan, input, mediaType ?? declared);
+  return (input, mediaType) => {
+    assertBodyPresent(input);
+    return serializePositionalMultipart(plan, input, mediaType ?? declared);
+  };
 }
 
 async function serializePositionalMultipart(
@@ -1956,6 +1981,7 @@ function positionalHeaders(
 /** A JSON request body under the declared media type. */
 export function jsonBody(contentType: string): BodyEncoder {
   return (input) => {
+    assertBodyPresent(input);
     const body = JSON.stringify(input);
     if (body === undefined) {
       throw new TypeError('JSON body is not serializable');
@@ -1967,6 +1993,7 @@ export function jsonBody(contentType: string): BodyEncoder {
 /** A text request body under the declared media type. */
 export function textBody(contentType: string): BodyEncoder {
   return (input) => {
+    assertBodyPresent(input);
     if (typeof input !== 'string') {
       throw new TypeError('text body must be a string');
     }
@@ -1980,6 +2007,7 @@ export function textBody(contentType: string): BodyEncoder {
 /** A streaming request body under the declared media type. */
 export function streamBody(contentType: string): BodyEncoder {
   return (input) => {
+    assertBodyPresent(input);
     if (!(input instanceof ReadableStream)) {
       throw new TypeError('streaming body must be a ReadableStream');
     }
@@ -2065,6 +2093,7 @@ function closableItems(input: AsyncIterable<unknown> | Iterable<unknown>): Closa
 /** A sequential request body (JSON Lines, JSON text sequence or event stream) under the declared media type. */
 export function iterableBody(contentType: string, encode: SequenceBodyEncoder): BodyEncoder {
   return (input) => {
+    assertBodyPresent(input);
     if (input instanceof ReadableStream) {
       return Promise.resolve({ body: input, contentType, duplex: 'half' });
     }
@@ -2166,6 +2195,7 @@ export function multipartStreamBody(
   encode: MultipartStreamEncoder,
 ): BodyEncoder {
   return (input, selected) => {
+    assertBodyPresent(input);
     const parts = multipartStreamSource(input);
     const media = multipartMediaWithoutBoundary(selected ?? mediaType);
     const boundary = randomMultipartBoundary();
@@ -2184,6 +2214,7 @@ export function multipartStreamBody(
 /** A binary request body under the declared media type. */
 export function binaryBody(contentType: string): BodyEncoder {
   return (input) => {
+    assertBodyPresent(input);
     if (!(input instanceof Uint8Array)) {
       throw new TypeError('binary body must be a Uint8Array');
     }
@@ -2198,6 +2229,7 @@ export function discriminatedBody(
   arms: readonly (readonly [string, BodyEncoder])[],
 ): BodyEncoder {
   return async (input) => {
+    assertBodyPresent(input);
     if (!isRecord(input)) {
       throw new TypeError('content-discriminated body requires a wrapper');
     }

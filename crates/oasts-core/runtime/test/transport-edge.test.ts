@@ -380,6 +380,7 @@ describe("descriptor boundary validation", () => {
   test("validates primitive top-level body plans", async () => {
     const cases: readonly (readonly [BodyEncoder, unknown])[] = [
       [jsonBody("application/json"), undefined],
+      [jsonBody("application/json"), () => 0],
       [textBody("text/plain"), 1],
       [binaryBody("application/octet-stream"), "bytes"],
       [discriminatedBody([["application/json", jsonBody("application/json")]]), "not a wrapper"],

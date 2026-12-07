@@ -10,6 +10,8 @@ import type {
   RoundTripTextXmlInput,
   RoundTripTextXmlResult,
 } from "../generated/client/operations/roundtriptextxml.js";
+import type { SendOptionalFormInput } from "../generated/client/operations/sendoptionalform.js";
+import type { SendOptionalJsonInput } from "../generated/client/operations/sendoptionaljson.js";
 import type { SendPlainTextInput } from "../generated/client/operations/sendplaintext.js";
 import type {
   SendTextJsonInput,
@@ -42,7 +44,17 @@ type AssertTextJsonResponseIsText = Expect<
 >;
 type AssertPlainTextRequestStaysString = Expect<Equal<SendPlainTextInput["body"], string>>;
 
+// An omitted optional body is a legal call, so the input type must accept an empty object.
+type AssertOptionalJsonBodyMayBeOmitted = Expect<
+  Equal<{} extends SendOptionalJsonInput ? true : false, true>
+>;
+type AssertOptionalFormBodyMayBeOmitted = Expect<
+  Equal<{} extends SendOptionalFormInput ? true : false, true>
+>;
+
 export type {
+  AssertOptionalJsonBodyMayBeOmitted,
+  AssertOptionalFormBodyMayBeOmitted,
   AssertApplicationXmlRequestIsOpaque,
   AssertApplicationXmlResponseIsOpaque,
   AssertTextXmlRequestIsText,

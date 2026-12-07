@@ -789,6 +789,9 @@ fn emit_operation(
     }
     if let Some(body) = &plan.body_plan {
         mark_body_encoders(body, &mut transport_values);
+        if body_is_optional(operation) {
+            transport_values[transport_import_index("optionalBody")] = true;
+        }
     }
     if request_checks.iter().any(|check| check.upload.is_some()) {
         transport_values[transport_import_index("selectsUploadMedia")] = true;
@@ -2476,6 +2479,7 @@ const CLIENT_MODULE_BINDINGS: &[&str] = &[
     "multipartBody",
     "multipartStreamBody",
     "mutualTlsCredential",
+    "optionalBody",
     "positionalMultipartBody",
     "positionalPartValues",
     "queryKeyCredential",
@@ -4423,7 +4427,15 @@ fn write_descriptor(
     }
     output.push_str(",\n  body: ");
     if let Some(body) = &plan.body_plan {
+        // Only an optional body is wrapped, so an operation whose body is required keeps the bare encoder.
+        let optional = body_is_optional(operation);
+        if optional {
+            output.push_str("optionalBody(");
+        }
         write_body_descriptor(output, model, body, 2);
+        if optional {
+            output.push(')');
+        }
     } else {
         output.push_str("null");
     }
@@ -4830,7 +4842,7 @@ fn auth_kind_param(kind: &AuthKind) -> Option<&str> {
 /// clause; keeping it a fixed sorted table rather than a collected set is what makes the clause
 /// byte-stable across runs without allocating a set per module. `transport_value_imports_are_sorted`
 /// pins the ordering.
-const TRANSPORT_VALUE_IMPORTS: [&str; 26] = [
+const TRANSPORT_VALUE_IMPORTS: [&str; 27] = [
     "authAlternatives",
     "basicCredential",
     "bearerCredential",
@@ -4847,6 +4859,7 @@ const TRANSPORT_VALUE_IMPORTS: [&str; 26] = [
     "multipartBody",
     "multipartStreamBody",
     "mutualTlsCredential",
+    "optionalBody",
     "positionalMultipartBody",
     "positionalPartValues",
     "queryKeyCredential",
@@ -4867,6 +4880,14 @@ fn transport_import_index(name: &str) -> usize {
         .iter()
         .position(|candidate| *candidate == name)
         .expect("every transport value import is listed in TRANSPORT_VALUE_IMPORTS")
+}
+
+/// Whether the operation declares a request body the caller may omit, which `optionalBody` carries to the transport.
+fn body_is_optional(operation: &Operation) -> bool {
+    operation
+        .request_body
+        .as_ref()
+        .is_some_and(|body| !body.required)
 }
 
 /// The runtime encoder each body kind is emitted as. Shipping the encoder through the descriptor —
@@ -6797,6 +6818,81 @@ mod tests {
             "{actual}"
         );
         assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    }
+
+    /// Only an optional body is wrapped: the descriptor of a required body keeps its bare encoder,
+    /// and the import of `optionalBody` appears with the wrapper alone. A content-discriminated body
+    /// is wrapped once, outside its arms.
+    #[test]
+    fn an_optional_request_body_is_wrapped_and_a_required_one_is_not() {
+        let json_schema = json!({ "type": "object", "properties": { "a": { "type": "string" } } });
+        let cases = [
+            (
+                json!({ "application/json": { "schema": json_schema } }),
+                "jsonBody(\"application/json\")",
+            ),
+            (
+                json!({ "text/plain": { "schema": { "type": "string" } } }),
+                "textBody(\"text/plain\")",
+            ),
+            (
+                json!({ "application/octet-stream": { "schema": { "type": "string", "format": "binary" } } }),
+                "binaryBody(\"application/octet-stream\")",
+            ),
+            (
+                json!({ "application/x-www-form-urlencoded": { "schema": json_schema } }),
+                "urlencodedBody(\"application/x-www-form-urlencoded\", [\n    { name: \"a\", required: false, payloads: [\"text\"] },\n  ])",
+            ),
+            (
+                json!({ "multipart/form-data": { "schema": json_schema } }),
+                "multipartBody([\n    { name: \"a\", required: false, repeated: false, wrapper: false, payload: \"text\", contentType: { kind: \"fixed\", value: \"text/plain\" }, filename: false },\n  ])",
+            ),
+            (
+                json!({
+                    "application/json": { "schema": json_schema },
+                    "text/plain": { "schema": { "type": "string" } }
+                }),
+                "discriminatedBody([\n    [\"application/json\", jsonBody(\"application/json\")],\n    [\"text/plain\", textBody(\"text/plain\")],\n  ])",
+            ),
+        ];
+        for (content, encoder) in cases {
+            for required in [true, false] {
+                let document = json!({
+                    "openapi": "3.1.0",
+                    "info": { "title": "test", "version": "1" },
+                    "paths": {
+                        "/things": {
+                            "post": {
+                                "operationId": "sendThing",
+                                "requestBody": { "required": required, "content": content },
+                                "responses": { "204": { "description": "ok" } }
+                            }
+                        }
+                    }
+                });
+                let (actual, diagnostics) = emit_operation(document, "sendthing");
+                let expected = if required {
+                    format!("  body: {encoder},\n")
+                } else {
+                    format!("  body: optionalBody({encoder}),\n")
+                };
+                assert!(
+                    actual.contains(&expected),
+                    "{encoder} required={required}\n{actual}"
+                );
+                assert_eq!(
+                    actual.contains("optionalBody"),
+                    !required,
+                    "{encoder} required={required}\n{actual}"
+                );
+                assert_eq!(
+                    actual.contains(", optionalBody, "),
+                    !required,
+                    "{encoder} required={required}\n{actual}"
+                );
+                assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+            }
+        }
     }
 
     #[test]

@@ -73,3 +73,35 @@ paths:
             text/plain:
               schema:
                 type: string
+  /optional/json:
+    post:
+      operationId: sendOptionalJson
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - note
+              properties:
+                note:
+                  type: string
+      responses:
+        '204':
+          description: Accepted with or without a body.
+  /optional/form:
+    post:
+      operationId: sendOptionalForm
+      requestBody:
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required:
+                - note
+              properties:
+                note:
+                  type: string
+      responses:
+        '204':
+          description: Accepted with or without a body.

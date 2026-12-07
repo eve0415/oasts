@@ -27,6 +27,8 @@ let baseUrl: string;
 let temporaryRoot: string;
 let createTransport: ExportedFunction;
 let sendTextJson: ExportedFunction;
+let sendOptionalJson: ExportedFunction;
+let sendOptionalForm: ExportedFunction;
 
 before(async () => {
   await access(binary, constants.X_OK);
@@ -49,6 +51,14 @@ before(async () => {
     pathToFileURL(path.join(generatedRoot, "runtime/transport.ts")).href
   );
   sendTextJson = requiredFunction(operationModule, "sendTextJson");
+  const optionalJsonModule: unknown = await import(
+    pathToFileURL(path.join(generatedRoot, "client/operations/sendoptionaljson.ts")).href
+  );
+  const optionalFormModule: unknown = await import(
+    pathToFileURL(path.join(generatedRoot, "client/operations/sendoptionalform.ts")).href
+  );
+  sendOptionalJson = requiredFunction(optionalJsonModule, "sendOptionalJson");
+  sendOptionalForm = requiredFunction(optionalFormModule, "sendOptionalForm");
   createTransport = requiredFunction(transportModule, "createTransport");
   baseUrl = await harness.start();
 });
@@ -84,4 +94,54 @@ test("text/json is text in both directions, not the JSON it looks like", async (
   assert.equal(received.body.toString("utf8"), "hello");
   assert.equal(result.outcome, 202);
   assert.equal(result.data, '{"accepted":true}');
+});
+
+test("an omitted optional JSON body sends no content and no Content-Type", async () => {
+  scriptRoute("POST", "/optional/json", { status: 204 });
+
+  const result = requiredRecord(
+    await sendOptionalJson(createTransport({ baseUrl }), {}),
+    "optional JSON result",
+  );
+  const received = requiredRequest(0);
+
+  assert.equal(result.outcome, 204);
+  assert.equal(received.method, "POST");
+  assert.equal(requestHeader(received, "Content-Type"), undefined);
+  assert.equal(received.body.length, 0);
+});
+
+test("an omitted optional multipart body sends no content and no Content-Type", async () => {
+  scriptRoute("POST", "/optional/form", { status: 204 });
+
+  const result = requiredRecord(
+    await sendOptionalForm(createTransport({ baseUrl }), {}),
+    "optional form result",
+  );
+  const received = requiredRequest(0);
+
+  assert.equal(result.outcome, 204);
+  assert.equal(requestHeader(received, "Content-Type"), undefined);
+  assert.equal(received.body.length, 0);
+});
+
+test("a present optional JSON body is sent, validated first", async () => {
+  scriptRoute("POST", "/optional/json", { status: 204 });
+  const transport = createTransport({ baseUrl });
+
+  const sent = requiredRecord(
+    await sendOptionalJson(transport, { body: { note: "hi" } }),
+    "optional JSON result",
+  );
+  const received = requiredRequest(0);
+  assert.equal(sent.outcome, 204);
+  assert.equal(requestHeader(received, "Content-Type"), "application/json");
+  assert.equal(received.body.toString("utf8"), '{"note":"hi"}');
+
+  const invalid = requiredRecord(
+    await sendOptionalJson(transport, { body: {} }),
+    "invalid optional JSON result",
+  );
+  assert.equal(invalid.outcome, "request-validation");
+  assert.equal(requests.length, 1);
 });
