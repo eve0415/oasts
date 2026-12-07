@@ -477,3 +477,57 @@ paths:
       responses:
         '204':
           description: Stored
+  /parcels:
+    # The caller sends the parcel as JSON or as text parts by position: two constrained leading parts, then up to two more, each at least two characters.
+    post:
+      operationId: sendParcel
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - label
+              properties:
+                label:
+                  type: string
+                  maxLength: 3
+          multipart/mixed:
+            schema:
+              type: array
+              prefixItems:
+                - type: string
+                  maxLength: 3
+                - type: string
+                  maxLength: 3
+              items:
+                type: string
+                minLength: 2
+              minItems: 2
+              maxItems: 4
+            prefixEncoding:
+              - contentType: text/plain
+              - contentType: text/plain
+            itemEncoding:
+              contentType: text/plain
+      responses:
+        '204':
+          description: Stored
+  /labels:
+    # An optional body counted by `minItems`: left out, nothing is sent; sent, it carries at least two parts.
+    post:
+      operationId: sendLabels
+      requestBody:
+        content:
+          multipart/mixed:
+            schema:
+              type: array
+              items:
+                type: string
+              minItems: 2
+            itemEncoding:
+              contentType: text/plain
+      responses:
+        '204':
+          description: Stored

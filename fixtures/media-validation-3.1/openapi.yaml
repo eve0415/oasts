@@ -34,3 +34,76 @@ paths:
                   code:
                     type: integer
                 additionalProperties: false
+  /profiles:
+    post:
+      operationId: submitProfile
+      summary: Submit a profile under a media type the caller picks.
+      # Each object arm constrains its fields, so request validation is observable under every media the body offers; the text arm is sent unchecked.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - name
+              properties:
+                name:
+                  type: string
+                  maxLength: 3
+          multipart/form-data:
+            schema:
+              type: object
+              required:
+                - name
+              properties:
+                name:
+                  type: string
+                  maxLength: 3
+                nickname:
+                  type: string
+                  minLength: 2
+                portrait:
+                  type: string
+                  format: binary
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required:
+                - name
+              properties:
+                name:
+                  type: string
+                  maxLength: 3
+                city:
+                  type: string
+                  minLength: 2
+          text/plain:
+            schema:
+              type: string
+              maxLength: 3
+      responses:
+        '204':
+          description: Stored.
+  /avatars:
+    post:
+      operationId: submitAvatar
+      summary: Submit an avatar as a form with one constrained field.
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required:
+                - name
+              properties:
+                name:
+                  type: string
+                  maxLength: 3
+                image:
+                  type: string
+                  format: binary
+      responses:
+        '204':
+          description: Stored.
