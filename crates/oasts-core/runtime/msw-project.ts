@@ -1796,15 +1796,17 @@ function decodePartContent(
 
 // This module's own copy of the client runtime's scalar part rule, since the MSW artifact imports nothing from it; one set of frozen vectors drives both copies.
 const SCALAR_PART_NUMBER = /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$/u;
+// The integers of that token, which an `int64` kind reads as the bigint they spell, with no range check, as a JSON body's int64 decodes.
+const SCALAR_PART_INT64 = /^-?(?:0|[1-9][0-9]*)$/u;
 
-// The scalar a text part carries: a number by the JSON number token, which must convert to a finite number, then, for a part admitting both, exactly `true` or `false`. A text part never decodes to `null`: the text `null` is refused whatever the part's nullability, as a null part is refused on send, and a `never` part refuses every text.
+// The scalar a text part carries: a number by the JSON number token, which must convert to a finite number, or under an `int64` kind a bigint by the integers of that token, then, for a part admitting both, exactly `true` or `false`. A text part never decodes to `null`: the text `null` is refused whatever the part's nullability, as a null part is refused on send, and a `never` part refuses every text.
 // A `|string` part's text that is one of its `literals` stays that string, and any other text spelling no scalar, `null` aside, is a string too.
 function scalarPartValue(
   kind: ScalarPartKind,
   text: string,
   label: string,
   literals: readonly string[] | undefined,
-): number | boolean | string {
+): number | bigint | boolean | string {
   if (kind === "never") {
     throw new TypeError(`multipart part ${label} admits no value a text part decodes to`);
   }
@@ -1817,6 +1819,9 @@ function scalarPartValue(
     if (Number.isFinite(value)) {
       return value;
     }
+  }
+  if (kind.startsWith("int64") && SCALAR_PART_INT64.test(text)) {
+    return BigInt(text);
   }
   if (kind.includes("boolean") && (text === "true" || text === "false")) {
     return text === "true";
