@@ -9993,6 +9993,166 @@ paths:
         }
     }
 
+    /// A typeless `enum` of strings carrying `contentEncoding` is the already-encoded string a `type: string` one is, so the client sends it and the handler decodes it under `application/octet-stream` as a text payload, by name in OpenAPI 3.1 and by position and streamed in 3.2, where it used to be `text/plain`.
+    /// A typeless number set carrying `contentEncoding` stays `text/plain` with its scalar, as a typed integer does.
+    #[test]
+    fn a_typeless_string_set_with_content_encoding_carries_the_encoded_string_media_of_its_typed_twin()
+     {
+        let by_name = r#"
+openapi: 3.1.0
+info: { title: Encoded typeless parts, version: 1.0.0 }
+paths:
+  /upload:
+    post:
+      operationId: upload
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                typelessString: { enum: [aGk=], contentEncoding: base64 }
+                typedString: { type: string, enum: [aGk=], contentEncoding: base64 }
+                typelessNumber: { enum: [1, 2], contentEncoding: base64 }
+                typedInteger: { type: integer, enum: [1, 2], contentEncoding: base64 }
+      responses: { "204": { description: ok } }
+"#;
+        let encoded = "payload: \"text\", contentType: { kind: \"fixed\", value: \"application/octet-stream\" }";
+        let text = "contentType: { kind: \"fixed\", value: \"text/plain\" }";
+        let (files, diagnostics) = generate_with_diagnostics(by_name, CLIENT_AND_MSW_CONFIG);
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let sent = |name: &str, content: &str| {
+            format!(
+                "    {{ name: \"{name}\", required: false, repeated: false, wrapper: false, {content}, filename: false }},\n"
+            )
+        };
+        let client = generated(&files, "client/operations/upload.ts");
+        let sent_text = format!("payload: \"text\", {text}");
+        assert_eq!(
+            missing_from(
+                client,
+                &[
+                    sent("typelessString", encoded),
+                    sent("typedString", encoded),
+                    sent("typelessNumber", &sent_text),
+                    sent("typedInteger", &sent_text),
+                ]
+            ),
+            Vec::<&str>::new(),
+            "{client}"
+        );
+        let handler = generated(&files, "msw/handlers/upload.ts");
+        let received_encoded = format!("{encoded}, filename: false");
+        let received_number =
+            format!("payload: \"text\", scalar: \"number\", {text}, filename: false");
+        assert_eq!(
+            missing_from(
+                handler,
+                &[
+                    scalar_part_field("typelessString", false, &received_encoded),
+                    scalar_part_field("typedString", false, &received_encoded),
+                    scalar_part_field("typelessNumber", false, &received_number),
+                    scalar_part_field("typedInteger", false, &received_number),
+                ]
+            ),
+            Vec::<&str>::new(),
+            "{handler}"
+        );
+        let by_position = r#"
+openapi: 3.2.0
+info: { title: Encoded typeless parts, version: 1.0.0 }
+paths:
+  /positional:
+    post:
+      operationId: positional
+      requestBody:
+        required: true
+        content:
+          multipart/mixed:
+            schema:
+              type: array
+              prefixItems:
+                - { enum: [aGk=], contentEncoding: base64 }
+                - { type: string, enum: [aGk=], contentEncoding: base64 }
+                - { enum: [1, 2], contentEncoding: base64 }
+                - { type: integer, enum: [1, 2], contentEncoding: base64 }
+              items: false
+      responses: { "204": { description: ok } }
+  /stream:
+    post:
+      operationId: stream
+      requestBody:
+        required: true
+        content:
+          multipart/mixed:
+            itemSchema: { enum: [aGk=], contentEncoding: base64 }
+      responses: { "204": { description: ok } }
+  /typed-stream:
+    post:
+      operationId: typedStream
+      requestBody:
+        required: true
+        content:
+          multipart/mixed:
+            itemSchema: { type: string, enum: [aGk=], contentEncoding: base64 }
+      responses: { "204": { description: ok } }
+"#;
+        let (files, diagnostics) = generate_with_diagnostics(by_position, CLIENT_AND_MSW_CONFIG);
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let unnamed = "naming: { kind: \"unnamed\" }";
+        let positional = generated(&files, "client/operations/positional.ts");
+        let sent_encoded = format!("      {{ {unnamed}, {encoded}, wrapper: false }},\n");
+        let sent_number =
+            format!("      {{ {unnamed}, payload: \"text\", {text}, wrapper: false }},\n");
+        assert_eq!(
+            missing_from(
+                positional,
+                &[format!(
+                    "    prefix: [\n{sent_encoded}{sent_encoded}{sent_number}{sent_number}    ],\n"
+                )]
+            ),
+            Vec::<&str>::new(),
+            "{positional}"
+        );
+        let received_encoded = format!("{{ {unnamed}, {encoded} }}");
+        let received_number =
+            format!("{{ {unnamed}, payload: \"text\", scalar: \"number\", {text} }}");
+        let positional_handler = generated(&files, "msw/handlers/positional.ts");
+        assert_eq!(
+            missing_from(
+                positional_handler,
+                &[format!(
+                    "parts: {{ prefix: [{received_encoded}, {received_encoded}, {received_number}, {received_number}], rest: null, closed: true, required: 4 }} }},"
+                )]
+            ),
+            Vec::<&str>::new(),
+            "{positional_handler}"
+        );
+        for operation in ["stream", "typedstream"] {
+            let stream = generated(&files, &format!("client/operations/{operation}.ts"));
+            assert_eq!(
+                missing_from(
+                    stream,
+                    &[format!(
+                        "body: multipartStreamBody(\"multipart/mixed\", {{ {unnamed}, {encoded}, wrapper: false }}, encodeMultipartStream),"
+                    )]
+                ),
+                Vec::<&str>::new(),
+                "{stream}"
+            );
+            let stream_handler = generated(&files, &format!("msw/handlers/{operation}.ts"));
+            assert_eq!(
+                missing_from(
+                    stream_handler,
+                    &[format!("part: {received_encoded}, limit: 67108864 }},")]
+                ),
+                Vec::<&str>::new(),
+                "{stream_handler}"
+            );
+        }
+    }
+
     #[test]
     fn a_typeless_enum_part_listing_only_objects_is_planned_as_a_typed_object_part_under_every_declared_media()
      {

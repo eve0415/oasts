@@ -4486,6 +4486,17 @@ fn default_part_media_of<'e>(
             )
         }
         SchemaNode::Array { .. } => ("text/plain", false),
+        // A typeless `enum` or `const` of strings carrying `contentEncoding` is the already-encoded string, as a `type: string` one is above.
+        SchemaNode::Finite { .. }
+            if version >= OasVersion::V3_1
+                && encoding.is_some()
+                && matches!(
+                    projector.project(resolved),
+                    Projection::Known(domain) if Domain::STRING.union(Domain::NULL).contains(domain)
+                ) =>
+        {
+            ("application/octet-stream", false)
+        }
         resolved if schemaless_part(resolved, version, projector) => {
             // Mirror the `Primitive{String}` arm above: a schemaless 3.1 field carrying
             // `contentEncoding` transmits the already-encoded string on the wire (OAS 3.1.1), so it
@@ -23563,6 +23574,107 @@ mod tests {
                 format!("/paths/~1sendPositional/post/requestBody/content/multipart~1mixed/prefixEncoding/{index}")
             ))
         );
+    }
+
+    /// In OpenAPI 3.1 and later a typeless `enum` or `const` of strings carrying `contentEncoding` is the already-encoded string a `type: string` one is, so it keeps `application/octet-stream` with a text payload and no upload, perhaps beside `null`, while a typeless number set carrying it stays `text/plain` with its scalar, as a typed integer does.
+    /// In OpenAPI 3.0, where `contentEncoding` is no keyword, every set is `text/plain` as its typed twin is.
+    #[test]
+    fn a_typeless_string_set_with_content_encoding_is_sent_by_name_as_its_typed_twin_is() {
+        for version in ["3.0.4", "3.1.2", "3.2.0"] {
+            let typed_nullable_string = if version == "3.0.4" {
+                json!({ "type": "string", "nullable": true, "enum": ["aGk=", null], "contentEncoding": "base64" })
+            } else {
+                json!({ "type": ["string", "null"], "enum": ["aGk=", null], "contentEncoding": "base64" })
+            };
+            let mut properties = json!({
+                    "typelessString": { "enum": ["aGk="], "contentEncoding": "base64" },
+                    "typedString": { "type": "string", "enum": ["aGk="], "contentEncoding": "base64" },
+                    "typelessNullableString": { "enum": ["aGk=", null], "contentEncoding": "base64" },
+                    "typedNullableString": typed_nullable_string,
+                    "typelessNumber": { "enum": [1, 2], "contentEncoding": "base64" },
+                    "typedInteger": { "type": "integer", "enum": [1, 2], "contentEncoding": "base64" }
+            });
+            if version != "3.0.4" {
+                properties["typelessConst"] =
+                    json!({ "const": "aGk=", "contentEncoding": "base64" });
+                // A set listing a number beside its strings is no encoded string, as a typed string or integer is not.
+                properties["typelessMixed"] =
+                    json!({ "enum": ["aGk=", 1], "contentEncoding": "base64" });
+                properties["typedMixed"] = json!({ "type": ["string", "integer"], "enum": ["aGk=", 1], "contentEncoding": "base64" });
+            }
+            let document = form_parts_document(version, properties, json!({}));
+            let (requests, _, diagnostics) = form_part_plans(&document);
+            let sent = requests
+                .iter()
+                .map(|(name, field)| format!("{name}: {}", sent_summary(field)))
+                .collect::<Vec<_>>();
+            let encoded = if version == "3.0.4" {
+                "[\"text/plain\"] [Text] wrapped=false upload=false scalar=None"
+            } else {
+                "[\"application/octet-stream\"] [Text] wrapped=false upload=false scalar=None"
+            };
+            let number = "[\"text/plain\"] [Text] wrapped=false upload=false scalar=Some(Number)";
+            let mut expected = vec![
+                ("typedInteger", number),
+                ("typedNullableString", encoded),
+                ("typedString", encoded),
+                ("typelessNullableString", encoded),
+                ("typelessNumber", number),
+                ("typelessString", encoded),
+            ];
+            if version != "3.0.4" {
+                let mixed = "[\"text/plain\"] [Text] wrapped=false upload=false scalar=Some(NumberOrString)";
+                expected.insert(1, ("typedMixed", mixed));
+                expected.insert(4, ("typelessConst", encoded));
+                expected.insert(5, ("typelessMixed", mixed));
+            }
+            assert_eq!(
+                sent,
+                expected
+                    .into_iter()
+                    .map(|(name, summary)| format!("{name}: {summary}"))
+                    .collect::<Vec<_>>(),
+                "{version}"
+            );
+            assert_eq!(diagnostics, vec![], "{version}");
+        }
+    }
+
+    /// An OpenAPI 3.2 typeless string set carrying `contentEncoding` keeps the `application/octet-stream` of the already-encoded string by position and streamed by `itemSchema`, as its typed twin does, while a typeless number set carrying it stays `text/plain` like a typed integer.
+    #[test]
+    fn an_openapi_3_2_typeless_string_set_with_content_encoding_is_sent_by_position_and_streamed_as_its_typed_twin_is()
+     {
+        let typeless = json!({ "enum": ["aGk="], "contentEncoding": "base64" });
+        let typed = json!({ "type": "string", "enum": ["aGk="], "contentEncoding": "base64" });
+        let positional = json!({ "multipart/mixed": {
+            "schema": { "type": "array", "prefixItems": [
+                typeless,
+                typed,
+                { "enum": [1, 2], "contentEncoding": "base64" },
+                { "type": "integer", "enum": [1, 2], "contentEncoding": "base64" }
+            ], "items": false }
+        } });
+        let operations = [
+            ("sendPositional", positional),
+            (
+                "sendStream",
+                json!({ "multipart/mixed": { "itemSchema": typeless } }),
+            ),
+            (
+                "sendTypedStream",
+                json!({ "multipart/mixed": { "itemSchema": typed } }),
+            ),
+        ];
+        let document = operation_document(&operations);
+        let (bodies, diagnostics) = positional_bodies(&document);
+        let sent = |id: &str| sent_summaries(bodies[id].as_ref());
+        let encoded =
+            "[\"application/octet-stream\"] [Text] wrapped=false upload=false scalar=None";
+        let number = "[\"text/plain\"] [Text] wrapped=false upload=false scalar=Some(Number)";
+        assert_eq!(sent("sendPositional"), [encoded, encoded, number, number]);
+        assert_eq!(sent("sendStream"), [encoded]);
+        assert_eq!(sent("sendTypedStream"), [encoded]);
+        assert_eq!(diagnostics, vec![]);
     }
 
     #[test]
