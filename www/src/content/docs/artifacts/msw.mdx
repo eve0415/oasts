@@ -73,7 +73,7 @@ A `ReadableStream` there is read as a source of parts, so bytes you have already
 The `contentType` you name is the declared key, a declared `boundary` included, which selects the framing and is never sent as written.
 A part whose listed media is a concrete `multipart/*` type with nothing for the kernel to frame takes a multipart body you framed, and the `contentType` you name for it must carry that body's boundary, one RFC 2046 §5.1.1 allows, as the client requires of such a request part.
 A number or boolean text part is written as `String(value)`, as the client writes one.
-A source with no part, a part carrying the boundary, a part whose `contentType` for a multipart body you framed names no boundary, or one RFC 2046 §5.1.1 does not allow, a part missing a required header and a `NaN`, `Infinity` or `-Infinity` in a text part error the response body after the parts before it, and an `itemSchema` that admits no part gets an `OASTS6210` warning.
+A source with no part, a part carrying the boundary, a part whose `contentType` for a multipart body you framed names no boundary, or one RFC 2046 §5.1.1 does not allow, a part missing a required header and a `NaN`, `Infinity` or `-Infinity` in a text part error the response body after the parts before it, and an `itemSchema` that admits no part, or only `null` under any media, JSON included, gets an `OASTS6210` warning.
 
 ## No mock data
 
