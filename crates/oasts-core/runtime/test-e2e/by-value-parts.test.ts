@@ -3,6 +3,7 @@
 // A response part is read under its own Content-Type, which a 3.2 Encoding Object restricts to the media it lists plus `application/json`, and a 3.2 multipart stream plans each of its parts the same way.
 // A request part admitting only objects whose Encoding Object declares `text/plain` is sent as `application/json`, and the MSW handler still reads one labelled `text/plain` as JSON.
 // A part admitting a number and an object that lists only text media admits `application/json` beside them, so its caller names JSON for an object.
+// A union admitting only an object or a list that lists text beside another media type is sent as JSON under that other media type, as an object is.
 // One 3.2 and one 3.0 document carry every operation, generated once per version for the client and once for the MSW handlers.
 //
 // Generated modules cross the dynamic-import boundary as `unknown` and are narrowed with the harness guards, so no generated symbol is imported at type-check time.
@@ -82,7 +83,7 @@ const RECEIVE_EXTRA_PROPERTIES = `
                       - 1
                       - a: 1`;
 
-// A request part admitting only objects, declared as text, which has no form for them, and one admitting a number or an object, listed under text media only.
+// A request part admitting only objects, declared as text, which has no form for them, one admitting a number or an object, listed under text media only, and one admitting only an object or a list, listed under text and image media.
 const SEND_META = `
                 meta:
                   type: object
@@ -93,11 +94,15 @@ const SEND_META = `
                   anyOf:
                     - type: integer
                     - $ref: '#/components/schemas/Obj'
+                pictured:
+                  $ref: '#/components/schemas/ObjOrList'
             encoding:
               meta:
                 contentType: text/plain
               texts:
-                contentType: text/plain, text/csv`;
+                contentType: text/plain, text/csv
+              pictured:
+                contentType: text/plain, image/png`;
 
 const STREAM_PATH = `
   /stream:
@@ -136,6 +141,18 @@ const STREAM_PATH = `
                 anyOf:
                   - type: integer
                   - $ref: '#/components/schemas/Obj'
+              itemEncoding:
+                contentType: text/plain, image/png
+  /stream-pictured:
+    get:
+      operationId: streamPictured
+      responses:
+        '200':
+          description: Streamed objects and lists listed under text and image media.
+          content:
+            multipart/mixed:
+              itemSchema:
+                $ref: '#/components/schemas/ObjOrList'
               itemEncoding:
                 contentType: text/plain, image/png`;
 
@@ -177,6 +194,12 @@ components:
       properties:
         a:
           type: integer
+    ObjOrList:
+      anyOf:
+        - $ref: '#/components/schemas/Obj'
+        - type: array
+          items:
+            type: integer
 `;
 }
 
@@ -218,6 +241,8 @@ type StreamOperations = {
   readonly streamMetaHandler: ExportedFunction;
   readonly streamListed: ExportedFunction;
   readonly streamListedHandler: ExportedFunction;
+  readonly streamPictured: ExportedFunction;
+  readonly streamPicturedHandler: ExportedFunction;
 };
 
 const harness = createScriptedServer();
@@ -327,6 +352,14 @@ before(async () => {
               streamListedHandler: requiredFunction(
                 await load(`v${version}/generated-msw/msw/handlers/streamlisted.ts`),
                 "streamListedHandler",
+              ),
+              streamPictured: requiredFunction(
+                await load(`${client}/streampictured.ts`),
+                "streamPictured",
+              ),
+              streamPicturedHandler: requiredFunction(
+                await load(`v${version}/generated-msw/msw/handlers/streampictured.ts`),
+                "streamPicturedHandler",
               ),
             }
           : undefined,
@@ -813,3 +846,85 @@ for (const version of VERSIONS) {
     assert.deepEqual(bodies, [{ texts: 5 }, { texts: { a: 1 } }]);
   });
 }
+
+for (const version of VERSIONS) {
+  test(`${version}: a part admitting only an object or a list, listed under text and image media, is sent as JSON under image/png`, async () => {
+    const { createTransport, sendParts } = operationsFor(version);
+    const transport = createTransport({ baseUrl });
+    scriptRoute("POST", "/send", { status: 204 });
+
+    const object = requiredRecord(
+      await sendParts(transport, { body: { pictured: { a: 1 } } }),
+      "object",
+    );
+    const list = requiredRecord(await sendParts(transport, { body: { pictured: [1, 2] } }), "list");
+
+    assert.equal(object.outcome, 204);
+    assert.equal(list.outcome, 204);
+    assert.equal(requests.length, 2);
+    assert.deepEqual(parseParts(harness.requiredRequest(0)), [
+      { name: "pictured", contentType: "image/png", body: '{"a":1}' },
+    ]);
+    assert.deepEqual(parseParts(harness.requiredRequest(1)), [
+      { name: "pictured", contentType: "image/png", body: "[1,2]" },
+    ]);
+  });
+
+  test(`${version}: the generated MSW handler resolves a part admitting only an object or a list to the value under image/png`, async () => {
+    const { createTransport, sendParts } = operationsFor(version);
+    const bodies: unknown[] = [];
+    const handler = recordingSendHandler(version, bodies);
+    const transport = createTransport({ baseUrl: MSW_BASE, fetch: serve(handler) });
+
+    for (const pictured of [{ a: 1 }, [1, 2]]) {
+      const result = requiredRecord(await sendParts(transport, { body: { pictured } }), "result");
+      assert.equal(result.outcome, 204);
+    }
+    const framedObject = await postFramed(
+      handler,
+      'Content-Type: image/png\r\n\r\n{"a":2}',
+      "pictured",
+    );
+    const framedList = await postFramed(handler, "Content-Type: image/png\r\n\r\n[3]", "pictured");
+
+    assert.equal(framedObject, 204);
+    assert.equal(framedList, 204);
+    assert.deepEqual(bodies, [
+      { pictured: { a: 1 } },
+      { pictured: [1, 2] },
+      { pictured: { a: 2 } },
+      { pictured: [3] },
+    ]);
+  });
+}
+
+test("3.2: a multipart stream of objects and lists listed under text and image media is sent by MSW as JSON under image/png and reaches the client", async () => {
+  const { createTransport } = operationsFor("3.2");
+  const { streamPictured, streamPicturedHandler } = streamOperations();
+  const handler = streamPicturedHandler(
+    (input: unknown) =>
+      requiredFunction(
+        input,
+        "respond",
+      )({
+        match: 200,
+        status: 200,
+        contentType: "multipart/mixed",
+        body: [{ a: 1 }, [1, 2]],
+      }),
+    { baseUrl: MSW_BASE },
+  );
+
+  const served = serve(handler);
+  const result = requiredRecord(
+    await streamPictured(createTransport({ baseUrl: MSW_BASE, fetch: served }), {}),
+    "streamPictured result",
+  );
+  assert.equal(result.outcome, 200);
+  const items = await streamedItems(result.data);
+  const raw = await (await served(new Request(`${MSW_BASE}/stream-pictured`))).text();
+
+  assert.deepEqual(items, [{ a: 1 }, [1, 2]]);
+  assert.match(raw, /content-type: image\/png\r\n\r\n\{"a":1\}\r\n/iu);
+  assert.match(raw, /content-type: image\/png\r\n\r\n\[1,2\]\r\n/iu);
+});

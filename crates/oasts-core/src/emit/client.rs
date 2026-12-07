@@ -10834,7 +10834,7 @@ mod tests {
             ],
         );
         let content = emit_validated_operation(document, "upload", true, false);
-        // Only the first four parts change: an XML, SVG or YAML part is text, a range that can match JSON or text is not binary-only, nor a list mixing text with bytes, an encoded string, an urlencoded or multipart part, or an array nested in an array property.
+        // Only the first four parts change: an XML, SVG or YAML part is text, a range that can match JSON or text is not binary-only, nor a list mixing text with bytes, an encoded string, an urlencoded or multipart part, or an array nested in an array property, which is sent as JSON under its declared media as an array part is.
         assert!(
             content.contains(
                 r#"export type UploadInput = {
@@ -10878,7 +10878,7 @@ mod tests {
     { name: "encoded", required: false, repeated: false, wrapper: false, payload: "text", contentType: { kind: "fixed", value: "image/png" }, filename: false },
     { name: "form", required: false, repeated: false, wrapper: false, payload: "text", contentType: { kind: "fixed", value: "application/x-www-form-urlencoded" }, filename: false },
     { name: "bundle", required: false, repeated: false, wrapper: false, payload: "text", contentType: { kind: "fixed", value: "multipart/mixed" }, filename: false },
-    { name: "grid", required: false, repeated: true, wrapper: false, payload: "text", contentType: { kind: "fixed", value: "image/png" }, filename: false },
+    { name: "grid", required: false, repeated: true, wrapper: false, payload: "json", contentType: { kind: "fixed", value: "image/png" }, filename: false },
   ]),"#
             ),
             "descriptor mismatch:\n{content}"

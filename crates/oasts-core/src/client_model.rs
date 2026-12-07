@@ -3488,7 +3488,7 @@ fn text_media_outcome(forms: PartForms, media: &PartMediaPlan) -> TextMediaOutco
 
 /// The media a request sends a content-serialized field under, as `sent_part_media` plans them.
 struct SentPartMedia {
-    /// The media `content_field_parts` planned, with the `text/*` media types the objects and arrays of a part cannot take dropped, or `application/json` admitted beside them (`text_media_outcome`).
+    /// The media `content_field_parts` planned, with the `text/*` media types the objects and arrays of a part cannot take dropped, or `application/json` admitted beside them (`text_media_outcome`), and a part admitting only objects or arrays carried as JSON under every other media type.
     media: PartMediaPlan,
     /// The dropped `text/*` media types, which the receiving side still admits as JSON.
     json_aliases: Vec<String>,
@@ -3514,13 +3514,21 @@ fn sent_part_media(
     } else {
         content_part_forms(part_schema(schema, position, projector), &media, projector)
     };
-    let (media, json_aliases) = match text_media_outcome(forms, &media) {
+    let (mut media, json_aliases) = match text_media_outcome(forms, &media) {
         TextMediaOutcome::ObjectOnly { .. } | TextMediaOutcome::Dropped { .. } => {
             without_text_media(media)
         }
         TextMediaOutcome::MixedListed { .. } => (with_json_media(media), Vec::new()),
         TextMediaOutcome::Unaffected | TextMediaOutcome::MixedByValue { .. } => (media, Vec::new()),
     };
+    if forms == PartForms::StructuredOnly {
+        // `content_payload_kind` reads a union such as `anyOf: [object, array]` by its node, not by the values it admits, so under a media type that is not text it would plan text no object or array has.
+        for (value, payload) in media.values.iter().zip(media.payloads.iter_mut()) {
+            if !is_text_media(value) {
+                *payload = PayloadKind::Json;
+            }
+        }
+    }
     SentPartMedia {
         media,
         json_aliases,
@@ -23126,6 +23134,8 @@ mod tests {
     fn a_request_part_admitting_only_objects_or_arrays_is_sent_as_json_under_a_declared_text_media()
     {
         let obj = || json!({ "$ref": "#/components/schemas/Obj" });
+        let object_or_list =
+            || json!({ "anyOf": [obj(), { "type": "array", "items": { "type": "integer" } }] });
         for version in ["3.0.4", "3.1.2", "3.2.0"] {
             let nullable_object = if version == "3.0.4" {
                 json!({ "allOf": [obj()], "nullable": true })
@@ -23142,7 +23152,12 @@ mod tests {
                     "metaRange": obj(),
                     "metaRangeLeft": obj(),
                     "metaXml": obj(),
-                    "nullableMeta": nullable_object,
+                    "nullableMeta": nullable_object.clone(),
+                    "unionImage": object_or_list(),
+                    "nullableImage": nullable_object.clone(),
+                    "nullableTags": { "type": "array", "items": nullable_object.clone() },
+                    "unionXml": object_or_list(),
+                    "nullableXml": nullable_object,
                     "tags": { "type": "array", "items": obj() },
                     "styled": obj()
                 }),
@@ -23155,6 +23170,11 @@ mod tests {
                     "metaRangeLeft": { "contentType": "text/*, application/xml" },
                     "metaXml": { "contentType": "application/xml" },
                     "nullableMeta": { "contentType": "text/plain" },
+                    "unionImage": { "contentType": "text/plain, image/png" },
+                    "nullableImage": { "contentType": "text/plain, image/png" },
+                    "nullableTags": { "contentType": "text/plain, image/png" },
+                    "unionXml": { "contentType": "application/xml" },
+                    "nullableXml": { "contentType": "application/xml" },
                     "tags": { "contentType": "text/plain" },
                     "styled": { "contentType": "text/plain", "style": "form" }
                 }),
@@ -23175,6 +23195,9 @@ mod tests {
                     "[\"application/json\"] [Json] wrapped=false upload=false scalar=None json_aliases={aliases} decoded=Schema"
                 )
             };
+            // A union admitting only objects or arrays takes JSON under the media left beside its dropped text media, or under the one it declares, as a plain object does.
+            let image = "[\"image/png\"] [Json] wrapped=false upload=false scalar=None json_aliases=[\"text/plain\"] decoded=Schema";
+            let xml = "[\"application/xml\"] [Json] wrapped=false upload=false scalar=None decoded=Schema";
             // OpenAPI 3.0 ignores RFC 6570 fields on a multipart part (OASTS5111), so its `contentType` applies there.
             let styled = if version == "3.0.4" {
                 json("[\"text/plain\"]")
@@ -23190,17 +23213,24 @@ mod tests {
                     format!("metaRange: {}", json("[\"text/*\"]")),
                     "metaRangeLeft: [\"application/xml\"] [Json] wrapped=false upload=false scalar=None json_aliases=[\"text/*\"] decoded=Schema".to_owned(),
                     format!("metaTexts: {}", json("[\"text/plain\", \"text/csv\"]")),
-                    "metaXml: [\"application/xml\"] [Json] wrapped=false upload=false scalar=None decoded=Schema".to_owned(),
+                    format!("metaXml: {xml}"),
+                    format!("nullableImage: {image}"),
                     format!("nullableMeta: {}", json("[\"text/plain\"]")),
+                    format!("nullableTags: {image}"),
+                    format!("nullableXml: {xml}"),
                     format!("styled: {styled}"),
                     format!("tags: {}", json("[\"text/plain\"]")),
+                    format!("unionImage: {image}"),
+                    format!("unionXml: {xml}"),
                 ],
                 "{version}"
             );
             // A response part keeps decoding as JSON under its declared text media (OASTS5114), which only OpenAPI 3.2 reads.
             let received = responses
                 .iter()
-                .filter(|(name, _)| ["meta", "metaList", "tags"].contains(&name.as_str()))
+                .filter(|(name, _)| {
+                    ["meta", "metaList", "tags", "unionImage", "unionXml"].contains(&name.as_str())
+                })
                 .map(|(name, shape)| format!("{name}: {}", received_summary(shape)))
                 .collect::<Vec<_>>();
             assert_eq!(
@@ -23208,7 +23238,9 @@ mod tests {
                 [
                     "meta: json [] scalar=None decoded=Schema",
                     "metaList: json [] scalar=None decoded=Schema",
-                    "tags: json [] scalar=None decoded=Schema"
+                    "tags: json [] scalar=None decoded=Schema",
+                    "unionImage: json [] scalar=None decoded=Schema",
+                    "unionXml: json [] scalar=None decoded=Schema"
                 ],
                 "{version}"
             );
@@ -23253,6 +23285,9 @@ mod tests {
                 declares("metaRange", "text/*"),
                 lists("metaRangeLeft", "text/*", true),
                 declares("nullableMeta", "text/plain"),
+                lists("unionImage", "text/plain", true),
+                lists("nullableImage", "text/plain", true),
+                lists("nullableTags", "text/plain", true),
                 declares("tags", "text/plain"),
             ];
             if version == "3.0.4" {
@@ -23286,6 +23321,9 @@ mod tests {
                     "metaRange",
                     "metaRangeLeft",
                     "nullableMeta",
+                    "unionImage",
+                    "nullableImage",
+                    "nullableTags",
                     "tags",
                 ] {
                     expected_others.push(format!(
