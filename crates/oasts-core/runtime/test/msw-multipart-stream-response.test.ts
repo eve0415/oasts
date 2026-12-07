@@ -678,7 +678,76 @@ describe("MSW multipart stream parts whose resolver selects the media", () => {
       );
     }
   });
+
+  test("a multipart type a resolver names under a range or `*/*` must name the boundary of its body, against the shared boundary vectors", async () => {
+    for (const part of [
+      rangedStreamPart("multipart/*", "text"),
+      rangedStreamPart("*/*", "binary"),
+    ]) {
+      const body = part.payload === "text" ? "x" : ENCODER.encode("x");
+      const admitted = part.contentType.admitted[0];
+      for (const vector of MULTIPART_BOUNDARY_VECTORS) {
+        // Quoted, so the media-type parser reads every vector's boundary, an inner space included; a value it still cannot read is refused before the boundary rule sees it.
+        const quoted = vector.boundary.replaceAll(/["\\]/gu, "\\$&");
+        const contentType = `multipart/related; boundary="${quoted}"`;
+        const sent = encoded(part, [{ body, contentType }]);
+        if (vector.valid) {
+          assert.match(
+            await sent,
+            /^--frame\r\nContent-Type: multipart\/related; boundary=/u,
+            `${admitted}: ${vector.description}`,
+          );
+          continue;
+        }
+        await assert.rejects(
+          sent,
+          (error: unknown) =>
+            error instanceof TypeError &&
+            [
+              "multipart stream part 0 contentType must name a valid boundary of the multipart body it carries",
+              "multipart stream part 0 contentType must be a well-formed concrete media type",
+            ].includes(error.message),
+          `${admitted}: ${vector.description}`,
+        );
+      }
+      await assert.rejects(
+        encoded(part, [{ body, contentType: "multipart/related" }]),
+        new TypeError(
+          "multipart stream part 0 contentType must name a valid boundary of the multipart body it carries",
+        ),
+        admitted,
+      );
+    }
+    // A type that is not multipart needs no boundary under `*/*`, and an exact match of a concrete multipart media the part does not mark takes the type as declared.
+    assert.equal(
+      await encoded(rangedStreamPart("*/*", "binary"), [
+        { body: ENCODER.encode("x"), contentType: "application/octet-stream" },
+      ]),
+      "--frame\r\nContent-Type: application/octet-stream\r\n\r\nx\r\n--frame--",
+    );
+    const unmarked = {
+      naming: { kind: "unnamed" },
+      wrapper: true,
+      payload: "text",
+      payloads: ["text", "text"],
+      contentType: { kind: "selected", admitted: ["multipart/mixed", "multipart/*"] },
+    } as const satisfies MultipartStreamPartDescriptor;
+    assert.equal(
+      await encoded(unmarked, [{ body: "x", contentType: "multipart/mixed" }]),
+      "--frame\r\nContent-Type: multipart/mixed\r\n\r\nx\r\n--frame--",
+    );
+  });
 });
+
+/** A streamed part a resolver selects under the one media `admitted`, carried as `payload`. */
+const rangedStreamPart = (admitted: string, payload: "text" | "binary") =>
+  ({
+    naming: { kind: "unnamed" },
+    wrapper: true,
+    payload,
+    payloads: [payload],
+    contentType: { kind: "selected", admitted: [admitted] },
+  }) as const satisfies MultipartStreamPartDescriptor;
 
 type PulledStream = {
   readonly stream: ReadableStream<unknown>;

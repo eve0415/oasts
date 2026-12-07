@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 
 import { requestFailure } from "./result-narrowing.ts";
+import { MULTIPART_BOUNDARY_VECTORS } from "./vectors-multipart-boundary.ts";
 import {
   createTransport,
   discriminatedBody,
@@ -843,6 +844,118 @@ describe("a part carrying a multipart body oasts does not frame", () => {
     assert.equal(
       await encodeFailure(byName, {
         archive: { body: new Blob([framed]), contentType: "multipart/mixed" },
+      }),
+      "contentType must name a valid boundary of the multipart body it carries",
+    );
+  });
+});
+
+/** A plan of one positional part admitting `admitted`, each under `payload`. */
+const rangedPlan = (admitted: readonly string[], payload: "text" | "binary") =>
+  ({
+    prefix: [
+      {
+        naming: { kind: "unnamed" },
+        payload,
+        contentType: { kind: "selected", admitted },
+        payloads: admitted.map(() => payload),
+        wrapper: true,
+      },
+    ],
+    rest: null,
+    required: 1,
+  }) as const satisfies PositionalMultipartPlan;
+
+describe("a multipart part sent under a range", () => {
+  const framed = "--in--";
+
+  test("names a boundary RFC 2046 allows under `multipart/*` and `*/*`, against the shared boundary vectors", async () => {
+    for (const [plan, body] of [
+      [rangedPlan(["text/plain", "multipart/*"], "text"), framed],
+      [rangedPlan(["*/*"], "binary"), new Blob([framed])],
+    ] as const) {
+      const encoded = positionalMultipartBody(plan, "multipart/mixed");
+      const admitted = plan.prefix[0].contentType.admitted.join(", ");
+      for (const vector of MULTIPART_BOUNDARY_VECTORS) {
+        // Quoted, so the media-type parser reads every vector's boundary, an inner space included; a value it still cannot read is refused before the boundary rule sees it.
+        const quoted = vector.boundary.replaceAll(/["\\]/gu, "\\$&");
+        const contentType = `multipart/related; boundary="${quoted}"`;
+        if (vector.valid) {
+          const request = await sent(encoded, [{ body, contentType }]);
+          assert.match(
+            request.text,
+            /\r\nContent-Type: multipart\/related; boundary=/u,
+            `${admitted}: ${vector.description}`,
+          );
+          continue;
+        }
+        assert.ok(
+          [
+            "contentType must name a valid boundary of the multipart body it carries",
+            "contentType must be a well-formed concrete media type",
+          ].includes(await encodeFailure(encoded, [{ body, contentType }])),
+          `${admitted}: ${vector.description}`,
+        );
+      }
+      assert.equal(
+        await encodeFailure(encoded, [{ body, contentType: "multipart/related" }]),
+        "contentType must name a valid boundary of the multipart body it carries",
+        admitted,
+      );
+    }
+  });
+
+  test("still sends a type that is not multipart, and a concrete multipart media the part does not mark, as the caller names them", async () => {
+    const anyType = positionalMultipartBody(rangedPlan(["*/*"], "binary"), "multipart/mixed");
+    const request = await sent(anyType, [
+      { body: new Blob([framed]), contentType: "application/octet-stream" },
+    ]);
+    assert.match(request.text, /\r\nContent-Type: application\/octet-stream\r\n\r\n--in--\r\n/u);
+    // Before OpenAPI 3.2 a part that is not an upload keeps its declared multipart media type unmarked; the exact match wins over the range and takes no boundary.
+    const unmarked = positionalMultipartBody(
+      rangedPlan(["multipart/mixed", "multipart/*"], "text"),
+      "multipart/mixed",
+    );
+    const bare = await sent(unmarked, [{ body: framed, contentType: "multipart/mixed" }]);
+    assert.match(bare.text, /\r\nContent-Type: multipart\/mixed\r\n\r\n--in--\r\n/u);
+    const fixed = multipartBody([
+      {
+        name: "archive",
+        required: true,
+        repeated: false,
+        wrapper: false,
+        payload: "text",
+        contentType: { kind: "fixed", value: "multipart/mixed" },
+        filename: false,
+      },
+    ]);
+    const named = await sent(fixed, { archive: framed });
+    assert.match(named.text, /\r\nContent-Type: multipart\/mixed\r\n\r\n--in--\r\n/u);
+  });
+
+  test("names the boundary for a part by name too", async () => {
+    const byName = multipartBody([
+      {
+        name: "archive",
+        required: true,
+        repeated: false,
+        wrapper: true,
+        payload: "text",
+        contentType: { kind: "selected", admitted: ["multipart/*"] },
+        payloads: ["text"],
+        filename: false,
+      },
+    ]);
+    const request = await sent(byName, {
+      archive: { body: framed, contentType: "multipart/related; boundary=in" },
+    });
+    assert.match(
+      request.text,
+      /\r\nContent-Type: multipart\/related; boundary=in\r\n\r\n--in--\r\n/u,
+    );
+    assert.equal(
+      await encodeFailure(byName, {
+        archive: { body: framed, contentType: "multipart/related" },
       }),
       "contentType must name a valid boundary of the multipart body it carries",
     );
