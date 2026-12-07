@@ -4476,6 +4476,18 @@ fn multipart_response_shape(
     } else {
         (MultipartResponsePayload::Selected, None)
     };
+    // Before OpenAPI 3.2 a response part is the server's framed bytes only where it decodes as bytes, as an upload does on the request side.
+    report_caller_framed_boundary(
+        encoding,
+        (
+            version,
+            framing,
+            payload == MultipartResponsePayload::Binary,
+        ),
+        label,
+        "server",
+        sink,
+    );
     let nested = nested_response_parts(
         part_schema(schema, position, projector),
         encoding,
@@ -4722,6 +4734,49 @@ fn report_unframed_multipart(
                 CODE_MULTIPART_PART_UNFRAMED,
                 format!(
                     "multipart part {label} declares the multipart media type '{value}' but no nested encoding, prefixEncoding or itemEncoding, which oasts needs to frame its parts, so under that media type the part is sent and decoded as bytes"
+                ),
+                &encoding.source,
+                Severity::Warning,
+            ),
+        );
+    }
+}
+
+/// Reports each declared `multipart/*` media type of a part that names a `boundary` parameter, where the part's sender frames that media's body (`caller_framed_multipart_media`), so the declared boundary is ignored for the one the sender names in the part's `contentType`.
+/// `part` is the OpenAPI version, the part's framing and whether it is sent as bytes; `sender` names who frames the body, the request's sender or a response's server.
+fn report_caller_framed_boundary(
+    encoding: Option<&EncodingObject>,
+    part: (OasVersion, FieldFraming, bool),
+    label: &str,
+    sender: &str,
+    sink: &mut DiagnosticSink,
+) {
+    let (version, framing, binary_upload) = part;
+    let Some((encoding, declared)) = encoding
+        .and_then(|encoding| Some((encoding, encoding.content_type.as_deref()?)))
+        .filter(|(_, declared)| {
+            declared.iter().any(|value| {
+                value
+                    .as_bytes()
+                    .windows(b"boundary".len())
+                    .any(|window| window.eq_ignore_ascii_case(b"boundary"))
+            })
+        })
+    else {
+        return;
+    };
+    let marked = caller_framed_multipart_media(encoding, declared, version, framing, binary_upload);
+    for (value, _) in declared
+        .iter()
+        .zip(&marked)
+        .filter(|(value, marked)| **marked && crate::media::declares_parameter(value, "boundary"))
+    {
+        push_once(
+            sink,
+            source_diagnostic(
+                CODE_MULTIPART_BOUNDARY_IGNORED,
+                format!(
+                    "multipart part {label} declares a boundary parameter on its media type '{value}', which is ignored: the {sender} names the boundary its bytes use in the part's contentType"
                 ),
                 &encoding.source,
                 Severity::Warning,
@@ -6128,15 +6183,24 @@ fn diagnose_nested_part(
     let (source, nested) = match nested_media(schema, encoding, version) {
         NestedMedia::Plain => {
             // A part declaring `style`, `explode` or `allowReserved` is styled text whose `contentType` is ignored, and a binary upload is the caller's bytes under every media type anyway.
-            if !encoding.is_some_and(EncodingObject::has_rfc6570_fields)
-                && !explicit_binary_upload(
-                    schema,
-                    PartPosition::ByPosition,
-                    projector,
-                    &mut HashSet::new(),
-                    &mut HashSet::new(),
-                )
-            {
+            if encoding.is_some_and(EncodingObject::has_rfc6570_fields) {
+                return;
+            }
+            let binary_upload = explicit_binary_upload(
+                schema,
+                PartPosition::ByPosition,
+                projector,
+                &mut HashSet::new(),
+                &mut HashSet::new(),
+            );
+            report_caller_framed_boundary(
+                encoding,
+                (version, framing, binary_upload),
+                label,
+                "sender",
+                sink,
+            );
+            if !binary_upload {
                 let unframed =
                     unframed_multipart_media(schema, encoding, version, framing, projector);
                 report_unframed_multipart(encoding, &unframed, label, sink);
@@ -6154,6 +6218,13 @@ fn diagnose_nested_part(
         &mut HashSet::new(),
     ) {
         report_ignored_nesting(source, NotNested::BinaryUpload, label, sink);
+        report_caller_framed_boundary(
+            Some(source),
+            (version, framing, true),
+            label,
+            "sender",
+            sink,
+        );
         return;
     }
     let nested = match nested {
@@ -21203,6 +21274,184 @@ mod tests {
                 (pointer(1), message("1", "multipart/mixed")),
             ]
         );
+    }
+
+    #[test]
+    fn a_declared_boundary_on_a_part_its_sender_frames_is_reported_as_ignored() {
+        let slot = |schema: Value, content_type: &str| {
+            json!({ "multipart/mixed": {
+                "schema": { "type": "array", "prefixItems": [schema] },
+                "prefixEncoding": [{ "contentType": content_type }]
+            } })
+        };
+        let by_name = |schema: Value, content_type: &str| {
+            json!({ "multipart/form-data": {
+                "schema": { "type": "object", "properties": { "digest": schema } },
+                "encoding": { "digest": { "contentType": content_type } }
+            } })
+        };
+        let binary = || json!({ "type": "string", "format": "binary" });
+        let operations = [
+            (
+                "unconstrained",
+                slot(json!({}), "multipart/mixed; boundary=x"),
+            ),
+            ("upload", slot(binary(), "multipart/mixed; Boundary=x")),
+            (
+                "byteList",
+                slot(binary(), "image/png, multipart/mixed; boundary=x"),
+            ),
+            (
+                "textList",
+                slot(
+                    json!({ "type": "string" }),
+                    "text/plain, multipart/related; boundary=x",
+                ),
+            ),
+            ("byName", by_name(json!({}), "multipart/mixed; boundary=x")),
+            // An upload's nesting is ignored, so its multipart media type stays the caller's bytes.
+            (
+                "nestedUpload",
+                json!({ "multipart/mixed": {
+                    "schema": { "type": "array", "prefixItems": [binary()] },
+                    "prefixEncoding": [{ "contentType": "multipart/mixed; boundary=x", "prefixEncoding": [{}] }]
+                } }),
+            ),
+            // A boundary on a type other than multipart is sent as declared, and one on a multipart type without a boundary parameter says nothing to ignore.
+            ("text", slot(json!({}), "text/plain; boundary=x")),
+            ("bare", slot(binary(), "multipart/mixed; type=a")),
+        ];
+        let message = |label: &str, media: &str, sender: &str| {
+            format!(
+                "multipart part {label} declares a boundary parameter on its media type '{media}', which is ignored: the {sender} names the boundary its bytes use in the part's contentType"
+            )
+        };
+        let ignored = |diagnostics: &[ReportedDiagnostic]| {
+            diagnostics
+                .iter()
+                .filter(|(code, ..)| code == CODE_MULTIPART_BOUNDARY_IGNORED)
+                .map(|(_, severity, pointer, message)| {
+                    (*severity, pointer.clone(), message.clone())
+                })
+                .collect::<Vec<_>>()
+        };
+        let pointer = |id: &str, rest: &str| {
+            format!("/paths/~1{id}/post/requestBody/content/multipart~1{rest}")
+        };
+        let (_, diagnostics) = positional_bodies(&operation_document(&operations));
+        assert_eq!(
+            ignored(&diagnostics),
+            [
+                (
+                    "unconstrained",
+                    "mixed/prefixEncoding/0",
+                    "0",
+                    "multipart/mixed; boundary=x"
+                ),
+                (
+                    "upload",
+                    "mixed/prefixEncoding/0",
+                    "0",
+                    "multipart/mixed; Boundary=x"
+                ),
+                (
+                    "byteList",
+                    "mixed/prefixEncoding/0",
+                    "0",
+                    "multipart/mixed; boundary=x"
+                ),
+                (
+                    "textList",
+                    "mixed/prefixEncoding/0",
+                    "0",
+                    "multipart/related; boundary=x"
+                ),
+                (
+                    "byName",
+                    "form-data/encoding/digest",
+                    "'digest'",
+                    "multipart/mixed; boundary=x"
+                ),
+                (
+                    "nestedUpload",
+                    "mixed/prefixEncoding/0",
+                    "0",
+                    "multipart/mixed; boundary=x"
+                ),
+            ]
+            .map(|(id, rest, label, media)| (
+                Severity::Warning,
+                pointer(id, rest),
+                message(label, media, "sender")
+            ))
+        );
+
+        // Before OpenAPI 3.2 only an upload is the caller's bytes under its multipart media type; a value part is sent under the type as declared, boundary included.
+        let mut earlier = operation_document(&[
+            ("upload", by_name(binary(), "multipart/mixed; boundary=x")),
+            (
+                "value",
+                by_name(json!({ "type": "string" }), "multipart/mixed; boundary=x"),
+            ),
+        ]);
+        for version in ["3.0.3", "3.1.0"] {
+            earlier["openapi"] = json!(version);
+            let (_, diagnostics) = positional_bodies(&earlier);
+            assert_eq!(
+                ignored(&diagnostics),
+                [(
+                    Severity::Warning,
+                    pointer("upload", "form-data/encoding/digest"),
+                    message("'digest'", "multipart/mixed; boundary=x", "sender")
+                )],
+                "{version}"
+            );
+        }
+
+        // A response part the server frames is reported the same way, naming the server.
+        let response = |version: &str, content: Value| {
+            json!({
+                "openapi": version,
+                "info": { "title": "t", "version": "1" },
+                "paths": { "/r": { "get": {
+                    "operationId": "read",
+                    "responses": { "200": { "description": "ok", "content": content } }
+                } } }
+            })
+        };
+        let (_, diagnostics) = response_plans(&response(
+            "3.2.0",
+            slot(json!({}), "text/plain, multipart/mixed; boundary=x"),
+        ));
+        assert_eq!(
+            ignored(&diagnostics),
+            [(
+                Severity::Warning,
+                "/paths/~1r/get/responses/200/content/multipart~1mixed/prefixEncoding/0".to_owned(),
+                message("0", "multipart/mixed; boundary=x", "server")
+            )]
+        );
+        let (_, diagnostics) = response_plans(&response(
+            "3.2.0",
+            by_name(json!({ "type": "string" }), "multipart/mixed; boundary=x"),
+        ));
+        assert_eq!(
+            ignored(&diagnostics),
+            [(
+                Severity::Warning,
+                "/paths/~1r/get/responses/200/content/multipart~1form-data/encoding/digest"
+                    .to_owned(),
+                message("'digest'", "multipart/mixed; boundary=x", "server")
+            )]
+        );
+        // Before OpenAPI 3.2 a form-data response's Encoding Object is not read, so no declared boundary reaches a part.
+        for version in ["3.0.3", "3.1.0"] {
+            let (_, diagnostics) = response_plans(&response(
+                version,
+                by_name(binary(), "multipart/mixed; boundary=x"),
+            ));
+            assert_eq!(ignored(&diagnostics), [], "{version}");
+        }
     }
 
     #[test]
