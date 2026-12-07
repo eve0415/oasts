@@ -7,11 +7,12 @@
 //!
 //! Only `allocs` and `deallocs` are gated by [`compare_keys`]. The loader canonicalizes source
 //! paths into absolute strings, so `allocBytes` — and, via string-capacity growth, `reallocs` —
-//! embed the checkout's absolute path length and differ between two checkouts of the same commit
-//! (measured: two same-machine checkouts agreed on every count but drifted on byte totals).
-//! Allocation and deallocation counts are length-independent, so they are the portable drift
-//! signal; `reallocs`/`allocBytes` stay recorded per stage as same-machine evidence, and
-//! `informational.peakBytes` (a transient heap high-water mark) is likewise never compared.
+//! embed the checkout's absolute path length and differ between two checkouts of the same commit.
+//! Allocation and deallocation counts do not follow the path length unless the path exceeds about
+//! 338 characters. They do follow the rayon thread count and whether a `tsconfig.json` sits above
+//! the checkout, so a baseline holds only where those match. `reallocs`/`allocBytes` stay recorded
+//! per stage as same-machine evidence, and `informational.peakBytes` (a transient heap high-water
+//! mark) is likewise never compared.
 //!
 //! Like `bench/results.yaml` (see `results.rs`), writing merges rather than overwrites: an
 //! `--update` run only measures fixtures present on the machine (large fetched specs are
@@ -23,9 +24,8 @@
 //!
 //! YAML is hand-emitted in strict block style (never flow `{}`/`[]`) so the file stays diffable;
 //! every string is double-quoted for a lossless round-trip through a YAML loader. There are no
-//! timestamps or environment fields anywhere in this file — unlike `results.yaml`, an allocation
-//! count does not depend on when or where it was measured, so `--update` run twice must produce a
-//! byte-identical file.
+//! timestamps or environment fields anywhere in this file, so `--update` run twice under the same
+//! conditions must produce a byte-identical file.
 
 use std::cmp::Ordering as CmpOrdering;
 use std::fmt;

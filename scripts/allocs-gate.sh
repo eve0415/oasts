@@ -3,7 +3,9 @@
 # bench/allocs.yaml pins system-allocator counters per compile stage for every gated
 # (committed: true) fixture in bench/manifest.yaml. Only allocs/deallocs counts are compared:
 # byte totals and realloc counts embed the checkout's absolute path length (the loader
-# canonicalizes source paths), so they are recorded as evidence but not gated. A count mismatch
+# canonicalizes source paths), so they are recorded as evidence but not gated. The gated counts
+# do not follow the path (short of about 338 characters) but do follow the rayon thread count and
+# a tsconfig.json above the checkout, so the baseline holds only where those match. A count mismatch
 # means the oasts-core compile pipeline's allocation behavior changed — a real regression (or
 # a genuine, reviewable improvement) that must be re-recorded with `--update`, never silently
 # absorbed.

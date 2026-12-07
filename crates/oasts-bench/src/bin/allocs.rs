@@ -5,8 +5,9 @@
 //! allocs/reallocs/deallocs/bytes per stage plus one peak-live-bytes figure per key. `--update`
 //! measures every present, non-`cloudflare-3.0` fixture and merges the result into the committed
 //! `bench/allocs.yaml`; `--check` re-measures only the manifest's gated (`committed: true`) keys
-//! and fails on any alloc/dealloc-count drift from that file (byte and realloc counters are
-//! path-length-dependent and stay ungated — see `alloc_track`) — see `scripts/allocs-gate.sh`.
+//! and fails on any alloc/dealloc-count drift from that file (byte and realloc counters follow the
+//! checkout's path length and stay ungated, and the gated counts follow the rayon thread count —
+//! see `alloc_track`) — see `scripts/allocs-gate.sh`.
 //!
 //! Modeled on oxc's `tasks/track_memory_allocations`: a counting global allocator, a per-stage
 //! committed snapshot, and a hard drift gate. Unlike oxc, `oasts-core` allocates only through
