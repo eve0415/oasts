@@ -27,6 +27,7 @@ import {
 } from "../transport.ts";
 import {
   SCALAR_RECEIVE_ACCEPTED,
+  SCALAR_RECEIVE_NEVER,
   SCALAR_RECEIVE_REFUSED,
   SCALAR_SEND_ACCEPTED,
   SCALAR_SEND_REFUSED,
@@ -339,6 +340,18 @@ describe("the scalar part receive vectors", () => {
       );
     });
   }
+
+  for (const vector of SCALAR_RECEIVE_NEVER) {
+    test(`never ${JSON.stringify(vector.text)} fails to decode`, () => {
+      const message = decodeFailure(() =>
+        decodeNamed(
+          [{ name: "value", payload: "text", scalar: vector.kind, repeated: false }],
+          wire([named("value", vector.text)]),
+        ),
+      );
+      assert.equal(message, 'multipart part "value" admits no value a text part decodes to');
+    });
+  }
 });
 
 describe("a scalar text part received", () => {
@@ -583,4 +596,116 @@ describe("a scalar text part received", () => {
       );
     });
   }
+});
+
+// A text part never decodes to `null`: a part whose schema admits only null or nothing carries the kind `never`, which refuses every text, while a JSON media beside it still parses `null`.
+describe("a text part whose schema admits no value a text part decodes to", () => {
+  test("by position fails to decode, naming the part's index, after the parts before it decoded", () => {
+    const message = decodeFailure(() =>
+      decodePositionalMultipartResponse(
+        wire([
+          { headers: [], body: "1" },
+          { headers: [], body: "null" },
+        ]),
+        [["boundary", BOUNDARY]],
+        {
+          prefix: [
+            { naming: { kind: "unnamed" }, payload: "text", scalar: "number" },
+            { naming: { kind: "unnamed" }, payload: "text", scalar: "never" },
+          ],
+          rest: null,
+          required: 2,
+        },
+      ),
+    );
+    assert.equal(message, "multipart part 1 admits no value a text part decodes to");
+  });
+
+  const NULL_PICKED = {
+    name: "picked",
+    payload: "selected",
+    admitted: ["application/json", "text/plain"],
+    payloads: ["json", "text"],
+    scalar: "never",
+    repeated: false,
+  } as const satisfies MultipartResponsePartPlan;
+
+  test("under a list mixing JSON and text, parses JSON null and refuses the text and an undeclared Content-Type", () => {
+    assert.deepEqual(
+      decodeNamed([NULL_PICKED], wire([picked(["Content-Type: application/json"], "null")])),
+      { picked: null },
+    );
+    assert.equal(
+      decodeFailure(() =>
+        decodeNamed([NULL_PICKED], wire([picked(["Content-Type: text/plain"], "null")])),
+      ),
+      'multipart part "picked" admits no value a text part decodes to',
+    );
+    assert.equal(
+      decodeFailure(() =>
+        decodeNamed([NULL_PICKED], wire([picked(["Content-Type: application/xml"], "null")])),
+      ),
+      'multipart part "picked" has a Content-Type its Encoding Object does not declare',
+    );
+  });
+
+  test("buffered through the transport, fails with response-decode", async () => {
+    const descriptor = operation(null, [
+      {
+        match: "200",
+        kind: "exact",
+        status: 200,
+        bodyless: false,
+        media: [
+          [
+            "multipart/form-data",
+            {
+              decode: decodeMultipartResponse,
+              plan: {
+                parts: [{ name: "gone", payload: "text", scalar: "never", repeated: false }],
+                additional: { payload: "wire", repeated: false },
+              },
+            },
+          ],
+        ],
+        hasContentTypeDiscriminant: false,
+      },
+    ]);
+    const response = new Response(wire([named("gone", "null")]), {
+      status: 200,
+      headers: { "Content-Type": `multipart/form-data; boundary=${BOUNDARY}` },
+    });
+    const failure = responseFailure(
+      await execute(createTransport({ fetch: async () => response }), descriptor, {}),
+    );
+    assert.equal(failure.outcome, "response-decode");
+    assert.ok(failure.cause instanceof DecodeError);
+    assert.equal(
+      failure.cause.message,
+      'multipart part "gone" admits no value a text part decodes to',
+    );
+  });
+
+  test("as a part of a stream, fails the iteration at its first part", async () => {
+    const { items, failure } = await streamed(
+      { naming: { kind: "unnamed" }, payload: "text", scalar: "never" },
+      wire([
+        { headers: [], body: "null" },
+        { headers: [], body: "null" },
+      ]),
+      null,
+    );
+    assert.deepEqual(items, []);
+    assert.ok(
+      typeof failure === "object" &&
+        failure !== null &&
+        "kind" in failure &&
+        "itemsYielded" in failure &&
+        "cause" in failure,
+    );
+    assert.equal(failure.kind, "sequence");
+    assert.equal(failure.itemsYielded, 0);
+    assert.ok(failure.cause instanceof DecodeError);
+    assert.equal(failure.cause.message, "multipart part 0 admits no value a text part decodes to");
+  });
 });

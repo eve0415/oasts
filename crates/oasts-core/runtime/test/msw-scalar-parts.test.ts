@@ -19,6 +19,7 @@ import {
 } from "../msw-runtime.ts";
 import {
   SCALAR_RECEIVE_ACCEPTED,
+  SCALAR_RECEIVE_NEVER,
   SCALAR_RECEIVE_REFUSED,
   SCALAR_SEND_ACCEPTED,
   SCALAR_SEND_REFUSED,
@@ -183,6 +184,19 @@ describe("MSW request parts against the shared scalar vectors", () => {
             formDescriptor([scalarField("count", vector.kind)]),
           ),
         `multipart part count is not the ${vector.kind} text its schema declares`,
+      );
+    });
+  }
+
+  for (const vector of SCALAR_RECEIVE_NEVER) {
+    test(`a never part ${JSON.stringify(vector.text)} is refused`, async () => {
+      await refused(
+        () =>
+          projectRequestBody(
+            request("multipart/form-data", [formPart("count", vector.text)]),
+            formDescriptor([scalarField("count", vector.kind)]),
+          ),
+        "multipart part count admits no value a text part decodes to",
       );
     });
   }
@@ -440,6 +454,68 @@ describe("a streamed MSW request body of scalar parts", () => {
       failure.cause.message,
       "multipart part 2 is not the number|boolean text its schema declares",
     );
+  });
+});
+
+// A text part never decodes to `null`: a part whose schema admits only null or nothing carries the kind `never`, which refuses every text, while a JSON media beside it still parses `null`.
+describe("an MSW request part whose schema admits no value a text part decodes to", () => {
+  test("under a list mixing JSON and text, parses JSON null and refuses the text", async () => {
+    const field = scalarField("gone", "never", {
+      payload: "json",
+      payloads: ["json", "text"],
+      contentType: { kind: "selected", admitted: ["application/json", "text/plain"] },
+    });
+    const decoded = await projectRequestBody(
+      request("multipart/form-data", [formPart("gone", "null", "application/json")]),
+      formDescriptor([field]),
+    );
+    assertMember(decoded, "gone", null);
+    await refused(
+      () =>
+        projectRequestBody(
+          request("multipart/form-data", [formPart("gone", "null", "text/plain")]),
+          formDescriptor([field]),
+        ),
+      "multipart part gone admits no value a text part decodes to",
+    );
+  });
+
+  test("streamed, fails the stream at its first part with the part's path", async () => {
+    const items: unknown[] = [];
+    let failure: unknown;
+    try {
+      for await (const item of decodeMultipartStreamBody(
+        streamOf(
+          framed([
+            { headers: [], body: "null" },
+            { headers: [], body: "null" },
+          ]),
+        ),
+        "b",
+        {
+          part: {
+            naming: { kind: "unnamed" },
+            payload: "text",
+            scalar: "never",
+            contentType: { kind: "none" },
+            headers: [],
+          },
+          limit: 1024,
+        },
+        MEDIA_SOURCE,
+      )) {
+        items.push(item);
+      }
+    } catch (error: unknown) {
+      failure = error;
+    }
+    assert.deepEqual(items, []);
+    assert.ok(failure instanceof OastsHandlerError);
+    assert.equal(failure.code, "multipart-decode");
+    assert.deepEqual(failure.applicationPath, ["body", 0]);
+    assert.deepEqual(failure.sourcePointer, MEDIA_SOURCE);
+    assert.ok(failure.cause instanceof TypeError);
+    assert.equal(failure.cause.message, "multipart part 0 admits no value a text part decodes to");
   });
 });
 

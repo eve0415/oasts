@@ -1,5 +1,5 @@
 // How a multipart part carried as text converts to and from the scalar its schema admits, shared by the client runtime and the MSW runtime so both sides agree on every text. Expected values are hand-derived from the rule, never recorded from either implementation.
-// Receive: a `boolean` part is exactly `true` or `false`; a `number` part is a text matching the JSON number token (RFC 8259 §6, `-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?`) with nothing around it, converted to the nearest double, which must be finite; a `number|boolean` part tries the number rule, then the boolean one. The text `null` is refused whatever the part's nullability.
+// Receive: a `boolean` part is exactly `true` or `false`; a `number` part is a text matching the JSON number token (RFC 8259 §6, `-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?`) with nothing around it, converted to the nearest double, which must be finite; a `number|boolean` part tries the number rule, then the boolean one. The text `null` is refused whatever the part's nullability, and a `never` part, whose schema admits only null or nothing, refuses every text.
 // Send: a text part body is written with `String(value)`, a string unchanged and a bigint as its digits; a non-finite number and `null` are refused.
 // Compare every expected number with `Object.is`, which tells `-0` from `0`.
 
@@ -13,6 +13,12 @@ export type ScalarReceiveAccepted = {
 
 export type ScalarReceiveRefused = {
   readonly kind: ScalarPartKind;
+  readonly text: string;
+};
+
+// A refused text of a part whose schema admits no value a text part decodes to.
+export type ScalarReceiveNever = {
+  readonly kind: "never";
   readonly text: string;
 };
 
@@ -84,6 +90,14 @@ export const SCALAR_RECEIVE_REFUSED: readonly ScalarReceiveRefused[] = [
   { kind: "number|boolean", text: "007" },
   { kind: "number|boolean", text: "True" },
   { kind: "number|boolean", text: "1e400" },
+];
+
+export const SCALAR_RECEIVE_NEVER: readonly ScalarReceiveNever[] = [
+  { kind: "never", text: "null" },
+  { kind: "never", text: "" },
+  { kind: "never", text: "x" },
+  { kind: "never", text: "0" },
+  { kind: "never", text: "true" },
 ];
 
 export const SCALAR_SEND_ACCEPTED: readonly ScalarSendAccepted[] = [

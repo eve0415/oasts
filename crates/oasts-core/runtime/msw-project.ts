@@ -1791,15 +1791,18 @@ function decodePartContent(
 // This module's own copy of the client runtime's scalar part rule, since the MSW artifact imports nothing from it; one set of frozen vectors drives both copies.
 const SCALAR_PART_NUMBER = /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$/u;
 
-// The scalar a text part carries: a number by the JSON number token, which must convert to a finite number, then, for a part admitting both, exactly `true` or `false`. The text `null` is refused whatever the part's nullability, as a null part is refused on send.
+// The scalar a text part carries: a number by the JSON number token, which must convert to a finite number, then, for a part admitting both, exactly `true` or `false`. A text part never decodes to `null`: the text `null` is refused whatever the part's nullability, as a null part is refused on send, and a `never` part refuses every text.
 function scalarPartValue(kind: ScalarPartKind, text: string, label: string): number | boolean {
-  if (kind !== "boolean" && SCALAR_PART_NUMBER.test(text)) {
+  if (kind === "never") {
+    throw new TypeError(`multipart part ${label} admits no value a text part decodes to`);
+  }
+  if ((kind === "number" || kind === "number|boolean") && SCALAR_PART_NUMBER.test(text)) {
     const value = Number(text);
     if (Number.isFinite(value)) {
       return value;
     }
   }
-  if (kind !== "number" && (text === "true" || text === "false")) {
+  if ((kind === "boolean" || kind === "number|boolean") && (text === "true" || text === "false")) {
     return text === "true";
   }
   throw new TypeError(`multipart part ${label} is not the ${kind} text its schema declares`);
