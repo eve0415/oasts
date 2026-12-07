@@ -14,4 +14,5 @@ import "./scalar-or-string-parts.test.ts";
 import "./tanstack.test.ts";
 import "./transform.test.ts";
 import "./transform-temporal.test.ts";
+import "./typeless-literal-parts.test.ts";
 import "./validators.test.ts";
