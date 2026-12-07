@@ -535,7 +535,20 @@ fn emit_operation(
             }
             let extended;
             // A module writing `SseEvent` imports it from the runtime, so a component of that name is aliased away from it.
-            globals.extend(super::operation_stream_globals(operation));
+            // A response stream is named here only on a branch that renders its payload inline; the others name the types artifact's status-wide alias.
+            globals.extend(super::request_stream_globals(operation));
+            for response in plan.response_table.iter().filter(|response| {
+                matches!(response.payload, PayloadDisposition::Payload)
+                    && renders_payload_inline(response)
+            }) {
+                for kind in response
+                    .media
+                    .iter()
+                    .filter_map(|entry| entry.decoder.stream())
+                {
+                    globals.extend(super::stream_payload_globals(kind, false));
+                }
+            }
             let reserved = if globals.is_empty() && !uses_sse_event {
                 client_module_bindings()
             } else {
@@ -3263,7 +3276,7 @@ fn body_takes_upload(plan: &BodyPlan) -> bool {
     }
 }
 
-/// Whether a request body's input type is `Uint8Array` in some arm. A byte stream names it too, through `operation_stream_globals`.
+/// Whether a request body's input type is `Uint8Array` in some arm. A byte stream names it too, through `request_stream_globals`.
 fn body_takes_bytes(plan: &BodyPlan) -> bool {
     match plan {
         BodyPlan::TopLevelBinary { .. } => true,

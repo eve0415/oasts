@@ -734,17 +734,25 @@ pub(super) fn stream_payload_globals(kind: StreamKind, request: bool) -> &'stati
 /// Every TypeScript global the stream payload types of this operation name in the types and client artifacts, reserved in its modules so a component of the same name is aliased away from the global instead of shadowing it.
 /// Only the globals a module names are reserved, so a component that shadows none keeps its own name.
 pub(super) fn operation_stream_globals(operation: &Operation) -> BTreeSet<&'static str> {
-    let mut globals = BTreeSet::new();
-    let mut collect = |media: &[MediaType], request: bool| {
-        for kind in media.iter().filter_map(media_stream_kind) {
-            globals.extend(stream_payload_globals(kind, request));
-        }
-    };
-    if let Some(body) = &operation.request_body {
-        collect(&body.media_types, true);
-    }
+    let mut globals = request_stream_globals(operation);
     for response in &operation.responses {
-        collect(&response.media_types, false);
+        for kind in response.media_types.iter().filter_map(media_stream_kind) {
+            globals.extend(stream_payload_globals(kind, false));
+        }
+    }
+    globals
+}
+
+/// Every TypeScript global the stream payload type of this operation's request body names, which every module rendering the body's input writes itself.
+pub(super) fn request_stream_globals(operation: &Operation) -> BTreeSet<&'static str> {
+    let mut globals = BTreeSet::new();
+    for kind in operation
+        .request_body
+        .iter()
+        .flat_map(|body| &body.media_types)
+        .filter_map(media_stream_kind)
+    {
+        globals.extend(stream_payload_globals(kind, true));
     }
     globals
 }
@@ -6911,7 +6919,7 @@ mod tests {
         found
     }
 
-    /// A document whose components carry the names in `BARE_GLOBALS` (or, with `suffix`, those names followed by it), each reached by the operations whose modules name the globals: a binary body and response, a form upload and a multipart response with a byte part, OpenAPI 3.2 JSON Lines, event and multipart streams, bodies by position with and without a rest slot, and a JSON-only operation whose modules name none of them.
+    /// A document whose components carry the names in `BARE_GLOBALS` (or, with `suffix`, those names followed by it), each reached by the operations whose modules name the globals: a binary body and response, a form upload and a multipart response with a byte part, OpenAPI 3.2 JSON Lines, event and multipart streams, bodies by position with and without a rest slot, byte stream responses with one and two media entries, and a JSON-only operation whose modules name none of them.
     fn bare_global_document(suffix: &str) -> Value {
         let mut schemas = serde_json::Map::new();
         let mut paths = serde_json::Map::new();
@@ -7026,6 +7034,26 @@ mod tests {
                     "responses": { "204": { "description": "stored" } }
                 } }),
             );
+            let bytes = json!({ "schema": binary, "x-oasts-streaming": true });
+            paths.insert(
+                format!("/download/{lower}"),
+                json!({ "get": {
+                    "operationId": format!("download{global}"),
+                    "parameters": query,
+                    "responses": { "200": { "description": "ok", "content": { "application/octet-stream": bytes } } }
+                } }),
+            );
+            paths.insert(
+                format!("/downloads/{lower}"),
+                json!({ "get": {
+                    "operationId": format!("downloads{global}"),
+                    "parameters": query,
+                    "responses": { "200": { "description": "ok", "content": {
+                        "application/octet-stream": bytes,
+                        "application/json": { "schema": component }
+                    } } }
+                } }),
+            );
             paths.insert(
                 format!("/json/{lower}"),
                 json!({ "post": {
@@ -7110,8 +7138,10 @@ mod tests {
         let reached = [
             ("client/operations/partsblob.ts", "Blob"),
             ("client/operations/restfile.ts", "File"),
+            ("client/operations/downloadsuint8array.ts", "Uint8Array"),
             ("msw/handlers/restuint8array.ts", "Uint8Array"),
             ("msw/handlers/partsuint8array.ts", "Uint8Array"),
+            ("types/operations/downloaduint8array.ts", "Uint8Array"),
         ];
         let missing = reached
             .iter()
