@@ -881,18 +881,15 @@ fn buffered_plan_shapes(plan: &MultipartResponsePlan) -> Vec<&MultipartResponseS
     }
 }
 
-/// Whether a part of a multipart response decoded by name or by position loses an int64: a JSON part that takes a hook (`hooked_part_schema`) is parsed again with the lossless reviver, as a part stream's is, and a nested part loses one where a part of its own body does.
+/// Whether a part of a multipart response decoded by name or by position loses an int64 whatever its date/time values do: a part that may decode as JSON (`part_may_decode_json`) is parsed again with the lossless reviver and takes a hook wherever it reaches no date/time transform (`hooked_part_schema`), so its int64 alone would convert, and a nested part loses one where a part of its own body does.
+/// A part reaching a date/time is refused for that, and this decides only whether the refusal names the int64 transform too.
 fn buffered_part_loses_int64(model: &EmissionModel<'_>, shape: &MultipartResponseShape) -> bool {
     match &shape.nested {
         Some(nested) => buffered_plan_shapes(nested)
             .into_iter()
             .filter(|shape| shape.payload != MultipartResponsePayload::Binary)
             .any(|shape| buffered_part_loses_int64(model, shape)),
-        None => loses_int64(
-            model,
-            shape,
-            super::client::hooked_part_schema(model, shape).is_some(),
-        ),
+        None => loses_int64(model, shape, super::client::part_may_decode_json(shape)),
     }
 }
 
@@ -7767,7 +7764,7 @@ mod operation_pair_tests {
         assert_eq!(
             refused(&diagnostics),
             [
-                "response '200' entry 'multipart/mixed' applies a date/time transform and an int64 transform, but its payload is the array its parts decode to rather than the shape its schema renders, and no emitted codec converts that array; set the representation back to string and set the integer representation back to number"
+                "response '200' entry 'multipart/mixed' applies a date/time transform, but its payload is the array its parts decode to rather than the shape its schema renders, and no emitted codec converts that array; set the representation back to string"
             ],
             "{diagnostics:#?}"
         );
@@ -8051,30 +8048,35 @@ mod operation_pair_tests {
         };
         let counter = json!({ "type": "object", "properties": { "n": { "type": "integer", "format": "int64" } } });
         let int64 = json!({ "type": "integer", "format": "int64" });
-        for (media, item, encoding, slot) in [
+        for (media, item, encoding, slot, lossless) in [
             (
                 "multipart/mixed",
                 counter.clone(),
                 json!({ "contentType": "application/json" }),
                 r#"{ naming: { kind: "unnamed" }, payload: "json" }"#,
+                ", lossless: $losslessInt64Reviver",
             ),
             (
                 "multipart/form-data",
                 json!({ "type": "object", "properties": { "doc": counter }, "required": ["doc"], "maxProperties": 1 }),
                 json!({ "contentType": "application/json" }),
                 r#"{ naming: { kind: "named", name: "doc" }, payload: "json" }"#,
+                ", lossless: $losslessInt64Reviver",
             ),
             (
                 "multipart/mixed",
                 int64.clone(),
                 json!({ "contentType": "application/json, text/plain" }),
                 r#"{ naming: { kind: "unnamed" }, payload: "selected", admitted: ["application/json", "text/plain"], payloads: ["json", "text"], scalar: "int64" }"#,
+                ", lossless: $losslessInt64Reviver",
             ),
             (
                 "multipart/mixed",
                 int64,
                 json!({ "contentType": "text/plain" }),
                 r#"{ naming: { kind: "unnamed" }, payload: "text", scalar: "int64" }"#,
+                // A text part is never JSON-parsed, so its entry carries no reviver.
+                "",
             ),
         ] {
             let (files, diagnostics, has_errors) =
@@ -8084,7 +8086,7 @@ mod operation_pair_tests {
             let client = client_operation(&files, "readparts");
             assert!(
                 client.contains(&format!(
-                    "{{ multipartStream: decodeMultipartStream, plan: {{ slot: {slot}, limit: 67108864 }}, onItem: checkReadPartsResponse200Part, lossless: losslessInt64Reviver }}"
+                    "{{ multipartStream: decodeMultipartStream, plan: {{ slot: {slot}, limit: 67108864 }}, onItem: checkReadPartsResponse200Part{lossless} }}"
                 )),
                 "{slot}: {client}"
             );
@@ -9468,12 +9470,12 @@ mod sequence_tests {
             (
                 feed_document("application/jsonl", int64.clone()),
                 "WatchFeedResponse200Item",
-                "{ sequence: decodeJsonSequence, framing: \"json-lines\", onItem: checkWatchFeedResponse200Item, lossless: losslessInt64Reviver }",
+                "{ sequence: decodeJsonSequence, framing: \"json-lines\", onItem: checkWatchFeedResponse200Item, lossless: $losslessInt64Reviver }",
             ),
             (
                 feed_document("application/json-seq", int64.clone()),
                 "WatchFeedResponse200Item",
-                "{ sequence: decodeJsonSequence, framing: \"json-seq\", onItem: checkWatchFeedResponse200Item, lossless: losslessInt64Reviver }",
+                "{ sequence: decodeJsonSequence, framing: \"json-seq\", onItem: checkWatchFeedResponse200Item, lossless: $losslessInt64Reviver }",
             ),
             (
                 feed_document(
@@ -9485,12 +9487,12 @@ mod sequence_tests {
                     } } }),
                 ),
                 "WatchFeedResponse200Event",
-                "{ sse: decodeSseStream, onEvent: checkWatchFeedResponse200Event, lossless: losslessInt64Reviver }",
+                "{ sse: decodeSseStream, onEvent: checkWatchFeedResponse200Event, lossless: $losslessInt64Reviver }",
             ),
             (
                 sse_31,
                 "WatchFeedResponse200Event",
-                "{ sse: decodeSseStream, onEvent: checkWatchFeedResponse200Event, lossless: losslessInt64Reviver }",
+                "{ sse: decodeSseStream, onEvent: checkWatchFeedResponse200Event, lossless: $losslessInt64Reviver }",
             ),
         ] {
             let (files, diagnostics, has_errors) = compile_document(document, bigint_mode);
@@ -10319,6 +10321,63 @@ mod slot_codec_tests {
     }
 
     #[test]
+    fn a_nullable_slot_types_its_wire_side_with_the_null_its_codec_returns() {
+        let int64 = json!({ "type": "integer", "format": "int64" });
+        let nullable = json!({ "type": ["integer", "null"], "format": "int64" });
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": {
+                "/pos": post("postPos", json!({ "multipart/mixed": {
+                    "schema": { "type": "array", "prefixItems": [int64], "items": nullable },
+                    "prefixEncoding": [{ "contentType": "application/json" }],
+                    "itemEncoding": { "contentType": "application/json" }
+                } })),
+                "/str": post("postStr", json!({ "multipart/mixed": {
+                    "itemSchema": nullable,
+                    "itemEncoding": { "contentType": "application/json" }
+                } })),
+                "/obj": post("postObj", json!({ "multipart/mixed": {
+                    "itemSchema": { "type": ["object", "null"], "properties": { "id": int64 } }
+                } }))
+            }
+        });
+        let (files, diagnostics, has_errors) = compile_document(document, bigint_mode);
+        assert!(!has_errors, "{diagnostics:#?}");
+        // The runtime refuses a null part before its codec runs, so the application side keeps excluding it, while the codec's own walk returns the null its schema admits.
+        let positional = file(&files, "client/operations/postpos.ts");
+        for expected in [
+            "export type PostPosInputPart0 = bigint;\n",
+            "export type PostPosInputPart0Wire = number | bigint | { readonly rawJSON: string };\n",
+            "export type PostPosInputPart1 = NonNullable<bigint | null>;\n",
+            "export type PostPosInputPart1Wire = number | bigint | { readonly rawJSON: string } | null;\n",
+        ] {
+            assert!(positional.contains(expected), "{expected}\n{positional}");
+        }
+        let stream = file(&files, "client/operations/poststr.ts");
+        for expected in [
+            "export type PostStrInputPart0 = NonNullable<bigint | null>;\n",
+            "export type PostStrInputPart0Wire = number | bigint | { readonly rawJSON: string } | null;\n",
+        ] {
+            assert!(stream.contains(expected), "{expected}\n{stream}");
+        }
+        let object = file(&files, "client/operations/postobj.ts");
+        for expected in [
+            "export type PostObjInputPart0 = NonNullable<{\n  id?: bigint;\n} | null>;\n",
+            "export type PostObjInputPart0Wire = {\n  id?: number | bigint | { readonly rawJSON: string };\n} | null;\n",
+        ] {
+            assert!(object.contains(expected), "{expected}\n{object}");
+        }
+        assert!(
+            file(&files, "client/transform/operations/postobj.ts").contains(
+                "export function encodePostObjInputPart0(value: PostObjInputPart0, path: ApplicationPath = []): PostObjInputPart0Wire {\n  return guarded(() => (value === null ? null : {\n"
+            ),
+            "{}",
+            file(&files, "client/transform/operations/postobj.ts")
+        );
+    }
+
+    #[test]
     fn a_component_named_like_a_part_pair_is_aliased_in_both_modules() {
         let document = json!({
             "openapi": "3.2.0",
@@ -10971,13 +11030,13 @@ mod response_part_codec_tests {
         let tally = file(&files, "client/operations/readtally.ts");
         for expected in [
             "import { decodeReadTallyResponse200Part0, decodeReadTallyResponse200Part1, reviveReadTallyResponse200Part0, reviveReadTallyResponse200Part1 } from \"../transform/operations/readtally.js\";\n",
-            "import { losslessInt64Reviver } from \"../transform/runtime.js\";\n",
+            "import { losslessInt64Reviver as $losslessInt64Reviver } from \"../transform/runtime.js\";\n",
             "export type ReadTallyResponse200Part0 = {\n  n?: bigint;\n  x?: number;\n};\n",
             "export type ReadTallyResponse200Part0Wire = {\n  n?: number | bigint | { readonly rawJSON: string };\n  x?: number;\n};\n",
             "export type ReadTallyResponse200Part1 = {\n  n?: bigint;\n  x?: number;\n};\n",
             "function checkReadTallyResponse200Part0(data: ReadTallyResponse200Part0Wire, lossless: unknown): unknown {\n  return decodeReadTallyResponse200Part0(reviveReadTallyResponse200Part0(data, lossless));\n}\n",
             "function checkReadTallyResponse200Part1(data: ReadTallyResponse200Part1Wire, lossless: unknown): unknown {\n  return decodeReadTallyResponse200Part1(reviveReadTallyResponse200Part1(data, lossless));\n}\n",
-            "media: [[\"multipart/form-data\", { decode: decodeMultipartResponse, plan: { parts: [{ name: \"doc\", payload: \"json\", repeated: false, hook: checkReadTallyResponse200Part0 }, { name: \"docs\", payload: \"json\", repeated: true, hook: checkReadTallyResponse200Part1 }, { name: \"label\", payload: \"text\", repeated: false }], additional: { payload: \"wire\", repeated: false } }, lossless: losslessInt64Reviver }]]",
+            "media: [[\"multipart/form-data\", { decode: decodeMultipartResponse, plan: { parts: [{ name: \"doc\", payload: \"json\", repeated: false, hook: checkReadTallyResponse200Part0 }, { name: \"docs\", payload: \"json\", repeated: true, hook: checkReadTallyResponse200Part1 }, { name: \"label\", payload: \"text\", repeated: false }], additional: { payload: \"wire\", repeated: false } }, lossless: $losslessInt64Reviver }]]",
         ] {
             assert!(tally.contains(expected), "{expected}\n{tally}");
         }
@@ -10995,13 +11054,13 @@ mod response_part_codec_tests {
 
         assert!(
             file(&files, "client/operations/readextra.ts").contains(
-                "{ decode: decodeMultipartResponse, plan: { parts: [], additional: { payload: \"json\", repeated: false, hook: checkReadExtraResponse200Part0 } }, lossless: losslessInt64Reviver }"
+                "{ decode: decodeMultipartResponse, plan: { parts: [], additional: { payload: \"json\", repeated: false, hook: checkReadExtraResponse200Part0 } }, lossless: $losslessInt64Reviver }"
             )
         );
         let pos = file(&files, "client/operations/readpos.ts");
         assert!(
             pos.contains(
-                "{ decodeParts: decodePositionalMultipartResponse, plan: { prefix: [{ naming: { kind: \"unnamed\" }, payload: \"json\", hook: checkReadPosResponse200Part0 }, { naming: { kind: \"unnamed\" }, payload: \"multipart\", nested: { parts: [{ name: \"inner\", payload: \"json\", repeated: false, hook: checkReadPosResponse200Part1 }, { name: \"t\", payload: \"text\", repeated: false }], additional: { payload: \"wire\", repeated: false } } }], rest: { naming: { kind: \"unnamed\" }, payload: \"json\", hook: checkReadPosResponse200Part2 }, required: 2 }, lossless: losslessInt64Reviver }"
+                "{ decodeParts: decodePositionalMultipartResponse, plan: { prefix: [{ naming: { kind: \"unnamed\" }, payload: \"json\", hook: checkReadPosResponse200Part0 }, { naming: { kind: \"unnamed\" }, payload: \"multipart\", nested: { parts: [{ name: \"inner\", payload: \"json\", repeated: false, hook: checkReadPosResponse200Part1 }, { name: \"t\", payload: \"text\", repeated: false }], additional: { payload: \"wire\", repeated: false } } }], rest: { naming: { kind: \"unnamed\" }, payload: \"json\", hook: checkReadPosResponse200Part2 }, required: 2 }, lossless: $losslessInt64Reviver }"
             ),
             "{pos}"
         );
@@ -11061,7 +11120,7 @@ mod response_part_codec_tests {
     }
 
     #[test]
-    fn a_buffered_part_still_refuses_an_int64_it_cannot_decode_exactly_or_beside_a_date_time() {
+    fn a_buffered_part_refusal_names_an_int64_only_where_no_hook_could_decode_it() {
         let int64 = json!({ "type": "integer", "format": "int64" });
         // A text media reads a part admitting a free string as that string, so its digits never reach the hook.
         let (_files, diagnostics, has_errors) = compile_document(
@@ -11083,7 +11142,7 @@ mod response_part_codec_tests {
             ],
         );
 
-        // A JSON part reaching a date/time keeps no hook, so its int64 is refused with it, and a nested part is refused through the part of its own body.
+        // A JSON part reaching a date/time keeps no hook and is refused for the date/time alone, since its int64 would convert without it, and a nested part is refused through the part of its own body.
         let (_files, diagnostics, has_errors) = compile_document(
             document(json!({
                 "/pos": get("readPos", "multipart/mixed", json!({
@@ -11102,7 +11161,29 @@ mod response_part_codec_tests {
         assert_eq!(
             refused(&diagnostics),
             [
-                "response '200' entry 'multipart/mixed' applies a date/time transform and an int64 transform, but its payload is the array its parts decode to rather than the shape its schema renders, and no emitted codec converts that array; set the representation back to string and set the integer representation back to number"
+                "response '200' entry 'multipart/mixed' applies a date/time transform, but its payload is the array its parts decode to rather than the shape its schema renders, and no emitted codec converts that array; set the representation back to string"
+            ],
+        );
+
+        // A part whose text media reads its digits as a free string loses its int64 whatever happens to the date/time beside it, so the refusal names both.
+        let (_files, diagnostics, has_errors) = compile_document(
+            document(json!({
+                "/tally": get("readTally", "multipart/form-data", json!({
+                    "schema": { "type": "object", "properties": {
+                        "free": { "anyOf": [int64, { "type": "string" }, { "type": "object", "properties": {
+                            "at": { "type": "string", "format": "date-time" }
+                        } }] }
+                    } },
+                    "encoding": { "free": { "contentType": "application/json, text/plain" } }
+                }))
+            })),
+            date_and_bigint_mode,
+        );
+        assert!(has_errors, "{diagnostics:#?}");
+        assert_eq!(
+            refused(&diagnostics),
+            [
+                "response '200' entry 'multipart/form-data' applies a date/time transform and an int64 transform, but its payload is the object its parts decode to rather than the shape its schema renders, and no emitted codec converts that object; set the representation back to string and set the integer representation back to number"
             ],
         );
     }

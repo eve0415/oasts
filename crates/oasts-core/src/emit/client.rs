@@ -950,7 +950,9 @@ fn emit_operation(
     }
     // The client runtime never imports the transform kernel, so the reviver a lossless entry parses with reaches it through the descriptor, imported only where one renders it.
     if renders_lossless_reviver(model, plan, &event_checks, &part_codecs) {
-        output.push_str(&format!("import {{ {LOSSLESS_INT64_REVIVER} }} from "));
+        output.push_str(&format!(
+            "import {{ {LOSSLESS_INT64_REVIVER_IMPORT} }} from "
+        ));
         output.push_str(&render_ts_string(&relative_import(
             self_path,
             &[model.dirs.client, TRANSFORM_SUBDIR, "runtime"],
@@ -1760,20 +1762,24 @@ fn collect_hooked_shapes<'plan>(
     }
 }
 
-/// The schema of one value of a buffered response part that takes a hook: a part that may decode as JSON (fixed, or under a JSON media it selects or its Content-Type names) whose value reaches an int64 and no date/time transform, which stays refused. A part repeated by name takes it once per occurrence, so its schema is the item's.
-pub(super) fn hooked_part_schema<'a>(
-    model: &'a EmissionModel<'_>,
-    shape: &'a MultipartResponseShape,
-) -> Option<&'a SchemaNode> {
-    let decodes_json = match shape.payload {
+/// Whether a received part may decode as JSON: a JSON part, one classified by its own Content-Type, or one selecting among its declared media where one is JSON. A text or binary part is never JSON-parsed, so it has no lossless parse.
+pub(super) fn part_may_decode_json(shape: &MultipartResponseShape) -> bool {
+    match shape.payload {
         MultipartResponsePayload::Json | MultipartResponsePayload::Wire => true,
         MultipartResponsePayload::Selected => shape
             .selected
             .iter()
             .any(|(_, payload)| *payload == PayloadKind::Json),
         MultipartResponsePayload::Text | MultipartResponsePayload::Binary => false,
-    };
-    if shape.nested.is_some() || !decodes_json {
+    }
+}
+
+/// The schema of one value of a buffered response part that takes a hook: a part that may decode as JSON (fixed, or under a JSON media it selects or its Content-Type names) whose value reaches an int64 and no date/time transform, which stays refused. A part repeated by name takes it once per occurrence, so its schema is the item's.
+pub(super) fn hooked_part_schema<'a>(
+    model: &'a EmissionModel<'_>,
+    shape: &'a MultipartResponseShape,
+) -> Option<&'a SchemaNode> {
+    if shape.nested.is_some() || !part_may_decode_json(shape) {
         return None;
     }
     let schema = if shape.repeated {
@@ -2484,9 +2490,15 @@ fn event_pipelines(
                         }
                         _ => None,
                     };
-                    // A text-data event is never parsed, so it has no lossless value to hand the check.
+                    // A text-data event, and a part whose slot cannot arrive as JSON (`part_may_decode_json`), is never parsed, so it has no lossless value to hand the check.
+                    let parsed = match &response.media[media_index].multipart {
+                        Some(MultipartResponsePlan::Stream { slot, .. }) => {
+                            part_may_decode_json(&slot.shape)
+                        }
+                        _ => !matches!(stream, StreamKind::Sequence(SequenceKind::SseText { .. })),
+                    };
                     let lossless = pair.is_some()
-                        && !matches!(stream, StreamKind::Sequence(SequenceKind::SseText { .. }))
+                        && parsed
                         && model
                             .transform_facts()
                             .reaches_kind(schema, TransformKind::IntegerBigInt);
@@ -4424,6 +4436,12 @@ fn render_slot_codec_pairs(renderer: &TypesEmitter<'_, '_>, codecs: &[SlotCodec<
             output.push_str(&declared);
             output.push_str(" = ");
             output.push_str(&match codec.slot {
+                // The runtime refuses a null part before its codec runs, so the application side excludes `null`, while the codec's walk over the schema returns the `null` it admits.
+                CodecSlot::Part(field)
+                    if axis == TypeAxis::Wire && field.value_type == PartValueType::WithoutNull =>
+                {
+                    renderer.render_type(&codec.schema, PartSender::Client.position(), axis, 0)
+                }
                 CodecSlot::Part(field) => field_value_input(
                     renderer,
                     PartSender::Client,
@@ -6425,8 +6443,11 @@ fn style_name(style: ParamStyle) -> &'static str {
     }
 }
 
-/// The transform kernel's `JSON.parse` reviver, which a response entry an int64 reaches carries in its descriptor.
-const LOSSLESS_INT64_REVIVER: &str = "losslessInt64Reviver";
+/// The binding a client operation module gives the transform kernel's `JSON.parse` reviver, which a response entry an int64 reaches carries in its descriptor.
+/// The module declares its operation's function under the operation's name, which a derived name spells in ASCII letters and digits alone, so the kernel's own name could be taken (`operationId: losslessInt64Reviver`) and the import is bound under a `$` no derived name contains.
+const LOSSLESS_INT64_REVIVER: &str = "$losslessInt64Reviver";
+/// The import specifier binding the kernel's `losslessInt64Reviver` as [`LOSSLESS_INT64_REVIVER`].
+const LOSSLESS_INT64_REVIVER_IMPORT: &str = "losslessInt64Reviver as $losslessInt64Reviver";
 
 /// Whether one rendered response media entry carries `LOSSLESS_INT64_REVIVER`: a buffered JSON entry an int64 reaches, a stream whose per-item check revives (`EventCheck::lossless`), or a multipart entry decoded by name or by position where `hooked`, since a part of it takes a hook (`response_part_codecs`). A statically bodyless branch reads no body, so it carries none.
 fn carries_lossless_reviver(
@@ -7163,11 +7184,11 @@ mod tests {
         assert!(diagnostics.is_empty(), "{diagnostics:#?}");
         let bigint = operation_file(&files, "readcounter");
         assert!(
-            bigint.contains("media: [[\"application/json\", { lossless: losslessInt64Reviver, revive: reviveReadCounterResponse200ApplicationJson }], [\"text/plain\", \"text\"]], hasContentTypeDiscriminant: true"),
+            bigint.contains("media: [[\"application/json\", { lossless: $losslessInt64Reviver, revive: reviveReadCounterResponse200ApplicationJson }], [\"text/plain\", \"text\"]], hasContentTypeDiscriminant: true"),
             "{bigint}"
         );
         assert!(
-            bigint.contains("import { losslessInt64Reviver } from \"../transform/runtime.js\";\n"),
+            bigint.contains("import { losslessInt64Reviver as $losslessInt64Reviver } from \"../transform/runtime.js\";\n"),
             "{bigint}"
         );
 
@@ -7179,6 +7200,35 @@ mod tests {
             "{date}"
         );
         assert!(!date.contains("losslessInt64Reviver"), "{date}");
+    }
+
+    #[test]
+    fn an_operation_named_like_the_reviver_keeps_its_name_beside_the_reviver_binding() {
+        let document = json!({
+            "openapi": "3.1.0",
+            "info": { "title": "T", "version": "1.0.0" },
+            "paths": { "/a": { "get": {
+                "operationId": "losslessInt64Reviver",
+                "responses": { "200": {
+                    "description": "ok",
+                    "content": { "application/json": { "schema": {
+                        "type": "object",
+                        "properties": { "id": { "type": "integer", "format": "int64" } }
+                    } } }
+                } }
+            } } }
+        });
+        let (files, diagnostics) =
+            emit_files_with_types(document, false, json!({ "integer": "bigint" }));
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let module = operation_file(&files, "losslessint64reviver");
+        for expected in [
+            "import { losslessInt64Reviver as $losslessInt64Reviver } from \"../transform/runtime.js\";\n",
+            "export async function losslessInt64Reviver<S extends string = never>(",
+            "media: [[\"application/json\", { lossless: $losslessInt64Reviver, revive: reviveLosslessInt64ReviverResponse200 }]]",
+        ] {
+            assert!(module.contains(expected), "{expected}\n{module}");
+        }
     }
 
     #[test]
@@ -7275,22 +7325,22 @@ mod tests {
             (
                 "watchfeed",
                 "WatchFeedResponse200Item",
-                "{ sequence: decodeJsonSequence, framing: \"json-lines\", onItem: checkWatchFeedResponse200Item, lossless: losslessInt64Reviver }",
+                "{ sequence: decodeJsonSequence, framing: \"json-lines\", onItem: checkWatchFeedResponse200Item, lossless: $losslessInt64Reviver }",
             ),
             (
                 "watchnotices",
                 "WatchNoticesResponse200Item",
-                "{ sequence: decodeJsonSequence, framing: \"json-seq\", onItem: checkWatchNoticesResponse200Item, lossless: losslessInt64Reviver }",
+                "{ sequence: decodeJsonSequence, framing: \"json-seq\", onItem: checkWatchNoticesResponse200Item, lossless: $losslessInt64Reviver }",
             ),
             (
                 "watchevents",
                 "WatchEventsResponse200Event",
-                "{ sse: decodeSseStream, onEvent: checkWatchEventsResponse200Event, lossless: losslessInt64Reviver }",
+                "{ sse: decodeSseStream, onEvent: checkWatchEventsResponse200Event, lossless: $losslessInt64Reviver }",
             ),
             (
                 "readparts",
                 "ReadPartsResponse200Part",
-                "{ multipartStream: decodeMultipartStream, plan: { slot: { naming: { kind: \"unnamed\" }, payload: \"json\" }, limit: 67108864 }, onItem: checkReadPartsResponse200Part, lossless: losslessInt64Reviver }",
+                "{ multipartStream: decodeMultipartStream, plan: { slot: { naming: { kind: \"unnamed\" }, payload: \"json\" }, limit: 67108864 }, onItem: checkReadPartsResponse200Part, lossless: $losslessInt64Reviver }",
             ),
         ] {
             let module = operation_file(&files, file);
@@ -7303,7 +7353,7 @@ mod tests {
             );
             assert!(
                 module.contains(&format!(
-                    "import {{ decode{pair}, revive{pair} }} from \"../transform/operations/{file}.js\";\nimport {{ losslessInt64Reviver }} from \"../transform/runtime.js\";\n"
+                    "import {{ decode{pair}, revive{pair} }} from \"../transform/operations/{file}.js\";\nimport {{ losslessInt64Reviver as $losslessInt64Reviver }} from \"../transform/runtime.js\";\n"
                 )),
                 "{file}: {module}"
             );
@@ -7317,6 +7367,57 @@ mod tests {
             "{labels}"
         );
         assert!(!labels.contains("losslessInt64Reviver"), "{labels}");
+    }
+
+    #[test]
+    fn a_part_stream_whose_slot_is_never_json_parsed_carries_no_reviver() {
+        let int64 = json!({ "type": "integer", "format": "int64" });
+        let parts = |operation_id: &str, content_type: &str| {
+            json!({ "get": {
+                "operationId": operation_id,
+                "responses": { "200": { "description": "ok", "content": { "multipart/mixed": {
+                    "itemSchema": int64,
+                    "itemEncoding": { "contentType": content_type }
+                } } } }
+            } })
+        };
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "T", "version": "1.0.0" },
+            "paths": {
+                "/text": parts("readText", "text/plain"),
+                "/selected": parts("readSelected", "application/json, text/plain"),
+                "/json": parts("readJson", "application/json")
+            }
+        });
+        let (files, diagnostics) =
+            emit_files_with_types(document, false, json!({ "integer": "bigint" }));
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        // A text part's value is its decoded value, so its check only decodes.
+        let text = operation_file(&files, "readtext");
+        for expected in [
+            "import { decodeReadTextResponse200Part } from \"../transform/operations/readtext.js\";\n\n",
+            "function checkReadTextResponse200Part(data: ReadTextResponse200PartWire): unknown {\n  return decodeReadTextResponse200Part(data);\n}\n",
+            "{ multipartStream: decodeMultipartStream, plan: { slot: { naming: { kind: \"unnamed\" }, payload: \"text\", scalar: \"int64\" }, limit: 67108864 }, onItem: checkReadTextResponse200Part }",
+        ] {
+            assert!(text.contains(expected), "{expected}\n{text}");
+        }
+        assert!(!text.contains("losslessInt64Reviver"), "{text}");
+        // A slot that may arrive as JSON is parsed again with the reviver, and its check revives first.
+        for (file, pair) in [
+            ("readselected", "ReadSelectedResponse200Part"),
+            ("readjson", "ReadJsonResponse200Part"),
+        ] {
+            let module = operation_file(&files, file);
+            for expected in [
+                format!("onItem: check{pair}, lossless: $losslessInt64Reviver }}"),
+                format!(
+                    "function check{pair}(data: {pair}Wire, lossless: unknown): unknown {{\n  const revived = revive{pair}(data, lossless);\n  return decode{pair}(revived);\n}}\n"
+                ),
+            ] {
+                assert!(module.contains(&expected), "{expected}\n{module}");
+            }
+        }
     }
 
     #[test]
