@@ -465,10 +465,12 @@ pub(crate) fn discover(
     workspace_root: &Path,
     inputs: &mut InputRecorder,
 ) -> Option<PathBuf> {
-    let mut current = Some(normalize(from));
-    for _ in 0..MAX_ANCESTOR_WALK {
-        let directory = current?;
-        let candidate = directory.join("tsconfig.json");
+    let start = normalize(from);
+    let mut candidate = PathBuf::new();
+    for directory in start.ancestors().take(MAX_ANCESTOR_WALK) {
+        candidate.clear();
+        candidate.push(directory);
+        candidate.push("tsconfig.json");
         if candidate.is_file() {
             inputs.record(&candidate);
             return Some(candidate);
@@ -482,7 +484,6 @@ pub(crate) fn discover(
         if directory.starts_with(workspace_root) {
             inputs.record(&candidate);
         }
-        current = directory.parent().map(Path::to_path_buf);
     }
     None
 }
