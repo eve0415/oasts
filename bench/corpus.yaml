@@ -61,16 +61,16 @@ specs:
     sha256: "12ef03e4a6ae64ab216c210b59cdc2e97cb81452bbf614e4cbc074a9e07615f9"
 
   - name: jira-cloud
-    title: Atlassian Jira Cloud Platform API
-    url: "https://developer.atlassian.com/cloud/jira/platform/swagger.v3.json"
+    title: Atlassian Jira Cloud Platform API v3
+    url: "https://raw.githubusercontent.com/jentic/jentic-public-apis/521cb5843edcea370b8f88c9ae81398ab7b44545/apis/openapi/atlassian.com/jira/1001.0.0-SNAPSHOT-636312f2dc6e26921216979d4ae12655beeff255/openapi.json"
     file: openapi.json
-    sha256: "06ad5fce1da81883e4a859ed871212a5fef8bc5b31c5183f30799e98452e0e27"
+    sha256: "85867d23ebba2e0fd420b67ee9b279ba83d7fd03a18fec88afa0ea0d7f116408"
 
   - name: neon
     title: Neon API
-    url: "https://neon.tech/api_spec/release/v2.json"
-    file: openapi.json
-    sha256: "8d4ac9809c6b106b1b9f3a9521c1d99d0e94a12b5550c1a2f5f8c4f1320b1d51"
+    url: "https://cdn.jsdelivr.net/npm/@neondatabase/api-client@2.7.3/public-v2-for-users.gen.yaml"
+    file: openapi.yaml
+    sha256: "dacf72ea2d63110b3694c705313e0b2104e9652ae1be3fc01ceebe7b17059c44"
 
   - name: okta
     title: Okta Management API
@@ -122,9 +122,9 @@ specs:
 
   - name: supabase
     title: Supabase Management API
-    url: "https://api.supabase.com/api/v1-json"
+    url: "https://raw.githubusercontent.com/supabase/supabase/edb2937b44e164a10f9c265bb76f50094ed4cd00/apps/docs/spec/api_v1_openapi.json"
     file: openapi.json
-    sha256: "1b26b43f6f4d13af7bca17c67554dc1de43a79987cc4943466f625d0e02747cc"
+    sha256: "3a4c07c7099abf3930e440f594ef62614c157a437b84555bfa6051ce174e9f64"
 
   - name: twilio
     title: Twilio API (2010 core)
@@ -140,9 +140,9 @@ specs:
 
   - name: vercel
     title: Vercel API
-    url: "https://openapi.vercel.sh/"
+    url: "https://raw.githubusercontent.com/vercel/sdk/b20af696767420829166ab01f4dd8407bd5cb6c3/vercel-spec.json"
     file: openapi.json
-    sha256: "c0e0f6c4e5151db124d82e79e38456d566ecd8184b9cab3cb518ea6432bbb175"
+    sha256: "6bf3445f813a5e68caca6a223617fcde0cbea1f48973b2eba763b38154c9f949"
 
   - name: xero
     title: Xero Accounting API
