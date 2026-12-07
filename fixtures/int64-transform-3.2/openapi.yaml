@@ -331,8 +331,71 @@ paths:
       responses:
         '204':
           description: Sent.
+  /forms/nested:
+    post:
+      operationId: sendNestedForm
+      requestBody:
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                listed:
+                  type: integer
+                  format: int64
+                inner:
+                  type: object
+                  properties:
+                    entry:
+                      $ref: '#/components/schemas/Entry'
+                    count:
+                      type: integer
+                      format: int64
+            encoding:
+              listed:
+                contentType: application/json, text/plain
+              inner:
+                contentType: multipart/form-data
+                encoding:
+                  entry:
+                    contentType: application/json
+      responses:
+        '204':
+          description: Sent.
+  /accounts:
+    put:
+      operationId: putAccount
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Account'
+      responses:
+        '200':
+          description: The stored account, whose read-only id the server assigns and whose write-only secret it never returns.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Account'
 components:
   schemas:
+    Account:
+      type: object
+      required:
+        - id
+        - secret
+      properties:
+        id:
+          type: integer
+          format: int64
+          readOnly: true
+        secret:
+          type: integer
+          format: int64
+          writeOnly: true
+        balance:
+          type: integer
+          format: int64
     Entry:
       type: object
       properties:
