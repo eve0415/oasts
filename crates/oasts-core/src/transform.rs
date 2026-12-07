@@ -746,6 +746,55 @@ impl<'ir> TransformFacts<'ir> {
         }
     }
 
+    /// The codecs this node's value can itself convert with — at its root, rather than inside an
+    /// object or array it holds — through `$ref` edges and composition branches, in the order they
+    /// are first reached.
+    ///
+    /// A union dispatching on the JSON kind reads this for a branch that is not itself a site: such a
+    /// branch can hold a `Date`, a `Temporal` object or a `bigint` where its JSON kind names a string
+    /// or a number, and its int64 wire value is a `bigint` or a raw JSON value as well as a `number`.
+    #[must_use]
+    pub fn root_sites(&self, node: &SchemaNode) -> Vec<TransformKind> {
+        let mut sites = Vec::new();
+        self.collect_root_sites(node, &mut Vec::new(), &mut sites);
+        sites
+    }
+
+    fn collect_root_sites(
+        &self,
+        node: &SchemaNode,
+        visiting: &mut Vec<usize>,
+        sites: &mut Vec<TransformKind>,
+    ) {
+        if let Some(kind) = self.site(node) {
+            if !sites.contains(&kind) {
+                sites.push(kind);
+            }
+            return;
+        }
+        match node {
+            SchemaNode::Ref { target, .. } => {
+                if let Some(&index) = self
+                    .by_pointer
+                    .get(&(target.source_id.as_str(), target.json_pointer.as_str()))
+                    .filter(|index| !visiting.contains(index))
+                {
+                    visiting.push(index);
+                    self.collect_root_sites(&self.ir.schemas[index].schema, visiting, sites);
+                    visiting.pop();
+                }
+            }
+            SchemaNode::OneOf { branches, .. }
+            | SchemaNode::AnyOf { branches, .. }
+            | SchemaNode::AllOf { branches, .. } => {
+                for branch in branches {
+                    self.collect_root_sites(branch, visiting, sites);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// One structural pass: records this node's own sites and its outgoing component refs, never
     /// following a ref. Both the component fixed point and [`Self::reaches`] read the same pass, so
     /// the two can never disagree about what a node contains.

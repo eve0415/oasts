@@ -15,6 +15,7 @@ import {
   encodePlainDate,
   isInstant,
   isPlainDate,
+  isRawJsonValue,
   losslessInt64,
   omit,
   pushPath,
@@ -166,6 +167,14 @@ describe("integer: bigint", () => {
   test("decodes the raw JSON token produced by the encoder", () => {
     for (const value of [42n, 12345678901234567890n]) {
       assert.equal(decodeInt64(encodeInt64(value, POINTER, PATH), POINTER, PATH), value);
+    }
+  });
+
+  test("tells a genuine raw JSON value from every other value", () => {
+    assert.equal(isRawJsonValue(encodeInt64(9007199254740993n, POINTER, PATH)), true);
+    assert.equal(isRawJsonValue(JSON.rawJSON?.("1")), true);
+    for (const value of [{ rawJSON: "9007199254740993" }, null, 1, 1n, "1", [], {}]) {
+      assert.equal(isRawJsonValue(value), false, String(value));
     }
   });
 

@@ -3061,7 +3061,7 @@ impl<'a, 'model, 'input> PairBuilder<'a, 'model, 'input> {
                     .filter(|branch| branch.converts)
                     .map(|branch| {
                         let test = self.branch_test(
-                            branches.get(branch.index),
+                            &branches[branch.index],
                             branch.kinds,
                             direction,
                             value,
@@ -3124,29 +3124,46 @@ impl<'a, 'model, 'input> PairBuilder<'a, 'model, 'input> {
     /// at its root is tested for that runtime object instead.
     fn branch_test(
         &mut self,
-        branch: Option<&SchemaNode>,
+        branch: &SchemaNode,
         kinds: JsonKinds,
         direction: Direction,
         value: &str,
     ) -> String {
         if direction == Direction::Encode
-            && let Some(branch) = branch
             && let Some(kind) = self.facts().site_through_refs(branch)
         {
-            return match kind {
-                TransformKind::DateTimeDate => format!("{value} instanceof Date"),
-                TransformKind::DateTimeInstant => {
-                    self.helpers.insert("isInstant");
-                    format!("isInstant({value})")
-                }
-                TransformKind::DatePlainDate => {
-                    self.helpers.insert("isPlainDate");
-                    format!("isPlainDate({value})")
-                }
-                TransformKind::IntegerBigInt => format!("typeof {value} === \"bigint\""),
-            };
+            return self.application_test(kind, value);
         }
-        kind_test(kinds, value)
+        let test = kind_test(kinds, value);
+        // A branch that converts at its root through a nested union holds more than its JSON kinds name, and a value the kind test misses falls through unconverted: on the application surface the runtime object or `bigint` itself, and on the wire an int64 is a `bigint` where a lossless parse kept the digits, or a raw JSON value an encoder wrote.
+        let sites = self.facts().root_sites(branch);
+        match direction {
+            Direction::Encode => sites.into_iter().fold(test, |test, kind| {
+                format!("{test} || {}", self.application_test(kind, value))
+            }),
+            Direction::Decode if sites.contains(&TransformKind::IntegerBigInt) => {
+                self.helpers.insert("isRawJsonValue");
+                format!("{test} || typeof {value} === \"bigint\" || isRawJsonValue({value})")
+            }
+            // A revive walk reads a plain parse, whose int64 is always a `number`.
+            Direction::Decode | Direction::Revive => test,
+        }
+    }
+
+    /// The test selecting a value one codec produced, on the application surface.
+    fn application_test(&mut self, kind: TransformKind, value: &str) -> String {
+        match kind {
+            TransformKind::DateTimeDate => format!("{value} instanceof Date"),
+            TransformKind::DateTimeInstant => {
+                self.helpers.insert("isInstant");
+                format!("isInstant({value})")
+            }
+            TransformKind::DatePlainDate => {
+                self.helpers.insert("isPlainDate");
+                format!("isPlainDate({value})")
+            }
+            TransformKind::IntegerBigInt => format!("typeof {value} === \"bigint\""),
+        }
     }
 
     /// Chains one ternary per converting branch, falling through to the value itself — or, with a `fallback` branch that converts, to that branch's conversion. A fallback makes every other arm significant, so a non-converting arm then stays as `test ? value` rather than letting its values reach the fallback. Emitted in declared branch order, so the bytes follow the document.
@@ -9075,4 +9092,94 @@ mod sequence_tests {
             );
         }
     }
+}
+
+#[cfg(test)]
+mod scalar_codec_tests {
+    use serde_json::{Value, json};
+
+    use super::tests::{compile_document, notice_document};
+    use crate::config::{DateTimeRepresentation, IntegerRepresentation, ResolvedConfig};
+
+    fn bigint_mode(config: &mut ResolvedConfig) {
+        config.types.integer = IntegerRepresentation::Bigint;
+    }
+
+    fn date_and_bigint_mode(config: &mut ResolvedConfig) {
+        config.types.date_time = DateTimeRepresentation::Date;
+        bigint_mode(config);
+    }
+
+    /// The `Notice` component's codec module, with `notice` declaring `properties`, every one required.
+    fn notice_codecs(properties: Value) -> String {
+        let required = properties
+            .as_object()
+            .expect("properties object")
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+        let (files, diagnostics, has_errors) = compile_document(
+            notice_document(json!({
+                "Id": { "type": "integer", "format": "int64" },
+                "At": { "type": "string", "format": "date-time" },
+                "MaybeId": {
+                    "anyOf": [{ "type": "integer", "format": "int64" }, { "type": "boolean" }]
+                },
+                "MaybeAt": {
+                    "anyOf": [{ "type": "string", "format": "date-time" }, { "type": "integer" }]
+                },
+                "Notice": { "type": "object", "required": required, "properties": properties }
+            })),
+            date_and_bigint_mode,
+        );
+        assert!(!has_errors, "{diagnostics:#?}");
+        files
+            .into_iter()
+            .find(|file| file.relative_path == "client/transform/components/notice.ts")
+            .map(|file| file.content)
+            .expect("a converting component emits a codec module")
+    }
+
+    #[test]
+    fn a_kind_dispatched_union_tests_every_value_an_int64_or_nested_branch_holds() {
+        let content = notice_codecs(json!({
+            "text": { "anyOf": [{ "type": "integer", "format": "int64" }, { "type": "string" }] },
+            "entry": {
+                "oneOf": [
+                    { "type": "integer", "format": "int64" },
+                    { "type": "object", "properties": { "a": { "type": "string" } } }
+                ]
+            },
+            "maybeId": {
+                "anyOf": [{ "$ref": "#/components/schemas/MaybeId" }, { "type": "string" }]
+            },
+            "maybeAt": {
+                "anyOf": [{ "$ref": "#/components/schemas/MaybeAt" }, { "type": "boolean" }]
+            }
+        }));
+
+        for line in [
+            "    text: typeof value.text === \"number\" || typeof value.text === \"bigint\" || isRawJsonValue(value.text) ? decodeInt64(value.text, P0, pushPath(path, \"text\")) : value.text,",
+            "    entry: typeof value.entry === \"number\" || typeof value.entry === \"bigint\" || isRawJsonValue(value.entry) ? decodeInt64(value.entry, P1, pushPath(path, \"entry\")) : value.entry,",
+            "    maybeId: typeof value.maybeId === \"boolean\" || typeof value.maybeId === \"number\" || typeof value.maybeId === \"bigint\" || isRawJsonValue(value.maybeId) ? decodeMaybeId(value.maybeId, pushPath(path, \"maybeId\")) : value.maybeId,",
+            "    maybeAt: typeof value.maybeAt === \"number\" || typeof value.maybeAt === \"string\" ? decodeMaybeAt(value.maybeAt, pushPath(path, \"maybeAt\")) : value.maybeAt,",
+            "    text: typeof value.text === \"bigint\" ? encodeInt64(value.text, P0, pushPath(path, \"text\")) : value.text,",
+            "    maybeId: typeof value.maybeId === \"boolean\" || typeof value.maybeId === \"number\" || typeof value.maybeId === \"bigint\" ? encodeMaybeId(value.maybeId, pushPath(path, \"maybeId\")) : value.maybeId,",
+            "    maybeAt: typeof value.maybeAt === \"number\" || typeof value.maybeAt === \"string\" || value.maybeAt instanceof Date ? encodeMaybeAt(value.maybeAt, pushPath(path, \"maybeAt\")) : value.maybeAt,",
+            "    text: typeof value.text === \"number\" ? losslessInt64(pushPath(path, \"text\")) : value.text,",
+            "    maybeId: typeof value.maybeId === \"boolean\" || typeof value.maybeId === \"number\" ? reviveMaybeId(value.maybeId, pushPath(path, \"maybeId\")) : value.maybeId,",
+        ] {
+            assert!(
+                content.lines().any(|emitted| emitted == line),
+                "{line}\n{content}"
+            );
+        }
+        assert!(
+            content.contains(
+                "import { decodeInt64, encodeDateTimeDate, encodeInt64, isRawJsonValue, losslessInt64, pushPath } from \"../runtime.js\";"
+            ),
+            "{content}"
+        );
+    }
+
 }
