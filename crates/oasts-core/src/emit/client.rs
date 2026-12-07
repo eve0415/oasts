@@ -1011,10 +1011,8 @@ struct RequestCheck {
     guarded: bool,
     /// The value a guarded check tests for `undefined` instead of `access`: the optional body the parts of a body ordered by position are read from.
     presence: Option<String>,
-    /// For a content-type-discriminated body arm: the `contentType` accessor and the media value
-    /// that selects this check. The test doubles as the presence guard, so such a check is never
-    /// additionally `guarded`.
-    content_type: Option<(String, String)>,
+    /// The condition of the block the check sits in, shared with the checks around it: the presence of a required form or positional body, or the `contentType` test selecting one arm of a content-discriminated body, which doubles as that arm's presence guard.
+    scope: Option<String>,
     /// For every slot past the prefix of a body ordered by position: the elements the check runs once per element of, `access` and `base_path` reading `item` and its `index` among them.
     each: Option<EachElement>,
     /// For a part whose media mix text and bytes: the `selectsUploadMedia` call that is true when the caller's `contentType` selects a byte media, whose upload the schema does not describe, so the check is skipped.
@@ -1459,7 +1457,7 @@ fn request_validation_checks(
             ),
             guarded: true,
             presence: None,
-            content_type: None,
+            scope: None,
             each: None,
             upload: None,
         });
@@ -1480,17 +1478,20 @@ fn request_validation_checks(
                     checks.push(RequestCheck {
                         access: body_member_access(
                             &position.access,
-                            InputMember::Querystring,
-                            root,
+                            &input_member(InputMember::Querystring, root),
                             *required,
                             repeated_wrapper,
                             optional_repeated_wrapper,
                         ),
-                        base_path: body_member_path(&position.access, group, repeated_wrapper),
+                        base_path: body_member_path(
+                            &position.access,
+                            &render_ts_string(group),
+                            repeated_wrapper,
+                        ),
                         validator: format!("validate{}", position.name),
                         guarded: position.guarded,
                         presence: None,
-                        content_type: None,
+                        scope: None,
                         each: None,
                         upload: None,
                     });
@@ -1502,7 +1503,7 @@ fn request_validation_checks(
                 base_path: format!("[{}]", render_ts_string(group)),
                 guarded: true,
                 presence: None,
-                content_type: None,
+                scope: None,
                 each: None,
                 upload: None,
             }),
@@ -1513,107 +1514,165 @@ fn request_validation_checks(
     // Which positions exist, and what each is called, is decided in one place for all three
     // emitters; a position with no sound access path is declared but never called.
     if let Some(body) = &operation.request_body {
-        for position in request_body_validator_positions(body, plan.body_plan.as_ref(), stem) {
-            let access = position.access;
-            let (repeated_wrapper, optional_repeated_wrapper) = match plan.body_plan.as_ref() {
-                Some(
-                    BodyPlan::FormUrlencoded { fields, .. } | BodyPlan::Multipart { fields, .. },
-                ) => wrapper_repetition(model, fields, &access),
-                _ => (false, false),
-            };
-            let content_type = match &access {
+        let body_access = input_member(InputMember::Body, root);
+        let body_plan = plan.body_plan.as_ref();
+        let whole = BodyRoot {
+            access: body_access.clone(),
+            required: body.required,
+            path: render_ts_string("body"),
+            fields: body_plan.and_then(form_fields),
+        };
+        // The checks of a required form or positional body read through it, so they run only when the caller passed one, leaving a missing or `null` body to the encoder's own refusal.
+        let present = matches!(
+            body_plan,
+            Some(
+                BodyPlan::FormUrlencoded { .. }
+                    | BodyPlan::Multipart { .. }
+                    | BodyPlan::PositionalMultipart { .. }
+            )
+        )
+        .then(|| format!("{body_access} != null"))
+        .filter(|_| body.required);
+        for position in request_body_validator_positions(body, body_plan, stem) {
+            let check = match position.access {
+                // The arm's test doubles as the presence guard, optional-chained whether or not the body is required: a missing or `null` body selects no arm.
                 RequestBodyAccess::Arm { media } => {
-                    let chain = if body.required { "." } else { "?." };
-                    let discriminant = format!(
-                        "{}{chain}contentType",
-                        input_member(InputMember::Body, root)
-                    );
-                    Some((discriminant, media.clone()))
-                }
-                RequestBodyAccess::Whole
-                | RequestBodyAccess::Field { .. }
-                | RequestBodyAccess::Item { .. }
-                | RequestBodyAccess::Items { .. }
-                | RequestBodyAccess::Parts { .. } => None,
-            };
-            let each = match &access {
-                RequestBodyAccess::Items { from, .. } => {
-                    let body_access = input_member(InputMember::Body, root);
-                    // An absent body has no elements.
-                    let array = if body.required {
-                        body_access
-                    } else {
-                        format!("({body_access} ?? [])")
+                    let arm = BodyRoot {
+                        access: format!("{body_access}.body"),
+                        required: true,
+                        path: format!("{}, {}", whole.path, render_ts_string("body")),
+                        fields: None,
                     };
-                    Some(if *from == 0 {
-                        EachElement {
-                            declaration: None,
-                            elements: array,
-                        }
-                    } else {
-                        EachElement {
-                            declaration: Some(format!(
-                                "const [{}...bodyItems] = {array};",
-                                ", ".repeat(*from)
-                            )),
-                            elements: "bodyItems".to_owned(),
-                        }
-                    })
+                    let scope = format!(
+                        "{body_access}?.contentType === {}",
+                        render_ts_string(&media)
+                    );
+                    request_body_check(
+                        model,
+                        RequestBodyAccess::Whole,
+                        &position.name,
+                        position.guarded,
+                        position.uploads,
+                        &arm,
+                        Some(scope),
+                    )
                 }
-                RequestBodyAccess::Whole
-                | RequestBodyAccess::Field { .. }
-                | RequestBodyAccess::Arm { .. }
-                | RequestBodyAccess::Item { .. }
-                | RequestBodyAccess::Parts { .. } => None,
-            };
-            // The `contentType` a slot's wrapper names, read through the same hops as its `body`.
-            let selected_media = match &access {
-                RequestBodyAccess::Item { index, key, .. } => Some(slot_member_access(
-                    slot_element(
-                        &input_member(InputMember::Body, root),
-                        *index,
-                        body.required,
-                    ),
-                    key.as_deref(),
-                    Some("contentType"),
-                )),
-                RequestBodyAccess::Items { key, .. } => Some(slot_member_access(
-                    "item".to_owned(),
-                    key.as_deref(),
-                    Some("contentType"),
-                )),
-                RequestBodyAccess::Whole
-                | RequestBodyAccess::Field { .. }
-                | RequestBodyAccess::Arm { .. }
-                | RequestBodyAccess::Parts { .. } => None,
-            };
-            // The parts read from an optional body are checked only when it is present, the body being what the encoder skips.
-            let presence = matches!(access, RequestBodyAccess::Parts { .. })
-                .then(|| input_member(InputMember::Body, root))
-                .filter(|_| !body.required);
-            checks.push(RequestCheck {
-                access: body_member_access(
-                    &access,
-                    InputMember::Body,
-                    root,
-                    body.required,
-                    repeated_wrapper,
-                    optional_repeated_wrapper,
+                access => request_body_check(
+                    model,
+                    access,
+                    &position.name,
+                    position.guarded,
+                    position.uploads,
+                    &whole,
+                    present.clone(),
                 ),
-                base_path: body_member_path(&access, "body", repeated_wrapper),
-                validator: format!("validate{}", position.name),
-                guarded: position.guarded,
-                presence,
-                content_type,
-                each,
-                upload: position
-                    .uploads
-                    .zip(selected_media)
-                    .map(|(media, selected)| upload_selection(&selected, media)),
-            });
+            };
+            checks.push(check);
         }
     }
     checks
+}
+
+/// Where the checks of one request body read it from: the expression that holds it, whether it is always present there, the rendered segments its issue paths start with, and its fields when it is form data.
+struct BodyRoot<'a> {
+    access: String,
+    required: bool,
+    path: String,
+    fields: Option<&'a [FormFieldPlan]>,
+}
+
+/// The fields of a form-data or urlencoded body plan.
+fn form_fields(plan: &BodyPlan) -> Option<&[FormFieldPlan]> {
+    match plan {
+        BodyPlan::FormUrlencoded { fields, .. } | BodyPlan::Multipart { fields, .. } => {
+            Some(fields)
+        }
+        _ => None,
+    }
+}
+
+/// The check for one request-body validator position, reading the body from `body`, inside the block `scope` opens.
+fn request_body_check(
+    model: &EmissionModel<'_>,
+    access: RequestBodyAccess,
+    name: &str,
+    guarded: bool,
+    uploads: Option<&PartMediaPlan>,
+    body: &BodyRoot<'_>,
+    scope: Option<String>,
+) -> RequestCheck {
+    let (repeated_wrapper, optional_repeated_wrapper) =
+        body.fields.map_or((false, false), |fields| {
+            wrapper_repetition(model, fields, &access)
+        });
+    let each = match &access {
+        RequestBodyAccess::Items { from, .. } => {
+            // An absent body has no elements.
+            let array = if body.required {
+                body.access.clone()
+            } else {
+                format!("({} ?? [])", body.access)
+            };
+            Some(if *from == 0 {
+                EachElement {
+                    declaration: None,
+                    elements: array,
+                }
+            } else {
+                EachElement {
+                    declaration: Some(format!(
+                        "const [{}...bodyItems] = {array};",
+                        ", ".repeat(*from)
+                    )),
+                    elements: "bodyItems".to_owned(),
+                }
+            })
+        }
+        RequestBodyAccess::Whole
+        | RequestBodyAccess::Field { .. }
+        | RequestBodyAccess::Arm { .. }
+        | RequestBodyAccess::Item { .. }
+        | RequestBodyAccess::Parts { .. } => None,
+    };
+    // The `contentType` a slot's wrapper names, read through the same hops as its `body`.
+    let selected_media = match &access {
+        RequestBodyAccess::Item { index, key, .. } => Some(slot_member_access(
+            slot_element(&body.access, *index, body.required),
+            key.as_deref(),
+            Some("contentType"),
+        )),
+        RequestBodyAccess::Items { key, .. } => Some(slot_member_access(
+            "item".to_owned(),
+            key.as_deref(),
+            Some("contentType"),
+        )),
+        RequestBodyAccess::Whole
+        | RequestBodyAccess::Field { .. }
+        | RequestBodyAccess::Arm { .. }
+        | RequestBodyAccess::Parts { .. } => None,
+    };
+    // The parts read from an optional body are checked only when it is present, the body being what the encoder skips; a `null` body is the encoder's to refuse.
+    let presence = matches!(access, RequestBodyAccess::Parts { .. })
+        .then(|| body.access.clone())
+        .filter(|_| !body.required);
+    RequestCheck {
+        access: body_member_access(
+            &access,
+            &body.access,
+            body.required,
+            repeated_wrapper,
+            optional_repeated_wrapper,
+        ),
+        base_path: body_member_path(&access, &body.path, repeated_wrapper),
+        validator: format!("validate{name}"),
+        guarded,
+        presence,
+        scope,
+        each,
+        upload: uploads
+            .zip(selected_media)
+            .map(|(media, selected)| upload_selection(&selected, media)),
+    }
 }
 
 /// The accessor for one request-body validator position, rooted at the dispatched object.
@@ -1622,16 +1681,14 @@ fn request_validation_checks(
 /// A guarded check then tests the whole expression, so an absent hop short-circuits to `undefined` and the call is skipped rather than throwing; an unguarded check hands that `undefined` to the validator, which reports it.
 fn body_member_access(
     access: &RequestBodyAccess,
-    member: InputMember<'_>,
-    root: &str,
+    base: &str,
     body_required: bool,
     repeated_wrapper: bool,
     optional_repeated_wrapper: bool,
 ) -> String {
-    let base = input_member(member, root);
     let chain = if body_required { "." } else { "?." };
     match access {
-        RequestBodyAccess::Whole => base,
+        RequestBodyAccess::Whole => base.to_owned(),
         RequestBodyAccess::Field { key, wrapped } => {
             let property = render_property_key(key);
             // A non-identifier key is bracket-accessed, and a bracket follows the object directly:
@@ -1660,7 +1717,7 @@ fn body_member_access(
             wrapped,
             key,
         } => slot_member_access(
-            slot_element(&base, *index, body_required),
+            slot_element(base, *index, body_required),
             key.as_deref(),
             wrapped.then_some("body"),
         ),
@@ -1761,9 +1818,8 @@ fn wrapper_repetition(
         })
 }
 
-/// The issue path for one request-body or querystring validator position, rooted at its input `group` and mirroring the accessor hop for hop.
+/// The issue path for one request-body or querystring validator position, starting with the rendered segments `group` and mirroring the accessor hop for hop.
 fn body_member_path(access: &RequestBodyAccess, group: &str, repeated_wrapper: bool) -> String {
-    let group = render_ts_string(group);
     match access {
         RequestBodyAccess::Whole => format!("[{group}]"),
         RequestBodyAccess::Field { key, wrapped } => {
@@ -1779,14 +1835,14 @@ fn body_member_path(access: &RequestBodyAccess, group: &str, repeated_wrapper: b
             index,
             wrapped,
             key,
-        } => slot_member_path(&group, &index.to_string(), key.as_deref(), *wrapped),
+        } => slot_member_path(group, &index.to_string(), key.as_deref(), *wrapped),
         RequestBodyAccess::Items { from, wrapped, key } => {
             let index = if *from == 0 {
                 "index".to_owned()
             } else {
                 format!("{from} + index")
             };
-            slot_member_path(&group, &index, key.as_deref(), *wrapped)
+            slot_member_path(group, &index, key.as_deref(), *wrapped)
         }
         RequestBodyAccess::Parts { .. } => format!("[{group}]"),
     }
@@ -2141,55 +2197,22 @@ fn result_function_body(
     }
     if !request.is_empty() {
         body.push_str("  const requestIssues: Issue[] = [];\n");
+        // Consecutive checks sharing a scope share its block.
+        let mut open: Option<&str> = None;
         for check in request {
-            if let Some(each) = &check.each {
-                if let Some(declaration) = &each.declaration {
-                    body.push_str(&format!("  {declaration}\n"));
+            if check.scope.as_deref() != open {
+                if open.is_some() {
+                    body.push_str("  }\n");
                 }
-                body.push_str(&format!(
-                    "  for (const [index, item] of {}.entries()) {{\n",
-                    each.elements
-                ));
-                let call = format!(
-                    "{}({}, {}, requestIssues);",
-                    check.validator, check.access, check.base_path
-                );
-                if let Some(upload) = &check.upload {
-                    body.push_str(&format!("    if (!{upload}) {{\n      {call}\n    }}\n"));
-                } else {
-                    body.push_str(&format!("    {call}\n"));
+                if let Some(scope) = &check.scope {
+                    body.push_str(&format!("  if ({scope}) {{\n"));
                 }
-                body.push_str("  }\n");
-                continue;
+                open = check.scope.as_deref();
             }
-            let condition = match (&check.content_type, check.guarded, &check.upload) {
-                (Some((discriminant, media)), _, _) => {
-                    Some(format!("{discriminant} === {}", render_ts_string(media)))
-                }
-                (None, true, Some(upload)) => Some(format!(
-                    "{} !== undefined && !{upload}",
-                    check.presence.as_deref().unwrap_or(&check.access)
-                )),
-                (None, true, None) => Some(format!(
-                    "{} !== undefined",
-                    check.presence.as_deref().unwrap_or(&check.access)
-                )),
-                (None, false, Some(upload)) => Some(format!("!{upload}")),
-                (None, false, None) => None,
-            };
-            if let Some(condition) = condition {
-                body.push_str(&format!("  if ({condition}) {{\n"));
-                body.push_str(&format!(
-                    "    {}({}, {}, requestIssues);\n",
-                    check.validator, check.access, check.base_path
-                ));
-                body.push_str("  }\n");
-            } else {
-                body.push_str(&format!(
-                    "  {}({}, {}, requestIssues);\n",
-                    check.validator, check.access, check.base_path
-                ));
-            }
+            write_request_check(&mut body, check, if open.is_some() { "    " } else { "  " });
+        }
+        if open.is_some() {
+            body.push_str("  }\n");
         }
         body.push_str("  if (requestIssues.length > 0) {\n");
         body.push_str(
@@ -2217,6 +2240,50 @@ fn result_function_body(
     }
     body.push_str("  return result;\n");
     body
+}
+
+/// Writes one request check at `indent`: its loop over the elements past a positional prefix, or its guard, then the call.
+fn write_request_check(body: &mut String, check: &RequestCheck, indent: &str) {
+    let call = format!(
+        "{}({}, {}, requestIssues);",
+        check.validator, check.access, check.base_path
+    );
+    if let Some(each) = &check.each {
+        if let Some(declaration) = &each.declaration {
+            body.push_str(&format!("{indent}{declaration}\n"));
+        }
+        body.push_str(&format!(
+            "{indent}for (const [index, item] of {}.entries()) {{\n",
+            each.elements
+        ));
+        if let Some(upload) = &check.upload {
+            body.push_str(&format!(
+                "{indent}  if (!{upload}) {{\n{indent}    {call}\n{indent}  }}\n"
+            ));
+        } else {
+            body.push_str(&format!("{indent}  {call}\n"));
+        }
+        body.push_str(&format!("{indent}}}\n"));
+        return;
+    }
+    // An optional body is tested for `null` as well as absence, since the parts are read through it; any other guarded value is tested for absence alone, as the transport tests what it serializes.
+    let present = check.presence.as_ref().map_or_else(
+        || format!("{} !== undefined", check.access),
+        |presence| format!("{presence} != null"),
+    );
+    let condition = match (check.guarded, &check.upload) {
+        (true, Some(upload)) => Some(format!("{present} && !{upload}")),
+        (true, None) => Some(present),
+        (false, Some(upload)) => Some(format!("!{upload}")),
+        (false, None) => None,
+    };
+    if let Some(condition) = condition {
+        body.push_str(&format!(
+            "{indent}if ({condition}) {{\n{indent}  {call}\n{indent}}}\n"
+        ));
+    } else {
+        body.push_str(&format!("{indent}{call}\n"));
+    }
 }
 
 /// One converting response branch: narrowed, converted, and returned — or reported as a
@@ -10006,8 +10073,10 @@ mod tests {
             assert_eq!(
                 checks("uploaddocument").as_deref(),
                 Some(concat!(
-                    "  validateUploaddocumentRequestBodyItem0(input.body[0], [\"body\", 0], requestIssues);\n",
-                    "  validateUploaddocumentRequestBodyItem2(input.body[2]?.body, [\"body\", 2, \"body\"], requestIssues);\n",
+                    "  if (input.body != null) {\n",
+                    "    validateUploaddocumentRequestBodyItem0(input.body[0], [\"body\", 0], requestIssues);\n",
+                    "    validateUploaddocumentRequestBodyItem2(input.body[2]?.body, [\"body\", 2, \"body\"], requestIssues);\n",
+                    "  }\n",
                 )),
                 "{engine}"
             );
@@ -10030,10 +10099,12 @@ mod tests {
             assert_eq!(
                 checks("submitform").as_deref(),
                 Some(concat!(
-                    "  validateSubmitformRequestBodyItem0(input.body[0]?.[\"x-meta\"], [\"body\", 0, \"x-meta\"], requestIssues);\n",
-                    "  const [, , ...bodyItems] = input.body;\n",
-                    "  for (const [index, item] of bodyItems.entries()) {\n",
-                    "    validateSubmitformRequestBodyItems(item?.note, [\"body\", 2 + index, \"note\"], requestIssues);\n",
+                    "  if (input.body != null) {\n",
+                    "    validateSubmitformRequestBodyItem0(input.body[0]?.[\"x-meta\"], [\"body\", 0, \"x-meta\"], requestIssues);\n",
+                    "    const [, , ...bodyItems] = input.body;\n",
+                    "    for (const [index, item] of bodyItems.entries()) {\n",
+                    "      validateSubmitformRequestBodyItems(item?.note, [\"body\", 2 + index, \"note\"], requestIssues);\n",
+                    "    }\n",
                     "  }\n",
                 )),
                 "{engine}"
@@ -10434,10 +10505,11 @@ mod tests {
         assert!(
             content.contains(
                 r#"  const requestIssues: Issue[] = [];
-  validateSendformRequestBodyName(input.body.name, ["body", "name"], requestIssues);
-  if (input.body["tag list"] !== undefined) {
-    validateSendformRequestBodyTagList(input.body["tag list"], ["body", "tag list"], requestIssues);
-  }
+  if (input.body != null) {
+    validateSendformRequestBodyName(input.body.name, ["body", "name"], requestIssues);
+    if (input.body["tag list"] !== undefined) {
+      validateSendformRequestBodyTagList(input.body["tag list"], ["body", "tag list"], requestIssues);
+    }
 "#
             ),
             "form field checks mismatch:\n{content}"
@@ -10452,11 +10524,12 @@ mod tests {
         // no identifier content at all falls back to its position instead.
         assert!(
             content.contains(
-                r#"  if (input.body["tag-list"] !== undefined) {
-    validateSendformRequestBodyTagList2(input.body["tag-list"], ["body", "tag-list"], requestIssues);
-  }
-  if (input.body["***"] !== undefined) {
-    validateSendformRequestBodyField3(input.body["***"], ["body", "***"], requestIssues);
+                r#"    if (input.body["tag-list"] !== undefined) {
+      validateSendformRequestBodyTagList2(input.body["tag-list"], ["body", "tag-list"], requestIssues);
+    }
+    if (input.body["***"] !== undefined) {
+      validateSendformRequestBodyField3(input.body["***"], ["body", "***"], requestIssues);
+    }
   }"#
             ),
             "collision and fallback naming mismatch:\n{content}"
@@ -11017,7 +11090,7 @@ mod tests {
         assert!(
             content.contains(
                 r#"  const requestIssues: Issue[] = [];
-  if (input.body.contentType === "application/json") {
+  if (input.body?.contentType === "application/json") {
     validateSendeitherRequestBody(input.body.body, ["body", "body"], requestIssues);
   }
 "#
@@ -12875,7 +12948,7 @@ mod tests {
             "{content}"
         );
         assert!(
-            content.contains("  const requestIssues: Issue[] = [];\n  validateUploadRequestBodyItem0(input.body[0], [\"body\", 0], requestIssues);\n  if (requestIssues.length > 0) {\n"),
+            content.contains("  const requestIssues: Issue[] = [];\n  if (input.body != null) {\n    validateUploadRequestBodyItem0(input.body[0], [\"body\", 0], requestIssues);\n  }\n  if (requestIssues.length > 0) {\n"),
             "{content}"
         );
     }
@@ -13154,16 +13227,18 @@ mod tests {
         // The skip asks the runtime whether the named `contentType` selects a byte media, by the matching the encoder applies, rather than whether the value is a `Blob`.
         assert!(
             content.contains(
-                r#"  if (!selectsUploadMedia(input.body[0]?.contentType, ["text/plain", "image/png"], ["text", "binary"])) {
-    validateUploadRequestBodyItem0(input.body[0]?.body, ["body", 0, "body"], requestIssues);
-  }
-  if (input.body[1]?.body !== undefined && !selectsUploadMedia(input.body[1]?.contentType, ["text/plain", "image/png"], ["text", "binary"])) {
-    validateUploadRequestBodyItem1(input.body[1]?.body, ["body", 1, "body"], requestIssues);
-  }
-  const [, , ...bodyItems] = input.body;
-  for (const [index, item] of bodyItems.entries()) {
-    if (!selectsUploadMedia(item?.contentType, ["text/css", "image/*"], ["text", "binary"])) {
-      validateUploadRequestBodyItems(item?.body, ["body", 2 + index, "body"], requestIssues);
+                r#"  if (input.body != null) {
+    if (!selectsUploadMedia(input.body[0]?.contentType, ["text/plain", "image/png"], ["text", "binary"])) {
+      validateUploadRequestBodyItem0(input.body[0]?.body, ["body", 0, "body"], requestIssues);
+    }
+    if (input.body[1]?.body !== undefined && !selectsUploadMedia(input.body[1]?.contentType, ["text/plain", "image/png"], ["text", "binary"])) {
+      validateUploadRequestBodyItem1(input.body[1]?.body, ["body", 1, "body"], requestIssues);
+    }
+    const [, , ...bodyItems] = input.body;
+    for (const [index, item] of bodyItems.entries()) {
+      if (!selectsUploadMedia(item?.contentType, ["text/css", "image/*"], ["text", "binary"])) {
+        validateUploadRequestBodyItems(item?.body, ["body", 2 + index, "body"], requestIssues);
+      }
     }
   }
 "#
@@ -13198,14 +13273,16 @@ mod tests {
         let content = emit_validated_operation(document, "upload", true, false);
         assert!(
             content.contains(
-                r#"  if (!selectsUploadMedia(input.body[0]?.doc?.contentType, ["application/json", "image/png"], ["json", "binary"])) {
-    validateUploadRequestBodyItem0(input.body[0]?.doc?.body, ["body", 0, "doc", "body"], requestIssues);
-  }
-  validateUploadRequestBodyItem1(input.body[1]?.title?.body, ["body", 1, "title", "body"], requestIssues);
-  const [, , ...bodyItems] = input.body;
-  for (const [index, item] of bodyItems.entries()) {
-    if (!selectsUploadMedia(item?.note?.contentType, ["text/plain", "image/png"], ["text", "binary"])) {
-      validateUploadRequestBodyItems(item?.note?.body, ["body", 2 + index, "note", "body"], requestIssues);
+                r#"  if (input.body != null) {
+    if (!selectsUploadMedia(input.body[0]?.doc?.contentType, ["application/json", "image/png"], ["json", "binary"])) {
+      validateUploadRequestBodyItem0(input.body[0]?.doc?.body, ["body", 0, "doc", "body"], requestIssues);
+    }
+    validateUploadRequestBodyItem1(input.body[1]?.title?.body, ["body", 1, "title", "body"], requestIssues);
+    const [, , ...bodyItems] = input.body;
+    for (const [index, item] of bodyItems.entries()) {
+      if (!selectsUploadMedia(item?.note?.contentType, ["text/plain", "image/png"], ["text", "binary"])) {
+        validateUploadRequestBodyItems(item?.note?.body, ["body", 2 + index, "note", "body"], requestIssues);
+      }
     }
   }
 "#
@@ -13472,7 +13549,7 @@ mod tests {
         );
         assert!(
             content.contains(
-                "  for (const [index, item] of input.body.entries()) {\n    validateUploadRequestBodyItems(item, [\"body\", index], requestIssues);\n  }\n  validateUploadRequestBodyParts(positionalPartValues(input.body, [], { wrapped: false }), [\"body\"], requestIssues);\n"
+                "  if (input.body != null) {\n    for (const [index, item] of input.body.entries()) {\n      validateUploadRequestBodyItems(item, [\"body\", index], requestIssues);\n    }\n    validateUploadRequestBodyParts(positionalPartValues(input.body, [], { wrapped: false }), [\"body\"], requestIssues);\n  }\n"
             ),
             "{content}"
         );
@@ -13522,7 +13599,7 @@ mod tests {
         let content = operation_file(&files, "upload");
         assert!(
             content.contains(
-                "  if (input.body !== undefined) {\n    validateUploadRequestBodyParts(positionalPartValues(input.body, [{ key: \"doc\", wrapped: true }, { caller: true, wrapped: false }], { caller: true, wrapped: false }), [\"body\"], requestIssues);\n  }\n"
+                "  if (input.body != null) {\n    validateUploadRequestBodyParts(positionalPartValues(input.body, [{ key: \"doc\", wrapped: true }, { caller: true, wrapped: false }], { caller: true, wrapped: false }), [\"body\"], requestIssues);\n  }\n"
             ),
             "{content}"
         );
