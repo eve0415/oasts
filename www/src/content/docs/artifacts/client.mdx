@@ -68,7 +68,7 @@ The union above is abbreviated.
 Every branch, including the six response-phase failures and the nine request-phase ones, is catalogued in [Results](/concepts/results).
 
 <Aside type="tip">
-  For call sites where branching is not worth it, every operation also gets an `{operation}OrThrow` companion.
+  For call sites where branching is not worth it, every operation function also gets an `{operation}OrThrow` companion.
   It resolves to the matched success arm's `{ data, meta }` and throws `ApiError` otherwise, with the whole failed result preserved on `error.result`.
 </Aside>
 
@@ -121,11 +121,11 @@ client:
 
 ## HTTP methods
 
-An OpenAPI 3.2 `query` operation and each `additionalOperations` entry get an operation function like any other.
+An OpenAPI 3.2 `query` operation and each `additionalOperations` entry whose method Fetch can send get an operation function like any other.
 The request goes out with the method the document spells: `QUERY` for `query`, and an `additionalOperations` key exactly as written, so `COPY` is sent as `COPY` and `lock` as `lock`.
 Fetch forbids `CONNECT`, `TRACE` and `TRACK` in any capitalization, and `new Request` throws a `TypeError` for them whatever `fetch` the transport uses.
 An operation declared with one of them, through a `trace` field or an `additionalOperations` key such as `CONNECT` or `Track`, gets no function and an `OASTS5501` warning naming the method, while the types artifact still declares its types.
-How the other artifacts treat these methods is under [TanStack Query](/artifacts/tanstack#query-is-a-read) and [MSW](/artifacts/msw#methods-without-an-http-factory).
+How the other artifacts treat these methods is under [TanStack Query](/artifacts/tanstack#query-is-a-read), [what gets no descriptor](/artifacts/tanstack#what-does-not-get-a-descriptor) and [MSW](/artifacts/msw#methods-without-an-http-factory).
 
 ## Parameter serialization
 
