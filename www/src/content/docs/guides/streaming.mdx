@@ -397,7 +397,7 @@ if (result.ok) {
 ```
 
 Each part decodes as a part of a [multipart body ordered by position](/artifacts/client#multipart-by-position) does past its fixed slots: an unconstrained part whose `contentType` carries only bytes is its `Uint8Array`, a JSON part its parsed value, a text part its string, or the number or boolean its schema declares, [converted](/artifacts/client#multipart-parts) from the text, and a part whose Encoding Object declares headers is `{ body, headers }`, with every required header required.
-A text part never decodes to `null`: under an item schema that also admits `null` it is typed without `null`, unless `itemEncoding` lists a JSON media type, under which `null` is parsed as JSON, and under one that admits only `null` or nothing, such as `itemSchema: { type: "null" }`, its first part fails the iteration with a `SequenceStreamFailure`.
+A text part never decodes to `null`: under an item schema that also admits `null` it is typed without `null`, unless `itemEncoding` lists a JSON media type, and under one that admits only `null` or nothing, such as `itemSchema: { type: "null" }`, its first part fails the iteration with a `SequenceStreamFailure`.
 An unconstrained part with no such `contentType` is typed `unknown` and decodes by its own Content-Type.
 `itemEncoding` describes every part, and without it each part takes the default content type of its schema; `prefixEncoding` describes no part of a stream and gets an `OASTS2126` warning.
 
