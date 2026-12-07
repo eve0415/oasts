@@ -294,9 +294,9 @@ keys:
         deallocs: 30
         allocBytes: 2788
       - stage: "emit"
-        allocs: 921
+        allocs: 922
         reallocs: 306
-        deallocs: 892
+        deallocs: 893
         allocBytes: 101763
     informational:
       peakBytes: 93424
