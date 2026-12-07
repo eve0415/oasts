@@ -17079,6 +17079,14 @@ mod tests {
                     "array",
                     json!({ "multipart/mixed": { "schema": { "type": "array", "items": { "type": "string" } } } }),
                 ),
+                // A schema that admits an array among other values is refused in every version: it is not an array schema, so even OpenAPI 3.2 does not encode it by position.
+                (
+                    "partialArray",
+                    json!({ "multipart/mixed": { "schema": { "oneOf": [
+                        { "type": "string" },
+                        { "type": "array", "items": { "type": "string" } }
+                    ] } } }),
+                ),
                 (
                     "discriminated",
                     json!({
@@ -17177,6 +17185,12 @@ mod tests {
                     "request media 'multipart/mixed' schema declares no object properties to correlate with encoded field names".to_owned(),
                 ));
             }
+            expected.push((
+                CODE_FORM_SCHEMA_PROPERTIES.to_owned(),
+                Severity::Error,
+                "/paths/~1partialArray/post/requestBody/content/multipart~1mixed".to_owned(),
+                "request media 'multipart/mixed' schema declares no object properties to correlate with encoded field names".to_owned(),
+            ));
             expected.push(warning(
                 "discriminated",
                 "multipart/mixed",
