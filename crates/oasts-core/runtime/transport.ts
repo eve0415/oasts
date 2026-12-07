@@ -271,13 +271,16 @@ export type ResponseRangeKey = `${number}XX` | 'default';
 // to import it statically, and every generated client — multipart response or not — would carry the
 // parser. `decode` is always `decodeMultipartResponse`; keeping it a descriptor field rather than a
 // transport import is the whole point.
+// `lossless` is present where a part's plan carries a hook: each JSON part is parsed again with it, as a part stream's is, and the hook receives that lossless value.
 export type MultipartResponseDecoder = {
   readonly decode: (
     bytes: Uint8Array,
     parameters: ParsedMediaType['parameters'],
     plan: MultipartResponsePlan,
+    lossless?: LosslessJsonParseReviver | null,
   ) => Readonly<Record<string, unknown>>;
   readonly plan: MultipartResponsePlan;
+  readonly lossless?: LosslessJsonParseReviver | null;
 };
 
 // An OpenAPI 3.2 multipart response decoded by position, shipped as its decoder for the reason a `multipart/form-data` one is, and told apart from it by the property it carries, so existing descriptors stay as they are. `decodeParts` is always `decodePositionalMultipartResponse`.
@@ -286,8 +289,10 @@ export type PositionalMultipartResponseDecoder = {
     bytes: Uint8Array,
     parameters: ParsedMediaType['parameters'],
     plan: PositionalResponsePlan,
+    lossless?: LosslessJsonParseReviver | null,
   ) => readonly unknown[];
   readonly plan: PositionalResponsePlan;
+  readonly lossless?: LosslessJsonParseReviver | null;
 };
 
 // A streaming response entry ships its reader for the same reason a multipart one ships its
@@ -2867,9 +2872,9 @@ async function assembleResponse(
   }
 
   let unread: ArrayBuffer | undefined;
+  const multipart = typeof decoder !== 'string' && !('revive' in decoder);
   if (
-    typeof decoder !== 'string' &&
-    !('revive' in decoder) &&
+    multipart &&
     !validMultipartBoundary(selected.actual.parameters.find(([name]) => name === 'boundary')?.[1] ?? '')
   ) {
     // A multipart body under a boundary RFC 2046 does not allow is refused unread, as a streamed one is, and released. The decoder checks the boundary before it looks at a byte, so decoding no bytes below throws what it throws for the whole body.
@@ -2887,8 +2892,8 @@ async function assembleResponse(
     const payload = typeof decoder === 'string' || 'revive' in decoder
       ? await decodedBody(read, decoder)
       : 'decodeParts' in decoder
-        ? decoder.decodeParts(new Uint8Array(read), selected.actual.parameters, decoder.plan)
-        : decoder.decode(new Uint8Array(read), selected.actual.parameters, decoder.plan);
+        ? decoder.decodeParts(new Uint8Array(read), selected.actual.parameters, decoder.plan, decoder.lossless)
+        : decoder.decode(new Uint8Array(read), selected.actual.parameters, decoder.plan, decoder.lossless);
     return matchedResponseResult(
       plan,
       response.status,
@@ -2897,6 +2902,15 @@ async function assembleResponse(
       responseMeta(provenanceUrl, response),
     );
   } catch (cause) {
+    // A multipart part's hook that cannot convert its value reports the failure a JSON body's codec reports.
+    if (multipart && cause instanceof TransformError) {
+      return {
+        outcome: 'response-transform',
+        ok: false,
+        ...responseFailureBase(provenanceUrl, response, match),
+        error: cause,
+      };
+    }
     return decodeFailure(
       provenanceUrl,
       response,

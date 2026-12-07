@@ -378,6 +378,7 @@ fn emit_operation(
     let response_transforms = response_transform_bindings(model, plan, &stem, &conversions);
     let request_transforms = request_transform_binding(model, plan);
     let slot_codecs = request_slot_codecs(model, plan, &stem);
+    let part_codecs = response_part_codecs(model, plan, &stem);
     // The object the request actually dispatches, named once: the validators read it and `execute`
     // receives it, and two spellings of the same choice would disagree as an undeclared binding in
     // the emitted module rather than as a failure here.
@@ -470,14 +471,17 @@ fn emit_operation(
             }
         }
         // Each part and item codec's pair names the components its value reaches on both axes.
-        for codec in &slot_codecs {
+        for (schema, position) in slot_codecs
+            .iter()
+            .map(|codec| (&codec.schema, TypePosition::Request))
+            .chain(
+                part_codecs
+                    .iter()
+                    .map(|codec| (&codec.schema, TypePosition::Response)),
+            )
+        {
             for axis in [TypeAxis::Application, TypeAxis::Wire] {
-                renderer.collect_operation_imports(
-                    &codec.schema,
-                    TypePosition::Request,
-                    axis,
-                    &mut component_imports,
-                );
+                renderer.collect_operation_imports(schema, position, axis, &mut component_imports);
             }
         }
         // A content-type-discriminated branch renders each media entry's own schema inline instead
@@ -579,6 +583,7 @@ fn emit_operation(
                     transforming,
                     &conversions,
                     &slot_codecs,
+                    &part_codecs,
                 ),
                 reserved,
                 &component_imports,
@@ -590,6 +595,7 @@ fn emit_operation(
         // Each converting media entry's payload pair, declared above the unions that name it, after the pair of each part and item codec the request body runs.
         let mut entry_pairs = render_slot_codec_pairs(&renderer, &slot_codecs);
         entry_pairs.push_str(&render_entry_payload_pairs(&renderer, plan, &conversions));
+        entry_pairs.push_str(&render_part_codec_pairs(&renderer, &part_codecs));
         let mut result_type = render_result_type(&arms, plan, &stem, "");
         // The pre-conversion union is declared next to the converted one so a reader sees both
         // surfaces in the module that converts between them, and so `execute`'s type argument names
@@ -922,6 +928,12 @@ fn emit_operation(
                 .iter()
                 .map(|codec| format!("encode{}", codec.name)),
         )
+        .chain(part_codecs.iter().flat_map(|codec| {
+            [
+                format!("decode{}", codec.name),
+                format!("revive{}", codec.name),
+            ]
+        }))
         .collect::<Vec<_>>();
     if request_transforms {
         codec_names.push(format!("encode{stem}Input"));
@@ -937,7 +949,7 @@ fn emit_operation(
         output.push_str(";\n");
     }
     // The client runtime never imports the transform kernel, so the reviver a lossless entry parses with reaches it through the descriptor, imported only where one renders it.
-    if renders_lossless_reviver(model, plan, &event_checks) {
+    if renders_lossless_reviver(model, plan, &event_checks, &part_codecs) {
         output.push_str(&format!("import {{ {LOSSLESS_INT64_REVIVER} }} from "));
         output.push_str(&render_ts_string(&relative_import(
             self_path,
@@ -998,6 +1010,10 @@ fn emit_operation(
         write_event_check(&mut output, check);
         output.push('\n');
     }
+    for codec in &part_codecs {
+        write_part_check(&mut output, codec);
+        output.push('\n');
+    }
 
     write_source_metadata(&mut output, &operation.source, 0);
     write_descriptor(
@@ -1010,6 +1026,7 @@ fn emit_operation(
             event_checks: &event_checks,
             response_transforms: &response_transforms,
             slot_codecs: &slot_codecs,
+            part_codecs: &part_codecs,
         },
     );
     output.push('\n');
@@ -1644,6 +1661,131 @@ fn part_codec_schema<'a>(model: &'a EmissionModel<'_>, field: &'a FormFieldPlan)
         }
         PartPosition::ByPosition => &field.schema,
     }
+}
+
+/// One JSON part of a multipart response decoded by name or by position whose value reaches an int64: the runtime parses it again with the lossless reviver and calls `check{name}` on both parses, which revives with `revive{name}` and decodes with `decode{name}`.
+pub(super) struct ResponsePartCodec<'plan> {
+    pub(super) response_index: usize,
+    pub(super) media_index: usize,
+    /// The very plan the descriptor writer renders the hook on.
+    pub(super) shape: &'plan MultipartResponseShape,
+    /// The pair's application name, `{Entry}Part{k}`, where `{Entry}` names the entry as its per-entry pair would be named (`response_media_names`); the wire twin is `{name}Wire`.
+    pub(super) name: String,
+    /// The schema of one part's value: an item of a part repeated by name, and the part's own schema otherwise.
+    pub(super) schema: SchemaNode,
+    pub(super) source: &'plan SourceRef,
+}
+
+impl ResponsePartCodec<'_> {
+    /// The hook the plan literal names, declared in the client module.
+    pub(super) fn check(&self) -> String {
+        format!("check{}", self.name)
+    }
+}
+
+/// The part codecs of an operation's multipart responses decoded by name or by position, in plan order with each nested plan and `additional` in place; `k` counts from 0 per entry, so the names are deterministic.
+/// The client module declares each pair and its check and names the check in the plan, and the transform module exports its codecs, both from this one plan.
+pub(super) fn response_part_codecs<'plan>(
+    model: &EmissionModel<'_>,
+    plan: &'plan OperationPlan,
+    stem: &str,
+) -> Vec<ResponsePartCodec<'plan>> {
+    let mut codecs = Vec::new();
+    if !model.transform_facts().enabled() {
+        return codecs;
+    }
+    for (response_index, response) in plan.response_table.iter().enumerate() {
+        if !matches!(response.payload, PayloadDisposition::Payload) {
+            continue;
+        }
+        let media = response
+            .media
+            .iter()
+            .map(|entry| entry.media.as_str())
+            .collect::<Vec<_>>();
+        let names = response_media_names(&response_type_name(stem, response), &media);
+        for ((media_index, entry), entry_name) in response.media.iter().enumerate().zip(names) {
+            let mut shapes = Vec::new();
+            match &entry.multipart {
+                Some(
+                    plan @ (MultipartResponsePlan::Named(_) | MultipartResponsePlan::Positional(_)),
+                ) => {
+                    collect_hooked_shapes(model, plan, &mut shapes);
+                }
+                Some(MultipartResponsePlan::Stream { .. }) | None => {}
+            }
+            for (k, (shape, schema)) in shapes.into_iter().enumerate() {
+                codecs.push(ResponsePartCodec {
+                    response_index,
+                    media_index,
+                    shape,
+                    name: format!("{}Part{k}", entry_name.name),
+                    schema,
+                    source: &entry.source,
+                });
+            }
+        }
+    }
+    codecs
+}
+
+/// Every part of `plan` that takes a hook (`hooked_part_schema`), with the schema of its value, in plan order.
+fn collect_hooked_shapes<'plan>(
+    model: &EmissionModel<'_>,
+    plan: &'plan MultipartResponsePlan,
+    shapes: &mut Vec<(&'plan MultipartResponseShape, SchemaNode)>,
+) {
+    let parts: Vec<&MultipartResponseShape> = match plan {
+        MultipartResponsePlan::Named(plan) => plan
+            .parts
+            .iter()
+            .map(|part| &part.shape)
+            .chain([&plan.additional])
+            .collect(),
+        MultipartResponsePlan::Positional(plan) => plan
+            .prefix
+            .iter()
+            .chain(&plan.rest)
+            .map(|part| &part.shape)
+            .collect(),
+        // A part stream checks each part through its per-item hook instead.
+        MultipartResponsePlan::Stream { .. } => Vec::new(),
+    };
+    for shape in parts {
+        if let Some(nested) = &shape.nested {
+            collect_hooked_shapes(model, nested, shapes);
+        } else if let Some(schema) = hooked_part_schema(model, shape) {
+            shapes.push((shape, schema.clone()));
+        }
+    }
+}
+
+/// The schema of one value of a buffered response part that takes a hook: a part that may decode as JSON (fixed, or under a JSON media it selects or its Content-Type names) whose value reaches an int64 and no date/time transform, which stays refused. A part repeated by name takes it once per occurrence, so its schema is the item's.
+pub(super) fn hooked_part_schema<'a>(
+    model: &'a EmissionModel<'_>,
+    shape: &'a MultipartResponseShape,
+) -> Option<&'a SchemaNode> {
+    let decodes_json = match shape.payload {
+        MultipartResponsePayload::Json | MultipartResponsePayload::Wire => true,
+        MultipartResponsePayload::Selected => shape
+            .selected
+            .iter()
+            .any(|(_, payload)| *payload == PayloadKind::Json),
+        MultipartResponsePayload::Text | MultipartResponsePayload::Binary => false,
+    };
+    if shape.nested.is_some() || !decodes_json {
+        return None;
+    }
+    let schema = if shape.repeated {
+        schema_array_items(model, &shape.schema, &mut HashSet::new()).unwrap_or(&shape.schema)
+    } else {
+        &shape.schema
+    };
+    (model
+        .transform_facts()
+        .reaches_kind(schema, TransformKind::IntegerBigInt)
+        && !reaches_non_integer_transform(model, schema))
+    .then_some(schema)
 }
 
 fn response_transform_bindings(
@@ -2721,6 +2863,19 @@ fn write_response_validation(body: &mut String, response: &[ResponseCheck]) {
 /// for exactly that.
 ///
 /// A check whose pair reaches an int64 (`EventCheck::lossless`) also takes the item's lossless value, which the runtime parses with the descriptor's reviver, and revives the exact int64 tokens into the item before it validates and decodes it.
+/// The hook of one JSON part of a multipart response decoded by name or by position (`ResponsePartCodec`): it revives the part's exact int64 tokens from the lossless value the runtime parsed with the descriptor's reviver, then decodes what that returns.
+fn write_part_check(output: &mut String, codec: &ResponsePartCodec<'_>) {
+    let name = &codec.name;
+    output.push_str(&format!(
+        "function {}(data: {name}Wire, lossless: unknown): unknown {{\n",
+        codec.check()
+    ));
+    output.push_str(&format!(
+        "  return decode{name}(revive{name}(data, lossless));\n"
+    ));
+    output.push_str("}\n");
+}
+
 fn write_event_check(output: &mut String, check: &EventCheck) {
     let EventCheck {
         validator,
@@ -2903,6 +3058,7 @@ fn client_declarations(
     transforming: bool,
     conversions: &[ResponseConversion],
     slot_codecs: &[SlotCodec<'_>],
+    part_codecs: &[ResponsePartCodec<'_>],
 ) -> BTreeSet<String> {
     let mut declared = BTreeSet::from([
         format!("{stem}Input"),
@@ -2933,9 +3089,13 @@ fn client_declarations(
             }
         }
     }
-    for codec in slot_codecs {
-        declared.insert(format!("{}Wire", codec.name));
-        declared.insert(codec.name.clone());
+    for name in slot_codecs
+        .iter()
+        .map(|codec| &codec.name)
+        .chain(part_codecs.iter().map(|codec| &codec.name))
+    {
+        declared.insert(format!("{name}Wire"));
+        declared.insert(name.clone());
     }
     declared.extend(operation_type_names.iter().cloned());
     declared
@@ -4282,6 +4442,28 @@ fn render_slot_codec_pairs(renderer: &TypesEmitter<'_, '_>, codecs: &[SlotCodec<
     output
 }
 
+/// The pair each response part codec converts between, rendered from the schema of one part's value on the application axis and the wire axis.
+fn render_part_codec_pairs(
+    renderer: &TypesEmitter<'_, '_>,
+    codecs: &[ResponsePartCodec<'_>],
+) -> String {
+    let mut output = String::new();
+    for codec in codecs {
+        for (declared, axis) in [
+            (codec.name.clone(), TypeAxis::Application),
+            (format!("{}Wire", codec.name), TypeAxis::Wire),
+        ] {
+            write_source_metadata(&mut output, codec.source, 0);
+            output.push_str("export type ");
+            output.push_str(&declared);
+            output.push_str(" = ");
+            output.push_str(&renderer.render_type(&codec.schema, TypePosition::Response, axis, 0));
+            output.push_str(";\n\n");
+        }
+    }
+    output
+}
+
 fn render_entry_payload_pairs(
     renderer: &TypesEmitter<'_, '_>,
     plan: &OperationPlan,
@@ -4545,14 +4727,26 @@ fn push_part_payload_notes(note: &mut String, parts: &[&PositionalResponsePart],
         note.push_str(&format!(" A part whose media mix JSON and text decodes under the declared media its Content-Type matches, a JSON media as JSON and any other as its text, and one matching none of them fails the {failure}."));
     }
     if selected(false, |scalar| {
-        scalar.is_some_and(|kind| kind != ScalarPartKind::Never && !kind.admits_string())
+        scalar.is_some_and(|kind| {
+            kind != ScalarPartKind::Never && !kind.admits_string() && !kind.admits_int64()
+        })
     }) {
         note.push_str(&format!(" A number or boolean part whose media mix JSON and text decodes under the declared media its Content-Type matches, a JSON media as JSON and any other as the number or boolean its text spells, and one matching none of them fails the {failure}."));
     }
     if selected(false, |scalar| {
-        scalar.is_some_and(ScalarPartKind::admits_string)
+        scalar.is_some_and(|kind| kind.admits_int64() && !kind.admits_string())
+    }) {
+        note.push_str(&format!(" An int64 or boolean part whose media mix JSON and text decodes under the declared media its Content-Type matches, a JSON media as JSON and any other as the int64 its digits spell or the boolean its text spells, and one matching none of them fails the {failure}."));
+    }
+    if selected(false, |scalar| {
+        scalar.is_some_and(|kind| kind.admits_string() && !kind.admits_int64())
     }) {
         note.push_str(&format!(" A part admitting a number or boolean and a closed set of strings whose media mix JSON and text decodes under the declared media its Content-Type matches, a JSON media as JSON and any other as the number or boolean its text spells or else as its text, except the text null, which fails the {failure} unless it is one of the part's strings, and one matching none of them fails the {failure}."));
+    }
+    if selected(false, |scalar| {
+        scalar.is_some_and(|kind| kind.admits_string() && kind.admits_int64())
+    }) {
+        note.push_str(&format!(" A part admitting an int64 or boolean and a closed set of strings whose media mix JSON and text decodes under the declared media its Content-Type matches, a JSON media as JSON and any other as the int64 its digits spell or the boolean its text spells or else as its text, except the text null, which fails the {failure} unless it is one of the part's strings, and one matching none of them fails the {failure}."));
     }
     if selected(false, |scalar| scalar == Some(ScalarPartKind::Never)) {
         note.push_str(&format!(" A part admitting only null or nothing whose media mix JSON and text decodes under a JSON media as JSON, and fails the {failure} under any other media or a Content-Type matching none of them, since a text part never decodes to null."));
@@ -4578,6 +4772,10 @@ fn response_entry_payload_type(
     indent: usize,
 ) -> String {
     match &entry.multipart {
+        // The parts of a body decoded by name or by position come out of the runtime already converted, by a hook or by their text's scalar, so the pre-conversion surface `execute` returns carries them as the caller sees them.
+        Some(plan @ (MultipartResponsePlan::Named(_) | MultipartResponsePlan::Positional(_))) => {
+            render_response_plan_type(renderer, plan, TypeAxis::Application, indent)
+        }
         Some(plan) => render_response_plan_type(renderer, plan, axis, indent),
         None => renderer.media_payload_type(
             media_essence(&entry.media),
@@ -5045,6 +5243,7 @@ struct DescriptorHooks<'a, 'plan> {
     event_checks: &'a [EventCheck],
     response_transforms: &'a [ResponseTransform],
     slot_codecs: &'a [SlotCodec<'plan>],
+    part_codecs: &'a [ResponsePartCodec<'plan>],
 }
 
 fn write_descriptor(
@@ -5059,6 +5258,7 @@ fn write_descriptor(
         event_checks,
         response_transforms,
         slot_codecs,
+        part_codecs,
     } = hooks;
     output.push_str("const descriptor: OperationDescriptor = {\n  operationId: ");
     output.push_str(&render_ts_string(
@@ -5220,8 +5420,16 @@ fn write_descriptor(
                     let on_event = event_checks.iter().find(|check| {
                         check.response_index == response_index && check.media_index == media_index
                     });
+                    let hooked = part_codecs
+                        .iter()
+                        .filter(|codec| {
+                            codec.response_index == response_index
+                                && codec.media_index == media_index
+                        })
+                        .collect::<Vec<_>>();
                     let lossless_int64 = !media.decoder.is_streaming()
-                        && carries_lossless_reviver(model, response, media, on_event);
+                        && media.multipart.is_none()
+                        && carries_lossless_reviver(model, response, media, on_event, false);
                     let outcome = outcome_literal(response);
                     let reviver = lossless_int64.then(|| {
                         // The transform planner creates a reviver on this response/media entry
@@ -5240,7 +5448,7 @@ fn write_descriptor(
                     format!(
                         "[{}, {}]",
                         render_ts_string(&media.content_type),
-                        render_response_decoder(media, on_event, reviver)
+                        render_response_decoder(media, on_event, reviver, &hooked)
                     )
                 })
                 .collect::<Vec<_>>()
@@ -6220,18 +6428,22 @@ fn style_name(style: ParamStyle) -> &'static str {
 /// The transform kernel's `JSON.parse` reviver, which a response entry an int64 reaches carries in its descriptor.
 const LOSSLESS_INT64_REVIVER: &str = "losslessInt64Reviver";
 
-/// Whether one rendered response media entry carries `LOSSLESS_INT64_REVIVER`: a buffered JSON entry an int64 reaches, or a stream whose per-item check revives (`EventCheck::lossless`). A statically bodyless branch reads no body, so it carries none.
+/// Whether one rendered response media entry carries `LOSSLESS_INT64_REVIVER`: a buffered JSON entry an int64 reaches, a stream whose per-item check revives (`EventCheck::lossless`), or a multipart entry decoded by name or by position where `hooked`, since a part of it takes a hook (`response_part_codecs`). A statically bodyless branch reads no body, so it carries none.
 fn carries_lossless_reviver(
     model: &EmissionModel<'_>,
     response: &ResponsePlan,
     media: &ResponseMediaPlan,
     check: Option<&EventCheck>,
+    hooked: bool,
 ) -> bool {
     if matches!(response.payload, PayloadDisposition::StaticBodyless) {
         return false;
     }
     if media.decoder.is_streaming() {
         return check.is_some_and(|check| check.lossless);
+    }
+    if media.multipart.is_some() {
+        return hooked;
     }
     media.decoder == DecoderClass::Json
         && model
@@ -6244,6 +6456,7 @@ fn renders_lossless_reviver(
     model: &EmissionModel<'_>,
     plan: &OperationPlan,
     event_checks: &[EventCheck],
+    part_codecs: &[ResponsePartCodec<'_>],
 ) -> bool {
     plan.response_table
         .iter()
@@ -6257,7 +6470,10 @@ fn renders_lossless_reviver(
                     let check = event_checks.iter().find(|check| {
                         check.response_index == response_index && check.media_index == media_index
                     });
-                    carries_lossless_reviver(model, response, media, check)
+                    let hooked = part_codecs.iter().any(|codec| {
+                        codec.response_index == response_index && codec.media_index == media_index
+                    });
+                    carries_lossless_reviver(model, response, media, check, hooked)
                 })
         })
 }
@@ -6270,6 +6486,7 @@ fn render_response_decoder(
     media: &ResponseMediaPlan,
     check: Option<&EventCheck>,
     int64_reviver: Option<&str>,
+    hooked: &[&ResponsePartCodec<'_>],
 ) -> String {
     // A streaming entry ships its reader the same way, and for the same reason: the transport never
     // names the SSE parser, so only an operation that declares one links it. `onEvent` is the
@@ -6316,7 +6533,7 @@ fn render_response_decoder(
                 media
                     .multipart
                     .as_ref()
-                    .map(render_response_plan)
+                    .map(|plan| render_response_plan(plan, &[]))
                     .unwrap_or_default()
             ),
             StreamKind::Raw => format!("{{ raw: {RAW_STREAM_READER} }}"),
@@ -6338,19 +6555,31 @@ fn render_response_decoder(
         None | Some(MultipartResponsePlan::Stream { .. }) => {
             render_ts_string(decoder_name(media.decoder))
         }
+        // The reviver rides after the plan only where a part takes a hook, so an entry that hooks nothing renders as it always has.
         Some(plan @ MultipartResponsePlan::Positional(_)) => format!(
-            "{{ decodeParts: {POSITIONAL_RESPONSE_DECODER}, plan: {} }}",
-            render_response_plan(plan)
+            "{{ decodeParts: {POSITIONAL_RESPONSE_DECODER}, plan: {}{} }}",
+            render_response_plan(plan, hooked),
+            lossless_member(hooked)
         ),
         Some(plan @ MultipartResponsePlan::Named(_)) => format!(
-            "{{ decode: {MULTIPART_RESPONSE_DECODER}, plan: {} }}",
-            render_response_plan(plan)
+            "{{ decode: {MULTIPART_RESPONSE_DECODER}, plan: {}{} }}",
+            render_response_plan(plan, hooked),
+            lossless_member(hooked)
         ),
     }
 }
 
-/// The plan literal a multipart response decoder takes, the one a nested part's `nested` member carries too.
-fn render_response_plan(plan: &MultipartResponsePlan) -> String {
+/// The `lossless` member of a multipart decoder whose parts take a hook, or nothing.
+fn lossless_member(hooked: &[&ResponsePartCodec<'_>]) -> String {
+    if hooked.is_empty() {
+        String::new()
+    } else {
+        format!(", lossless: {LOSSLESS_INT64_REVIVER}")
+    }
+}
+
+/// The plan literal a multipart response decoder takes, the one a nested part's `nested` member carries too; a part `hooked` lists ends with the `hook` its check is.
+fn render_response_plan(plan: &MultipartResponsePlan, hooked: &[&ResponsePartCodec<'_>]) -> String {
     match plan {
         MultipartResponsePlan::Named(plan) => {
             let parts = plan
@@ -6360,52 +6589,74 @@ fn render_response_plan(plan: &MultipartResponsePlan) -> String {
                     format!(
                         "{{ name: {}, {} }}",
                         render_ts_string(&part.name),
-                        render_multipart_shape(&part.shape)
+                        render_multipart_shape(&part.shape, hooked)
                     )
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
             format!(
                 "{{ parts: [{parts}], additional: {{ {} }} }}",
-                render_multipart_shape(&plan.additional)
+                render_multipart_shape(&plan.additional, hooked)
             )
         }
         MultipartResponsePlan::Positional(plan) => format!(
             "{{ prefix: [{}], rest: {}, required: {} }}",
             plan.prefix
                 .iter()
-                .map(render_positional_part_plan)
+                .map(|part| render_positional_part_plan(part, hooked))
                 .collect::<Vec<_>>()
                 .join(", "),
-            plan.rest
-                .as_ref()
-                .map_or_else(|| "null".to_owned(), render_positional_part_plan),
+            plan.rest.as_ref().map_or_else(
+                || "null".to_owned(),
+                |part| render_positional_part_plan(part, hooked)
+            ),
             plan.required
         ),
         MultipartResponsePlan::Stream { slot, limit, .. } => format!(
             "{{ slot: {}, limit: {limit} }}",
-            render_positional_part_plan(slot)
+            render_positional_part_plan(slot, &[])
         ),
     }
 }
 
 /// The `PositionalResponsePartPlan` literal one part decoded by position or streamed is decoded under.
-fn render_positional_part_plan(part: &PositionalResponsePart) -> String {
+fn render_positional_part_plan(
+    part: &PositionalResponsePart,
+    hooked: &[&ResponsePartCodec<'_>],
+) -> String {
     let mut output = String::new();
     write_part_naming(&mut output, &part.naming);
     output.push_str(", payload: ");
-    output.push_str(&render_response_content(&part.shape));
+    output.push_str(&render_response_content(&part.shape, hooked));
     write_part_headers(&mut output, &part.headers);
+    write_part_hook(&mut output, &part.shape, hooked);
     output.push_str(" }");
     output
 }
 
-fn render_multipart_shape(shape: &MultipartResponseShape) -> String {
-    format!(
+fn render_multipart_shape(
+    shape: &MultipartResponseShape,
+    hooked: &[&ResponsePartCodec<'_>],
+) -> String {
+    let mut output = format!(
         "payload: {}, repeated: {}",
-        render_response_content(shape),
+        render_response_content(shape, hooked),
         if shape.repeated { "true" } else { "false" }
-    )
+    );
+    write_part_hook(&mut output, shape, hooked);
+    output
+}
+
+/// The `hook` member of the very part one of `hooked` was planned for.
+fn write_part_hook(
+    output: &mut String,
+    shape: &MultipartResponseShape,
+    hooked: &[&ResponsePartCodec<'_>],
+) {
+    if let Some(codec) = hooked.iter().find(|codec| std::ptr::eq(codec.shape, shape)) {
+        output.push_str(", hook: ");
+        output.push_str(&codec.check());
+    }
 }
 
 /// Whether a part decoded by the media it arrives under lists a byte media beside its text ones, which only a part constraining nothing does, so it decodes each listed media to its own type and an unlisted one to its raw bytes.
@@ -6418,7 +6669,10 @@ fn mixes_bytes(shape: &MultipartResponseShape) -> bool {
 
 /// A part's `payload` value, followed by its `nested` plan for a nested multipart part.
 /// A part decoded by the media it arrives under follows its `payload` with the admitted media and the payload each decodes to, and a part carrying a number or a boolean as text ends with its `scalar` kind and the string literals it keeps as strings.
-fn render_response_content(shape: &MultipartResponseShape) -> String {
+fn render_response_content(
+    shape: &MultipartResponseShape,
+    hooked: &[&ResponsePartCodec<'_>],
+) -> String {
     let mut content = match &shape.nested {
         None if shape.payload == MultipartResponsePayload::Selected => format!(
             "{}, admitted: [{}], payloads: [{}]",
@@ -6437,7 +6691,10 @@ fn render_response_content(shape: &MultipartResponseShape) -> String {
                 .join(", ")
         ),
         None => render_ts_string(shape.payload.as_str()),
-        Some(plan) => format!("\"multipart\", nested: {}", render_response_plan(plan)),
+        Some(plan) => format!(
+            "\"multipart\", nested: {}",
+            render_response_plan(plan, hooked)
+        ),
     };
     crate::emit::push_part_scalar(&mut content, shape.scalar, &shape.scalar_literals);
     content
@@ -10057,6 +10314,7 @@ mod tests {
                 event_checks: &[],
                 response_transforms: &[],
                 slot_codecs: &[],
+                part_codecs: &[],
             },
         );
         assert!(output.contains("allowReserved: true"));

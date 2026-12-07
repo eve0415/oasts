@@ -171,3 +171,84 @@ test("marked int64 JSON degrades independently when parse context is unavailable
     }
   }
 });
+
+test("a JSON part of a buffered multipart response keeps a safe int64 and refuses an unsafe one when parse context is unavailable", async () => {
+  const saved = Object.getOwnPropertyDescriptor(JSON, "parse");
+  const nativeParse = JSON.parse;
+  Object.defineProperty(JSON, "parse", {
+    configurable: true,
+    value: (text: string, reviver?: JsonReviver): unknown =>
+      nativeParse(
+        text,
+        reviver === undefined
+          ? undefined
+          : (key: string, value: unknown): unknown => reviver(key, value),
+      ),
+  });
+  try {
+    // Imported only once `JSON.parse` withholds `context.source`, so the kernel's probe sees the runtime this test stands for.
+    const { decodeMultipartResponse } = await import("../serialize.ts");
+    const { decodeInt64, losslessInt64, losslessInt64Reviver, withLosslessJson } =
+      await import("../transform-runtime.ts");
+    const { createTransport, execute } = await import("../transport.ts");
+    assert.equal(losslessInt64Reviver, null);
+    const seen: unknown[] = [];
+    const decoder: ResponseMediaDecoder = {
+      decode: decodeMultipartResponse,
+      plan: {
+        parts: [
+          {
+            name: "doc",
+            payload: "json",
+            repeated: false,
+            hook: (data, lossless) => {
+              seen.push(lossless);
+              const n =
+                isRecord(data) && typeof data.n === "number"
+                  ? withLosslessJson(lossless, () => losslessInt64(["n"]))
+                  : 0;
+              return { n: decodeInt64(n, POINTER, ["n"]) };
+            },
+          },
+        ],
+        additional: { payload: "wire", repeated: false },
+      },
+      lossless: losslessInt64Reviver,
+    };
+    const respond = (n: string) =>
+      execute(
+        createTransport({
+          fetch: async (): Promise<Response> =>
+            new Response(
+              `--b\r\nContent-Disposition: form-data; name="doc"\r\nContent-Type: application/json\r\n\r\n{"n":${n}}\r\n--b--`,
+              { headers: { "Content-Type": "multipart/form-data; boundary=b" } },
+            ),
+        }),
+        operation("multipart/form-data", decoder),
+        {},
+      );
+
+    const safe = await respond("42");
+    assert.equal(safe.outcome, 200);
+    assert.deepEqual(safe.ok ? safe.data : undefined, { doc: { n: 42n } });
+    assert.deepEqual(seen, [{ n: 42 }]);
+
+    const unsafe = await respond("9007199254740993");
+    assert.equal(unsafe.outcome, "response-transform");
+    assert.ok(unsafe.outcome === "response-transform" && unsafe.error instanceof TransformError);
+    assert.equal(
+      unsafe.outcome === "response-transform" ? unsafe.error.code : undefined,
+      "invalid-wire-value",
+    );
+    assert.deepEqual(
+      unsafe.outcome === "response-transform" ? unsafe.error.applicationPath : undefined,
+      ["n"],
+    );
+  } finally {
+    if (saved === undefined) {
+      Reflect.deleteProperty(JSON, "parse");
+    } else {
+      Object.defineProperty(JSON, "parse", saved);
+    }
+  }
+});

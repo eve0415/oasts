@@ -256,6 +256,14 @@ function encodeMultipartFilenameValue(filename: string): string {
 // The generated client hands it in as the transform kernel's `losslessInt64Reviver`, which also reads the `context.source` argument `JSON.parse` passes; `null` there means the runtime gives no source, and a decoder then uses the plain parse as the lossless value.
 export type LosslessJsonParseReviver = (key: string, value: unknown) => unknown;
 
+// The generated conversion of a JSON part of a multipart response decoded by name or by position, called with the part's plain parse and its lossless value; what it returns is the part's value.
+// Declared on a method, as the transport's stream hooks are, so a hook naming its part's wire type assigns where the decoder hands it a `JSON.parse` result.
+type MultipartPartHookHost = {
+  hook(value: unknown, lossless: unknown): unknown;
+};
+
+export type MultipartPartHook = MultipartPartHookHost["hook"];
+
 // The multipart response decoding plan, declared here rather than beside the decoder in its own
 // helper region: transport.ts type-imports it unconditionally, so a client that selects no
 // multipart helper would otherwise import a name its serialize.ts no longer declares. Types are
@@ -308,6 +316,8 @@ export type MultipartResponsePartShape = MultipartResponseContent & {
   // True when the property's schema is an array: every part carrying this name contributes one
   // element, in wire order, and a single occurrence still decodes to a one-element array.
   readonly repeated: boolean;
+  // Present where the part's JSON reaches an int64: run on each occurrence the part decodes as JSON, and never on one it decodes otherwise.
+  readonly hook?: MultipartPartHook;
 };
 
 export type MultipartResponsePartPlan = MultipartResponsePartShape & {
@@ -331,6 +341,8 @@ export type PositionalPartNaming =
 export type PositionalResponsePartPlan = MultipartResponseContent & {
   readonly naming: PositionalPartNaming;
   readonly headers?: readonly { readonly name: string; readonly required: boolean }[];
+  // Present where the part's JSON reaches an int64, as a named part's is, and run before a declared header or a form-data name wraps the value.
+  readonly hook?: MultipartPartHook;
 };
 
 // Part `i` decodes under `prefix[i]` and every later part under `rest`; fewer than `required` parts, or a part past the prefix when `rest` is null, fails the decode, so the decoded array always matches its tuple type.
@@ -856,6 +868,8 @@ export function encodeContentDispositionFilename(filename: string): string {
 // reached only through the response descriptor — never through a static transport import — so a
 // client whose operations declare no multipart response carries none of this, in the emitted file
 // or in a bundle. Its plan types live in `oxs:core`; see the note there.
+// `TransformError` arrives under a local alias so no other region importing the same name collides with it.
+import { TransformError as PartTransformError } from "./result.ts";
 
 const CARRIAGE_RETURN = 0x0d;
 const LINE_FEED = 0x0a;
@@ -1145,7 +1159,7 @@ function decodedPart(value: unknown): DecodedPart {
 }
 
 // `label` names the part in the error a malformed JSON body or an unconvertible scalar raises: its quoted name, or its index for a part decoded by position.
-// The JSON choice of a `wire` or `selected` part is made here, so this is where a JSON part is parsed again with `lossless`.
+// The JSON choice of a `wire` or `selected` part is made here, so this is where a JSON part is parsed again with `lossless` and handed to its `hook`, whose result is its value.
 function decodePart(
   declared: MultipartResponsePayload,
   contentType: string | undefined,
@@ -1154,6 +1168,7 @@ function decodePart(
   scalar: ScalarPartKind | undefined,
   literals: readonly string[] | undefined,
   lossless: LosslessJsonParseReviver | null | undefined,
+  hook: MultipartPartHook | undefined,
 ): DecodedPart {
   const payload = declared === "wire" ? wireClassifiedPayload(contentType) : declared;
   if (payload === "binary") {
@@ -1170,14 +1185,13 @@ function decodePart(
     throw new DecodeError(`multipart part ${label} is not valid JSON`, { cause });
   }
   // Text the plain parse accepted parses again, so this needs no catch of its own.
-  return typeof lossless === "function"
-    ? { value, lossless: JSON.parse(text, lossless) }
-    : decodedPart(value);
+  const exact: unknown = typeof lossless === "function" ? JSON.parse(text, lossless) : value;
+  return { value: hook === undefined ? value : hook(value, exact), lossless: exact };
 }
 
-// A nested part is split only where its slot declares nesting, so a part decoded by its own Content-Type never recurses, whatever that Content-Type says.
+// A nested part is split only where its slot declares nesting, so a part decoded by its own Content-Type never recurses, whatever that Content-Type says; its parts are parsed again with the same `lossless`.
 function decodePartContent(
-  content: MultipartResponseContent,
+  content: MultipartResponseContent & { readonly hook?: MultipartPartHook },
   contentType: string | undefined,
   body: Uint8Array,
   label: string,
@@ -1197,6 +1211,7 @@ function decodePartContent(
       content.scalar,
       content.literals,
       lossless,
+      content.hook,
     );
   }
   if (content.payload !== "multipart") {
@@ -1208,16 +1223,21 @@ function decodePartContent(
       content.scalar,
       content.literals,
       lossless,
+      content.hook,
     );
   }
   const parameters = [["boundary", partBoundary(contentType, label)]] as const;
   try {
     return decodedPart(
       "parts" in content.nested
-        ? decodeMultipartResponse(body, parameters, content.nested)
-        : decodePositionalMultipartResponse(body, parameters, content.nested),
+        ? decodeMultipartResponse(body, parameters, content.nested, lossless)
+        : decodePositionalMultipartResponse(body, parameters, content.nested, lossless),
     );
   } catch (cause) {
+    // A nested part's hook that cannot convert its value fails as the conversion it is, not as a malformed body.
+    if (cause instanceof PartTransformError) {
+      throw cause;
+    }
     throw new DecodeError(`multipart part ${label} is not the nested multipart body its Encoding Object declares`, { cause });
   }
 }
@@ -1283,13 +1303,16 @@ function responseBoundary(parameters: readonly (readonly [string, string])[]): s
  * 2046 §5.1.1 requires to carry it.
  * Nothing in an OpenAPI description can declare it, so a response that arrives without one, or with one that section does not allow, is rejected rather than guessed at.
  *
+ * A part whose plan carries a `hook`, at any depth, decodes as JSON to what the hook returns for its plain parse and its lossless value: the same text parsed again with `lossless`, or the plain parse where `lossless` is absent or `null`.
+ *
  * Throws `DecodeError` on any malformed body; the transport turns that into a `response-decode`
- * failure.
+ * failure. A hook's `TransformError` passes through unwrapped, and the transport turns it into a `response-transform` failure.
  */
 export function decodeMultipartResponse(
   bytes: Uint8Array,
   parameters: readonly (readonly [string, string])[],
   plan: MultipartResponsePlan,
+  lossless?: LosslessJsonParseReviver | null,
 ): Readonly<Record<string, unknown>> {
   const boundary = responseBoundary(parameters);
   const order: string[] = [];
@@ -1299,7 +1322,7 @@ export function decodeMultipartResponse(
     const { headers, body } = partHeaders(encapsulation);
     const name = dispositionName(headers.get("content-disposition"));
     const shape = plan.parts.find((declared) => declared.name === name) ?? plan.additional;
-    const { value } = decodePartContent(shape, headers.get("content-type"), body, `"${name}"`);
+    const { value } = decodePartContent(shape, headers.get("content-type"), body, `"${name}"`, lossless);
     if (!repeated.has(name) && !single.has(name)) {
       order.push(name);
     }
@@ -1372,6 +1395,7 @@ function decodePositionalPart(
   slot: PositionalResponsePartPlan,
   encapsulation: Uint8Array,
   index: number,
+  lossless: LosslessJsonParseReviver | null | undefined,
 ): unknown {
   const { headers, body, name } = readPositionalPart(slot, encapsulation, index);
   if (slot.naming.kind === "named" && name !== slot.naming.name) {
@@ -1379,7 +1403,7 @@ function decodePositionalPart(
       `multipart response part ${index} is named "${String(name)}", but its slot expects "${slot.naming.name}"`,
     );
   }
-  const { value } = decodePartContent(slot, headers.get("content-type"), body, String(index));
+  const { value } = decodePartContent(slot, headers.get("content-type"), body, String(index), lossless);
   if (name !== null) {
     const member: Record<string, unknown> = {};
     defineMember(member, name, value);
@@ -1409,12 +1433,15 @@ function decodePositionalPart(
  *
  * A part decoded by its own Content-Type is never split further, so a nested multipart part in such a slot decodes to its raw bytes; only a slot whose Encoding Object declares nesting is split, at the boundary of the part's own Content-Type.
  *
- * Throws `DecodeError`, naming the part's index, for too few parts, a part past a closed tuple, a malformed part, a named part with another name, and a missing required header; the transport turns that into a `response-decode` failure.
+ * A slot whose plan carries a `hook` decodes a JSON part as a part decoded by name does, before a declared header or a form-data name wraps it.
+ *
+ * Throws `DecodeError`, naming the part's index, for too few parts, a part past a closed tuple, a malformed part, a named part with another name, and a missing required header; the transport turns that into a `response-decode` failure, and a hook's `TransformError` into a `response-transform` one.
  */
 export function decodePositionalMultipartResponse(
   bytes: Uint8Array,
   parameters: readonly (readonly [string, string])[],
   plan: PositionalResponsePlan,
+  lossless?: LosslessJsonParseReviver | null,
 ): readonly unknown[] {
   const encapsulations = splitEncapsulations(bytes, responseBoundary(parameters));
   if (encapsulations.length < plan.required) {
@@ -1429,7 +1456,7 @@ export function decodePositionalMultipartResponse(
         `multipart response part ${index} is past the ${plan.prefix.length} its schema admits`,
       );
     }
-    return decodePositionalPart(slot, encapsulation, index);
+    return decodePositionalPart(slot, encapsulation, index, lossless);
   });
 }
 //#endregion

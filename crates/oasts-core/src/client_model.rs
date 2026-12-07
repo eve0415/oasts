@@ -3514,7 +3514,8 @@ fn part_forms(part: &SchemaNode, projector: &PrimitiveDomainProjector<'_>) -> Pa
             let text_side = Domain(domain.0 & !structured.0);
             PartForms::Mixed {
                 text_scalar: scalar_kind_of(text_side)
-                    .or_else(|| closed_string_kind(part, text_side, projector)),
+                    .or_else(|| closed_string_kind(part, text_side, projector))
+                    .map(|kind| projector.number_side_kind(part, kind)),
             }
         }
         Projection::Known(_) | Projection::Unsupported => PartForms::Other,
