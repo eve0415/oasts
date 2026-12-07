@@ -156,17 +156,23 @@ pub(crate) fn resolve_dispatch(
         }
     }
     let message = if let Some(index) = open_default {
+        let refused = RefusedTransforms::of(emitter.model, branches);
         format!(
-            "the discriminator's defaultMapping branch {index} does not fix its tag property to a literal, so a tag test cannot narrow the other branches of this union away from it and their conversions cannot be dispatched; give the default branch's tag a const or enum of its own, or set the representation back to string"
-        )
-    } else if facts.branches_differ_only_in_optionality(branches) {
-        format!(
-            "branches {left} and {right} of this union convert the same date/time values but disagree on which of those properties they require, so which conversion is emitted would depend on the order the branches are declared in; make the branches agree on their required properties, or set the representation back to string"
+            "the discriminator's defaultMapping branch {index} does not fix its tag property to a literal, so a tag test cannot narrow the other branches of this union away from it and their conversions cannot be dispatched; give the default branch's tag a const or enum of its own, or {}",
+            refused.advice()
         )
     } else {
-        format!(
-            "branches {left} and {right} of this union convert date/time values differently, and no JSON value kind or discriminator tells them apart; declare a discriminator whose mapping resolves both branches and whose property each branch requires and fixes to a literal, or set the representation back to string"
-        )
+        let refused = RefusedTransforms::of(emitter.model, [&branches[left], &branches[right]]);
+        let (values, advice) = (refused.values(), refused.advice());
+        if facts.branches_differ_only_in_optionality(branches) {
+            format!(
+                "branches {left} and {right} of this union convert the same {values} values but disagree on which of those properties they require, so which conversion is emitted would depend on the order the branches are declared in; make the branches agree on their required properties, or {advice}"
+            )
+        } else {
+            format!(
+                "branches {left} and {right} of this union convert {values} values differently, and no JSON value kind or discriminator tells them apart; declare a discriminator whose mapping resolves both branches and whose property each branch requires and fixes to a literal, or {advice}"
+            )
+        }
     };
     Some(Err(source_diagnostic(
         CODE_TRANSFORM_UNION,
@@ -280,20 +286,32 @@ fn collect_index_signature_refusals(
             // refused whether or not they agree. Across branches they are two passes, which is why
             // `refuse_merged_signature_pair` asks the narrower question.
             if signature.converts && other.converts {
+                let refused =
+                    RefusedTransforms::of(emitter.model, [signature.schema, other.schema]);
                 out.push(source_diagnostic(
                     CODE_UNCONVERTIBLE_TRANSFORM,
                     format!(
-                        "{} and {} both apply a date/time transform to keys they can both match, and one pass over those keys can apply only one; make their patterns disjoint, or set the representation back to string",
-                        signature.label, other.label
+                        "{} and {} both apply {} to keys they can both match, and one pass over those keys can apply only one; make their patterns disjoint, or {}",
+                        signature.label,
+                        other.label,
+                        refused.transform(),
+                        refused.advice()
                     ),
                     &meta.source,
                 ));
             } else if signature.rendered != other.rendered {
+                let refused =
+                    RefusedTransforms::of(emitter.model, [signature.schema, other.schema]);
                 out.push(source_diagnostic(
                     CODE_UNCONVERTIBLE_TRANSFORM,
                     format!(
-                        "{} types the keys it shares with {} as '{}' while that one types them as '{}', and a date/time transform is bound to one of them; give them the same type, or set the representation back to string",
-                        signature.label, other.label, signature.rendered, other.rendered
+                        "{} types the keys it shares with {} as '{}' while that one types them as '{}', and {} is bound to one of them; give them the same type, or {}",
+                        signature.label,
+                        other.label,
+                        signature.rendered,
+                        other.rendered,
+                        refused.transform(),
+                        refused.advice()
                     ),
                     &meta.source,
                 ));
@@ -375,11 +393,15 @@ fn refuse_property_conflicts(
         for (name, schema, _) in properties {
             let rendered = render_application_type(emitter, schema);
             if key_matches(signature.key, name) && rendered != signature.rendered {
+                let refused = RefusedTransforms::of(emitter.model, [signature.schema]);
                 out.push(source_diagnostic(
                     CODE_UNCONVERTIBLE_TRANSFORM,
                     format!(
-                        "property '{name}' is typed '{rendered}' while {} applies a date/time transform typing that same key '{}'; give it that type, drop it from the pattern's keys, or set the representation back to string",
-                        signature.label, signature.rendered
+                        "property '{name}' is typed '{rendered}' while {} applies {} typing that same key '{}'; give it that type, drop it from the pattern's keys, or {}",
+                        signature.label,
+                        refused.transform(),
+                        signature.rendered,
+                        refused.advice()
                     ),
                     source,
                 ));
@@ -440,7 +462,7 @@ fn collect_merged_index_signature_refusals(
             if other_index > index {
                 for signature in signatures {
                     for other in others {
-                        refuse_merged_signature_pair(signature, other, source, out);
+                        refuse_merged_signature_pair(emitter.model, signature, other, source, out);
                     }
                 }
             }
@@ -460,6 +482,7 @@ fn collect_merged_index_signature_refusals(
 /// one branch says a key is a `Date` and another says it is a `string` declares a type nothing
 /// inhabits, and the emitted passes would silently pick one.
 fn refuse_merged_signature_pair(
+    model: &EmissionModel<'_>,
     signature: &IndexSignature<'_>,
     other: &IndexSignature<'_>,
     source: &SourceRef,
@@ -471,11 +494,17 @@ fn refuse_merged_signature_pair(
     {
         return;
     }
+    let refused = RefusedTransforms::of(model, [signature.schema, other.schema]);
     out.push(source_diagnostic(
         CODE_UNCONVERTIBLE_TRANSFORM,
         format!(
-            "{} types the keys it shares with {} in another branch of this allOf as '{}' while that one types them as '{}', and a date/time transform is bound to one of them; give them the same type, or set the representation back to string",
-            signature.label, other.label, signature.rendered, other.rendered
+            "{} types the keys it shares with {} in another branch of this allOf as '{}' while that one types them as '{}', and {} is bound to one of them; give them the same type, or {}",
+            signature.label,
+            other.label,
+            signature.rendered,
+            other.rendered,
+            refused.transform(),
+            refused.advice()
         ),
         source,
     ));
@@ -505,10 +534,11 @@ fn collect_whole_value_base_refusals(
         }
         let mut walked = BTreeSet::new();
         if let Some(name) = optional_converting_property(emitter, facts, branch, &mut walked) {
+            let advice = RefusedTransforms::of(emitter.model, [branch]).advice();
             out.push(source_diagnostic(
                 CODE_UNCONVERTIBLE_TRANSFORM,
                 format!(
-                    "this branch converts as a whole value and declares '{name}' optional, so its converted value is spread beside the unconverted one and the merged property types as both; require '{name}', give the branch a declared object shape, or set the representation back to string"
+                    "this branch converts as a whole value and declares '{name}' optional, so its converted value is spread beside the unconverted one and the merged property types as both; require '{name}', give the branch a declared object shape, or {advice}"
                 ),
                 &branch.meta().source,
             ));
@@ -771,25 +801,93 @@ fn multipart_response_transform_terms(
         .into_iter()
         .filter(|shape| shape.payload != MultipartResponsePayload::Binary)
         .collect::<Vec<_>>();
-    let date_time = shapes
-        .iter()
-        .any(|shape| super::client::reaches_non_integer_transform(model, &shape.schema));
-    let int64 = shapes.iter().any(|shape| {
-        model
-            .transform_facts()
-            .reaches_kind(&shape.schema, TransformKind::IntegerBigInt)
-    });
-    let mut transforms = Vec::new();
-    let mut advice = Vec::new();
-    if date_time {
-        transforms.push("a date/time transform");
-        advice.push("set the representation back to string");
+    let refused = RefusedTransforms::of(model, shapes.iter().map(|shape| &shape.schema));
+    (refused.date_time || refused.int64)
+        .then(|| (refused.transform().to_owned(), refused.advice().to_owned()))
+}
+
+/// Which transforms a refusal names, so its message names the one that applies and the setting
+/// that lifts it rather than a date/time transform an int64 alone set off.
+#[derive(Clone, Copy, Default)]
+struct RefusedTransforms {
+    date_time: bool,
+    int64: bool,
+}
+
+impl RefusedTransforms {
+    fn of<'schema>(
+        model: &EmissionModel<'_>,
+        schemas: impl IntoIterator<Item = &'schema SchemaNode>,
+    ) -> Self {
+        schemas
+            .into_iter()
+            .fold(Self::default(), |refused, schema| Self {
+                date_time: refused.date_time
+                    || super::client::reaches_non_integer_transform(model, schema),
+                int64: refused.int64
+                    || model
+                        .transform_facts()
+                        .reaches_kind(schema, TransformKind::IntegerBigInt),
+            })
     }
-    if int64 {
-        transforms.push("an int64 transform");
-        advice.push("set the integer representation back to number");
+
+    /// Adds what one request body plan converts, by the rule the client converts it by: a form field
+    /// carries an int64 conversion only where its media is JSON, and sends a `bigint` as its digits
+    /// otherwise.
+    fn with_request_body(self, model: &EmissionModel<'_>, plan: &BodyPlan) -> Self {
+        match plan {
+            BodyPlan::Json {
+                schema: Some(schema),
+                ..
+            } => Self::of(model, [schema]).or(self),
+            BodyPlan::FormUrlencoded { fields, .. } | BodyPlan::Multipart { fields, .. } => fields
+                .iter()
+                .filter(|field| super::client::form_field_transforms(model, field))
+                .fold(self, |refused, field| {
+                    let converted = Self::of(model, [&field.schema]);
+                    refused.or(Self {
+                        int64: converted.int64 && super::client::form_field_encodes_int64(field),
+                        ..converted
+                    })
+                }),
+            _ => self,
+        }
     }
-    (!transforms.is_empty()).then(|| (transforms.join(" and "), advice.join(" and ")))
+
+    const fn or(self, other: Self) -> Self {
+        Self {
+            date_time: self.date_time || other.date_time,
+            int64: self.int64 || other.int64,
+        }
+    }
+
+    /// The values the transforms convert, as a message's "date/time values" names them.
+    const fn values(self) -> &'static str {
+        match (self.date_time, self.int64) {
+            (true, true) => "date/time and int64",
+            (false, true) => "int64",
+            (_, false) => "date/time",
+        }
+    }
+
+    const fn transform(self) -> &'static str {
+        match (self.date_time, self.int64) {
+            (true, true) => "a date/time transform and an int64 transform",
+            (false, true) => "an int64 transform",
+            (_, false) => "a date/time transform",
+        }
+    }
+
+    /// The settings that lift the refusal.
+    const fn advice(self) -> &'static str {
+        match (self.date_time, self.int64) {
+            (true, true) => {
+                "set the representation back to string and set the integer representation back to number"
+            }
+            (false, true) => "set the integer representation back to number",
+            (_, false) => "set the representation back to string",
+        }
+    }
 }
 
 fn body_transform_refusals(
@@ -863,9 +961,18 @@ fn body_transform_refusals(
                     .iter()
                     .find(|arm| super::client::request_body_transforms(model, Some(&arm.plan)))
             {
+                let refused = arms
+                    .iter()
+                    .fold(RefusedTransforms::default(), |refused, arm| {
+                        refused.with_request_body(model, &arm.plan)
+                    });
                 diagnostics.push(source_diagnostic(
                     CODE_UNCONVERTIBLE_TRANSFORM,
-                    "a content-type-discriminated request body mixes media ranges with multiple arms, so its string contentType cannot select one date/time conversion; use concrete media types, or set the representation back to string",
+                    format!(
+                        "a content-type-discriminated request body mixes media ranges with multiple arms, so its string contentType cannot select one {} conversion; use concrete media types, or {}",
+                        refused.values(),
+                        refused.advice()
+                    ),
                     &arm.source,
                 ));
             }
@@ -9321,4 +9428,222 @@ mod scalar_codec_tests {
         }
     }
 
+    /// The transform refusals one document sets off under `patch`.
+    fn refusals(document: Value, patch: fn(&mut ResolvedConfig)) -> Vec<String> {
+        let (_files, diagnostics, _) = compile_document(document, patch);
+        diagnostics
+            .into_iter()
+            .filter(|diagnostic| matches!(diagnostic.code, "OASTS4301" | "OASTS4302"))
+            .map(|diagnostic| diagnostic.message)
+            .collect()
+    }
+
+    fn response_document(schema: Value) -> Value {
+        json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": {
+                "/p": {
+                    "get": {
+                        "operationId": "probe",
+                        "responses": {
+                            "200": {
+                                "description": "ok",
+                                "content": { "application/json": { "schema": schema } }
+                            }
+                        }
+                    }
+                }
+            },
+            "components": {
+                "schemas": {
+                    "Tagged": {
+                        "type": "object",
+                        "required": ["kind"],
+                        "properties": {
+                            "kind": { "const": "tagged" },
+                            "n": { "type": "integer", "format": "int64" }
+                        }
+                    },
+                    "Open": {
+                        "type": "object",
+                        "properties": {
+                            "kind": { "type": "string" },
+                            "m": { "type": "integer", "format": "int64" }
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn a_refusal_an_int64_alone_sets_off_names_the_int64_transform() {
+        let int64 = json!({ "type": "integer", "format": "int64" });
+        let documents = [
+            // Two converting pattern properties that can match one key.
+            response_document(json!({
+                "type": "object",
+                "patternProperties": { "^a": int64, "^ab": int64 }
+            })),
+            // A converting pattern property and one typing the shared keys otherwise.
+            response_document(json!({
+                "type": "object",
+                "patternProperties": { "^a": int64, "^ab": { "type": "string" } }
+            })),
+            // A declared property under a converting index signature.
+            response_document(json!({
+                "type": "object",
+                "properties": { "a": { "type": "string" } },
+                "additionalProperties": int64
+            })),
+            // Index signatures disagreeing across the branches of an allOf.
+            response_document(json!({
+                "allOf": [
+                    { "type": "object", "additionalProperties": int64 },
+                    { "type": "object", "additionalProperties": { "type": "string" } }
+                ]
+            })),
+            // A whole-value allOf branch leaving a converting property optional.
+            response_document(json!({
+                "allOf": [
+                    {
+                        "oneOf": [
+                            { "$ref": "#/components/schemas/Tagged" },
+                            {
+                                "type": "object",
+                                "required": ["kind"],
+                                "properties": { "kind": { "const": "plain" } }
+                            }
+                        ],
+                        "discriminator": { "propertyName": "kind" }
+                    },
+                    { "type": "object" }
+                ]
+            })),
+            // Two numeric union branches.
+            response_document(json!({ "oneOf": [int64, { "type": "number" }] })),
+            // Two object branches differing only in which int64 property they require.
+            response_document(json!({
+                "oneOf": [
+                    { "type": "object", "required": ["n"], "properties": { "n": int64 } },
+                    { "type": "object", "properties": { "n": int64 } }
+                ]
+            })),
+            // A defaultMapping branch whose tag no literal fixes.
+            response_document(json!({
+                "oneOf": [
+                    { "$ref": "#/components/schemas/Tagged" },
+                    { "$ref": "#/components/schemas/Open" }
+                ],
+                "discriminator": {
+                    "propertyName": "kind",
+                    "mapping": { "tagged": "#/components/schemas/Tagged" },
+                    "defaultMapping": "#/components/schemas/Open"
+                }
+            })),
+            // A content-type-discriminated request body mixing media ranges.
+            json!({
+                "openapi": "3.1.0",
+                "info": { "title": "t", "version": "1" },
+                "paths": {
+                    "/p": {
+                        "post": {
+                            "operationId": "probe",
+                            "requestBody": {
+                                "required": true,
+                                "content": {
+                                    "application/json": {
+                                        "schema": { "type": "object", "properties": { "id": int64 } }
+                                    },
+                                    "application/*": {
+                                        "schema": { "type": "object", "properties": { "id": int64 } }
+                                    }
+                                }
+                            },
+                            "responses": { "204": { "description": "ok" } }
+                        }
+                    }
+                }
+            }),
+        ];
+
+        for document in documents {
+            let messages = refusals(document.clone(), bigint_mode);
+            assert_eq!(messages.len(), 1, "{document:#}\n{messages:#?}");
+            let message = &messages[0];
+            assert!(
+                message.ends_with("set the integer representation back to number")
+                    && !message.contains("date/time")
+                    && !message.contains("back to string"),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_refusal_both_transforms_set_off_names_both_and_both_settings() {
+        let at = json!({ "type": "string", "format": "date-time" });
+        let int64 = json!({ "type": "integer", "format": "int64" });
+        let union = response_document(json!({
+            "oneOf": [
+                { "type": "object", "properties": { "n": int64, "at": at } },
+                { "type": "object", "properties": { "m": int64 } }
+            ]
+        }));
+        assert_eq!(
+            refusals(union, date_and_bigint_mode),
+            [
+                "branches 0 and 1 of this union convert date/time and int64 values differently, and no JSON value kind or discriminator tells them apart; declare a discriminator whose mapping resolves both branches and whose property each branch requires and fixes to a literal, or set the representation back to string and set the integer representation back to number"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_content_type_refusal_names_a_form_field_int64_only_where_its_media_is_json() {
+        let at = json!({ "type": "string", "format": "date-time" });
+        let int64 = json!({ "type": "integer", "format": "int64" });
+        let document = |id_media: &str| {
+            json!({
+                "openapi": "3.1.0",
+                "info": { "title": "t", "version": "1" },
+                "paths": {
+                    "/p": {
+                        "post": {
+                            "operationId": "probe",
+                            "requestBody": {
+                                "required": true,
+                                "content": {
+                                    "multipart/form-data": {
+                                        "schema": {
+                                            "type": "object",
+                                            "properties": {
+                                                "at": at,
+                                                "id": int64
+                                            }
+                                        },
+                                        "encoding": { "id": { "contentType": id_media } }
+                                    },
+                                    "text/*": { "schema": { "type": "string" } }
+                                }
+                            },
+                            "responses": { "204": { "description": "ok" } }
+                        }
+                    }
+                }
+            })
+        };
+        assert_eq!(
+            refusals(document("text/plain"), date_and_bigint_mode),
+            [
+                "a content-type-discriminated request body mixes media ranges with multiple arms, so its string contentType cannot select one date/time conversion; use concrete media types, or set the representation back to string"
+            ]
+        );
+        assert_eq!(
+            refusals(document("application/json"), date_and_bigint_mode),
+            [
+                "a content-type-discriminated request body mixes media ranges with multiple arms, so its string contentType cannot select one date/time and int64 conversion; use concrete media types, or set the representation back to string and set the integer representation back to number"
+            ]
+        );
+    }
 }
