@@ -27,7 +27,7 @@ use crate::response_media::{SequenceKind, StreamKind};
 use crate::transform::TransformKind;
 use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
-use super::model::{EmissionModel, Registrar};
+use super::model::{EmissionModel, Registrar, TextEventInt64};
 use super::paths::{TRANSFORM_SUBDIR, relative_import};
 use super::runtime_assets::{RuntimeSelection, emit_runtime_files};
 use super::validators::{
@@ -1468,11 +1468,23 @@ pub(crate) fn request_items_axis(
     kind: SequenceKind,
     schema: &SchemaNode,
 ) -> TypeAxis {
-    if request_items_encode_int64(model, kind, schema) {
+    if request_items_encode_int64(model, kind, schema)
+        || request_items_frame_int64(model, kind, schema)
+    {
         TypeAxis::Application
     } else {
         TypeAxis::Wire
     }
+}
+
+/// Whether the items of an OpenAPI 3.2 text-data event request body reach an int64 only where the frame encoder writes a `bigint`: the `id`, written as its digits, or a property it drops. No codec runs on such an item, so it is typed on the application axis and sent as supplied.
+pub(crate) fn request_items_frame_int64(
+    model: &EmissionModel<'_>,
+    kind: SequenceKind,
+    schema: &SchemaNode,
+) -> bool {
+    matches!(kind, SequenceKind::SseText { .. })
+        && model.text_event_int64(schema) == Some(TextEventInt64::Written)
 }
 
 /// One request part or item codec, run by the runtime on a value just before `JSON.stringify` writes it.

@@ -39,7 +39,7 @@ use crate::response_media::SequenceKind;
 use crate::transform::{JsonKinds, KindBranch, TransformFacts, TransformKind, UnionDispatch};
 
 use super::client::{FormFieldRenderSchema, ResponseConversion, form_field_render_schema};
-use super::model::{EmissionModel, Registrar};
+use super::model::{EmissionModel, Registrar, TextEventInt64};
 use super::paths::{TRANSFORM_SUBDIR, relative_import};
 use super::runtime_assets::rewrite_relative_ts_imports;
 use super::{
@@ -999,7 +999,7 @@ fn body_transform_refusals(
                 body_transform_refusals(model, Some(&arm.plan), diagnostics);
             }
         }
-        // An OpenAPI 3.2 sequential body's items are framed after dispatch, and only the int64 values of a JSON item or of an event's JSON data are converted first (`request_slot_codecs`), so a `bigint` anywhere else the wire type admits would only fail mid-stream: a text event's fields cannot take one, and an item whose date/time values stay unconverted cannot have its int64 values converted either.
+        // An OpenAPI 3.2 sequential body's items are framed after dispatch, and only the int64 values of a JSON item or of an event's JSON data are converted first (`request_slot_codecs`), so a `bigint` anywhere else the wire type admits would only fail mid-stream: a text event's `data` and `retry` cannot take one, and an item whose date/time values stay unconverted cannot have its int64 values converted either.
         Some(
             BodyPlan::TopLevelStream {
                 media,
@@ -1014,11 +1014,14 @@ fn body_transform_refusals(
         ) if model
             .transform_facts()
             .reaches_kind(&items.schema, TransformKind::IntegerBigInt)
-            && !super::client::request_items_encode_int64(model, items.kind, &items.schema) =>
+            && !super::client::request_items_encode_int64(model, items.kind, &items.schema)
+            && !super::client::request_items_frame_int64(model, items.kind, &items.schema) =>
         {
-            let message = if matches!(items.kind, SequenceKind::SseText { .. }) {
+            let message = if matches!(items.kind, SequenceKind::SseText { .. })
+                && model.text_event_int64(&items.schema) != Some(TextEventInt64::DateTime)
+            {
                 format!(
-                    "request body '{media}': the item schema applies an int64 transform, but {}; set the integer representation back to number",
+                    "request body '{media}': the item schema applies an int64 transform to the event's data, event or retry field, but {}; set the integer representation back to number",
                     request_item_framing(items.kind)
                 )
             } else {
@@ -1060,7 +1063,7 @@ fn request_item_framing(kind: SequenceKind) -> &'static str {
             "each event's data is framed with JSON.stringify after a codec that converts only its int64 values"
         }
         SequenceKind::SseText { .. } => {
-            "each event is framed from its data, event, id and retry fields as text, which refuses a bigint there and drops any other field"
+            "each event is framed from its data, event, id and retry fields as text, where data and event are strings and retry a safe integer"
         }
         SequenceKind::Multipart => {
             "each part is framed as the caller supplies it, so its encoder does not carry the conversion through"
@@ -9736,7 +9739,7 @@ mod sequence_tests {
                     "data": { "type": "string" },
                     "retry": { "type": "integer", "format": "int64" }
                 } }),
-                "request body 'text/event-stream': the item schema applies an int64 transform, but each event is framed from its data, event, id and retry fields as text, which refuses a bigint there and drops any other field; set the integer representation back to number".to_owned(),
+                "request body 'text/event-stream': the item schema applies an int64 transform to the event's data, event or retry field, but each event is framed from its data, event, id and retry fields as text, where data and event are strings and retry a safe integer; set the integer representation back to number".to_owned(),
             ),
         ] {
             let document = json!({
@@ -9760,6 +9763,266 @@ mod sequence_tests {
                 .collect::<Vec<_>>();
             assert_eq!(refused, [message.as_str()], "{media}");
         }
+    }
+
+    fn text_event_document(components: Value, item: Value) -> Value {
+        json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "components": { "schemas": components },
+            "paths": { "/events": { "post": {
+                "operationId": "sendEvents",
+                "requestBody": { "required": true, "content": { "text/event-stream": { "itemSchema": item } } },
+                "responses": { "204": { "description": "accepted" } }
+            } } }
+        })
+    }
+
+    fn text_event_refusals(document: Value) -> Vec<String> {
+        let (_files, diagnostics, _has_errors) = compile_document(document, |config| {
+            config.types.integer = IntegerRepresentation::Bigint;
+            config.types.date_time = DateTimeRepresentation::Date;
+        });
+        diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == "OASTS4302")
+            .map(|diagnostic| diagnostic.message.clone())
+            .collect()
+    }
+
+    #[test]
+    fn a_text_event_sends_an_int64_id_as_its_digits_typed_as_a_bigint() {
+        let int64 = json!({ "type": "integer", "format": "int64" });
+        let (files, diagnostics, has_errors) = compile_document(
+            text_event_document(
+                json!({}),
+                json!({ "type": "object", "required": ["data"], "properties": {
+                    "data": { "type": "string" },
+                    "id": int64
+                } }),
+            ),
+            |config| config.types.integer = IntegerRepresentation::Bigint,
+        );
+        assert!(!has_errors, "{diagnostics:#?}");
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let item = "({\n    data: string;\n    id?: bigint;\n  }) & { data: string; event?: string; id?: string | number | boolean | bigint; retry?: number }";
+        let types = &files
+            .iter()
+            .find(|file| file.relative_path == "types/operations/sendevents.ts")
+            .expect("operation types")
+            .content;
+        assert!(
+            types.contains(&format!(
+                "  body: ReadableStream<Uint8Array> | AsyncIterable<{item}> | Iterable<{item}>;"
+            )),
+            "{types}"
+        );
+        let client = &files
+            .iter()
+            .find(|file| file.relative_path == "client/operations/sendevents.ts")
+            .expect("operation client")
+            .content;
+        assert!(
+            client.contains(&format!(
+                "  body: ReadableStream<Uint8Array> | AsyncIterable<{item}> | Iterable<{item}>"
+            )),
+            "{client}"
+        );
+        assert!(
+            client.contains("  body: iterableBody(\"text/event-stream\", encodeSseTextEvents),\n"),
+            "{client}"
+        );
+    }
+
+    #[test]
+    fn a_text_event_lifts_an_int64_id_declared_through_a_ref_or_a_composition() {
+        let id = json!({ "type": "integer", "format": "int64" });
+        let event = json!({ "type": "object", "required": ["data"], "properties": {
+            "data": { "type": "string" },
+            "id": { "type": "integer", "format": "int64" }
+        } });
+        for (name, components, item) in [
+            (
+                "ref",
+                json!({ "Event": event }),
+                json!({ "$ref": "#/components/schemas/Event" }),
+            ),
+            (
+                "allOf",
+                json!({ "Event": event }),
+                json!({ "allOf": [
+                    { "$ref": "#/components/schemas/Event" },
+                    { "type": "object", "properties": { "event": { "type": "string" } } }
+                ] }),
+            ),
+            (
+                "oneOf",
+                json!({}),
+                json!({ "oneOf": [
+                    { "type": "object", "required": ["data"], "properties": { "data": { "type": "string" }, "id": id } },
+                    { "type": "object", "required": ["data"], "properties": { "data": { "type": "string" }, "id": id, "event": { "type": "string" } } }
+                ] }),
+            ),
+            (
+                "a leaf branch",
+                json!({}),
+                json!({ "oneOf": [
+                    { "type": "string" },
+                    event
+                ] }),
+            ),
+            (
+                "a ref cycle",
+                json!({ "Event": { "allOf": [
+                    { "$ref": "#/components/schemas/Event" },
+                    event
+                ] } }),
+                json!({ "$ref": "#/components/schemas/Event" }),
+            ),
+            (
+                "a dropped property",
+                json!({}),
+                json!({ "type": "object", "required": ["data"], "properties": {
+                    "data": { "type": "string" },
+                    "extra": { "type": "integer", "format": "int64" }
+                } }),
+            ),
+        ] {
+            let (files, diagnostics, has_errors) =
+                compile_document(text_event_document(components, item), |config| {
+                    config.types.integer = IntegerRepresentation::Bigint
+                });
+            assert!(!has_errors, "{name}: {diagnostics:#?}");
+            assert!(diagnostics.is_empty(), "{name}: {diagnostics:#?}");
+            let client = &files
+                .iter()
+                .find(|file| file.relative_path == "client/operations/sendevents.ts")
+                .expect("operation client")
+                .content;
+            assert!(
+                client.contains(
+                    "  body: iterableBody(\"text/event-stream\", encodeSseTextEvents),\n"
+                ),
+                "{name}: {client}"
+            );
+            if name == "ref" {
+                let types = &files
+                    .iter()
+                    .find(|file| file.relative_path == "types/operations/sendevents.ts")
+                    .expect("operation types")
+                    .content;
+                assert!(
+                    types.contains("import type { Event } from \"../components/event.js\";")
+                        && types.contains("AsyncIterable<(Event) & { data: string; event?: string; id?: string | number | boolean | bigint; retry?: number }>"),
+                    "{types}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_text_event_still_refuses_an_int64_its_data_event_or_retry_field_reaches() {
+        let int64 = json!({ "type": "integer", "format": "int64" });
+        let refusal = "request body 'text/event-stream': the item schema applies an int64 transform to the event's data, event or retry field, but each event is framed from its data, event, id and retry fields as text, where data and event are strings and retry a safe integer; set the integer representation back to number";
+        for (name, components, item) in [
+            (
+                "data",
+                json!({}),
+                json!({ "type": "object", "required": ["data"], "properties": { "data": int64 } }),
+            ),
+            (
+                "retry",
+                json!({}),
+                json!({ "type": "object", "required": ["data"], "properties": {
+                    "data": { "type": "string" },
+                    "id": int64,
+                    "retry": int64
+                } }),
+            ),
+            (
+                "event",
+                json!({}),
+                json!({ "type": "object", "required": ["data"], "properties": {
+                    "data": { "type": "string" },
+                    "event": int64
+                } }),
+            ),
+            (
+                "retry under a ref",
+                json!({ "Event": { "type": "object", "required": ["data"], "properties": {
+                    "data": { "type": "string" },
+                    "retry": int64
+                } } }),
+                json!({ "$ref": "#/components/schemas/Event" }),
+            ),
+            (
+                "retry under allOf",
+                json!({}),
+                json!({ "allOf": [
+                    { "type": "object", "required": ["data"], "properties": { "data": { "type": "string" } } },
+                    { "type": "object", "properties": { "retry": int64 } }
+                ] }),
+            ),
+            (
+                "retry in one oneOf branch",
+                json!({}),
+                json!({ "oneOf": [
+                    { "type": "object", "required": ["data"], "properties": { "data": { "type": "string" }, "id": int64 } },
+                    { "type": "object", "required": ["data"], "properties": { "data": { "type": "string" }, "retry": int64 } }
+                ] }),
+            ),
+        ] {
+            assert_eq!(
+                text_event_refusals(text_event_document(components, item)),
+                [refusal],
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_text_event_with_a_date_time_field_refuses_an_int64_id_but_not_a_date_time_alone() {
+        let id = json!({ "type": "integer", "format": "int64" });
+        let at = json!({ "type": "string", "format": "date-time" });
+        let date_time = "request body 'text/event-stream': the item schema applies a date/time transform, but each event is framed from its data, event, id and retry fields as text, where data and event are strings and retry a safe integer; set the representation back to string";
+        assert_eq!(
+            text_event_refusals(text_event_document(
+                json!({}),
+                json!({ "type": "object", "required": ["data"], "properties": {
+                    "data": { "type": "string" },
+                    "id": id,
+                    "at": at
+                } }),
+            )),
+            [date_time]
+        );
+        assert_eq!(
+            text_event_refusals(text_event_document(
+                json!({}),
+                json!({ "type": "object", "required": ["data"], "properties": {
+                    "data": { "type": "string" },
+                    "at": at
+                } }),
+            )),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_text_event_refuses_nothing_under_the_number_representation() {
+        let (_files, diagnostics, has_errors) = compile_document(
+            text_event_document(
+                json!({}),
+                json!({ "type": "object", "required": ["data"], "properties": {
+                    "data": { "type": "string" },
+                    "id": { "type": "integer", "format": "int64" },
+                    "retry": { "type": "integer", "format": "int64" }
+                } }),
+            ),
+            |_config| {},
+        );
+        assert!(!has_errors, "{diagnostics:#?}");
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
     }
 }
 

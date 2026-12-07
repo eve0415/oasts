@@ -2,7 +2,7 @@ use foldhash::{HashMap, HashMapExt, HashSet};
 
 use crate::client_model::{
     PrimitiveDomainProjector, QuerystringMediaClass, classify_querystring_media,
-    querystring_excludes_null, sse_event_id_text,
+    querystring_excludes_null, sse_event_field_declarations, sse_event_id_text,
 };
 use crate::config::ResolvedConfig;
 use crate::diag::DiagnosticSink;
@@ -13,7 +13,7 @@ use crate::ir::{
 use crate::response_media::MultipartItemChecks;
 use crate::semantic::Analyzed;
 
-use crate::transform::TransformFacts;
+use crate::transform::{TransformFacts, TransformKind};
 
 use super::paths::ArtifactDirs;
 use super::{
@@ -83,6 +83,19 @@ pub(crate) struct EmissionModel<'input> {
     checked_multipart_streams: Vec<SourceRef>,
     /// The item schema source of every OpenAPI 3.2 text-data event stream whose item schema types the event's `id` (`sse_event_id_text`), classified once, and only for a document that declares one, for the reason the querystrings are.
     typed_event_ids: Vec<SourceRef>,
+    /// The item schema source of every OpenAPI 3.2 text-data event request body whose item reaches an int64, with where the frame encoder stands on it (`TextEventInt64`), classified once, and only for a document that sends one.
+    text_event_int64: Vec<(SourceRef, TextEventInt64)>,
+}
+
+/// Where the frame encoder of an OpenAPI 3.2 text-data event request body stands on an item schema that reaches an int64 under `types.integer: bigint`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TextEventInt64 {
+    /// The int64 is reached only through the `id` or a property the encoder drops, so a `bigint` there is written as its digits or never framed.
+    Written,
+    /// The event's `data`, `event` or `retry` reaches an int64, which the encoder cannot write: `data` and `event` are strings and `retry` a safe integer number.
+    FramedField,
+    /// The item also reaches a date/time transform, which no codec converts before the encoder writes the field as text.
+    DateTime,
 }
 
 /// The two mutable side-channels emission writes: the diagnostic sink and the case-folded
@@ -157,6 +170,7 @@ impl<'input> EmissionModel<'input> {
             null_excluding_querystrings: Vec::new(),
             checked_multipart_streams: Vec::new(),
             typed_event_ids: Vec::new(),
+            text_event_int64: Vec::new(),
         };
         (
             model.caller_serialized_querystrings,
@@ -164,6 +178,7 @@ impl<'input> EmissionModel<'input> {
         ) = model.classify_querystrings();
         model.checked_multipart_streams = model.classify_multipart_streams();
         model.typed_event_ids = model.classify_event_ids();
+        model.text_event_int64 = model.classify_text_event_int64();
         model.allocate_paths(registrar);
         model.resolve_variant_shapes(registrar);
         // After variance, because a wire name composes onto `variant_name(position)` — including the
@@ -274,6 +289,59 @@ impl<'input> EmissionModel<'input> {
             .filter(|media| sse_event_id_text(&media.schema, &projector).is_some())
             .map(|media| media.schema.meta().source.clone())
             .collect()
+    }
+
+    /// The text-data event request bodies whose item reaches an int64.
+    fn classify_text_event_int64(&self) -> Vec<(SourceRef, TextEventInt64)> {
+        if self.analyzed.ir.version < OasVersion::V3_2 || !self.transform_facts.enabled() {
+            return Vec::new();
+        }
+        let facts = &self.transform_facts;
+        let items = self
+            .every_operation()
+            .into_iter()
+            .flat_map(|operation| operation.request_body.iter())
+            .flat_map(|body| &body.media_types)
+            .filter(|media| {
+                media.schema_present
+                    && matches!(media.sequence, Some(Sequence::EventStream(SseData::Text)))
+                    && facts.reaches_kind(&media.schema, TransformKind::IntegerBigInt)
+            })
+            .map(|media| &media.schema)
+            .collect::<Vec<_>>();
+        if items.is_empty() {
+            return Vec::new();
+        }
+        let projector = PrimitiveDomainProjector::new(&self.analyzed.ir, self.config.types.integer);
+        items
+            .into_iter()
+            .map(|item| {
+                let framed_field_reaches_int64 =
+                    ["data", "event", "retry"].into_iter().any(|field| {
+                        sse_event_field_declarations(item, &projector, field)
+                            .into_iter()
+                            .any(|declared| {
+                                facts.reaches_kind(declared, TransformKind::IntegerBigInt)
+                            })
+                    });
+                let stand = if framed_field_reaches_int64 {
+                    TextEventInt64::FramedField
+                } else if super::client::reaches_non_integer_transform(self, item) {
+                    TextEventInt64::DateTime
+                } else {
+                    TextEventInt64::Written
+                };
+                (item.meta().source.clone(), stand)
+            })
+            .collect()
+    }
+
+    /// Where the frame encoder stands on a text-data event request body's item schema that reaches an int64, or `None` for one that reaches none (`classify_text_event_int64`).
+    pub(crate) fn text_event_int64(&self, item: &SchemaNode) -> Option<TextEventInt64> {
+        self.text_event_int64
+            .iter()
+            .find(|(source, _)| *source == item.meta().source)
+            .map(|(_, stand)| *stand)
     }
 
     /// Whether a text-data event stream's item schema types the event's `id`, so a sender supplies the `id` as that type rather than as a string (`sse_event_id_text`).

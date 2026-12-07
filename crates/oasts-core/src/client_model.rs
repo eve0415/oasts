@@ -3803,6 +3803,65 @@ fn sse_event_id_schema<'a>(
     }
 }
 
+/// Every schema the `field` property of an event schema carries in any branch: its `properties.<field>` through `$ref`s and every `allOf`, `anyOf` and `oneOf` branch that declares one, however many branches declare none.
+/// Where `sse_event_id_schema` asks what an `id` is, this asks what could reach the field, so a branch that declares none adds nothing.
+pub(crate) fn sse_event_field_declarations<'a>(
+    schema: &'a SchemaNode,
+    projector: &'a PrimitiveDomainProjector<'_>,
+    field: &str,
+) -> Vec<&'a SchemaNode> {
+    let mut declarations = Vec::new();
+    collect_sse_event_field(
+        schema,
+        projector,
+        field,
+        &mut HashSet::new(),
+        &mut declarations,
+    );
+    declarations
+}
+
+fn collect_sse_event_field<'a>(
+    schema: &'a SchemaNode,
+    projector: &'a PrimitiveDomainProjector<'_>,
+    field: &str,
+    visiting: &mut HashSet<usize>,
+    declarations: &mut Vec<&'a SchemaNode>,
+) {
+    match schema {
+        SchemaNode::Ref { target, .. } => {
+            if let Some(index) =
+                schema_index(&projector.indices, &target.source_id, &target.json_pointer)
+                && visiting.insert(index)
+                && let Some(resolved) = projector.schemas.get(index)
+            {
+                collect_sse_event_field(&resolved.schema, projector, field, visiting, declarations);
+                visiting.remove(&index);
+            }
+        }
+        SchemaNode::Object { properties, .. } => declarations.extend(
+            properties
+                .iter()
+                .filter(|(name, ..)| name == field)
+                .map(|(_, declared, _)| declared),
+        ),
+        SchemaNode::AllOf { branches, .. }
+        | SchemaNode::AnyOf { branches, .. }
+        | SchemaNode::OneOf { branches, .. } => {
+            for branch in branches {
+                collect_sse_event_field(branch, projector, field, visiting, declarations);
+            }
+        }
+        SchemaNode::Primitive { .. }
+        | SchemaNode::Finite { .. }
+        | SchemaNode::Array { .. }
+        | SchemaNode::Tuple { .. }
+        | SchemaNode::Any { .. }
+        | SchemaNode::Never { .. }
+        | SchemaNode::Unknown { .. } => {}
+    }
+}
+
 /// The string literals a part carrying `kind` admits that its scalar rule or the text `null` would otherwise take, in order: a JSON number token beside a number, an integer token beside an int64, `true` or `false` beside a boolean, and `null`, each of which the receiving side keeps as that string; empty for a kind that admits no string.
 fn closed_string_literals(
     part: &SchemaNode,
