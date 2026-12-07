@@ -228,7 +228,7 @@ A part whose media mix JSON and text runs that codec only when it goes out as JS
 A codec that cannot convert a value fails a buffered request with `outcome: "request-transform"` and a buffered response with `outcome: "response-transform"`, while in a [streamed request body](/guides/streaming#sending-parts) it errors the body, ending the call with the `network` outcome.
 On a runtime whose `JSON.parse` gives a reviver no source text, a part with an unsafe int64 is refused with `invalid-wire-value`, as [a stream item](/guides/streaming#int64-under-bigint) is.
 A response part whose strings are open, such as `anyOf: [{ type: integer, format: int64 }, { type: string }]`, whose digit text no decoder can tell from a string, and a response part whose `allOf` combines an int64 with another number, which types it as their intersection, are refused with `OASTS4302`, as is a request part whose schema reaches both an int64 and a date/time conversion while its media mix JSON and non-JSON.
-The MSW handlers skip an operation whose request reaches an int64 (`OASTS6204`).
+The MSW handlers decode and encode such a part [the same way](/artifacts/msw#request-values-arrive-decoded).
 Earlier releases refused every response part reaching an int64.
 Earlier releases refused a number or boolean for such a part with `outcome: "request-encode"` and decoded one as the string received.
 
