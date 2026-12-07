@@ -2793,7 +2793,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                     CODE_ENCODING_IGNORED,
                     node.doc_id,
                     &pointer,
-                    format!("'encoding' by name is not supported on {content}, whose parts are encoded by position, and is ignored"),
+                    format!("'encoding' by name is not supported on {content}, since oasts matches parts by name only under multipart/form-data, and is ignored"),
                 ));
             }
         }
@@ -16488,7 +16488,7 @@ mod tests {
                     CODE_ENCODING_IGNORED,
                     Severity::Warning,
                     &format!("{UP_REQUEST}/multipart~1related/encoding"),
-                    "'encoding' by name is not supported on 'multipart/related', whose parts are encoded by position, and is ignored"
+                    "'encoding' by name is not supported on 'multipart/related', since oasts matches parts by name only under multipart/form-data, and is ignored"
                 ),
             ])
         );
@@ -16747,13 +16747,13 @@ mod tests {
                     CODE_ENCODING_IGNORED,
                     Severity::Warning,
                     &format!("{UP_REQUEST}/multipart~1mixed/encoding"),
-                    "'encoding' by name is not supported on 'multipart/mixed', whose parts are encoded by position, and is ignored"
+                    "'encoding' by name is not supported on 'multipart/mixed', since oasts matches parts by name only under multipart/form-data, and is ignored"
                 ),
                 diagnostic(
                     CODE_ENCODING_IGNORED,
                     Severity::Warning,
                     &format!("{UP_REQUEST}/multipart~1form-data/encoding/part/encoding"),
-                    "'encoding' by name is not supported on a multipart part other than multipart/form-data, whose parts are encoded by position, and is ignored"
+                    "'encoding' by name is not supported on a multipart part other than multipart/form-data, since oasts matches parts by name only under multipart/form-data, and is ignored"
                 ),
             ])
         );
