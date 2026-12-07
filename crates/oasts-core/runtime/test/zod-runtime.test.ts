@@ -19,6 +19,7 @@ import {
   dependentRequired,
   dependentSchemas,
   headers,
+  headerText,
   int32,
   int64Wire,
   int64WireValue,
@@ -1064,5 +1065,142 @@ describe("isDuration", () => {
     assert.equal(isDuration("P২Y"), false);
     assert.equal(isDuration("P1D "), false);
     assert.equal(isDuration(""), false);
+  });
+});
+
+describe("headerText", () => {
+  test("reads a JSON number token as a number and nothing else", () => {
+    const shape = { number: true } as const;
+
+    assert.deepEqual(
+      ["0", "-7", "1.5", "-0.25", "1e3", "2E+2", "1.5e-2"].map((text) => headerText(text, shape)),
+      [0, -7, 1.5, -0.25, 1000, 200, 0.015],
+    );
+    for (const text of [
+      "",
+      " 1",
+      "1 ",
+      "+1",
+      "01",
+      "1.",
+      ".5",
+      "0x10",
+      "NaN",
+      "Infinity",
+      "1e999",
+    ]) {
+      assert.equal(headerText(text, shape), text, JSON.stringify(text));
+    }
+  });
+
+  test("reads true and false as booleans and nothing else", () => {
+    const shape = { boolean: true } as const;
+
+    assert.deepEqual([headerText("true", shape), headerText("false", shape)], [true, false]);
+    for (const text of ["1", "0", "True", "FALSE", "yes", ""]) {
+      assert.equal(headerText(text, shape), text, JSON.stringify(text));
+    }
+  });
+
+  test("reads a number or a boolean by whichever the shape admits", () => {
+    const shape = { number: true, boolean: true } as const;
+
+    assert.deepEqual(
+      ["1", "true", "false", "x"].map((text) => headerText(text, shape)),
+      [1, true, false, "x"],
+    );
+    assert.equal(headerText("true", { number: true }), "true");
+    assert.equal(headerText("1", { boolean: true }), "1");
+  });
+
+  test("leaves text alone when the shape reads nothing", () => {
+    assert.equal(headerText("1", {}), "1");
+    assert.equal(headerText("true", {}), "true");
+  });
+
+  test("reads an integer text past the safe range as a bigint only for a bigint shape", () => {
+    assert.equal(headerText("9007199254740993", { number: true, bigint: true }), 9007199254740993n);
+    assert.equal(
+      headerText("-9007199254740993", { number: true, bigint: true }),
+      -9007199254740993n,
+    );
+    assert.equal(headerText("9007199254740991", { number: true, bigint: true }), 9007199254740991);
+    assert.equal(headerText("9007199254740993", { number: true }), 9007199254740992);
+    assert.equal(
+      headerText("9007199254740993.0", { number: true, bigint: true }),
+      9007199254740992,
+    );
+    assert.equal(headerText("1e30", { number: true, bigint: true }), 1e30);
+  });
+
+  test("keeps the texts a closed string side admits as strings", () => {
+    const shape = { number: true, strings: ["7", "auto"] } as const;
+
+    assert.deepEqual(
+      ["7", "auto", "8", "other"].map((text) => headerText(text, shape)),
+      ["7", "auto", 8, "other"],
+    );
+  });
+
+  test("reads a list as an HTTP list: comma-separated, spacing dropped, empty elements ignored", () => {
+    const numbers = { items: { number: true } } as const;
+
+    assert.deepEqual(headerText("", numbers), []);
+    assert.deepEqual(headerText("1,2.5,-3", numbers), [1, 2.5, -3]);
+    assert.deepEqual(headerText("1, 2\t,\t3", numbers), [1, 2, 3]);
+    assert.deepEqual(headerText(" 1 , 2 ,", numbers), [1, 2]);
+    assert.deepEqual(headerText("1,,2", numbers), [1, 2]);
+    assert.deepEqual(headerText(",", numbers), []);
+    assert.deepEqual(headerText("1,x", numbers), [1, "x"]);
+    assert.deepEqual(headerText("1 2", numbers), ["1 2"]);
+    assert.deepEqual(headerText("a, b ,c", { items: {} }), ["a", "b", "c"]);
+    assert.deepEqual(headerText("true, false", { items: { boolean: true } }), [true, false]);
+    assert.deepEqual(headerText("9007199254740993,1", { items: { number: true, bigint: true } }), [
+      9007199254740993n,
+      1,
+    ]);
+  });
+});
+
+describe("headers with a text reading", () => {
+  const schema = z.custom<unknown>().check(
+    headers([
+      {
+        name: "X-Count",
+        required: false,
+        schema: z.number().check(integer()),
+        text: { number: true },
+      },
+      { name: "X-Flag", required: false, schema: z.boolean(), text: { boolean: true } },
+      {
+        name: "X-Ns",
+        required: false,
+        schema: z.array(z.number()),
+        text: { items: { number: true } },
+      },
+      { name: "X-Name", required: false, schema: z.string() },
+    ]),
+  );
+
+  test("validates each header by the scalar its text spells", () => {
+    const value = new Headers({
+      "X-Count": "42",
+      "X-Flag": "false",
+      "X-Ns": "1,2.5",
+      "X-Name": "5",
+    });
+
+    assert.equal(schema.safeParse(value).success, true);
+  });
+
+  test("refuses a text its scalar does not spell, at that header's path", () => {
+    const found = issues(
+      schema.safeParse(new Headers({ "X-Count": "1.5", "X-Flag": "yes", "X-Ns": "1,x" })),
+    );
+
+    assert.deepEqual(
+      found.map((issue) => issue.path),
+      [["X-Count"], ["X-Flag"], ["X-Ns", 1]],
+    );
   });
 });

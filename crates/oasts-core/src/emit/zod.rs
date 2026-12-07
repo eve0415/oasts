@@ -37,7 +37,7 @@ use super::{
     request_body_validator_positions, response_media_names, response_status_type_suffix,
     source_diagnostic, sse_envelope_name, uppercase_first, warning_diagnostic,
 };
-use crate::client_model::{PrimitiveDomainProjector, build_body_plan};
+use crate::client_model::{HeaderText, PrimitiveDomainProjector, build_body_plan};
 use crate::semantic::{AllocatedOperationName, AllocatedSchemaName};
 use rayon::prelude::*;
 
@@ -2004,6 +2004,7 @@ fn emit_operation_file(
             model,
             factory,
             response,
+            &projector.response_header_texts(response, model.transform_facts()),
             &export_type,
             &mut imports,
             &mut runtime_values,
@@ -2048,13 +2049,14 @@ fn render_headers(
     model: &EmissionModel<'_>,
     factory: &EmitterFactory<'_, '_>,
     response: &ResponseEntry,
+    texts: &[Option<HeaderText>],
     schema_name: &str,
     imports: &mut SiblingImports,
     runtime_values: &mut BTreeSet<&'static str>,
 ) -> (String, String) {
     let mut type_members = Vec::new();
     let mut schema_members = Vec::new();
-    for (name, header) in &response.headers {
+    for ((name, header), text) in response.headers.iter().zip(texts) {
         let opaque = crate::client_model::response_header_is_opaque_string(header);
         let type_expression = if opaque {
             "string".to_owned()
@@ -2096,6 +2098,9 @@ fn render_headers(
             fields.push(format!("schema:{expression}"));
             if header.content_media_type.is_some() {
                 fields.push("json:true".to_owned());
+            }
+            if let Some(text) = text {
+                fields.push(format!("text:{}", text.render()));
             }
         }
         schema_members.push(format!("{{{}}}", fields.join(",")));
@@ -3857,7 +3862,7 @@ mod tests {
             "{name:\"X-Required\",required:true,schema:z.lazy(() => headerValueSchema)}"
         ));
         assert!(operation.contains(
-            "{name:\"X-Optional\",required:false,schema:z.number().check(integer()).check(z.gte(1))}"
+            "{name:\"X-Optional\",required:false,schema:z.number().check(integer()).check(z.gte(1)),text:{number:true}}"
         ));
         // An opaque content header contributes no schema at all: its wire value is always a string.
         assert!(operation.contains("{name:\"X-Opaque\",required:"));
@@ -3866,6 +3871,52 @@ mod tests {
             "import { type HeaderValue, headerValueSchema } from \"../components/headervalue.js\";"
         ));
         assert!(!operation.contains("Response204Schema"));
+    }
+
+    #[test]
+    fn a_response_header_declared_as_a_scalar_or_a_list_carries_its_text_reading() {
+        let (files, diagnostics) = compile(json!({
+            "openapi": "3.1.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": {
+                "/things": {
+                    "get": {
+                        "operationId": "getThing",
+                        "responses": {
+                            "204": {
+                                "description": "ok",
+                                "headers": {
+                                    "X-Flag": { "schema": { "type": "boolean" } },
+                                    "X-Ns": { "schema": { "type": "array", "items": { "type": "number" } } },
+                                    "X-Name": { "schema": { "type": "string" } }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }));
+        assert_clean(&diagnostics);
+        let operation = files
+            .iter()
+            .find(|file| file.relative_path == "zod/operations/getthing.ts")
+            .expect("operation zod file")
+            .content
+            .clone();
+        assert!(
+            operation.contains(
+                "{name:\"X-Flag\",required:false,schema:z.boolean(),text:{boolean:true}}"
+            ),
+            "{operation}"
+        );
+        assert!(
+            operation.contains("schema:z.array(z.number()),text:{items:{number:true}}}"),
+            "{operation}"
+        );
+        assert!(
+            operation.contains("{name:\"X-Name\",required:false,schema:z.string()}"),
+            "{operation}"
+        );
     }
 
     #[test]
@@ -4480,6 +4531,7 @@ mod tests {
             &model,
             &factory,
             &response,
+            &[None, None],
             "Headers",
             &mut imports,
             &mut runtime_values,

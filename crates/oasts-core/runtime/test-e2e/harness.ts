@@ -6,6 +6,7 @@
 // between the two files live here.
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { registerHooks, type ModuleHooks } from "node:module";
 
 export type ExportedFunction = (...arguments_: unknown[]) => unknown;
 export type HeaderEntry = readonly [string, string];
@@ -234,4 +235,37 @@ export function createScriptedServer(): ScriptedServer {
     start,
     stop,
   };
+}
+
+// Generated modules import their siblings as `.js` while the files are `.ts`.
+// `resolve-generated.mjs` keeps one module-level root that every suite registering it overwrites, so a suite that is not the last to register in a shared process loses its imports.
+// An in-thread hook closes over this suite's own root instead; deregister it once the suite's modules are loaded.
+export function registerGeneratedTsResolution(rootUrl: string): ModuleHooks {
+  const prefix = `${rootUrl}/`;
+  return registerHooks({
+    resolve(specifier, context, nextResolve) {
+      const { parentURL } = context;
+      const isGeneratedRelativeJs =
+        parentURL !== undefined &&
+        parentURL.startsWith(prefix) &&
+        (specifier.startsWith("./") || specifier.startsWith("../")) &&
+        specifier.endsWith(".js");
+      if (!isGeneratedRelativeJs) {
+        return nextResolve(specifier, context);
+      }
+      try {
+        return nextResolve(specifier, context);
+      } catch (originalError) {
+        const typescriptSpecifier = `${specifier.slice(0, -3)}.ts`;
+        if (!new URL(typescriptSpecifier, parentURL).href.startsWith(prefix)) {
+          throw originalError;
+        }
+        try {
+          return nextResolve(typescriptSpecifier, context);
+        } catch {
+          throw originalError;
+        }
+      }
+    },
+  });
 }
