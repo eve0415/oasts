@@ -13139,14 +13139,7 @@ mod tests {
                 } }
             });
             let (files, diagnostics) = emit_validation_files(&document, false, false, "off");
-            assert_eq!(
-                diagnostics
-                    .iter()
-                    .map(|diagnostic| diagnostic.code)
-                    .collect::<Vec<_>>(),
-                Vec::<&str>::new(),
-                "{version}"
-            );
+            assert!(diagnostics.is_empty(), "{version}: {diagnostics:#?}");
             let fields = "    { name: \"both\", required: false, payloads: [\"text\"] },\n    { name: \"maybe\", required: false, payloads: [\"text\"] },\n    { name: \"maybes\", required: false, payloads: [\"text\"] },\n    { name: \"maybeText\", required: false, payloads: [\"text\"] },\n";
             let body = operation_file(&files, "sendform");
             assert_eq!(

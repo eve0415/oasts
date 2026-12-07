@@ -22458,9 +22458,10 @@ mod tests {
         Vec<ReportedDiagnostic>,
     ) {
         let (bodies, diagnostics) = positional_bodies(document);
-        let Some(Some(BodyPlan::Multipart { fields, .. })) = bodies.get("sendParts") else {
-            panic!("a multipart/form-data body by name: {bodies:#?}");
-        };
+        let fields = bodies["sendParts"]
+            .as_ref()
+            .and_then(BodyPlan::multipart_fields)
+            .expect("a multipart/form-data body by name");
         let requests = fields
             .iter()
             .map(|field| (field.name.clone(), field.clone()))
@@ -22601,6 +22602,36 @@ mod tests {
                 }
             ),
             FieldSerializationPlan::Style { .. } => format!("styled scalar={:?}", field.scalar),
+        }
+    }
+
+    /// How each request part a body plan sends is summarised, in the order they are sent: by position, a sequence's one slot, or the fields a form names, with a leading field's nested array in their place. A body sent as the caller's bytes sends none.
+    fn sent_summaries(plan: Option<&BodyPlan>) -> Vec<String> {
+        match plan {
+            Some(BodyPlan::PositionalMultipart { parts, .. }) => parts
+                .prefix
+                .iter()
+                .chain(&parts.rest)
+                .map(|part| sent_summary(&part.value))
+                .collect(),
+            Some(BodyPlan::MultipartSequence { part, .. }) => vec![sent_summary(&part.value)],
+            Some(BodyPlan::Multipart { fields, .. }) => {
+                match fields.first().and_then(|field| field.nested.as_ref()) {
+                    Some(NestedPartsPlan::Positional(parts)) => parts
+                        .prefix
+                        .iter()
+                        .chain(&parts.rest)
+                        .map(|part| sent_summary(&part.value))
+                        .collect(),
+                    Some(NestedPartsPlan::Named(_)) | None => {
+                        fields.iter().map(sent_summary).collect()
+                    }
+                }
+            }
+            Some(BodyPlan::FormUrlencoded { fields, .. }) => {
+                fields.iter().map(sent_summary).collect()
+            }
+            Some(_) | None => Vec::new(),
         }
     }
 
@@ -22906,23 +22937,7 @@ mod tests {
                 json!({ "200": { "description": "ok", "content": content } });
         }
         let (bodies, diagnostics) = positional_bodies(&document);
-        let positional_sent = |parts: &PositionalPartsPlan| {
-            parts
-                .prefix
-                .iter()
-                .chain(&parts.rest)
-                .map(|part| sent_summary(&part.value))
-                .collect::<Vec<_>>()
-        };
-        let sent = |id: &str| match bodies[id].as_ref() {
-            Some(BodyPlan::PositionalMultipart { parts, .. }) => positional_sent(parts),
-            Some(BodyPlan::MultipartSequence { part, .. }) => vec![sent_summary(&part.value)],
-            Some(BodyPlan::Multipart { fields, .. }) => match &fields[0].nested {
-                Some(NestedPartsPlan::Positional(parts)) => positional_sent(parts),
-                other => panic!("{other:#?}"),
-            },
-            other => panic!("{other:#?}"),
-        };
+        let sent = |id: &str| sent_summaries(bodies[id].as_ref());
         let by_value = |text: &str, scalar: &str| {
             format!("by-value {text} | application/json wrapped=false scalar={scalar}")
         };
@@ -22976,28 +22991,29 @@ mod tests {
         );
         let (plans, diagnostics) = response_plans(&document);
         let received = |id: &str| -> Vec<String> {
-            match plans[id].multipart.as_ref() {
-                Some(MultipartResponsePlan::Positional(plan)) => plan
+            match plans[id].multipart.as_ref().expect("a multipart response") {
+                MultipartResponsePlan::Positional(plan) => plan
                     .prefix
                     .iter()
                     .chain(&plan.rest)
                     .map(|part| received_summary(&part.shape))
                     .collect(),
-                Some(MultipartResponsePlan::Stream { slot, converts, .. }) => {
+                MultipartResponsePlan::Stream { slot, converts, .. } => {
                     vec![format!(
                         "{} converts={converts}",
                         received_summary(&slot.shape)
                     )]
                 }
-                Some(MultipartResponsePlan::Named(plan)) => match &plan.parts[0].shape.nested {
-                    Some(MultipartResponsePlan::Positional(nested)) => nested
-                        .prefix
-                        .iter()
-                        .map(|part| received_summary(&part.shape))
-                        .collect(),
-                    other => panic!("{other:#?}"),
-                },
-                other => panic!("{other:#?}"),
+                MultipartResponsePlan::Named(plan) => plan.parts[0]
+                    .shape
+                    .nested
+                    .as_ref()
+                    .and_then(MultipartResponsePlan::as_positional)
+                    .expect("a nested positional response")
+                    .prefix
+                    .iter()
+                    .map(|part| received_summary(&part.shape))
+                    .collect(),
             }
         };
         let selected = |text: &str, scalar: &str| {
@@ -23363,27 +23379,7 @@ mod tests {
             "content": { "multipart/mixed": { "itemSchema": obj(), "itemEncoding": text() } }
         } });
         let (bodies, diagnostics) = positional_bodies(&document);
-        let positional_sent = |parts: &PositionalPartsPlan| {
-            parts
-                .prefix
-                .iter()
-                .chain(&parts.rest)
-                .map(|part| sent_summary(&part.value))
-                .collect::<Vec<_>>()
-        };
-        let sent = |id: &str| match bodies[id].as_ref() {
-            Some(BodyPlan::PositionalMultipart { parts, .. }) => positional_sent(parts),
-            Some(BodyPlan::MultipartSequence { part, .. }) => vec![sent_summary(&part.value)],
-            Some(BodyPlan::Multipart { fields, .. }) => match &fields[0].nested {
-                Some(NestedPartsPlan::Positional(parts)) => positional_sent(parts),
-                None => fields.iter().map(sent_summary).collect(),
-                other => panic!("{other:#?}"),
-            },
-            Some(BodyPlan::FormUrlencoded { fields, .. }) => {
-                fields.iter().map(sent_summary).collect()
-            }
-            other => panic!("{other:#?}"),
-        };
+        let sent = |id: &str| sent_summaries(bodies[id].as_ref());
         let json = |aliases: &str| {
             format!(
                 "[\"application/json\"] [Json] wrapped=false upload=false scalar=None json_aliases={aliases}"
@@ -23403,6 +23399,7 @@ mod tests {
             ]
         );
         assert_eq!(sent("sendNested"), [plain()]);
+        assert_eq!(sent("sendBytes"), Vec::<String>::new());
         let framed_sent = [
             "[\"multipart/mixed\"] [Json] wrapped=true upload=false scalar=None caller_boundary=[true] json_aliases=[\"text/plain\"]",
             "[\"text/plain\", \"multipart/mixed\", \"application/json\"] [Text, Text, Json] wrapped=true upload=false scalar=Some(Number) caller_boundary=[false, true, false] text_arms=TextForm",

@@ -4261,13 +4261,7 @@ paths:
       responses: { "204": { description: ok } }
 "##;
         let (files, diagnostics) = generate_with_diagnostics(document, MSW_CONFIG);
-        assert_eq!(
-            diagnostics
-                .iter()
-                .map(|diagnostic| diagnostic.code)
-                .collect::<Vec<_>>(),
-            Vec::<&str>::new()
-        );
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
         let search = generated(&files, "msw/handlers/search.ts");
         assert!(
             search.contains("          { name: \"both\", required: false, sourcePointer: { logicalSourceId: \"workspace/openapi.yaml\", jsonPointer: \"/paths/~1search/get/parameters/0/content/application~1x-www-form-urlencoded/schema/properties/both\" }, decoder: \"text\", shape: { kind: \"union\", variants: [{ kind: \"object\", properties: {[\"a\"]: { required: false, shape: { kind: \"integer\" } }, }, additional: true }, { kind: \"array\", items: { kind: \"integer\" } }] } },\n          { name: \"maybe\", required: false, sourcePointer: { logicalSourceId: \"workspace/openapi.yaml\", jsonPointer: \"/paths/~1search/get/parameters/0/content/application~1x-www-form-urlencoded/schema/properties/maybe\" }, decoder: \"text\", shape: { kind: \"union\", variants: [{ kind: \"object\", properties: {[\"a\"]: { required: false, shape: { kind: \"integer\" } }, }, additional: true }, { kind: \"null\" }] } },\n"),
