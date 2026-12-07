@@ -22475,12 +22475,17 @@ mod tests {
                 text_arms,
                 ..
             } => format!(
-                "{:?} {:?} wrapped={} upload={} scalar={:?}{}{}",
+                "{:?} {:?} wrapped={} upload={} scalar={:?}{}{}{}",
                 media.values,
                 media.payloads,
                 field.wrapper.wrapped,
                 media.binary_upload,
                 field.scalar,
+                if media.caller_boundary.is_empty() {
+                    String::new()
+                } else {
+                    format!(" caller_boundary={:?}", media.caller_boundary)
+                },
                 if json_aliases.is_empty() {
                     String::new()
                 } else {
@@ -23099,11 +23104,24 @@ mod tests {
             "itemEncoding": text()
         } });
         let stream = json!({ "multipart/mixed": { "itemSchema": obj(), "itemEncoding": text() } });
+        // A styled slot whose value is an object is sent as JSON, its `contentType` ignored too (OASTS5118).
         let form_data = json!({ "multipart/form-data": {
             "schema": { "type": "array", "prefixItems": [
-                { "type": "object", "properties": { "meta": obj() } }
+                { "type": "object", "properties": { "meta": obj() } },
+                { "type": "object", "properties": { "styled": obj() } }
             ], "items": false },
-            "prefixEncoding": [text()]
+            "prefixEncoding": [text(), { "contentType": "text/plain", "style": "form" }]
+        } });
+        // A multipart media type whose body the caller frames keeps its boundary flag beside the media left or added.
+        let mixed = || json!({ "anyOf": [{ "type": "integer" }, obj()] });
+        let framed_media = || json!({ "contentType": "text/plain, multipart/mixed" });
+        let framed = json!({ "multipart/form-data": {
+            "schema": { "type": "object", "properties": { "obj": obj(), "mixed": mixed() } },
+            "encoding": { "obj": framed_media(), "mixed": framed_media() }
+        } });
+        let framed_positional = json!({ "multipart/mixed": {
+            "schema": { "type": "array", "prefixItems": [obj(), mixed()], "items": false },
+            "prefixEncoding": [framed_media(), framed_media()]
         } });
         let nested = json!({ "multipart/form-data": {
             "schema": { "type": "object", "properties": {
@@ -23141,6 +23159,8 @@ mod tests {
             ("sendBytes", bytes),
             ("sendUrlencoded", urlencoded),
             ("sendUntyped", untyped),
+            ("sendFramed", framed),
+            ("sendFramedPositional", framed_positional),
         ];
         let mut document = operation_document(&operations);
         document["components"] = json!({ "schemas": {
@@ -23184,8 +23204,20 @@ mod tests {
             [plain(), json("[\"text/plain\", \"text/csv\"]"), plain()]
         );
         assert_eq!(sent("sendStream"), [plain()]);
-        assert_eq!(sent("sendFormData"), [plain()]);
+        assert_eq!(
+            sent("sendFormData"),
+            [
+                plain(),
+                "[\"application/json\"] [Json] wrapped=false upload=false scalar=None".to_owned()
+            ]
+        );
         assert_eq!(sent("sendNested"), [plain()]);
+        let framed_sent = [
+            "[\"multipart/mixed\"] [Json] wrapped=true upload=false scalar=None caller_boundary=[true] json_aliases=[\"text/plain\"]",
+            "[\"text/plain\", \"multipart/mixed\", \"application/json\"] [Text, Text, Json] wrapped=true upload=false scalar=Some(Number) caller_boundary=[false, true, false] text_arms=TextForm",
+        ];
+        assert_eq!(sent("sendFramed"), framed_sent);
+        assert_eq!(sent("sendFramedPositional"), framed_sent);
         assert_eq!(
             sent("sendUrlencoded"),
             ["[\"text/plain\"] [Text] wrapped=false upload=false scalar=None"]
@@ -23205,6 +23237,16 @@ mod tests {
         let only = |label: &str| {
             format!(
                 "multipart request part {label} declares contentType \"text/plain\", but its schema admits only objects or arrays, which have no text form, so the part is sent as application/json instead"
+            )
+        };
+        let dropped = |label: &str| {
+            format!(
+                "multipart request part {label} lists \"text/plain\" in its contentType, but its schema admits only objects or arrays, which have no text form, so that media type is dropped"
+            )
+        };
+        let also_json = |label: &str| {
+            format!(
+                "multipart request part {label} lists \"text/plain\" in its contentType, but its schema also admits objects or arrays, which have no text form, so such a value is sent as application/json instead"
             )
         };
         let mixed_pointer = "/paths/~1sendPositional/post/requestBody/content/multipart~1mixed";
@@ -23227,6 +23269,22 @@ mod tests {
                 "/paths/~1sendNested/post/requestBody/content/multipart~1form-data/encoding/bundle/prefixEncoding/0".to_owned(),
                 only("0"),
             ),
+            (
+                "/paths/~1sendFramed/post/requestBody/content/multipart~1form-data/encoding/obj".to_owned(),
+                dropped("'obj'"),
+            ),
+            (
+                "/paths/~1sendFramed/post/requestBody/content/multipart~1form-data/encoding/mixed".to_owned(),
+                also_json("'mixed'"),
+            ),
+            (
+                "/paths/~1sendFramedPositional/post/requestBody/content/multipart~1mixed/prefixEncoding/0".to_owned(),
+                dropped("0"),
+            ),
+            (
+                "/paths/~1sendFramedPositional/post/requestBody/content/multipart~1mixed/prefixEncoding/1".to_owned(),
+                also_json("1"),
+            ),
         ];
         assert_eq!(
             warned,
@@ -23244,6 +23302,7 @@ mod tests {
             others,
             [
                 "OASTS5114 /paths/~1sendStream/post/responses/200/content/multipart~1mixed/itemEncoding",
+                "OASTS5118 /paths/~1sendFormData/post/requestBody/content/multipart~1form-data/prefixEncoding/1",
                 "OASTS5113 /paths/~1sendBytes/post/requestBody/content/multipart~1mixed",
                 "OASTS5108 /paths/~1sendUrlencoded/post/requestBody/content/application~1x-www-form-urlencoded/schema/properties/meta",
             ]
