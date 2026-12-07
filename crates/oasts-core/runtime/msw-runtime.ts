@@ -59,7 +59,9 @@ export type MultipartStreamPartDescriptor = {
         readonly admitted: readonly string[];
         // Index-aligned with `admitted`: whether the resolver's bytes under that media are a multipart body of their own, whose boundary its `contentType` names.
         readonly callerBoundary?: readonly boolean[];
-      };
+      }
+    // A part whose schema admits both a value with a text form and an object or array: its media follows the resolver's item body, `json` for an object or array and `text` for anything else, and the resolver never selects it.
+    | { readonly kind: "by-value"; readonly text: string; readonly json: string };
 };
 
 /** An OpenAPI 3.2 multipart response streamed by `itemSchema` (§4.14.3.1.1): one part per item the resolver returns, framed under a boundary chosen here and sent as `media`, the declared media type with any `boundary` left out, plus that boundary. */
@@ -494,7 +496,7 @@ async function encapsulatedStreamPart(
   }
   // Narrowed by `typeof`, which a consumer compiling with strictNullChecks off still narrows by.
   const selectedFilename = typeof suppliedFilename === "string" ? suppliedFilename : undefined;
-  const media = streamPartMedia(part, wrapper?.["contentType"], index);
+  const media = streamPartMedia(part, wrapper?.["contentType"], body, index);
   if (
     media.payload === "json" &&
     part.payloads?.includes("binary") === true &&
@@ -613,10 +615,14 @@ function headerLine(name: string, value: string, index: number): string {
 function streamPartMedia(
   part: MultipartStreamPartDescriptor,
   selected: unknown,
+  body: unknown,
   index: number,
 ): { readonly contentType: string | undefined; readonly payload: "json" | "text" | "binary" } {
   if (part.contentType.kind === "none") {
     return { contentType: undefined, payload: part.payload };
+  }
+  if (part.contentType.kind === "by-value") {
+    return byValueStreamMedia(part.contentType, body, index);
   }
   if (part.contentType.kind === "fixed") {
     return { contentType: part.contentType.value, payload: part.payload };
@@ -629,6 +635,22 @@ function streamPartMedia(
     );
   }
   return { contentType: chosen.concrete, payload };
+}
+
+// A part sent by its value's media writes an object or array, a non-null one, as JSON under its JSON media and anything else under its text media, where the text payload refuses what has no text form, as the client sends such a part. Bytes have neither form, and JSON would write them as an object of their indices, so they are refused rather than sent as data they do not carry.
+function byValueStreamMedia(
+  policy: { readonly text: string; readonly json: string },
+  body: unknown,
+  index: number,
+): { readonly contentType: string; readonly payload: "json" | "text" } {
+  if (body instanceof Blob || body instanceof ArrayBuffer || ArrayBuffer.isView(body)) {
+    throw new TypeError(
+      `multipart stream part ${index} takes no bytes, since it is sent as text or JSON by its value`,
+    );
+  }
+  return typeof body === "object" && body !== null
+    ? { contentType: policy.json, payload: "json" }
+    : { contentType: policy.text, payload: "text" };
 }
 
 // The admitted media a resolver's `contentType` names, matched as the client matches a caller's: an admitted media of the same type, subtype and parameters, then a range of its type, then `*/*`, the first admitted winning within each.

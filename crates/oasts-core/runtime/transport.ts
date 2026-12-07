@@ -175,7 +175,9 @@ export type MultipartContentTypePolicy =
       readonly admitted: readonly string[];
       // Index-aligned with `admitted`: whether the caller's bytes under that media are a multipart body oasts does not frame, whose boundary the caller's `contentType` names.
       readonly callerBoundary?: readonly boolean[];
-    };
+    }
+  // A part whose schema admits both a value with a text form and an object or array: its media follows the value, `json` for an object or array and `text` for anything else, and the caller never selects it.
+  | { readonly kind: 'by-value'; readonly text: string; readonly json: string };
 
 // A part whose body is a single value, serialized by its payload kind.
 type MultipartValueContent = {
@@ -1608,9 +1610,13 @@ function refuseUploadUnderMixedJson(
 function multipartMedia(
   plan: MultipartFieldPlan & MultipartValueContent,
   selected: unknown,
+  body: unknown,
 ): { readonly contentType: string | undefined; readonly payload: MultipartValueContent['payload'] } {
   if (plan.contentType.kind === 'none') {
     return { contentType: undefined, payload: plan.payload };
+  }
+  if (plan.contentType.kind === 'by-value') {
+    return byValueMedia(plan.contentType, body, `multipart field ${plan.name}`);
   }
   if (!plan.wrapper) {
     if (plan.contentType.kind === 'selected') {
@@ -1630,6 +1636,20 @@ function multipartMedia(
     );
   }
   return { contentType: chosen.concrete, payload };
+}
+
+// A part sent by its value's media writes an object or array, a non-null one, as JSON under its JSON media and anything else under its text media, where the text payload refuses what has no text form. An upload has neither form, and JSON would write a `Blob` as `{}` and bytes as an object of their indices, so it is refused rather than sent as data it does not carry.
+function byValueMedia(
+  policy: { readonly text: string; readonly json: string },
+  body: unknown,
+  label: string,
+): { readonly contentType: string; readonly payload: 'json' | 'text' } {
+  if (body instanceof Blob || body instanceof ArrayBuffer || ArrayBuffer.isView(body)) {
+    throw new TypeError(`${label} takes no upload, since it is sent as text or JSON by its value`);
+  }
+  return typeof body === 'object' && body !== null
+    ? { contentType: policy.json, payload: 'json' }
+    : { contentType: policy.text, payload: 'text' };
 }
 
 async function multipartPart(plan: MultipartFieldPlan, value: unknown): Promise<MultipartPart> {
@@ -1653,7 +1673,7 @@ async function multipartPart(plan: MultipartFieldPlan, value: unknown): Promise<
   const content =
     plan.payload === 'multipart'
       ? await nestedMultipartContent(plan, body)
-      : await valueMultipartContent(plan.payloads, multipartMedia(plan, wrapper?.contentType), body, `multipart field ${plan.name}`);
+      : await valueMultipartContent(plan.payloads, multipartMedia(plan, wrapper?.contentType, body), body, `multipart field ${plan.name}`);
   const filename = plan.filename ? selectedFilename ?? blobFilename(body) : undefined;
   return {
     name: plan.name,
@@ -1863,7 +1883,7 @@ async function positionalPartOf(
   const content =
     plan.payload === 'multipart'
       ? await nestedMultipartContent(plan, body)
-      : await valueMultipartContent(plan.payloads, positionalMedia(plan, wrapper?.contentType, index), body, `positional multipart part ${index}`);
+      : await valueMultipartContent(plan.payloads, positionalMedia(plan, wrapper?.contentType, body, index), body, `positional multipart part ${index}`);
   const headers = positionalHeaders(plan, wrapper?.headers, index);
   const filename =
     plan.filename === true
@@ -1929,10 +1949,14 @@ function positionalPartName(
 function positionalMedia(
   plan: PositionalPartPlan & MultipartValueContent,
   selected: unknown,
+  body: unknown,
   index: number,
 ): { readonly contentType: string | undefined; readonly payload: MultipartValueContent['payload'] } {
   if (plan.contentType.kind === 'none') {
     return { contentType: undefined, payload: plan.payload };
+  }
+  if (plan.contentType.kind === 'by-value') {
+    return byValueMedia(plan.contentType, body, `positional multipart part ${index}`);
   }
   if (plan.contentType.kind === 'fixed') {
     return { contentType: plan.contentType.value, payload: plan.payload };
