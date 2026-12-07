@@ -29,7 +29,7 @@ A 3.2 document is compiled under the 3.1 rules plus what 3.2 adds and changes:
 - **Security.** The `deviceAuthorization` flow, a scheme's `oauth2MetadataUrl` and `deprecated`, and requirements keyed by URI reference: see [Auth](/artifacts/client#auth).
 - **Documents.** `$self` is the base of a document's relative references and a name other documents [can reference it by](/guides/workspaces#one-spec-across-several-documents), a discriminator's `defaultMapping` is read, a server URL naming one variable twice is refused with `OASTS2124`, an unrecognised `jsonSchemaDialect` or `$schema` gets an `OASTS2206` warning (in 3.1 documents too), and an example's `dataValue` and `serializedValue` reach the [generated documentation](/artifacts/types#constraints-the-type-cannot-hold-go-in-the-doc-comment).
 
-A few 3.2 fields are accepted and not used, in every version: a Tag's `summary`, `parent` and `kind`, a Server's `name`, and an XML Object's `nodeType`.
+A few 3.2 fields are accepted and not used: a Tag's `summary`, `parent` and `kind`, a Server's `name`, and an XML Object's `nodeType`. In a 3.0 or 3.1 document they get an `OASTS2201` warning.
 `allowEmptyValue`, which 3.2 deprecates, is not read in any version.
 Two things stay out of scope: no OAuth flow helper is generated, so an `oauth2` scheme takes [the token you obtained](/guides/auth#the-credential-each-scheme-kind-wants), and there is no XML codec, so an XML body or response whose schema admits anything other than a string is refused with `OASTS5201`.
 
@@ -37,9 +37,9 @@ Every document one compile reads is interpreted under the entry document's versi
 
 A 3.2 construct in a 3.0 or 3.1 document is never silently reinterpreted: it is warned about, refused, or read under the older version's rules.
 
-- **A field 3.2 introduces that changes the output** gets an `OASTS2201` warning at its node and is ignored: a path item's `query` or `additionalOperations`, a response `summary`, a Media Type Object's `$ref`, `itemSchema`, `prefixEncoding` or `itemEncoding`, a request-body Encoding Object's nested fields, a discriminator's `defaultMapping`, a security scheme's `oauth2MetadataUrl` or `deprecated`, an example's `dataValue` or `serializedValue`, and a root `$self`. See [Diagnostics](/concepts/diagnostics#document-and-schema) for the code.
+- **A field 3.2 introduces** gets an `OASTS2201` warning at its node and is ignored: a path item's `query` or `additionalOperations`, a response `summary`, a Media Type Object's `$ref`, `itemSchema`, `prefixEncoding` or `itemEncoding`, a request-body Encoding Object's nested fields, a tag's `summary`, `parent` or `kind`, a server's `name`, an XML Object's `nodeType`, a discriminator's `defaultMapping`, a security scheme's `oauth2MetadataUrl` or `deprecated`, an example's `dataValue` or `serializedValue`, and a root `$self`. See [Diagnostics](/concepts/diagnostics#document-and-schema) for the code.
 - **A value the older version does not allow** is refused as it always was: `in: querystring`, `style: cookie` and a response with no `description` with `OASTS2102`, and a `deviceAuthorization` flow with `OASTS5406`.
-- **A rule 3.2 changes** keeps the older version's meaning: `allowReserved` applies to query parameters only, a security requirement key is a component name, `schema` on `text/event-stream` describes each event's `data`, and a response's Encoding Objects are not read.
+- **A rule 3.2 changes** keeps the older version's meaning: `allowReserved` applies to query parameters only, a security requirement key is a component name, `schema` on `text/event-stream` describes each event's `data`, and `encoding` on a response's `multipart/*` or `application/x-www-form-urlencoded` media type applies to request bodies only, so it is ignored with an `OASTS2201` warning.
 
 A 3.0 document using a 3.1-only keyword gets the same `OASTS2201` warning at the exact node, and what happens next depends on the artifact:
 

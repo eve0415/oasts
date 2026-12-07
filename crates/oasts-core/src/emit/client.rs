@@ -12116,12 +12116,27 @@ mod tests {
             ),
             ("3.1.0", ("unknown", "wire"), ("unknown[]", "wire")),
         ] {
-            let content = emit_validated_operation(
-                declared_part_response_document(version),
-                "album",
-                false,
-                true,
+            let (files, diagnostics) =
+                emit_validated_files(&declared_part_response_document(version), false, true);
+            let older = version != "3.2.0";
+            assert_eq!(
+                diagnostics
+                    .iter()
+                    .map(|diagnostic| (diagnostic.code, diagnostic.json_pointer.as_deref()))
+                    .collect::<Vec<_>>(),
+                if older {
+                    vec![(
+                        "OASTS2201",
+                        Some(
+                            "/paths/~1album/get/responses/200/content/multipart~1form-data/encoding",
+                        ),
+                    )]
+                } else {
+                    Vec::new()
+                },
+                "{version}"
             );
+            let content = operation_file(&files, "album");
             let data = format!(
                 "data: {{\n    cover?: {};\n    pages?: {};\n    caption?: unknown;\n    thumbnail?: unknown;\n    [key: string]: unknown;\n  }};",
                 cover.0, pages.0
@@ -17542,15 +17557,23 @@ mod tests {
         for version in ["3.0.4", "3.1.2", "3.2.0"] {
             let (files, diagnostics) =
                 emit_files_with_types(by_value_part_document(version), false, json!({}));
+            let mut expected = Vec::new();
+            if version != "3.2.0" {
+                expected.push((
+                    "OASTS2201",
+                    "response media type 'encoding' applies only from OpenAPI 3.2 and is ignored",
+                ));
+            }
+            expected.push((
+                "OASTS5122",
+                "multipart request part 'csv' declares contentType \"text/csv\", but its schema also admits objects or arrays, which have no text form, so such a value is sent as application/json instead",
+            ));
             assert_eq!(
                 diagnostics
                     .iter()
                     .map(|diagnostic| (diagnostic.code, diagnostic.message.as_str()))
                     .collect::<Vec<_>>(),
-                [(
-                    "OASTS5122",
-                    "multipart request part 'csv' declares contentType \"text/csv\", but its schema also admits objects or arrays, which have no text form, so such a value is sent as application/json instead"
-                )],
+                expected,
                 "{version}"
             );
             let send = operation_file(&files, "sendparts");
@@ -17935,7 +17958,21 @@ mod tests {
             });
         }
         let (files, diagnostics) = emit_files_with_types(document, false, json!({}));
-        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        assert_eq!(
+            diagnostics
+                .iter()
+                .map(|diagnostic| (diagnostic.code, diagnostic.json_pointer.as_deref()))
+                .collect::<Vec<_>>(),
+            if positional {
+                Vec::new()
+            } else {
+                vec![(
+                    "OASTS2201",
+                    Some("/paths/~1bundle/get/responses/200/content/multipart~1form-data/encoding"),
+                )]
+            },
+            "{version}"
+        );
         (
             operation_file(&files, "getbundle"),
             positional.then(|| operation_file(&files, "readreadings")),
