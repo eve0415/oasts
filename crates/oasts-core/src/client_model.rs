@@ -2039,6 +2039,14 @@ enum Refusal {
 }
 
 impl Refusal {
+    fn needs(self) -> Needs {
+        match self {
+            Self::Count { needs, .. }
+            | Self::Unsendable { needs, .. }
+            | Self::Nothing { needs, .. } => needs,
+        }
+    }
+
     fn text(self) -> String {
         match self {
             Self::Count { needs, most, limit } => format!(
@@ -3855,27 +3863,55 @@ fn diagnose_response_inhabitance(
     };
     let prefix = plan.prefix.iter().map(received).collect::<Vec<_>>();
     let counts = positional_counts(media, plan.required, projector);
-    let reason = match positional_inhabitance(counts, &prefix, plan.rest.as_ref().map(received)) {
+    let body = match scope {
+        ResponseScope::Body { .. } => "body",
+        ResponseScope::Nested { .. } => "nested body",
+    };
+    let with_part = |reason: NeedReason| {
+        if reason == NeedReason::OnePart {
+            " with a part"
+        } else {
+            ""
+        }
+    };
+    // A body of no part decodes to an empty array, which satisfies a schema whose only minimum is RFC 2046's one part, so those warnings speak of the bodies that carry a part.
+    let (unsatisfied, any_part) = match positional_inhabitance(
+        counts,
+        &prefix,
+        plan.rest.as_ref().map(received),
+    ) {
         Inhabitance::Inhabited => return,
-        Inhabitance::NoPart => "its schema admits no part, and a multipart body carries at least one part (RFC 2046 §5.1.1)".to_owned(),
+        Inhabitance::NoPart => ("its schema admits no part".to_owned(), true),
         Inhabitance::Dead {
             index, part, needs, ..
-        } => format!(
-            "{}, and every body needs part {index} ({})",
-            part.text(index, TEXT_NEVER_DECODES),
-            needs.reason.text()
+        } => (
+            format!(
+                "no {body}{} the client can decode satisfies its schema: {}, and every {body} needs part {index} ({})",
+                with_part(needs.reason),
+                part.text(index, TEXT_NEVER_DECODES),
+                needs.reason.text()
+            ),
+            needs.reason == NeedReason::OnePart,
         ),
-        Inhabitance::Refused(refusal) => refusal.text(),
+        Inhabitance::Refused(refusal) => (
+            format!(
+                "no {body}{} the client can decode satisfies its schema: {}",
+                with_part(refusal.needs().reason),
+                refusal.text()
+            ),
+            refusal.needs().reason == NeedReason::OnePart,
+        ),
     };
     let unsatisfied = format!(
-        "is decoded by position but no body the client can decode satisfies its schema: {reason}, and the client validates no multipart response"
+        "is decoded by position but {unsatisfied}, and the client validates no multipart response"
     );
     match scope {
         ResponseScope::Body { status } => sink.push(source_diagnostic(
             CODE_RESPONSE_BODY_UNSATISFIABLE,
             format!(
-                "response '{status}' media '{}' {unsatisfied}, so every response under this media fails with outcome \"response-decode\" or resolves with parts its schema refuses",
-                media.full
+                "response '{status}' media '{}' {unsatisfied}, so every response under this media{} fails with outcome \"response-decode\" or resolves with parts its schema refuses",
+                media.full,
+                if any_part { " that carries a part" } else { "" }
             ),
             &media.source,
             Severity::Warning,
@@ -3885,8 +3921,13 @@ fn diagnose_response_inhabitance(
             source_diagnostic(
                 CODE_RESPONSE_BODY_UNSATISFIABLE,
                 format!(
-                    "multipart response part {label}'s nested '{}' {unsatisfied}, so every response that carries part {label} fails with outcome \"response-decode\" or resolves with a nested body its schema refuses",
-                    media.full
+                    "the nested '{}' body of multipart response part {label} {unsatisfied}, so every response {} fails with outcome \"response-decode\" or resolves with a nested body its schema refuses",
+                    media.full,
+                    if any_part {
+                        format!("whose part {label} carries a nested part")
+                    } else {
+                        format!("that carries part {label}")
+                    }
                 ),
                 source,
                 Severity::Warning,
@@ -17852,6 +17893,15 @@ mod tests {
                 "readNestedNull",
                 nested(json!({ "type": "array", "prefixItems": [{ "type": "null" }] })),
             ),
+            // A minimum only RFC 2046 sets leaves the body of no part, which decodes to an empty array its schema admits.
+            (
+                "readNestedNullRest",
+                nested(json!({ "type": "array", "items": { "type": "null" } })),
+            ),
+            (
+                "readNestedControl",
+                nested(json!({ "type": "array", "items": false })),
+            ),
             // A JSON part decodes `null`, a nullable text part decodes its text, and no body needs an optional null-only part.
             (
                 "readNullJson",
@@ -17880,56 +17930,56 @@ mod tests {
         let at = |id: &str, suffix: &str| {
             format!("/paths/~1{id}/get/responses/200/content/multipart~1mixed{suffix}")
         };
-        let body = |id: &str, reason: &str| {
-            warning(
-                CODE_RESPONSE_BODY_UNSATISFIABLE,
-                &at(id, ""),
-                &format!(
-                    "response '200' media 'multipart/mixed' is decoded by position but no body the client can decode satisfies its schema: {reason}, and the client validates no multipart response, so every response under this media fails with outcome \"response-decode\" or resolves with parts its schema refuses"
-                ),
-            )
-        };
-        let part = |id: &str, reason: &str| {
-            warning(
-                CODE_RESPONSE_BODY_UNSATISFIABLE,
-                &at(id, "/itemEncoding"),
-                &format!(
-                    "multipart response part 1's nested 'multipart/mixed' is decoded by position but no body the client can decode satisfies its schema: {reason}, and the client validates no multipart response, so every response that carries part 1 fails with outcome \"response-decode\" or resolves with a nested body its schema refuses"
-                ),
-            )
-        };
         let mut expected = vec![
-            body(
-                "readClosedMinOver",
-                "it needs at least 2 parts (minItems) and takes at most 1 (its prefixItems with no later item admitted)",
+            warning(
+                CODE_RESPONSE_BODY_UNSATISFIABLE,
+                &at("readClosedMinOver", ""),
+                "response '200' media 'multipart/mixed' is decoded by position but no body the client can decode satisfies its schema: it needs at least 2 parts (minItems) and takes at most 1 (its prefixItems with no later item admitted), and the client validates no multipart response, so every response under this media fails with outcome \"response-decode\" or resolves with parts its schema refuses",
             ),
-            body(
-                "readControl",
-                "its schema admits no part, and a multipart body carries at least one part (RFC 2046 §5.1.1)",
+            warning(
+                CODE_RESPONSE_BODY_UNSATISFIABLE,
+                &at("readControl", ""),
+                "response '200' media 'multipart/mixed' is decoded by position but its schema admits no part, and the client validates no multipart response, so every response under this media that carries a part fails with outcome \"response-decode\" or resolves with parts its schema refuses",
             ),
-            body(
-                "readMaxZero",
-                "it needs at least 1 part (a multipart body carries at least one part, per RFC 2046 §5.1.1) and takes at most 0 (maxItems)",
+            warning(
+                CODE_RESPONSE_BODY_UNSATISFIABLE,
+                &at("readMaxZero", ""),
+                "response '200' media 'multipart/mixed' is decoded by position but no body with a part the client can decode satisfies its schema: it needs at least 1 part (a multipart body carries at least one part, per RFC 2046 §5.1.1) and takes at most 0 (maxItems), and the client validates no multipart response, so every response under this media that carries a part fails with outcome \"response-decode\" or resolves with parts its schema refuses",
             ),
-            part(
-                "readNestedMinOver",
-                "it needs at least 2 parts (minItems) and takes at most 1 (its prefixItems with no later item admitted)",
+            warning(
+                CODE_RESPONSE_BODY_UNSATISFIABLE,
+                &at("readNestedControl", "/itemEncoding"),
+                "the nested 'multipart/mixed' body of multipart response part 1 is decoded by position but its schema admits no part, and the client validates no multipart response, so every response whose part 1 carries a nested part fails with outcome \"response-decode\" or resolves with a nested body its schema refuses",
             ),
-            part(
-                "readNestedNull",
-                "part 0 admits only null, which a text part never decodes to, and every body needs part 0 (one per prefixItems entry, each required here)",
+            warning(
+                CODE_RESPONSE_BODY_UNSATISFIABLE,
+                &at("readNestedMinOver", "/itemEncoding"),
+                "the nested 'multipart/mixed' body of multipart response part 1 is decoded by position but no nested body the client can decode satisfies its schema: it needs at least 2 parts (minItems) and takes at most 1 (its prefixItems with no later item admitted), and the client validates no multipart response, so every response that carries part 1 fails with outcome \"response-decode\" or resolves with a nested body its schema refuses",
             ),
-            body(
-                "readNeverSlot",
-                "part 0 admits no value and every body needs it (one per prefixItems entry, each required here)",
+            warning(
+                CODE_RESPONSE_BODY_UNSATISFIABLE,
+                &at("readNestedNull", "/itemEncoding"),
+                "the nested 'multipart/mixed' body of multipart response part 1 is decoded by position but no nested body the client can decode satisfies its schema: part 0 admits only null, which a text part never decodes to, and every nested body needs part 0 (one per prefixItems entry, each required here), and the client validates no multipart response, so every response that carries part 1 fails with outcome \"response-decode\" or resolves with a nested body its schema refuses",
             ),
-            body(
-                "readNullRest",
-                "part 0 admits only null, which a text part never decodes to, and every body needs part 0 (a multipart body carries at least one part, per RFC 2046 §5.1.1)",
+            warning(
+                CODE_RESPONSE_BODY_UNSATISFIABLE,
+                &at("readNestedNullRest", "/itemEncoding"),
+                "the nested 'multipart/mixed' body of multipart response part 1 is decoded by position but no nested body with a part the client can decode satisfies its schema: part 0 admits only null, which a text part never decodes to, and every nested body needs part 0 (a multipart body carries at least one part, per RFC 2046 §5.1.1), and the client validates no multipart response, so every response whose part 1 carries a nested part fails with outcome \"response-decode\" or resolves with a nested body its schema refuses",
             ),
-            body(
-                "readNullSlot",
-                "part 0 admits only null, which a text part never decodes to, and every body needs part 0 (one per prefixItems entry, each required here)",
+            warning(
+                CODE_RESPONSE_BODY_UNSATISFIABLE,
+                &at("readNeverSlot", ""),
+                "response '200' media 'multipart/mixed' is decoded by position but no body the client can decode satisfies its schema: part 0 admits no value and every body needs it (one per prefixItems entry, each required here), and the client validates no multipart response, so every response under this media fails with outcome \"response-decode\" or resolves with parts its schema refuses",
+            ),
+            warning(
+                CODE_RESPONSE_BODY_UNSATISFIABLE,
+                &at("readNullRest", ""),
+                "response '200' media 'multipart/mixed' is decoded by position but no body with a part the client can decode satisfies its schema: part 0 admits only null, which a text part never decodes to, and every body needs part 0 (a multipart body carries at least one part, per RFC 2046 §5.1.1), and the client validates no multipart response, so every response under this media that carries a part fails with outcome \"response-decode\" or resolves with parts its schema refuses",
+            ),
+            warning(
+                CODE_RESPONSE_BODY_UNSATISFIABLE,
+                &at("readNullSlot", ""),
+                "response '200' media 'multipart/mixed' is decoded by position but no body the client can decode satisfies its schema: part 0 admits only null, which a text part never decodes to, and every body needs part 0 (one per prefixItems entry, each required here), and the client validates no multipart response, so every response under this media fails with outcome \"response-decode\" or resolves with parts its schema refuses",
             ),
         ];
         expected.sort_by(|left, right| left.2.cmp(&right.2));
