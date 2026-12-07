@@ -2414,8 +2414,9 @@ const ARRAY_PAYLOAD: &str = "an array";
 /// The shape the encoder of a body encoded by name reads parts from.
 const OBJECT_PAYLOAD: &str = "an object";
 
-/// The shapes the encoder of a body streamed by `itemSchema` reads parts from: a `ReadableStream` one chunk per part, and an iterable one item per part, a string excluded.
-const STREAM_PAYLOAD: &str = "a ReadableStream or an iterable other than a string";
+/// The shapes the encoder of a body streamed by `itemSchema` reads parts from: a `ReadableStream` one chunk per part, and an iterable or async iterable one item per part, a string excluded.
+const STREAM_PAYLOAD: &str =
+    "a ReadableStream, or an iterable or async iterable other than a string";
 
 /// Why the client never carries a null part it sends.
 const CLIENT_NEVER_SENDS: &str = "the client never sends as a part";
@@ -18393,12 +18394,12 @@ mod tests {
                 warning(
                     CODE_MULTIPART_BODY_UNSENDABLE,
                     &at("formStreamRange", "multipart~1form-data"),
-                    "request body media 'multipart/form-data' streams its parts by itemSchema but the part 'a' its items carry admits only null, which the client never sends as a part, and a multipart body carries at least one part (RFC 2046 §5.1.1); every call that selects this media type with a payload of its type fails with outcome \"network\" once its stream is read, and since the call's contentType is typed string beside a media range, a payload typed for another of the body's media types fails with outcome \"request-encode\" unless it is a ReadableStream or an iterable other than a string, in which case it may be sent",
+                    "request body media 'multipart/form-data' streams its parts by itemSchema but the part 'a' its items carry admits only null, which the client never sends as a part, and a multipart body carries at least one part (RFC 2046 §5.1.1); every call that selects this media type with a payload of its type fails with outcome \"network\" once its stream is read, and since the call's contentType is typed string beside a media range, a payload typed for another of the body's media types fails with outcome \"request-encode\" unless it is a ReadableStream, or an iterable or async iterable other than a string, in which case it may be sent",
                 ),
                 warning(
                     CODE_MULTIPART_BODY_UNSENDABLE,
                     &at("jsonStreamRange", "multipart~1mixed+json"),
-                    "request body media 'multipart/mixed+json' streams its parts by itemSchema but its item schema admits only null, which the client never sends as a part, and a multipart body carries at least one part (RFC 2046 §5.1.1); every call that selects this media type with a payload of its type fails with outcome \"network\" once its stream is read, and since the call's contentType is typed string beside a media range, a payload typed for another of the body's media types fails with outcome \"request-encode\" unless it is a ReadableStream or an iterable other than a string, in which case it may be sent",
+                    "request body media 'multipart/mixed+json' streams its parts by itemSchema but its item schema admits only null, which the client never sends as a part, and a multipart body carries at least one part (RFC 2046 §5.1.1); every call that selects this media type with a payload of its type fails with outcome \"network\" once its stream is read, and since the call's contentType is typed string beside a media range, a payload typed for another of the body's media types fails with outcome \"request-encode\" unless it is a ReadableStream, or an iterable or async iterable other than a string, in which case it may be sent",
                 ),
                 warning(
                     CODE_MULTIPART_BODY_UNSENDABLE,
@@ -18423,7 +18424,7 @@ mod tests {
                 warning(
                     CODE_MULTIPART_BODY_UNSENDABLE,
                     &at("neverRange", "multipart~1mixed"),
-                    "request body media 'multipart/mixed' streams its parts by itemSchema but its item schema admits no part, and a multipart body carries at least one part (RFC 2046 §5.1.1); every call that selects this media type with a payload of its type fails with outcome \"network\" once its stream is read, and since the call's contentType is typed string beside a media range, a payload typed for another of the body's media types fails with outcome \"request-encode\" unless it is a ReadableStream or an iterable other than a string, in which case it may be sent",
+                    "request body media 'multipart/mixed' streams its parts by itemSchema but its item schema admits no part, and a multipart body carries at least one part (RFC 2046 §5.1.1); every call that selects this media type with a payload of its type fails with outcome \"network\" once its stream is read, and since the call's contentType is typed string beside a media range, a payload typed for another of the body's media types fails with outcome \"request-encode\" unless it is a ReadableStream, or an iterable or async iterable other than a string, in which case it may be sent",
                 ),
                 warning(
                     CODE_MULTIPART_BODY_UNSENDABLE,
@@ -18463,7 +18464,7 @@ mod tests {
                 warning(
                     CODE_MULTIPART_BODY_UNSENDABLE,
                     &at("streamRange", "multipart~1mixed"),
-                    "request body media 'multipart/mixed' streams its parts by itemSchema but its item schema admits only null, which the client never sends as a part, and a multipart body carries at least one part (RFC 2046 §5.1.1); every call that selects this media type with a payload of its type fails with outcome \"network\" once its stream is read, and since the call's contentType is typed string beside a media range, a payload typed for another of the body's media types fails with outcome \"request-encode\" unless it is a ReadableStream or an iterable other than a string, in which case it may be sent",
+                    "request body media 'multipart/mixed' streams its parts by itemSchema but its item schema admits only null, which the client never sends as a part, and a multipart body carries at least one part (RFC 2046 §5.1.1); every call that selects this media type with a payload of its type fails with outcome \"network\" once its stream is read, and since the call's contentType is typed string beside a media range, a payload typed for another of the body's media types fails with outcome \"request-encode\" unless it is a ReadableStream, or an iterable or async iterable other than a string, in which case it may be sent",
                 ),
             ]
         );
