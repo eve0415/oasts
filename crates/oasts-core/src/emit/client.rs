@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 
 use crate::client_model::{
     AuthAlternative, AuthKind, AuthSchemeUse, BaseUrlPlan, BodyPlan, ClientModel, DecoderClass,
-    FieldSerializationPlan, FormFieldPlan, HelperId, MAX_FOLDED_REST_ELEMENTS,
+    FieldSerializationPlan, FormFieldPlan, HelperId, MAX_FOLDED_REST_ELEMENTS, MemberChecks,
     MultipartResponsePayload, MultipartResponsePlan, MultipartResponseShape,
     NamedMultipartResponsePlan, NestedPartsPlan, OperationPlan, ParameterPlan, PartDecodedType,
     PartHeaderPlan, PartMediaPlan, PartNaming, PartPosition, PartValueType, PayloadDisposition,
@@ -1534,9 +1534,9 @@ fn request_validation_checks(
         )
         .then(|| format!("{body_access} != null"))
         .filter(|_| body.required);
-        let (arms, all_concrete) = body_plan
+        let arms = body_plan
             .and_then(BodyPlan::discriminated_arms)
-            .unwrap_or((&[], true));
+            .map_or(&[][..], |(arms, _)| arms);
         for position in request_body_validator_positions(body, body_plan, stem) {
             let check = match &position.arm {
                 // The arm's test doubles as the presence guard, optional-chained whether or not the body is required: a missing or `null` body selects no arm.
@@ -1546,11 +1546,13 @@ fn request_validation_checks(
                     let payload = format!("{body_access}.body");
                     let mut scope =
                         format!("{body_access}?.contentType === {}", render_ts_string(media));
+                    // Beside a media range the test cannot narrow the payload to an arm's type, so the members of a payload that is not JSON cannot be read.
+                    if body_plan.map_or(MemberChecks::Called, |plan| plan.member_checks(media))
+                        == MemberChecks::Declared
+                    {
+                        continue;
+                    }
                     if !matches!(arm_plan.map(|arm| &arm.plan), Some(BodyPlan::Json { .. })) {
-                        // Beside a media range the test cannot narrow the payload to this arm's type, so its members cannot be read.
-                        if !all_concrete {
-                            continue;
-                        }
                         scope.push_str(&format!(" && {payload} != null"));
                     }
                     let arm = BodyRoot {

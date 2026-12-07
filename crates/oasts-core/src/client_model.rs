@@ -266,6 +266,31 @@ impl BodyPlan {
             None
         }
     }
+
+    /// Whether the client calls the request checks of this body's media type `media` (canonical, as `BodyPlanArm::media`): an arm planned as anything but JSON is read through its payload's members, which a test against a `contentType` typed `string` does not narrow to.
+    #[must_use]
+    pub fn member_checks(&self, media: &str) -> MemberChecks {
+        match self.discriminated_arms() {
+            Some((arms, false))
+                if arms
+                    .iter()
+                    .find(|arm| arm.media == media)
+                    .is_some_and(|arm| !matches!(arm.plan, Self::Json { .. })) =>
+            {
+                MemberChecks::Declared
+            }
+            Some(_) | None => MemberChecks::Called,
+        }
+    }
+}
+
+/// Whether the client calls a request body's checks that read the payload's members, those of a form or positional media type.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MemberChecks {
+    /// The body's only media type, or one of several that are all concrete: selecting it with `contentType` narrows the payload to its type.
+    Called,
+    /// A media type not planned as JSON, one of several at least one of which is a range such as `*/*`: every `contentType` is typed `string` and narrows nothing, so the checks are declared for direct use but never called.
+    Declared,
 }
 
 /// The items an OpenAPI 3.2 sequential request body carries: how they are framed, and the per-item schema their wire type renders from.
@@ -844,17 +869,20 @@ pub fn build_client_model(
                 Vec::new()
             };
             diagnose_base_url(operation, &base_url, sink);
-            if let Some(body) = &operation.request_body {
-                diagnose_request_media(&body.media_types, &projector, sink);
-                for media in &body.media_types {
-                    diagnose_form_media(media, &projector, deep_object, sink);
-                    diagnose_positional_media(media, &projector, sink);
-                }
-            }
             let body_plan = operation
                 .request_body
                 .as_ref()
                 .and_then(|body| build_body_plan(&body.media_types, &projector));
+            if let Some(body) = &operation.request_body {
+                diagnose_request_media(&body.media_types, &projector, sink);
+                for media in &body.media_types {
+                    let checks = body_plan
+                        .as_ref()
+                        .map_or(MemberChecks::Called, |plan| plan.member_checks(&media.full));
+                    diagnose_form_media(media, &projector, deep_object, checks, sink);
+                    diagnose_positional_media(media, &projector, sink);
+                }
+            }
             for response in &operation.responses {
                 for media in &response.media_types {
                     diagnose_positional_response_media(media, &projector, sink);
@@ -1156,7 +1184,7 @@ fn plan_querystring(
     let media = &querystring.media;
     let encoding = match classify_querystring_media(media, projector) {
         QuerystringMediaClass::FormUrlencoded => {
-            diagnose_form_media(media, projector, deep_object, sink);
+            diagnose_form_media(media, projector, deep_object, MemberChecks::Called, sink);
             QuerystringEncoding::FormUrlencoded {
                 fields: form_fields(media, FieldFraming::Urlencoded, projector),
             }
@@ -2222,6 +2250,9 @@ struct CountEscapes {
     possibly_all: bool,
 }
 
+/// The tail of a warning whose every type-correct call fails with outcome `request-encode`, request validation refusing none of them first.
+const ENCODE_TAIL: &str = "every call with this body fails with outcome \"request-encode\"";
+
 /// The tail of a warning whose every type-correct call request validation may refuse, and whose every call it passes fails with outcome `request-encode`.
 const VALIDATION_OR_ENCODE_TAIL: &str = "every call with this body fails with outcome \"request-validation\" where request validation refuses it first, and otherwise with outcome \"request-encode\"";
 
@@ -2243,10 +2274,7 @@ impl CountEscapes {
         };
         let values = compared.map(|keywords| format!("whose parts fail {keywords}"));
         let refused = match (count, values) {
-            (None, None) => {
-                return "every call with this body fails with outcome \"request-encode\""
-                    .to_owned();
-            }
+            (None, None) => return ENCODE_TAIL.to_owned(),
             (Some(clause), None) | (None, Some(clause)) => clause,
             (Some(count), Some(values)) => format!("{count} or {values}"),
         };
@@ -2365,48 +2393,55 @@ fn without_nested_inhabitance(item: DiagnosticSink) -> impl Iterator<Item = Diag
 const CLIENT_NEVER_SENDS: &str = "the client never sends as a part";
 
 /// Warns on a request body encoded by position, from its planned parts, that no call can send (OASTS5119) or that no body the client can send satisfies (OASTS5121).
+/// Where the client never calls the body's checks (`checks`), no text says request validation refuses a call.
 fn diagnose_positional_inhabitance(
     media: &MediaType,
     parts: &PositionalPartsPlan,
+    checks: MemberChecks,
     projector: &PrimitiveDomainProjector<'_>,
     sink: &mut DiagnosticSink,
 ) {
     let counts = positional_counts(media, parts.required, projector);
-    let prefix = parts
-        .prefix
-        .iter()
-        .map(|part| SlotFact::sent(part, projector))
-        .collect::<Vec<_>>();
-    let rest = parts
-        .rest
-        .as_ref()
-        .map(|part| SlotFact::sent(part, projector));
+    // A slot whose check the client never calls is unchecked like any other: a value it admits nothing for leaves no type-correct call a body to send.
+    let fact = |part: &PositionalPartPlan| {
+        let fact = SlotFact::sent(part, projector);
+        SlotFact {
+            checked: fact.checked && checks == MemberChecks::Called,
+            ..fact
+        }
+    };
+    let prefix = parts.prefix.iter().map(fact).collect::<Vec<_>>();
+    let rest = parts.rest.as_ref().map(fact);
     let lead = format!(
         "request body media '{}' is encoded by position but",
         media.full
     );
-    let (code, message) = match positional_inhabitance(counts, &prefix, rest) {
-        Inhabitance::Inhabited => return,
-        Inhabitance::NoPart if counts.min_items == 0 => (
+    let (code, message) = match (positional_inhabitance(counts, &prefix, rest), checks) {
+        (Inhabitance::Inhabited, _) => return,
+        // Request validation refuses a body of fewer parts than `minItems` only where the client calls the body's checks.
+        (Inhabitance::NoPart, _) if counts.min_items == 0 || checks == MemberChecks::Declared => (
             CODE_MULTIPART_BODY_UNSENDABLE,
             format!(
                 "{lead} its schema admits no part, and a multipart body carries at least one part (RFC 2046 §5.1.1), so every call with this body fails with outcome \"request-encode\""
             ),
         ),
-        Inhabitance::NoPart => (
+        (Inhabitance::NoPart, _) => (
             CODE_MULTIPART_BODY_UNSENDABLE,
             format!(
                 "{lead} its schema admits no part, and a multipart body carries at least one part (RFC 2046 §5.1.1), so request validation refuses every call with this body (minItems {}), and without it every call fails with outcome \"request-encode\"",
                 counts.min_items
             ),
         ),
-        Inhabitance::Dead {
-            index,
-            part,
-            needs,
-            refusal: Some(refusal),
-            ..
-        } => (
+        (
+            Inhabitance::Dead {
+                index,
+                part,
+                needs,
+                refusal: Some(refusal),
+                ..
+            },
+            MemberChecks::Called,
+        ) => (
             CODE_MULTIPART_BODY_UNSENDABLE,
             format!(
                 "{lead} {}, and every body needs part {index} ({}), while no body the client can send satisfies its schema: {}, so request validation refuses every call with this body, and without it every call fails with outcome \"request-encode\"",
@@ -2415,13 +2450,16 @@ fn diagnose_positional_inhabitance(
                 refusal.text()
             ),
         ),
-        Inhabitance::Dead {
-            index,
-            part,
-            needs,
-            refusal: None,
-            escapes,
-        } => (
+        (
+            Inhabitance::Dead {
+                index,
+                part,
+                needs,
+                refusal: None,
+                escapes,
+            },
+            MemberChecks::Called,
+        ) => (
             CODE_MULTIPART_BODY_UNSENDABLE,
             format!(
                 "{lead} {}, and every body needs part {index} ({}), so {}",
@@ -2430,10 +2468,31 @@ fn diagnose_positional_inhabitance(
                 escapes.request_encode_tail(compared_keywords(parts.checks.as_ref()))
             ),
         ),
-        Inhabitance::Refused(refusal) => (
+        // No check of the body runs, so a needed part no call can carry fails the encoder whatever else the schema refuses.
+        (
+            Inhabitance::Dead {
+                index, part, needs, ..
+            },
+            MemberChecks::Declared,
+        ) => (
+            CODE_MULTIPART_BODY_UNSENDABLE,
+            format!(
+                "{lead} {}, and every body needs part {index} ({}), so {ENCODE_TAIL}",
+                part.text(index, CLIENT_NEVER_SENDS),
+                needs.reason.text()
+            ),
+        ),
+        (Inhabitance::Refused(refusal), MemberChecks::Called) => (
             CODE_POSITIONAL_BODY_UNSATISFIABLE,
             format!(
                 "{lead} no body the client can send satisfies its schema: {}, so request validation refuses every call with this body, and without it the call sends parts its schema refuses",
+                refusal.text()
+            ),
+        ),
+        (Inhabitance::Refused(refusal), MemberChecks::Declared) => (
+            CODE_POSITIONAL_BODY_UNSATISFIABLE,
+            format!(
+                "{lead} no body the client can send satisfies its schema: {}, and request validation does not check this media type beside a media range, so every call that selects it sends parts its schema refuses where its payload is an array, and otherwise fails with outcome \"request-encode\"",
                 refusal.text()
             ),
         ),
@@ -2503,9 +2562,10 @@ fn diagnose_nested_inhabitance(
     );
 }
 
-/// Warns on a `multipart/form-data` body encoded by name, in any OpenAPI version, whose required part admits only null, which the client never sends, so no call can send it (OASTS5119); where a required part also admits no value, request validation refuses every call first.
+/// Warns on a `multipart/form-data` body encoded by name, in any OpenAPI version, whose required part admits only null, which the client never sends, so no call can send it (OASTS5119); where a required part also admits no value and the client calls the body's checks (`checks`), request validation refuses every call first.
 fn diagnose_named_inhabitance(
     media: &MediaType,
+    checks: MemberChecks,
     projector: &PrimitiveDomainProjector<'_>,
     sink: &mut DiagnosticSink,
 ) {
@@ -2519,16 +2579,17 @@ fn diagnose_named_inhabitance(
         return;
     };
     let tail = match (
+        checks,
         required(PartAdmits::Nothing),
         required(PartAdmits::OnlyNull(NullBound::Upper)),
     ) {
-        (Some(nothing), _) => format!(
+        (MemberChecks::Called, Some(nothing), _) => format!(
             "and part '{}' admits no value, so request validation refuses every call with this body, and without it every call fails with outcome \"request-encode\"",
             nothing.name
         ),
-        (None, Some(_)) => format!("so {VALIDATION_OR_ENCODE_TAIL}"),
-        (None, None) => {
-            "so every call with this body fails with outcome \"request-encode\"".to_owned()
+        (MemberChecks::Called, None, Some(_)) => format!("so {VALIDATION_OR_ENCODE_TAIL}"),
+        (MemberChecks::Called, None, None) | (MemberChecks::Declared, _, _) => {
+            format!("so {ENCODE_TAIL}")
         }
     };
     sink.push(source_diagnostic(
@@ -5561,6 +5622,7 @@ fn diagnose_form_media(
     media: &MediaType,
     projector: &PrimitiveDomainProjector<'_>,
     deep_object: DeepObjectEncoding,
+    checks: MemberChecks,
     sink: &mut DiagnosticSink,
 ) {
     let multipart = media.essence.starts_with("multipart/");
@@ -5613,7 +5675,7 @@ fn diagnose_form_media(
     if let Some(slots) = positional_slots(media, projector) {
         // A form-data slot that names no part is refused (OASTS5106), and its body is never planned.
         if let Some(parts) = positional_parts_from(media, &slots, projector) {
-            diagnose_positional_inhabitance(media, &parts, projector, sink);
+            diagnose_positional_inhabitance(media, &parts, checks, projector, sink);
         }
         if media.essence == "multipart/form-data" {
             diagnose_array_form_data(media, &slots, false, projector, deep_object, sink);
@@ -5621,7 +5683,7 @@ fn diagnose_form_media(
         return;
     }
     if media.essence == "multipart/form-data" && media_stream_kind(media).is_none() {
-        diagnose_named_inhabitance(media, projector, sink);
+        diagnose_named_inhabitance(media, checks, projector, sink);
     }
     let properties = match collect_form_properties(&media.schema, projector) {
         Ok(properties) => properties,
@@ -10597,6 +10659,7 @@ mod tests {
             &any_media,
             &projector,
             DeepObjectEncoding::Strict,
+            MemberChecks::Called,
             &mut diagnostic_sink,
         );
         assert_eq!(diagnostic_sink.as_slice().len(), 1);
@@ -17883,6 +17946,260 @@ mod tests {
                 "the nested 'multipart/mixed' body of multipart part 1 is encoded by position but part 0 admits only null, which the client never sends as a part, and every nested body needs part 0 (one per prefixItems entry, each required here), so every call that sends part 1 fails with outcome \"request-encode\"",
             ),
         ];
+        expected.sort_by(|left, right| left.2.cmp(&right.2));
+        assert_eq!(
+            inhabitance_warnings(&operation_document(&operations)),
+            expected
+        );
+    }
+
+    #[test]
+    fn only_an_arm_not_planned_as_json_beside_a_media_range_has_its_checks_declared_but_not_called()
+    {
+        let plan = |content: Value| {
+            let (_temp, analyzed, config) = analyzed(
+                &operation_document(&[("send", content)]),
+                json!({ "authEnforcement": "types", "baseUrl": { "source": "runtime" } }),
+            );
+            let mut sink = DiagnosticSink::new();
+            build_client_model(&analyzed, &config, &mut sink).operations[0]
+                .body_plan
+                .clone()
+                .expect("body plan")
+        };
+        let array = json!({ "schema": { "type": "array", "items": { "type": "string" } } });
+        let binary = json!({ "schema": { "type": "string", "format": "binary" } });
+        // A `+json` multipart key is planned as JSON and checked as one value, so a range beside it leaves its checks called.
+        let ranged = plan(json!({
+            "multipart/mixed": array,
+            "multipart/mixed+json": array,
+            "application/json": { "schema": { "type": "object" } },
+            "*/*": binary
+        }));
+        let concrete = plan(json!({ "multipart/mixed": array, "image/png": binary }));
+        let only = plan(json!({ "multipart/mixed": array }));
+        assert_eq!(
+            [
+                ranged.member_checks("multipart/mixed"),
+                ranged.member_checks("multipart/mixed+json"),
+                ranged.member_checks("application/json"),
+                concrete.member_checks("multipart/mixed"),
+                only.member_checks("multipart/mixed"),
+            ],
+            [
+                MemberChecks::Declared,
+                MemberChecks::Called,
+                MemberChecks::Called,
+                MemberChecks::Called,
+                MemberChecks::Called,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_multipart_arm_beside_a_media_range_warns_without_saying_request_validation_refuses_a_call()
+    {
+        // Beside `application/json` the client calls a multipart arm's checks; beside a range such as `*/*` or `image/*` it calls none, so a call request validation would refuse is encoded and sent as it is.
+        let text = |items: Value| json!({ "type": "array", "prefixItems": items });
+        let shapes = [
+            (
+                "minOverMax",
+                mixed(
+                    json!({ "type": "array", "items": { "type": "string" }, "minItems": 4, "maxItems": 2 }),
+                ),
+            ),
+            (
+                "nullCount",
+                mixed(
+                    json!({ "type": "array", "prefixItems": [{ "type": "null" }, { "type": "string" }], "maxItems": 1 }),
+                ),
+            ),
+            (
+                "nullMinFar",
+                mixed(
+                    json!({ "type": "array", "prefixItems": [{ "type": "string" }, { "type": "null" }], "items": { "type": "string" }, "minItems": 12 }),
+                ),
+            ),
+            (
+                "nullUnique",
+                mixed(
+                    json!({ "type": "array", "prefixItems": [{ "type": "null" }], "items": { "type": "string" }, "uniqueItems": true }),
+                ),
+            ),
+            (
+                "upperNull",
+                mixed(text(
+                    json!([{ "type": "null", "not": { "const": null } }, { "type": "string" }]),
+                )),
+            ),
+            (
+                "emptyMin",
+                mixed(json!({ "type": "array", "items": false, "minItems": 1 })),
+            ),
+            (
+                "neverSlot",
+                mixed(text(json!([false, { "type": "string" }]))),
+            ),
+            (
+                "namedAlsoNothing",
+                json!({ "multipart/form-data": { "schema": { "type": "object", "required": ["a", "b"], "properties": { "a": { "type": "null" }, "b": false } } } }),
+            ),
+            (
+                "namedUpper",
+                json!({ "multipart/form-data": { "schema": { "type": "object", "required": ["a"], "properties": { "a": { "type": "null", "not": { "const": null } } } } } }),
+            ),
+        ];
+        let siblings = [
+            ("Json", None),
+            ("Any", Some("*/*")),
+            ("Image", Some("image/*")),
+        ];
+        let operations = shapes
+            .iter()
+            .flat_map(|(shape, content)| {
+                siblings.iter().map(move |(sibling, range)| {
+                    let mut content = content.clone();
+                    content["application/json"] = json!({ "schema": { "type": "object" } });
+                    if let Some(range) = range {
+                        content[*range] =
+                            json!({ "schema": { "type": "string", "format": "binary" } });
+                    }
+                    (format!("{shape}{sibling}"), content)
+                })
+            })
+            .collect::<Vec<_>>();
+        let operations = operations
+            .iter()
+            .map(|(id, content)| (id.as_str(), content.clone()))
+            .collect::<Vec<_>>();
+        let mixed_lead = "request body media 'multipart/mixed' is encoded by position but";
+        let named_lead = "request body media 'multipart/form-data' requires part 'a',";
+        let encode = "every call with this body fails with outcome \"request-encode\"";
+        // Each shape's code and message beside `application/json`, then beside a range.
+        let messages = [
+            (
+                "minOverMax",
+                CODE_POSITIONAL_BODY_UNSATISFIABLE,
+                format!(
+                    "{mixed_lead} no body the client can send satisfies its schema: it needs at least 4 parts (minItems) and takes at most 2 (maxItems), so request validation refuses every call with this body, and without it the call sends parts its schema refuses"
+                ),
+                CODE_POSITIONAL_BODY_UNSATISFIABLE,
+                format!(
+                    "{mixed_lead} no body the client can send satisfies its schema: it needs at least 4 parts (minItems) and takes at most 2 (maxItems), and request validation does not check this media type beside a media range, so every call that selects it sends parts its schema refuses where its payload is an array, and otherwise fails with outcome \"request-encode\""
+                ),
+            ),
+            (
+                "nullCount",
+                CODE_MULTIPART_BODY_UNSENDABLE,
+                format!(
+                    "{mixed_lead} part 0 admits only null, which the client never sends as a part, and every body needs part 0 (one per prefixItems entry, each required here), while no body the client can send satisfies its schema: it needs at least 2 parts (one per prefixItems entry, each required here) and takes at most 1 (maxItems), so request validation refuses every call with this body, and without it every call fails with outcome \"request-encode\""
+                ),
+                CODE_MULTIPART_BODY_UNSENDABLE,
+                format!(
+                    "{mixed_lead} part 0 admits only null, which the client never sends as a part, and every body needs part 0 (one per prefixItems entry, each required here), so {encode}"
+                ),
+            ),
+            (
+                "nullMinFar",
+                CODE_MULTIPART_BODY_UNSENDABLE,
+                format!(
+                    "{mixed_lead} part 1 admits only null, which the client never sends as a part, and every body needs part 1 (minItems), so request validation refuses a call with fewer than 12 parts first, and every other call with this body fails with outcome \"request-encode\""
+                ),
+                CODE_MULTIPART_BODY_UNSENDABLE,
+                format!(
+                    "{mixed_lead} part 1 admits only null, which the client never sends as a part, and every body needs part 1 (minItems), so {encode}"
+                ),
+            ),
+            (
+                "nullUnique",
+                CODE_MULTIPART_BODY_UNSENDABLE,
+                format!(
+                    "{mixed_lead} part 0 admits only null, which the client never sends as a part, and every body needs part 0 (one per prefixItems entry, each required here), so request validation refuses a call whose parts fail uniqueItems first, and every other call with this body fails with outcome \"request-encode\""
+                ),
+                CODE_MULTIPART_BODY_UNSENDABLE,
+                format!(
+                    "{mixed_lead} part 0 admits only null, which the client never sends as a part, and every body needs part 0 (one per prefixItems entry, each required here), so {encode}"
+                ),
+            ),
+            (
+                "upperNull",
+                CODE_MULTIPART_BODY_UNSENDABLE,
+                format!(
+                    "{mixed_lead} part 0 admits no value other than null, which the client never sends as a part, and every body needs part 0 (one per prefixItems entry, each required here), so every call with this body fails with outcome \"request-validation\" where request validation refuses it first, and otherwise with outcome \"request-encode\""
+                ),
+                CODE_MULTIPART_BODY_UNSENDABLE,
+                format!(
+                    "{mixed_lead} part 0 admits no value other than null, which the client never sends as a part, and every body needs part 0 (one per prefixItems entry, each required here), so {encode}"
+                ),
+            ),
+            (
+                "emptyMin",
+                CODE_MULTIPART_BODY_UNSENDABLE,
+                format!(
+                    "{mixed_lead} its schema admits no part, and a multipart body carries at least one part (RFC 2046 §5.1.1), so request validation refuses every call with this body (minItems 1), and without it every call fails with outcome \"request-encode\""
+                ),
+                CODE_MULTIPART_BODY_UNSENDABLE,
+                format!(
+                    "{mixed_lead} its schema admits no part, and a multipart body carries at least one part (RFC 2046 §5.1.1), so {encode}"
+                ),
+            ),
+            (
+                "neverSlot",
+                CODE_POSITIONAL_BODY_UNSATISFIABLE,
+                format!(
+                    "{mixed_lead} no body the client can send satisfies its schema: part 0 admits no value and every body needs it (one per prefixItems entry, each required here), so request validation refuses every call with this body, and without it the call sends parts its schema refuses"
+                ),
+                CODE_MULTIPART_BODY_UNSENDABLE,
+                // Unchecked, the slot is typed `never`, so no array of the body's parts type-checks.
+                format!(
+                    "{mixed_lead} part 0 admits no value, and every body needs part 0 (one per prefixItems entry, each required here), so {encode}"
+                ),
+            ),
+            (
+                "namedAlsoNothing",
+                CODE_MULTIPART_BODY_UNSENDABLE,
+                format!(
+                    "{named_lead} whose value admits only null, which the client never sends as a part, and part 'b' admits no value, so request validation refuses every call with this body, and without it every call fails with outcome \"request-encode\""
+                ),
+                CODE_MULTIPART_BODY_UNSENDABLE,
+                format!(
+                    "{named_lead} whose value admits only null, which the client never sends as a part, so {encode}"
+                ),
+            ),
+            (
+                "namedUpper",
+                CODE_MULTIPART_BODY_UNSENDABLE,
+                format!(
+                    "{named_lead} whose schema admits no value other than null, which the client never sends as a part, so every call with this body fails with outcome \"request-validation\" where request validation refuses it first, and otherwise with outcome \"request-encode\""
+                ),
+                CODE_MULTIPART_BODY_UNSENDABLE,
+                format!(
+                    "{named_lead} whose schema admits no value other than null, which the client never sends as a part, so {encode}"
+                ),
+            ),
+        ];
+        let mut expected = messages
+            .iter()
+            .flat_map(|(shape, called_code, called, declared_code, declared)| {
+                let media = if shape.starts_with("named") {
+                    "multipart~1form-data"
+                } else {
+                    "multipart~1mixed"
+                };
+                siblings.iter().map(move |(sibling, range)| {
+                    let (code, message) = if range.is_some() {
+                        (declared_code, declared)
+                    } else {
+                        (called_code, called)
+                    };
+                    warning(
+                        code,
+                        &format!("/paths/~1{shape}{sibling}/post/requestBody/content/{media}"),
+                        message,
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
         expected.sort_by(|left, right| left.2.cmp(&right.2));
         assert_eq!(
             inhabitance_warnings(&operation_document(&operations)),
