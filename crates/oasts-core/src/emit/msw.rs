@@ -3450,7 +3450,7 @@ fn response_payload_literal(
     let mut output = String::from("{ kind: \"multipart-stream\", media: ");
     output.push_str(&render_ts_string(&sent));
     output.push_str(", part: ");
-    write_positional_part(&mut output, model, &part);
+    write_positional_part(&mut output, model, &part, &[]);
     output.push_str(" }");
     output
 }

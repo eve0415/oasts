@@ -211,13 +211,13 @@ pub enum BodyPlan {
     /// schema on purpose — the bytes are never validated and never transformed, because both are
     /// whole-value operations over a value that does not exist yet at dispatch time, so a schema
     /// here would only invite a check that has no failure branch to report into.
-    /// An OpenAPI 3.2 event stream also accepts the events themselves, which `items` then describes: they are framed after dispatch, for the same reason never validated or transformed, and the schema is only what their type renders from.
+    /// An OpenAPI 3.2 event stream also accepts the events themselves, which `items` then describes: they are framed after dispatch, for the same reason never validated, and transformed only where their JSON data's own codec writes its int64 values; the schema is otherwise only what their type renders from.
     TopLevelStream {
         media: String,
         items: Option<StreamItems>,
         source: SourceRef,
     },
-    /// An OpenAPI 3.2 JSON Lines or JSON text sequence request body: the caller's items, framed after dispatch, or bytes it already framed. Like a stream, the items are never validated or transformed.
+    /// An OpenAPI 3.2 JSON Lines or JSON text sequence request body: the caller's items, framed after dispatch, or bytes it already framed. Like a stream's events, the items are never validated, and transformed only where their own codec writes their int64 values.
     Sequence {
         media: String,
         items: StreamItems,
@@ -240,7 +240,7 @@ pub enum BodyPlan {
         parts: Box<PositionalPartsPlan>,
         source: SourceRef,
     },
-    /// An OpenAPI 3.2 multipart request body streamed by `itemSchema` (§4.14.3.1.1): the caller's items, one part each, framed after dispatch under a random boundary. The one slot is planned as the rest slot of a body encoded by position, and like a sequence's items the parts are never validated or transformed.
+    /// An OpenAPI 3.2 multipart request body streamed by `itemSchema` (§4.14.3.1.1): the caller's items, one part each, framed after dispatch under a random boundary. The one slot is planned as the rest slot of a body encoded by position, and like a sequence's items the parts are never validated, and transformed only where a part's own codec writes the int64 values of a part sent as JSON.
     MultipartSequence {
         media: String,
         /// Boxed: a part plan is much larger than any other body plan's fields.
@@ -839,6 +839,27 @@ pub enum MultipartResponsePlan {
         /// Whether a checked part is converted on its own: only where its slot decodes every admitted media type as that media is written, since a JSON part decoded as text keeps its quotes, which no codec reads as the value its item schema describes.
         converts: bool,
     },
+}
+
+impl MultipartResponsePlan {
+    /// Every slot a part decodes under, the shape of a part naming no declared property included.
+    pub fn slots(&self) -> Vec<&MultipartResponseShape> {
+        match self {
+            Self::Named(plan) => plan
+                .parts
+                .iter()
+                .map(|part| &part.shape)
+                .chain([&plan.additional])
+                .collect(),
+            Self::Positional(plan) => plan
+                .prefix
+                .iter()
+                .chain(&plan.rest)
+                .map(|part| &part.shape)
+                .collect(),
+            Self::Stream { slot, .. } => vec![&slot.shape],
+        }
+    }
 }
 
 /// The bytes a streamed multipart part body may hold when its slot sets no bound of its own: 64 MiB.
@@ -3514,7 +3535,8 @@ fn part_forms(part: &SchemaNode, projector: &PrimitiveDomainProjector<'_>) -> Pa
             let text_side = Domain(domain.0 & !structured.0);
             PartForms::Mixed {
                 text_scalar: scalar_kind_of(text_side)
-                    .or_else(|| closed_string_kind(part, text_side, projector)),
+                    .or_else(|| closed_string_kind(part, text_side, projector))
+                    .map(|kind| projector.number_side_kind(part, kind)),
             }
         }
         Projection::Known(_) | Projection::Unsupported => PartForms::Other,
@@ -3800,6 +3822,65 @@ fn sse_event_id_schema<'a>(
         | SchemaNode::Any { .. }
         | SchemaNode::Never { .. }
         | SchemaNode::Unknown { .. } => None,
+    }
+}
+
+/// Every schema the `field` property of an event schema carries in any branch: its `properties.<field>` through `$ref`s and every `allOf`, `anyOf` and `oneOf` branch that declares one, however many branches declare none.
+/// Where `sse_event_id_schema` asks what an `id` is, this asks what could reach the field, so a branch that declares none adds nothing.
+pub(crate) fn sse_event_field_declarations<'a>(
+    schema: &'a SchemaNode,
+    projector: &'a PrimitiveDomainProjector<'_>,
+    field: &str,
+) -> Vec<&'a SchemaNode> {
+    let mut declarations = Vec::new();
+    collect_sse_event_field(
+        schema,
+        projector,
+        field,
+        &mut HashSet::new(),
+        &mut declarations,
+    );
+    declarations
+}
+
+fn collect_sse_event_field<'a>(
+    schema: &'a SchemaNode,
+    projector: &'a PrimitiveDomainProjector<'_>,
+    field: &str,
+    visiting: &mut HashSet<usize>,
+    declarations: &mut Vec<&'a SchemaNode>,
+) {
+    match schema {
+        SchemaNode::Ref { target, .. } => {
+            if let Some(index) =
+                schema_index(&projector.indices, &target.source_id, &target.json_pointer)
+                && visiting.insert(index)
+                && let Some(resolved) = projector.schemas.get(index)
+            {
+                collect_sse_event_field(&resolved.schema, projector, field, visiting, declarations);
+                visiting.remove(&index);
+            }
+        }
+        SchemaNode::Object { properties, .. } => declarations.extend(
+            properties
+                .iter()
+                .filter(|(name, ..)| name == field)
+                .map(|(_, declared, _)| declared),
+        ),
+        SchemaNode::AllOf { branches, .. }
+        | SchemaNode::AnyOf { branches, .. }
+        | SchemaNode::OneOf { branches, .. } => {
+            for branch in branches {
+                collect_sse_event_field(branch, projector, field, visiting, declarations);
+            }
+        }
+        SchemaNode::Primitive { .. }
+        | SchemaNode::Finite { .. }
+        | SchemaNode::Array { .. }
+        | SchemaNode::Tuple { .. }
+        | SchemaNode::Any { .. }
+        | SchemaNode::Never { .. }
+        | SchemaNode::Unknown { .. } => {}
     }
 }
 

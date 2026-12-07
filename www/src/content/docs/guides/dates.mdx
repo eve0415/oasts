@@ -37,7 +37,7 @@ A schema never sees a `Date` or a `Temporal` object, which is what keeps the [va
 
 ## Failures are results, not throws
 
-A value the wire cannot represent comes back as a `request-transform` result with nothing sent.
+A value the wire cannot represent comes back as a `request-transform` result with nothing sent, whether a date or time or, under [`types.integer: bigint`](/artifacts/types#integer-width), an int64 in a buffered multipart part.
 One the application cannot represent comes back as a `response-transform` result.
 Both are branches of the same union as every other outcome — see [Client](/artifacts/client#failure-complete-results):
 

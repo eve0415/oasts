@@ -26,20 +26,20 @@ use foldhash::{HashMap, HashSet, HashSetExt};
 use serde_json::Value;
 
 use crate::client_model::{
-    BodyPlan, ClientModel, FieldSerializationPlan, FormFieldPlan, MultipartResponsePayload,
-    MultipartResponsePlan, MultipartResponseShape, OperationPlan, PayloadDisposition, PayloadKind,
-    QuerystringEncoding, QuerystringPlan, ResponseMediaPlan, ScalarPartKind,
+    BodyPlan, ClientModel, FormFieldPlan, MultipartResponsePayload, MultipartResponsePlan,
+    MultipartResponseShape, OperationPlan, PayloadDisposition, PayloadKind, QuerystringEncoding,
+    QuerystringPlan, ResponseMediaPlan, ScalarPartKind,
 };
 use crate::diag::Diagnostic;
 use crate::ir::{
     AdditionalProperties, Discriminator, Operation, PatternProperty, PatternPropertyKey,
     PrimitiveType, PropMeta, SchemaMeta, SchemaNode, SchemaRef, SourceRef, TupleRest,
 };
-use crate::response_media::{SequenceKind, StreamKind};
+use crate::response_media::SequenceKind;
 use crate::transform::{JsonKinds, KindBranch, TransformFacts, TransformKind, UnionDispatch};
 
 use super::client::{FormFieldRenderSchema, ResponseConversion, form_field_render_schema};
-use super::model::{EmissionModel, Registrar};
+use super::model::{EmissionModel, Registrar, TextEventInt64};
 use super::paths::{TRANSFORM_SUBDIR, relative_import};
 use super::runtime_assets::rewrite_relative_ts_imports;
 use super::{
@@ -701,49 +701,19 @@ fn unconvertible_transform_diagnostics(
             continue;
         }
         for entry in &response.media {
-            // Every stream whose items come out of `JSON.parse` loses an unsafe integer token before any codec sees it; a text-data event parses nothing.
-            if let Some(stream) = entry.decoder.stream()
-                && stream.parses_json()
-                && model
-                    .transform_facts()
-                    .reaches_kind(&entry.schema, TransformKind::IntegerBigInt)
-            {
-                let reader = match stream {
-                    StreamKind::Sequence(SequenceKind::JsonLines | SequenceKind::JsonSeq) => {
-                        "the JSON sequence item schema applies an int64 transform, but the sequence decoder"
-                    }
-                    // A multipart part stream parses no JSON at the stream level, so it never reaches here, as a raw stream does not; its converted parts are refused below.
-                    StreamKind::Sse
-                    | StreamKind::Sequence(
-                        SequenceKind::SseJson
-                        | SequenceKind::SseText { .. }
-                        | SequenceKind::Multipart,
-                    )
-                    | StreamKind::Raw => {
-                        "the SSE event schema applies an int64 transform, but the SSE frame parser"
-                    }
-                };
-                diagnostics.push(source_diagnostic(
-                    CODE_UNCONVERTIBLE_TRANSFORM,
-                    format!(
-                        "response '{}' entry '{}': {reader} cannot preserve unsafe integer tokens; set the integer representation back to number",
-                        response.match_key, entry.media,
-                    ),
-                    &entry.source,
-                ));
-            }
-            // A converting part stream converts each part as a JSON sequence converts each item, and an int64 is lost the same way unless its part decodes the int64 from its text (`decodes_int64_text`): a JSON part is read with `JSON.parse`, and any other text part is the string the int64 codec does not take or a `number` converted from its text.
+            // A JSON Lines, JSON text sequence or JSON-data SSE item an int64 reaches is parsed a second time with the lossless reviver its descriptor carries, and its check revives the exact tokens before it decodes, so none is refused.
+            // A converting part stream converts each part as a JSON sequence converts each item, and a JSON part is parsed again with the reviver the same way; an int64 is lost only where its part does not decode it exactly (`decodes_int64_exactly`), as a text part whose schema admits no int64 as its one number reads it as a string or a `number`.
             if let Some(MultipartResponsePlan::Stream {
                 converts: true,
                 slot,
                 ..
             }) = &entry.multipart
-                && loses_int64(model, &slot.shape)
+                && loses_int64(model, &slot.shape, true)
             {
                 diagnostics.push(source_diagnostic(
                     CODE_UNCONVERTIBLE_TRANSFORM,
                     format!(
-                        "response '{}' entry '{}': the multipart item schema applies an int64 transform, but the part stream decoder, which reads a JSON part with JSON.parse and a text part as its digits only where its schema admits an int64 as its one number and no string or only a closed set of strings, cannot preserve unsafe integer tokens; set the integer representation back to number",
+                        "response '{}' entry '{}': the multipart item schema applies an int64 transform, but the part stream decoder reads a text part as its digits only where its schema admits an int64 as its one number and no string or only a closed set of strings, so it cannot preserve unsafe integer tokens in a text part; set the integer representation back to number",
                         response.match_key, entry.media,
                     ),
                     &entry.source,
@@ -776,35 +746,32 @@ fn unconvertible_transform_diagnostics(
 /// schema renders, so no pair names it. Binary parts render `Uint8Array` and never reach their
 /// schema, so they cannot put a wire string behind a `Date` either.
 /// A converting multipart part stream is the exception: each part is converted on its own, as an event of a stream is.
-/// An int64 a text part decodes to the bigint its digits spell (`decodes_int64_text`) needs no codec, since the part decoder already makes it the value its type declares.
+/// An int64 a text part decodes to the bigint its digits spell (`decodes_int64_exactly`) needs no codec, since the part decoder already makes it the value its type declares, and neither does one a JSON part's hook converts (`response_part_codecs`).
 fn multipart_response_transform_terms(
     model: &EmissionModel<'_>,
     entry: &ResponseMediaPlan,
 ) -> Option<(String, String)> {
-    let shapes = match entry.multipart.as_ref()? {
-        MultipartResponsePlan::Named(multipart) => multipart
-            .parts
-            .iter()
-            .map(|part| &part.shape)
-            .chain(multipart.open.then_some(&multipart.additional))
-            .collect::<Vec<_>>(),
-        MultipartResponsePlan::Positional(plan) => plan
-            .prefix
-            .iter()
-            .chain(&plan.rest)
-            .map(|part| &part.shape)
-            .collect(),
+    let (shapes, buffered) = match entry.multipart.as_ref()? {
+        plan @ (MultipartResponsePlan::Named(_) | MultipartResponsePlan::Positional(_)) => {
+            (super::client::response_plan_shapes(plan), true)
+        }
         // A converting stream converts each part through its own codec, and only the int64 it cannot preserve is refused, above; an unchecked one binds no per-part hook at all, and a part decoded otherwise than its media type writes it is no value of its item schema.
         MultipartResponsePlan::Stream { converts: true, .. } => return None,
-        MultipartResponsePlan::Stream { slot, .. } => vec![&slot.shape],
+        MultipartResponsePlan::Stream { slot, .. } => (vec![&slot.shape], false),
     };
     let shapes = shapes
         .into_iter()
         .filter(|shape| shape.payload != MultipartResponsePayload::Binary)
         .collect::<Vec<_>>();
-    // An int64 a text part decodes from its digits is no loss (`loses_int64`).
+    // An int64 a text part decodes from its digits is no loss (`loses_int64`), and neither is one a JSON part's hook revives from its lossless parse; an unchecked part stream binds no hook, so its JSON part still loses one.
     let refused = RefusedTransforms {
-        int64: shapes.iter().any(|shape| loses_int64(model, shape)),
+        int64: shapes.iter().any(|shape| {
+            if buffered {
+                buffered_part_loses_int64(model, shape)
+            } else {
+                loses_int64(model, shape, false)
+            }
+        }),
         ..RefusedTransforms::of(model, shapes.iter().map(|shape| &shape.schema))
     };
     (refused.date_time || refused.int64)
@@ -895,19 +862,55 @@ impl RefusedTransforms {
     }
 }
 
-/// Whether a received part reaches an int64 that its decoded value does not carry as a bigint, so no codec makes its value the one its type declares.
-fn loses_int64(model: &EmissionModel<'_>, shape: &MultipartResponseShape) -> bool {
+/// Whether a part of a multipart response decoded by name or by position loses an int64 whatever its date/time values do: a part that may decode as JSON (`part_may_decode_json`) is parsed again with the lossless reviver and takes a hook wherever it reaches no date/time transform (`hooked_part_schema`), so its int64 alone would convert, and a nested part loses one where a part of its own body does.
+/// A part reaching a date/time is refused for that, and this decides only whether the refusal names the int64 transform too.
+fn buffered_part_loses_int64(model: &EmissionModel<'_>, shape: &MultipartResponseShape) -> bool {
+    match &shape.nested {
+        Some(nested) => super::client::response_plan_shapes(nested)
+            .into_iter()
+            .filter(|shape| shape.payload != MultipartResponsePayload::Binary)
+            .any(|shape| buffered_part_loses_int64(model, shape)),
+        None => loses_int64(model, shape, super::client::part_may_decode_json(shape)),
+    }
+}
+
+/// Whether a received part reaches an int64 that neither its decoded value nor its lossless value carries exactly, so no codec makes its value the one its type declares.
+/// `json_revived` says whether the decoder parses a JSON part again with the lossless reviver and converts it, as a part stream does and a buffered decoder does for a part that takes a hook.
+fn loses_int64(
+    model: &EmissionModel<'_>,
+    shape: &MultipartResponseShape,
+    json_revived: bool,
+) -> bool {
     model
         .transform_facts()
         .reaches_kind(&shape.schema, TransformKind::IntegerBigInt)
-        && !decodes_int64_text(shape)
+        && !decodes_int64_exactly(shape, json_revived)
 }
 
-/// Whether a part decodes its int64 from its text as the bigint the digits spell: a text part whose scalar reads an int64 (`ScalarPartKind::admits_int64`). A JSON part reads its number with `JSON.parse`, which rounds an unsafe integer, and a nested part is refused through its outer slot.
-fn decodes_int64_text(shape: &MultipartResponseShape) -> bool {
-    shape.nested.is_none()
-        && shape.scalar.is_some_and(ScalarPartKind::admits_int64)
-        && matches!(shape.payload, MultipartResponsePayload::Text)
+/// Whether a part decodes its int64 exactly, under every media it may arrive as.
+/// A text part does where its scalar reads an int64 as the bigint its digits spell (`ScalarPartKind::admits_int64`), and a JSON part does only where `json_revived`, since a plain `JSON.parse` rounds an unsafe integer.
+/// A part selecting among its declared media does where its JSON side is revived and its text side, if it has one, reads an int64.
+/// A binary part carries no number, a wire part reaches none, and a nested part is judged by the parts of its own body (`buffered_part_loses_int64`), or refused through its outer slot in a part stream.
+fn decodes_int64_exactly(shape: &MultipartResponseShape, json_revived: bool) -> bool {
+    if shape.nested.is_some() {
+        return false;
+    }
+    let text_reads_int64 = shape.scalar.is_some_and(ScalarPartKind::admits_int64);
+    match shape.payload {
+        // A wire part's schema is unconstrained and a binary part carries bytes, so neither has a scalar to read an int64 from.
+        MultipartResponsePayload::Text
+        | MultipartResponsePayload::Wire
+        | MultipartResponsePayload::Binary => text_reads_int64,
+        MultipartResponsePayload::Json => json_revived,
+        MultipartResponsePayload::Selected => {
+            json_revived
+                && (text_reads_int64
+                    || shape
+                        .selected
+                        .iter()
+                        .all(|(_, payload)| *payload != PayloadKind::Text))
+        }
+    }
 }
 
 fn body_transform_refusals(
@@ -916,34 +919,31 @@ fn body_transform_refusals(
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     match plan {
-        Some(BodyPlan::FormUrlencoded { fields, .. } | BodyPlan::Multipart { fields, .. }) => {
+        Some(
+            body @ (BodyPlan::FormUrlencoded { fields, .. } | BodyPlan::Multipart { fields, .. }),
+        ) => {
+            let multipart = matches!(body, BodyPlan::Multipart { .. });
             for field in fields {
-                // A nested multipart part is framed from the caller's value as it is, so a date/time or bigint value it carries reaches its encoder unconverted.
+                // A nested multipart part is framed from the caller's value as it is, so a date/time value it carries reaches its encoder unconverted; its int64 values are converted by the codec of each part that can be sent as JSON (`request_slot_codecs`), and a text part sends a `bigint` as its digits.
                 if field.nested.is_some() && super::client::form_field_transforms(model, field) {
                     diagnostics.push(source_diagnostic(
                         CODE_UNCONVERTIBLE_TRANSFORM,
                         format!(
-                            "multipart field '{}' is a nested multipart part that applies a date/time or bigint conversion its encoder does not carry through; set the representation back to string, or the integer representation back to number",
+                            "multipart field '{}' is a nested multipart part that applies a date/time conversion its encoder does not carry through; set the representation back to string",
                             field.name,
                         ),
                         &field.source,
                     ));
                 }
-                // A part sent by its value writes JSON or text by the value it carries, so it mixes the two as such a list does.
-                let mixes_json_and_non_json =
-                    matches!(field.serialization, FieldSerializationPlan::ByValue { .. })
-                        || field.serialization.content_media().is_some_and(|media| {
-                            media.payloads.contains(&PayloadKind::Json)
-                                && media
-                                    .payloads
-                                    .iter()
-                                    .any(|payload| *payload != PayloadKind::Json)
-                        });
-                if mixes_json_and_non_json
-                    && model
+                if !super::client::mixes_json_and_non_json(field)
+                    || !model
                         .transform_facts()
                         .reaches_kind(&field.schema, TransformKind::IntegerBigInt)
                 {
+                    continue;
+                }
+                // A multipart part sent as JSON runs its own codec over its int64 values, but that codec converts nothing else, while the operation encoder converts a date/time value it carries whatever its media; a urlencoded field has no codec of its own.
+                if !multipart {
                     diagnostics.push(source_diagnostic(
                         CODE_UNCONVERTIBLE_TRANSFORM,
                         format!(
@@ -952,10 +952,19 @@ fn body_transform_refusals(
                         ),
                         &field.source,
                     ));
+                } else if super::client::reaches_non_integer_transform(model, &field.schema) {
+                    diagnostics.push(source_diagnostic(
+                        CODE_UNCONVERTIBLE_TRANSFORM,
+                        format!(
+                            "form field '{}' mixes JSON and non-JSON media while its schema applies a date/time transform, which the codec of its JSON payload does not carry through; split the field media, or set the representation back to string",
+                            field.name,
+                        ),
+                        &field.source,
+                    ));
                 }
             }
         }
-        // A part encoded by position is sent as the caller supplies it, so a date/time or bigint value it carries reaches its encoder unconverted.
+        // A part encoded by position is sent as the caller supplies it, so a date/time value it carries reaches its encoder unconverted; its int64 values are converted by its own codec where it is sent as JSON, and sent as their digits where it is sent as text.
         Some(BodyPlan::PositionalMultipart { media, parts, .. }) => {
             for (index, part) in parts.prefix.iter().chain(&parts.rest).enumerate() {
                 if super::client::form_field_transforms(model, &part.value) {
@@ -967,7 +976,7 @@ fn body_transform_refusals(
                     diagnostics.push(source_diagnostic(
                         CODE_UNCONVERTIBLE_TRANSFORM,
                         format!(
-                            "request body '{media}' is encoded by position, and {slot} applies a date/time or bigint conversion its encoder does not carry through; set the representation back to string, or the integer representation back to number"
+                            "request body '{media}' is encoded by position, and {slot} applies a date/time conversion its encoder does not carry through; set the representation back to string"
                         ),
                         &part.value.source,
                     ));
@@ -1000,7 +1009,7 @@ fn body_transform_refusals(
                 body_transform_refusals(model, Some(&arm.plan), diagnostics);
             }
         }
-        // An OpenAPI 3.2 sequential body's items are framed after dispatch, unconverted, so a `bigint` the wire type admits would only fail mid-stream: `JSON.stringify` cannot write one, and a text event's fields cannot take one.
+        // An OpenAPI 3.2 sequential body's items are framed after dispatch, and only the int64 values of a JSON item or of an event's JSON data are converted first (`request_slot_codecs`), so a `bigint` anywhere else the wire type admits would only fail mid-stream: a text event's `data` and `retry` cannot take one, and an item whose date/time values stay unconverted cannot have its int64 values converted either.
         Some(
             BodyPlan::TopLevelStream {
                 media,
@@ -1014,25 +1023,37 @@ fn body_transform_refusals(
             },
         ) if model
             .transform_facts()
-            .reaches_kind(&items.schema, TransformKind::IntegerBigInt) =>
+            .reaches_kind(&items.schema, TransformKind::IntegerBigInt)
+            && !super::client::request_items_encode_int64(model, items.kind, &items.schema)
+            && !super::client::request_items_frame_int64(model, items.kind, &items.schema) =>
         {
+            let message = if matches!(items.kind, SequenceKind::SseText { .. })
+                && model.text_event_int64(&items.schema) != Some(TextEventInt64::DateTime)
+            {
+                format!(
+                    "request body '{media}': the item schema applies an int64 transform to the event's data, event or retry field, but {}; set the integer representation back to number",
+                    request_item_framing(items.kind)
+                )
+            } else {
+                format!(
+                    "request body '{media}': the item schema applies a date/time transform, but {}; set the representation back to string",
+                    request_item_framing(items.kind)
+                )
+            };
             diagnostics.push(source_diagnostic(
                 CODE_UNCONVERTIBLE_TRANSFORM,
-                format!(
-                    "request body '{media}': the item schema applies an int64 transform, but {}; set the integer representation back to number",
-                    request_item_framing(items.kind)
-                ),
+                message,
                 source,
             ));
         }
-        // The parts of an OpenAPI 3.2 multipart stream are framed after dispatch as the caller supplies them, as a part encoded by position is, so a date/time or bigint value one carries reaches its encoder unconverted.
+        // The parts of an OpenAPI 3.2 multipart stream are framed after dispatch as the caller supplies them, as a part encoded by position is, so a date/time value one carries reaches its encoder unconverted, while its int64 values are converted as a part encoded by position converts them.
         Some(BodyPlan::MultipartSequence { media, part, .. })
             if super::client::form_field_transforms(model, &part.value) =>
         {
             diagnostics.push(source_diagnostic(
                 CODE_UNCONVERTIBLE_TRANSFORM,
                 format!(
-                    "request body '{media}': the item schema applies a date/time or bigint conversion, but {}; set the representation back to string, or the integer representation back to number",
+                    "request body '{media}': the item schema applies a date/time conversion, but {}; set the representation back to string",
                     request_item_framing(SequenceKind::Multipart)
                 ),
                 &part.value.source,
@@ -1046,13 +1067,13 @@ fn body_transform_refusals(
 fn request_item_framing(kind: SequenceKind) -> &'static str {
     match kind {
         SequenceKind::JsonLines | SequenceKind::JsonSeq => {
-            "each item is framed with JSON.stringify, which cannot write a bigint"
+            "each item is framed with JSON.stringify after a codec that converts only its int64 values"
         }
         SequenceKind::SseJson => {
-            "each event's data is framed with JSON.stringify, which cannot write a bigint"
+            "each event's data is framed with JSON.stringify after a codec that converts only its int64 values"
         }
         SequenceKind::SseText { .. } => {
-            "each event is framed from its data, event, id and retry fields as text, which refuses a bigint there and drops any other field"
+            "each event is framed from its data, event, id and retry fields as text, where data and event are strings and retry a safe integer"
         }
         SequenceKind::Multipart => {
             "each part is framed as the caller supplies it, so its encoder does not carry the conversion through"
@@ -1682,7 +1703,25 @@ fn response_codecs(
             }
         }
     }
+    // Each JSON part a buffered multipart response hands its hook converts on its own, its pair declared in the client module.
+    codecs.extend(
+        super::client::response_part_codecs(emitter.model, plan, stem)
+            .into_iter()
+            .map(|codec| ResponseCodec {
+                application: codec.name,
+                schema: codec.schema,
+                source: codec.source.clone(),
+                declared_by: PayloadModule::Client,
+            }),
+    );
     codecs
+}
+
+/// An operation's request codecs: the operation encoder where `whole` holds, and each part and item codec `request_slot_codecs` plans.
+#[derive(Clone, Copy)]
+struct RequestCodecs<'a, 'plan> {
+    whole: bool,
+    slots: &'a [super::client::SlotCodec<'plan>],
 }
 
 /// Renders one operation's codecs under `aliases`.
@@ -1695,10 +1734,14 @@ fn render_operation_pairs(
     operation: &Operation,
     plan: &OperationPlan,
     stem: &str,
-    request_transforms: bool,
+    request: RequestCodecs<'_, '_>,
     responses: &[ResponseCodec],
     aliases: &ModuleAliases,
 ) -> RenderedPairs {
+    let RequestCodecs {
+        whole: request_transforms,
+        slots: slot_codecs,
+    } = request;
     let path_type = local_import_name("ApplicationPath", &aliases.kernel);
     let mut rendered = RenderedPairs::default();
     if request_transforms {
@@ -1717,6 +1760,36 @@ fn render_operation_pairs(
             &mut rendered.pointers,
             &mut rendered.helpers,
             &operation.source,
+        );
+        rendered.bodies.push_str(&format!(
+            "\nexport function encode{application}(value: {application}, path: {path_type} = []): {wire} {{\n  return {body};\n}}\n"
+        ));
+    }
+
+    // Each part and item codec converts the value the runtime hands it just before `JSON.stringify` writes it, so every int64 leaf below it is a JSON boundary.
+    for codec in slot_codecs {
+        let application = &codec.name;
+        let wire = format!("{application}Wire");
+        let mut builder = PairBuilder::new(emitter, TypePosition::Request, aliases);
+        builder.pointers = rendered.pointers;
+        builder.helpers = rendered.helpers;
+        builder.pair_imports = rendered.pair_imports;
+        let converted = builder.convert(
+            &codec.schema,
+            Direction::Encode,
+            "value",
+            "path",
+            Frame::ROOT,
+        );
+        rendered.pointers = builder.pointers;
+        rendered.helpers = builder.helpers;
+        rendered.pair_imports = builder.pair_imports;
+        let body = guarded_body(
+            converted,
+            Direction::Encode,
+            &mut rendered.pointers,
+            &mut rendered.helpers,
+            codec.source,
         );
         rendered.bodies.push_str(&format!(
             "\nexport function encode{application}(value: {application}, path: {path_type} = []): {wire} {{\n  return {body};\n}}\n"
@@ -1800,8 +1873,9 @@ fn emit_operation_pairs(
 ) -> Option<GeneratedFile> {
     let stem = uppercase_first(allocated_name);
     let request_transforms = super::client::request_transform_binding(emitter.model, plan);
+    let slot_codecs = super::client::request_slot_codecs(emitter.model, plan, &stem);
     let responses = response_codecs(emitter, plan, &stem);
-    if !request_transforms && responses.is_empty() {
+    if !request_transforms && slot_codecs.is_empty() && responses.is_empty() {
         return None;
     }
 
@@ -1817,6 +1891,10 @@ fn emit_operation_pairs(
         names.insert(codec.application.clone());
         names.insert(format!("{}Wire", codec.application));
     }
+    for codec in &slot_codecs {
+        client_imports.insert(codec.name.clone());
+        client_imports.insert(format!("{}Wire", codec.name));
+    }
 
     // Settled before anything renders, for the reason `emit_component_pairs` gives.
     let mut declared: BTreeSet<String> = BTreeSet::new();
@@ -1824,6 +1902,11 @@ fn emit_operation_pairs(
         declared.insert(format!("{stem}Input"));
         declared.insert(format!("{stem}InputWire"));
         declared.insert(format!("encode{stem}Input"));
+    }
+    for codec in &slot_codecs {
+        declared.insert(codec.name.clone());
+        declared.insert(format!("{}Wire", codec.name));
+        declared.insert(format!("encode{}", codec.name));
     }
     for codec in &responses {
         declared.insert(codec.application.clone());
@@ -1875,7 +1958,10 @@ fn emit_operation_pairs(
             operation,
             plan,
             &stem,
-            request_transforms,
+            RequestCodecs {
+                whole: request_transforms,
+                slots: &slot_codecs,
+            },
             &responses,
             &aliases,
         );
@@ -7161,51 +7247,8 @@ mod operation_pair_tests {
     }
 
     #[test]
-    fn a_bigint_content_field_mixing_json_and_text_is_refused() {
-        for body_media in ["application/x-www-form-urlencoded", "multipart/form-data"] {
-            let (_files, diagnostics, has_errors) = compile_document(
-                operation_document(
-                    json!({
-                        "operationId": "submitMixedCounter",
-                        "requestBody": {
-                            "required": true,
-                            "content": {
-                                (body_media): {
-                                    "schema": {
-                                        "type": "object",
-                                        "required": ["id"],
-                                        "properties": {
-                                            "id": { "type": "integer", "format": "int64" }
-                                        }
-                                    },
-                                    "encoding": {
-                                        "id": { "contentType": "application/json, text/plain" }
-                                    }
-                                }
-                            }
-                        },
-                        "responses": { "204": { "description": "ok" } }
-                    }),
-                    json!({}),
-                ),
-                date_and_bigint_mode,
-            );
-
-            assert!(has_errors, "{body_media}: {diagnostics:#?}");
-            assert_eq!(
-                refused(&diagnostics).len(),
-                1,
-                "{body_media}: {diagnostics:#?}"
-            );
-            assert!(
-                refused(&diagnostics)[0].contains("mixes JSON and non-JSON media"),
-                "{body_media}: {diagnostics:#?}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_bigint_part_sent_by_its_value_is_refused_as_a_part_mixing_json_and_text_is() {
+    fn a_bigint_urlencoded_field_mixing_json_and_text_is_refused() {
+        // A urlencoded field has no codec of its own, so a `bigint` under its JSON media would reach `JSON.stringify` unconverted; a multipart part's own codec converts it instead (`slot_codec_tests`).
         let (_files, diagnostics, has_errors) = compile_document(
             operation_document(
                 json!({
@@ -7213,15 +7256,16 @@ mod operation_pair_tests {
                     "requestBody": {
                         "required": true,
                         "content": {
-                            "multipart/form-data": {
+                            "application/x-www-form-urlencoded": {
                                 "schema": {
                                     "type": "object",
+                                    "required": ["id"],
                                     "properties": {
-                                        "id": { "anyOf": [
-                                            { "type": "integer", "format": "int64" },
-                                            { "type": "object", "properties": { "a": { "type": "string" } } }
-                                        ] }
+                                        "id": { "type": "integer", "format": "int64" }
                                     }
+                                },
+                                "encoding": {
+                                    "id": { "contentType": "application/json, text/plain" }
                                 }
                             }
                         }
@@ -7244,8 +7288,48 @@ mod operation_pair_tests {
     }
 
     #[test]
-    fn a_bigint_part_listing_only_text_media_is_refused_once_application_json_joins_them() {
+    fn a_bigint_part_sent_by_its_value_is_refused_where_it_also_reaches_a_date_time() {
+        // The part's own codec converts only its int64 values, while the operation encoder converts its date/time values whatever its media, so the JSON payload would carry an unconverted `bigint`.
         let (_files, diagnostics, has_errors) = compile_document(
+            operation_document(
+                json!({
+                    "operationId": "submitMixedCounter",
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "multipart/form-data": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "id": { "anyOf": [
+                                            { "type": "integer", "format": "int64" },
+                                            { "type": "object", "properties": { "a": { "type": "string", "format": "date-time" } } }
+                                        ] }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "responses": { "204": { "description": "ok" } }
+                }),
+                json!({}),
+            ),
+            date_and_bigint_mode,
+        );
+
+        assert!(has_errors, "{diagnostics:#?}");
+        assert_eq!(
+            refused(&diagnostics),
+            [
+                "form field 'id' mixes JSON and non-JSON media while its schema applies a date/time transform, which the codec of its JSON payload does not carry through; split the field media, or set the representation back to string"
+            ],
+            "{diagnostics:#?}"
+        );
+    }
+
+    #[test]
+    fn a_bigint_part_listing_only_text_media_gets_a_part_codec_once_application_json_joins_them() {
+        let (files, diagnostics, has_errors) = compile_document(
             operation_document(
                 json!({
                     "operationId": "submitListedCounter",
@@ -7273,19 +7357,18 @@ mod operation_pair_tests {
             date_and_bigint_mode,
         );
 
-        assert!(has_errors, "{diagnostics:#?}");
-        assert_eq!(
-            refused(&diagnostics),
-            [
-                "form field 'id' mixes JSON and non-JSON media while its schema applies an int64 transform, so no single field encoder can preserve both payloads; split the field media, or set the integer representation back to number"
-            ],
-            "{diagnostics:#?}"
+        assert!(!has_errors, "{diagnostics:#?}");
+        assert!(refused(&diagnostics).is_empty(), "{diagnostics:#?}");
+        let client = client_operation(&files, "submitlistedcounter");
+        assert!(
+            client.contains(", encode: encodeSubmitListedCounterInputPart0 },\n"),
+            "{client}"
         );
     }
 
     #[test]
-    fn a_bigint_sse_event_is_refused_before_emitting_a_decoder() {
-        let (_files, diagnostics, has_errors) = compile_document(
+    fn a_bigint_sse_event_emits_its_decoder_and_reviver() {
+        let (files, diagnostics, has_errors) = compile_document(
             operation_document(
                 json!({
                     "operationId": "watchCounters",
@@ -7311,12 +7394,15 @@ mod operation_pair_tests {
             bigint_mode,
         );
 
-        assert!(has_errors, "{diagnostics:#?}");
-        assert_eq!(refused(&diagnostics).len(), 1, "{diagnostics:#?}");
-        assert!(
-            refused(&diagnostics)[0].contains("SSE event schema applies an int64 transform"),
-            "{diagnostics:#?}"
-        );
+        assert!(!has_errors, "{diagnostics:#?}");
+        assert!(refused(&diagnostics).is_empty(), "{diagnostics:#?}");
+        let codecs = operation_module(&files, "watchcounters").expect("operation codecs");
+        for codec in [
+            "export function decodeWatchCountersResponse200Event(value: WatchCountersResponse200EventWire, path: ApplicationPath = []): WatchCountersResponse200Event {",
+            "export function reviveWatchCountersResponse200Event(value: WatchCountersResponse200EventWire, lossless: unknown, path: ApplicationPath = []): WatchCountersResponse200EventWire {",
+        ] {
+            assert!(codecs.contains(codec), "{codecs}");
+        }
     }
 
     #[test]
@@ -7660,7 +7746,7 @@ mod operation_pair_tests {
         assert_eq!(
             refused(&diagnostics),
             [
-                "response '200' entry 'multipart/mixed' applies a date/time transform and an int64 transform, but its payload is the array its parts decode to rather than the shape its schema renders, and no emitted codec converts that array; set the representation back to string and set the integer representation back to number"
+                "response '200' entry 'multipart/mixed' applies a date/time transform, but its payload is the array its parts decode to rather than the shape its schema renders, and no emitted codec converts that array; set the representation back to string"
             ],
             "{diagnostics:#?}"
         );
@@ -7829,8 +7915,8 @@ mod operation_pair_tests {
     }
 
     #[test]
-    fn an_unchecked_or_int64_multipart_part_stream_is_refused() {
-        // A part that may arrive as byte media binds no per-part hook, so its conversion is refused; an int64 is lost whichever way a checked part is read, as it is for a JSON sequence.
+    fn an_unchecked_or_inexact_int64_multipart_part_stream_is_refused() {
+        // A part that may arrive as byte media binds no per-part hook, so its conversion is refused, and so is an int64 a checked part reads as a string.
         let streamed = |item: Value, content_type: &str| {
             json!({
                 "openapi": "3.2.0",
@@ -7860,24 +7946,39 @@ mod operation_pair_tests {
             ],
             "{diagnostics:#?}"
         );
-        // A part listing JSON and text decodes each under its own media (§4.15.4.1), so it is checked and converted as a single media is, and a JSON one rounds an unsafe integer.
-        for content_type in ["application/json", "application/json, text/plain"] {
-            let (_files, diagnostics, has_errors) = compile_document(
-                streamed(
-                    json!({ "type": "integer", "format": "int64" }),
-                    content_type,
-                ),
-                bigint_mode,
-            );
-            assert!(has_errors, "{content_type}: {diagnostics:#?}");
-            assert_eq!(
-                refused(&diagnostics),
-                [
-                    "response '200' entry 'multipart/mixed': the multipart item schema applies an int64 transform, but the part stream decoder, which reads a JSON part with JSON.parse and a text part as its digits only where its schema admits an int64 as its one number and no string or only a closed set of strings, cannot preserve unsafe integer tokens; set the integer representation back to number"
-                ],
-                "{content_type}: {diagnostics:#?}"
-            );
-        }
+        // A part listing JSON and text decodes each under its own media (§4.15.4.1), so it is checked and converted as a single media is, and a JSON part is parsed again with the lossless reviver; an int64 is lost only by a text part whose schema also admits a free string, which reads its digits as that string.
+        let (_files, diagnostics, has_errors) = compile_document(
+            streamed(
+                json!({ "anyOf": [{ "type": "integer", "format": "int64" }, { "type": "string" }] }),
+                "text/plain",
+            ),
+            bigint_mode,
+        );
+        assert!(has_errors, "{diagnostics:#?}");
+        assert_eq!(
+            refused(&diagnostics),
+            [
+                "response '200' entry 'multipart/mixed': the multipart item schema applies an int64 transform, but the part stream decoder reads a text part as its digits only where its schema admits an int64 as its one number and no string or only a closed set of strings, so it cannot preserve unsafe integer tokens in a text part; set the integer representation back to number"
+            ],
+            "{diagnostics:#?}"
+        );
+        // A part admitting an object beside its int64 reads its text media as the int64 its digits spell, so it loses none.
+        let (files, diagnostics, has_errors) = compile_document(
+            streamed(
+                json!({ "anyOf": [{ "type": "integer", "format": "int64" }, { "type": "object" }] }),
+                "application/json, text/plain",
+            ),
+            bigint_mode,
+        );
+        assert!(!has_errors, "{diagnostics:#?}");
+        assert!(refused(&diagnostics).is_empty(), "{diagnostics:#?}");
+        assert!(
+            client_operation(&files, "readparts").contains(
+                r#"slot: { naming: { kind: "unnamed" }, payload: "selected", admitted: ["application/json", "text/plain"], payloads: ["json", "text"], scalar: "int64" }"#
+            ),
+            "{}",
+            client_operation(&files, "readparts")
+        );
         // An unchecked part keeps the refusal of a payload no codec converts, whichever conversion its item schema applies, unless it decodes its int64 from its text.
         let (_files, diagnostics, has_errors) = compile_document(
             streamed(
@@ -7913,6 +8014,103 @@ mod operation_pair_tests {
     }
 
     #[test]
+    fn a_nested_part_stream_slot_is_refused_for_its_int64_through_its_outer_slot() {
+        // A streamed nested part decodes to the tuple of its own parts, which no hook converts, so its int64 is refused through the stream slot whatever its text part reads.
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": { "/parts": { "get": {
+                "operationId": "readParts",
+                "responses": { "200": { "description": "ok", "content": { "multipart/mixed": {
+                    "itemSchema": { "type": "array", "prefixItems": [{ "type": "integer", "format": "int64" }], "items": false },
+                    "itemEncoding": { "contentType": "multipart/mixed", "prefixEncoding": [{ "contentType": "text/plain" }] }
+                } } } }
+            } } }
+        });
+        let (_files, diagnostics, has_errors) = compile_document(document.clone(), bigint_mode);
+        assert!(has_errors, "{diagnostics:#?}");
+        assert_eq!(
+            refused(&diagnostics),
+            [
+                "response '200' entry 'multipart/mixed' applies an int64 transform, but its payload is the stream of items its parts decode to rather than the shape its schema renders, and no emitted codec converts that stream of items; set the integer representation back to number"
+            ],
+            "{diagnostics:#?}"
+        );
+        let (_files, diagnostics, has_errors) =
+            compile_document(document, |_: &mut ResolvedConfig| {});
+        assert!(!has_errors, "{diagnostics:#?}");
+        assert!(refused(&diagnostics).is_empty(), "{diagnostics:#?}");
+    }
+
+    #[test]
+    fn an_int64_multipart_part_stream_revives_a_json_part_and_reads_a_text_part_as_digits() {
+        let streamed = |media: &str, item: Value, encoding: Value| {
+            json!({
+                "openapi": "3.2.0",
+                "info": { "title": "t", "version": "1" },
+                "paths": { "/parts": { "get": {
+                    "operationId": "readParts",
+                    "responses": { "200": { "description": "ok", "content": { media: {
+                        "itemSchema": item,
+                        "itemEncoding": encoding
+                    } } } }
+                } } }
+            })
+        };
+        let counter = json!({ "type": "object", "properties": { "n": { "type": "integer", "format": "int64" } } });
+        let int64 = json!({ "type": "integer", "format": "int64" });
+        for (media, item, encoding, slot, lossless) in [
+            (
+                "multipart/mixed",
+                counter.clone(),
+                json!({ "contentType": "application/json" }),
+                r#"{ naming: { kind: "unnamed" }, payload: "json" }"#,
+                ", lossless: $losslessInt64Reviver",
+            ),
+            (
+                "multipart/form-data",
+                json!({ "type": "object", "properties": { "doc": counter }, "required": ["doc"], "maxProperties": 1 }),
+                json!({ "contentType": "application/json" }),
+                r#"{ naming: { kind: "named", name: "doc" }, payload: "json" }"#,
+                ", lossless: $losslessInt64Reviver",
+            ),
+            (
+                "multipart/mixed",
+                int64.clone(),
+                json!({ "contentType": "application/json, text/plain" }),
+                r#"{ naming: { kind: "unnamed" }, payload: "selected", admitted: ["application/json", "text/plain"], payloads: ["json", "text"], scalar: "int64" }"#,
+                ", lossless: $losslessInt64Reviver",
+            ),
+            (
+                "multipart/mixed",
+                int64,
+                json!({ "contentType": "text/plain" }),
+                r#"{ naming: { kind: "unnamed" }, payload: "text", scalar: "int64" }"#,
+                // A text part is never JSON-parsed, so its entry carries no reviver.
+                "",
+            ),
+        ] {
+            let (files, diagnostics, has_errors) =
+                compile_document(streamed(media, item, encoding), bigint_mode);
+            assert!(!has_errors, "{slot}: {diagnostics:#?}");
+            assert!(refused(&diagnostics).is_empty(), "{slot}: {diagnostics:#?}");
+            let client = client_operation(&files, "readparts");
+            assert!(
+                client.contains(&format!(
+                    "{{ multipartStream: decodeMultipartStream, plan: {{ slot: {slot}, limit: 67108864 }}, onItem: checkReadPartsResponse200Part{lossless} }}"
+                )),
+                "{slot}: {client}"
+            );
+            assert!(
+                operation_module(&files, "readparts")
+                    .is_some_and(|codecs| codecs
+                        .contains("export function reviveReadPartsResponse200Part(",)),
+                "{slot}"
+            );
+        }
+    }
+
+    #[test]
     fn a_converting_item_schema_of_a_streamed_multipart_request_is_refused() {
         // OAS 3.2 §4.14.3.1.1: each item is one part, framed after dispatch as the caller supplies it, so no codec converts it on the way out.
         let streamed = |item: Value, content_type: &str| {
@@ -7929,36 +8127,43 @@ mod operation_pair_tests {
                 } } }
             })
         };
-        let refusal = "request body 'multipart/mixed': the item schema applies a date/time or bigint conversion, but each part is framed as the caller supplies it, so its encoder does not carry the conversion through; set the representation back to string, or the integer representation back to number";
-        for (item, content_type, mode) in [
+        let refusal = "request body 'multipart/mixed': the item schema applies a date/time conversion, but each part is framed as the caller supplies it, so its encoder does not carry the conversion through; set the representation back to string";
+        for (item, content_type) in [
             (
                 json!({ "type": "string", "format": "date-time" }),
                 "text/plain",
-                date_mode as fn(&mut ResolvedConfig),
             ),
             (
-                json!({ "type": "integer", "format": "int64" }),
+                json!({ "type": "object", "properties": {
+                    "at": { "type": "string", "format": "date-time" },
+                    "n": { "type": "integer", "format": "int64" }
+                } }),
                 "application/json",
-                bigint_mode,
             ),
         ] {
             let (_files, diagnostics, has_errors) =
-                compile_document(streamed(item, content_type), mode);
+                compile_document(streamed(item, content_type), date_and_bigint_mode);
             assert!(has_errors, "{diagnostics:#?}");
             assert_eq!(refused(&diagnostics), [refusal], "{diagnostics:#?}");
         }
-        // An item no representation converts is sent as it is.
-        let (_files, diagnostics, has_errors) = compile_document(
-            streamed(json!({ "type": "string" }), "text/plain"),
-            date_mode,
-        );
-        assert!(!has_errors, "{diagnostics:#?}");
-        assert!(refused(&diagnostics).is_empty(), "{diagnostics:#?}");
+        // An item no representation converts is sent as it is, and an int64 item alone is converted by its part codec.
+        for (item, content_type) in [
+            (json!({ "type": "string" }), "text/plain"),
+            (
+                json!({ "type": "integer", "format": "int64" }),
+                "application/json",
+            ),
+        ] {
+            let (_files, diagnostics, has_errors) =
+                compile_document(streamed(item, content_type), date_and_bigint_mode);
+            assert!(!has_errors, "{diagnostics:#?}");
+            assert!(refused(&diagnostics).is_empty(), "{diagnostics:#?}");
+        }
     }
 
     #[test]
     fn a_bigint_multipart_response_refusal_gives_integer_advice() {
-        // An OpenAPI 3.2 JSON part reads its int64 with `JSON.parse`, which rounds an unsafe integer; before 3.2 a response reads no Encoding Object, so the part is text.
+        // An OpenAPI 3.2 part listing JSON and text reads its text as the string its schema also admits, so an int64 in that text is lost; before 3.2 a response reads no Encoding Object, so the part is text.
         let mut document = operation_document(
             json!({
                 "operationId": "downloadCounter",
@@ -7971,13 +8176,15 @@ mod operation_pair_tests {
                                     "type": "object",
                                     "properties": {
                                         "counter": {
-                                            "type": "integer",
-                                            "format": "int64"
+                                            "anyOf": [
+                                                { "type": "integer", "format": "int64" },
+                                                { "type": "string" }
+                                            ]
                                         }
                                     }
                                 },
                                 "encoding": {
-                                    "counter": { "contentType": "application/json" }
+                                    "counter": { "contentType": "application/json, text/plain" }
                                 }
                             }
                         }
@@ -8146,28 +8353,20 @@ mod operation_pair_tests {
             let client = client_operation(&files, "readparts");
             assert!(client.contains(plan), "{label}: {client}");
         }
-        // A part reading its int64 another way keeps the refusal: as JSON, under an open string, beside a date/time, or nested.
+        // A part reading its int64 another way keeps the refusal: under an open string, beside a date/time, or nested under a part that reads it as an open string. A part admitting an object beside it now reads the text as the int64 its digits spell, and its JSON through its hook.
         let refusal = "response '200' entry 'multipart/form-data' applies an int64 transform, but its payload is the object its parts decode to rather than the shape its schema renders, and no emitted codec converts that object; set the integer representation back to number";
-        for (label, count, mode) in [
-            (
-                "open string",
-                json!({ "anyOf": [int64(), { "type": "string" }] }),
-                bigint_mode as fn(&mut ResolvedConfig),
-            ),
-            (
-                "JSON or text",
-                json!({ "anyOf": [int64(), { "type": "object" }] }),
-                bigint_mode,
-            ),
-        ] {
-            let (_files, diagnostics, has_errors) = compile_document(named("3.1.0", count), mode);
-            assert!(has_errors, "{label}: {diagnostics:#?}");
-            assert_eq!(
-                refused(&diagnostics),
-                [refusal],
-                "{label}: {diagnostics:#?}"
-            );
-        }
+        let (_files, diagnostics, has_errors) = compile_document(
+            named("3.1.0", json!({ "anyOf": [int64(), { "type": "string" }] })),
+            bigint_mode,
+        );
+        assert!(has_errors, "{diagnostics:#?}");
+        assert_eq!(refused(&diagnostics), [refusal], "{diagnostics:#?}");
+        let (_files, diagnostics, has_errors) = compile_document(
+            named("3.1.0", json!({ "anyOf": [int64(), { "type": "object" }] })),
+            bigint_mode,
+        );
+        assert!(!has_errors, "{diagnostics:#?}");
+        assert!(refused(&diagnostics).is_empty(), "{diagnostics:#?}");
         // An `allOf` of an int64 and another number renders as `Count & number`, which no bigint inhabits, so its part keeps the refusal.
         for (label, count) in [
             (
@@ -8204,12 +8403,32 @@ mod operation_pair_tests {
             ],
             "{diagnostics:#?}"
         );
-        let (_files, diagnostics, has_errors) = compile_document(
+        // A nested part is judged by the parts of its own body, so a nested text part reading its digits loses no int64.
+        let (files, diagnostics, has_errors) = compile_document(
             response(
                 "3.2.0",
                 "multipart/mixed",
                 json!({
                     "schema": { "type": "array", "prefixItems": [{ "type": "array", "prefixItems": [int64()] }] },
+                    "prefixEncoding": [{ "contentType": "multipart/mixed", "prefixEncoding": [{ "contentType": "text/plain" }] }]
+                }),
+            ),
+            bigint_mode,
+        );
+        assert!(!has_errors, "{diagnostics:#?}");
+        assert!(refused(&diagnostics).is_empty(), "{diagnostics:#?}");
+        let client = client_operation(&files, "readparts");
+        assert!(
+            client.contains(r#"nested: { prefix: [{ naming: { kind: "unnamed" }, payload: "text", scalar: "int64" }], rest: { naming: { kind: "unnamed" }, payload: "wire" }, required: 1 }"#),
+            "{client}"
+        );
+        // A nested part whose own text part reads its digits as an open string keeps the refusal.
+        let (_files, diagnostics, has_errors) = compile_document(
+            response(
+                "3.2.0",
+                "multipart/mixed",
+                json!({
+                    "schema": { "type": "array", "prefixItems": [{ "type": "array", "prefixItems": [{ "anyOf": [int64(), { "type": "string" }] }] }] },
                     "prefixEncoding": [{ "contentType": "multipart/mixed", "prefixEncoding": [{ "contentType": "text/plain" }] }]
                 }),
             ),
@@ -9246,41 +9465,76 @@ mod sequence_tests {
     }
 
     #[test]
-    fn every_json_parsed_stream_refuses_an_int64_item_and_a_text_data_event_does_not() {
+    fn every_json_parsed_stream_revives_an_int64_item_and_a_text_data_event_parses_nothing() {
         let int64 = json!({ "type": "object", "properties": { "n": { "type": "integer", "format": "int64" } } });
-        for (media, item, reader) in [
+        let sse_31 = json!({
+            "openapi": "3.1.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": { "/feed": { "get": {
+                "operationId": "watchFeed",
+                "responses": { "200": { "description": "streamed", "content": {
+                    "text/event-stream": { "schema": int64 }
+                } } }
+            } } }
+        });
+        for (document, pair, entry) in [
             (
-                "application/jsonl",
-                int64.clone(),
-                "the JSON sequence item schema applies an int64 transform, but the sequence decoder cannot preserve unsafe integer tokens",
+                feed_document("application/jsonl", int64.clone()),
+                "WatchFeedResponse200Item",
+                "{ sequence: decodeJsonSequence, framing: \"json-lines\", onItem: checkWatchFeedResponse200Item, lossless: $losslessInt64Reviver }",
             ),
             (
-                "application/json-seq",
-                int64.clone(),
-                "the JSON sequence item schema applies an int64 transform, but the sequence decoder cannot preserve unsafe integer tokens",
+                feed_document("application/json-seq", int64.clone()),
+                "WatchFeedResponse200Item",
+                "{ sequence: decodeJsonSequence, framing: \"json-seq\", onItem: checkWatchFeedResponse200Item, lossless: $losslessInt64Reviver }",
             ),
             (
-                "text/event-stream",
-                json!({ "type": "object", "properties": { "data": {
-                    "type": "string",
-                    "contentMediaType": "application/json",
-                    "contentSchema": int64
-                } } }),
-                "the SSE event schema applies an int64 transform, but the SSE frame parser cannot preserve unsafe integer tokens",
+                feed_document(
+                    "text/event-stream",
+                    json!({ "type": "object", "properties": { "data": {
+                        "type": "string",
+                        "contentMediaType": "application/json",
+                        "contentSchema": int64
+                    } } }),
+                ),
+                "WatchFeedResponse200Event",
+                "{ sse: decodeSseStream, onEvent: checkWatchFeedResponse200Event, lossless: $losslessInt64Reviver }",
+            ),
+            (
+                sse_31,
+                "WatchFeedResponse200Event",
+                "{ sse: decodeSseStream, onEvent: checkWatchFeedResponse200Event, lossless: $losslessInt64Reviver }",
             ),
         ] {
-            let (_files, diagnostics, has_errors) =
-                compile_document(feed_document(media, item), bigint_mode);
-            assert!(has_errors, "{media}");
+            let (files, diagnostics, has_errors) = compile_document(document, bigint_mode);
+            assert!(!has_errors, "{entry}: {diagnostics:#?}");
+            assert!(diagnostics.is_empty(), "{entry}: {diagnostics:#?}");
+            let client = &files
+                .iter()
+                .find(|file| file.relative_path == "client/operations/watchfeed.ts")
+                .expect("operation client")
+                .content;
+            assert!(client.contains(entry), "{client}");
             assert!(
-                diagnostics
-                    .iter()
-                    .any(|diagnostic| diagnostic.message.contains(reader)),
-                "{media}: {diagnostics:#?}"
+                client.contains(&format!(
+                    "function check{pair}(data: {pair}Wire, lossless: unknown): unknown {{\n  const revived = revive{pair}(data, lossless);\n"
+                )),
+                "{client}"
+            );
+            let codecs = &files
+                .iter()
+                .find(|file| file.relative_path == "client/transform/operations/watchfeed.ts")
+                .expect("operation codecs")
+                .content;
+            assert!(
+                codecs.contains(&format!(
+                    "export function revive{pair}(value: {pair}Wire, lossless: unknown, path: ApplicationPath = []): {pair}Wire {{"
+                )),
+                "{codecs}"
             );
         }
-        // A text-data event parses nothing, so its integer reaches the codec as the declared value.
-        let (_files, diagnostics, _has_errors) = compile_document(
+        // A text-data event parses nothing, so its integer reaches the codec as the declared value, and its check takes no lossless value.
+        let (files, diagnostics, _has_errors) = compile_document(
             feed_document(
                 "text/event-stream",
                 json!({ "type": "object", "properties": { "data": { "type": "string" }, "retry": { "type": "integer", "format": "int64" } } }),
@@ -9288,6 +9542,22 @@ mod sequence_tests {
             bigint_mode,
         );
         assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let client = &files
+            .iter()
+            .find(|file| file.relative_path == "client/operations/watchfeed.ts")
+            .expect("operation client")
+            .content;
+        assert!(
+            client.contains(
+                "{ sse: decodeSseStream, onEvent: checkWatchFeedResponse200Event, data: \"text\" }"
+            ),
+            "{client}"
+        );
+        assert!(
+            client.contains("function checkWatchFeedResponse200Event(data: WatchFeedResponse200EventWire): unknown {\n  return decodeWatchFeedResponse200Event(data);\n}\n"),
+            "{client}"
+        );
+        assert!(!client.contains("losslessInt64Reviver"), "{client}");
     }
 
     #[test]
@@ -9326,7 +9596,7 @@ mod sequence_tests {
             })
             .collect::<Vec<_>>();
         // Diagnostics come sorted by pointer.
-        let reason = "applies a date/time or bigint conversion its encoder does not carry through; set the representation back to string, or the integer representation back to number";
+        let reason = "applies a date/time conversion its encoder does not carry through; set the representation back to string";
         assert_eq!(
             refused,
             vec![
@@ -9391,7 +9661,7 @@ mod sequence_tests {
             })
             .collect::<Vec<_>>();
         refused.sort_unstable();
-        let reason = "applies a date/time or bigint conversion its encoder does not carry through; set the representation back to string, or the integer representation back to number";
+        let reason = "applies a date/time conversion its encoder does not carry through; set the representation back to string";
         assert_eq!(
             refused,
             vec![
@@ -9453,24 +9723,39 @@ mod sequence_tests {
             refused,
             vec![(
                 "/paths/~1upload/post/requestBody/content/multipart~1form-data/schema/properties/stamps".to_owned(),
-                "multipart field 'stamps' is a nested multipart part that applies a date/time or bigint conversion its encoder does not carry through; set the representation back to string, or the integer representation back to number".to_owned(),
+                "multipart field 'stamps' is a nested multipart part that applies a date/time conversion its encoder does not carry through; set the representation back to string".to_owned(),
             )]
         );
     }
 
     #[test]
     fn a_sequential_request_body_refuses_an_int64_item_it_cannot_frame() {
-        let int64 = json!({ "type": "object", "properties": { "n": { "type": "integer", "format": "int64" } } });
-        for (media, item, framing) in [
+        // Only the int64 values of a JSON item or of an event's JSON data are converted before framing, so an item that also carries a date/time value, or a text event's int64 field, is refused.
+        let int64 = json!({ "type": "object", "properties": {
+            "n": { "type": "integer", "format": "int64" },
+            "at": { "type": "string", "format": "date-time" }
+        } });
+        let date_time = |media: &str, framing: &str| {
+            format!(
+                "request body '{media}': the item schema applies a date/time transform, but {framing}; set the representation back to string"
+            )
+        };
+        for (media, item, message) in [
             (
                 "application/jsonl",
                 int64.clone(),
-                "each item is framed with JSON.stringify, which cannot write a bigint",
+                date_time(
+                    "application/jsonl",
+                    "each item is framed with JSON.stringify after a codec that converts only its int64 values",
+                ),
             ),
             (
                 "application/json-seq",
                 int64.clone(),
-                "each item is framed with JSON.stringify, which cannot write a bigint",
+                date_time(
+                    "application/json-seq",
+                    "each item is framed with JSON.stringify after a codec that converts only its int64 values",
+                ),
             ),
             (
                 "text/event-stream",
@@ -9479,7 +9764,10 @@ mod sequence_tests {
                     "contentMediaType": "application/json",
                     "contentSchema": int64
                 } } }),
-                "each event's data is framed with JSON.stringify, which cannot write a bigint",
+                date_time(
+                    "text/event-stream",
+                    "each event's data is framed with JSON.stringify after a codec that converts only its int64 values",
+                ),
             ),
             (
                 "text/event-stream",
@@ -9487,7 +9775,7 @@ mod sequence_tests {
                     "data": { "type": "string" },
                     "retry": { "type": "integer", "format": "int64" }
                 } }),
-                "each event is framed from its data, event, id and retry fields as text, which refuses a bigint there and drops any other field",
+                "request body 'text/event-stream': the item schema applies an int64 transform to the event's data, event or retry field, but each event is framed from its data, event, id and retry fields as text, where data and event are strings and retry a safe integer; set the integer representation back to number".to_owned(),
             ),
         ] {
             let document = json!({
@@ -9499,18 +9787,671 @@ mod sequence_tests {
                     "responses": { "204": { "description": "accepted" } }
                 } } }
             });
-            let (_files, diagnostics, has_errors) = compile_document(document, bigint_mode);
+            let (_files, diagnostics, has_errors) = compile_document(document, |config| {
+                config.types.integer = IntegerRepresentation::Bigint;
+                config.types.date_time = DateTimeRepresentation::Date;
+            });
             assert!(has_errors, "{media}");
             let refused = diagnostics
                 .iter()
-                .find(|diagnostic| diagnostic.code == "OASTS4302")
-                .expect("the int64 item is refused");
-            assert_eq!(
-                refused.message,
-                format!(
-                    "request body '{media}': the item schema applies an int64 transform, but {framing}; set the integer representation back to number"
-                )
+                .filter(|diagnostic| diagnostic.code == "OASTS4302")
+                .map(|diagnostic| diagnostic.message.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(refused, [message.as_str()], "{media}");
+        }
+    }
+
+    fn text_event_document(components: Value, item: Value) -> Value {
+        json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "components": { "schemas": components },
+            "paths": { "/events": { "post": {
+                "operationId": "sendEvents",
+                "requestBody": { "required": true, "content": { "text/event-stream": { "itemSchema": item } } },
+                "responses": { "204": { "description": "accepted" } }
+            } } }
+        })
+    }
+
+    fn text_event_refusals(document: Value) -> Vec<String> {
+        let (_files, diagnostics, _has_errors) = compile_document(document, |config| {
+            config.types.integer = IntegerRepresentation::Bigint;
+            config.types.date_time = DateTimeRepresentation::Date;
+        });
+        diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == "OASTS4302")
+            .map(|diagnostic| diagnostic.message.clone())
+            .collect()
+    }
+
+    #[test]
+    fn a_text_event_sends_an_int64_id_as_its_digits_typed_as_a_bigint() {
+        let int64 = json!({ "type": "integer", "format": "int64" });
+        let (files, diagnostics, has_errors) = compile_document(
+            text_event_document(
+                json!({}),
+                json!({ "type": "object", "required": ["data"], "properties": {
+                    "data": { "type": "string" },
+                    "id": int64
+                } }),
+            ),
+            |config| config.types.integer = IntegerRepresentation::Bigint,
+        );
+        assert!(!has_errors, "{diagnostics:#?}");
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let item = "({\n    data: string;\n    id?: bigint;\n  }) & { data: string; event?: string; id?: string | number | boolean | bigint; retry?: number }";
+        let types = &files
+            .iter()
+            .find(|file| file.relative_path == "types/operations/sendevents.ts")
+            .expect("operation types")
+            .content;
+        assert!(
+            types.contains(&format!(
+                "  body: ReadableStream<Uint8Array> | AsyncIterable<{item}> | Iterable<{item}>;"
+            )),
+            "{types}"
+        );
+        let client = &files
+            .iter()
+            .find(|file| file.relative_path == "client/operations/sendevents.ts")
+            .expect("operation client")
+            .content;
+        assert!(
+            client.contains(&format!(
+                "  body: ReadableStream<Uint8Array> | AsyncIterable<{item}> | Iterable<{item}>"
+            )),
+            "{client}"
+        );
+        assert!(
+            client.contains("  body: iterableBody(\"text/event-stream\", encodeSseTextEvents),\n"),
+            "{client}"
+        );
+    }
+
+    #[test]
+    fn a_text_event_lifts_an_int64_id_declared_through_a_ref_or_a_composition() {
+        let id = json!({ "type": "integer", "format": "int64" });
+        let event = json!({ "type": "object", "required": ["data"], "properties": {
+            "data": { "type": "string" },
+            "id": { "type": "integer", "format": "int64" }
+        } });
+        for (name, components, item) in [
+            (
+                "ref",
+                json!({ "Event": event }),
+                json!({ "$ref": "#/components/schemas/Event" }),
+            ),
+            (
+                "allOf",
+                json!({ "Event": event }),
+                json!({ "allOf": [
+                    { "$ref": "#/components/schemas/Event" },
+                    { "type": "object", "properties": { "event": { "type": "string" } } }
+                ] }),
+            ),
+            (
+                "oneOf",
+                json!({}),
+                json!({ "oneOf": [
+                    { "type": "object", "required": ["data"], "properties": { "data": { "type": "string" }, "id": id } },
+                    { "type": "object", "required": ["data"], "properties": { "data": { "type": "string" }, "id": id, "event": { "type": "string" } } }
+                ] }),
+            ),
+            (
+                "a leaf branch",
+                json!({}),
+                json!({ "oneOf": [
+                    { "type": "string" },
+                    event
+                ] }),
+            ),
+            (
+                "a ref cycle",
+                json!({ "Event": { "allOf": [
+                    { "$ref": "#/components/schemas/Event" },
+                    event
+                ] } }),
+                json!({ "$ref": "#/components/schemas/Event" }),
+            ),
+            (
+                "a dropped property",
+                json!({}),
+                json!({ "type": "object", "required": ["data"], "properties": {
+                    "data": { "type": "string" },
+                    "extra": { "type": "integer", "format": "int64" }
+                } }),
+            ),
+        ] {
+            let (files, diagnostics, has_errors) =
+                compile_document(text_event_document(components, item), |config| {
+                    config.types.integer = IntegerRepresentation::Bigint
+                });
+            assert!(!has_errors, "{name}: {diagnostics:#?}");
+            assert!(diagnostics.is_empty(), "{name}: {diagnostics:#?}");
+            let client = &files
+                .iter()
+                .find(|file| file.relative_path == "client/operations/sendevents.ts")
+                .expect("operation client")
+                .content;
+            assert!(
+                client.contains(
+                    "  body: iterableBody(\"text/event-stream\", encodeSseTextEvents),\n"
+                ),
+                "{name}: {client}"
             );
+            if name == "ref" {
+                let types = &files
+                    .iter()
+                    .find(|file| file.relative_path == "types/operations/sendevents.ts")
+                    .expect("operation types")
+                    .content;
+                assert!(
+                    types.contains("import type { Event } from \"../components/event.js\";")
+                        && types.contains("AsyncIterable<(Event) & { data: string; event?: string; id?: string | number | boolean | bigint; retry?: number }>"),
+                    "{types}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_text_event_still_refuses_an_int64_its_data_event_or_retry_field_reaches() {
+        let int64 = json!({ "type": "integer", "format": "int64" });
+        let refusal = "request body 'text/event-stream': the item schema applies an int64 transform to the event's data, event or retry field, but each event is framed from its data, event, id and retry fields as text, where data and event are strings and retry a safe integer; set the integer representation back to number";
+        for (name, components, item) in [
+            (
+                "data",
+                json!({}),
+                json!({ "type": "object", "required": ["data"], "properties": { "data": int64 } }),
+            ),
+            (
+                "retry",
+                json!({}),
+                json!({ "type": "object", "required": ["data"], "properties": {
+                    "data": { "type": "string" },
+                    "id": int64,
+                    "retry": int64
+                } }),
+            ),
+            (
+                "event",
+                json!({}),
+                json!({ "type": "object", "required": ["data"], "properties": {
+                    "data": { "type": "string" },
+                    "event": int64
+                } }),
+            ),
+            (
+                "retry under a ref",
+                json!({ "Event": { "type": "object", "required": ["data"], "properties": {
+                    "data": { "type": "string" },
+                    "retry": int64
+                } } }),
+                json!({ "$ref": "#/components/schemas/Event" }),
+            ),
+            (
+                "retry under allOf",
+                json!({}),
+                json!({ "allOf": [
+                    { "type": "object", "required": ["data"], "properties": { "data": { "type": "string" } } },
+                    { "type": "object", "properties": { "retry": int64 } }
+                ] }),
+            ),
+            (
+                "retry in one oneOf branch",
+                json!({}),
+                json!({ "oneOf": [
+                    { "type": "object", "required": ["data"], "properties": { "data": { "type": "string" }, "id": int64 } },
+                    { "type": "object", "required": ["data"], "properties": { "data": { "type": "string" }, "retry": int64 } }
+                ] }),
+            ),
+        ] {
+            assert_eq!(
+                text_event_refusals(text_event_document(components, item)),
+                [refusal],
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_text_event_with_a_date_time_field_refuses_an_int64_id_but_not_a_date_time_alone() {
+        let id = json!({ "type": "integer", "format": "int64" });
+        let at = json!({ "type": "string", "format": "date-time" });
+        let date_time = "request body 'text/event-stream': the item schema applies a date/time transform, but each event is framed from its data, event, id and retry fields as text, where data and event are strings and retry a safe integer; set the representation back to string";
+        assert_eq!(
+            text_event_refusals(text_event_document(
+                json!({}),
+                json!({ "type": "object", "required": ["data"], "properties": {
+                    "data": { "type": "string" },
+                    "id": id,
+                    "at": at
+                } }),
+            )),
+            [date_time]
+        );
+        assert_eq!(
+            text_event_refusals(text_event_document(
+                json!({}),
+                json!({ "type": "object", "required": ["data"], "properties": {
+                    "data": { "type": "string" },
+                    "at": at
+                } }),
+            )),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_text_event_refuses_nothing_under_the_number_representation() {
+        let (_files, diagnostics, has_errors) = compile_document(
+            text_event_document(
+                json!({}),
+                json!({ "type": "object", "required": ["data"], "properties": {
+                    "data": { "type": "string" },
+                    "id": { "type": "integer", "format": "int64" },
+                    "retry": { "type": "integer", "format": "int64" }
+                } }),
+            ),
+            |_config| {},
+        );
+        assert!(!has_errors, "{diagnostics:#?}");
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    }
+}
+
+#[cfg(test)]
+mod slot_codec_tests {
+    use serde_json::{Value, json};
+
+    use super::tests::compile_document;
+    use crate::config::{DateTimeRepresentation, IntegerRepresentation, ResolvedConfig};
+    use crate::emit::GeneratedFile;
+
+    fn bigint_mode(config: &mut ResolvedConfig) {
+        config.types.integer = IntegerRepresentation::Bigint;
+    }
+
+    fn date_mode(config: &mut ResolvedConfig) {
+        config.types.date_time = DateTimeRepresentation::Date;
+    }
+
+    fn file<'files>(files: &'files [GeneratedFile], path: &str) -> &'files str {
+        let found = files.iter().find(|file| file.relative_path == path);
+        assert!(found.is_some(), "{path} is emitted");
+        found.map_or("", |file| file.content.as_str())
+    }
+
+    fn post(operation_id: &str, content: Value) -> Value {
+        json!({ "post": {
+            "operationId": operation_id,
+            "requestBody": { "required": true, "content": content },
+            "responses": { "204": { "description": "ok" } }
+        } })
+    }
+
+    /// Every request position whose part or item gets its own codec, each reaching an int64 and nothing else a codec converts.
+    fn slot_document() -> Value {
+        let counter = json!({ "type": "object", "properties": { "n": { "type": "integer", "format": "int64" } } });
+        let int64 = json!({ "type": "integer", "format": "int64" });
+        let choice = json!({ "anyOf": [int64, { "$ref": "#/components/schemas/Counter" }] });
+        json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "components": { "schemas": { "Counter": counter } },
+            "paths": {
+                "/named": post("postNamed", json!({ "multipart/form-data": {
+                    "schema": { "type": "object", "properties": {
+                        "meta": counter,
+                        "id": { "anyOf": [int64, counter] },
+                        "listed": choice,
+                        "ids": { "type": "array", "items": choice },
+                        "inner": { "type": "object", "properties": { "a": counter, "t": int64 } },
+                        "pos": { "type": "array", "prefixItems": [{ "$ref": "#/components/schemas/Counter" }, int64] }
+                    } },
+                    "encoding": {
+                        "listed": { "contentType": "application/json, text/plain" },
+                        "inner": { "contentType": "multipart/form-data", "encoding": { "a": { "contentType": "application/json" } } },
+                        "pos": { "contentType": "multipart/mixed", "prefixEncoding": [
+                            { "contentType": "application/json" },
+                            { "contentType": "text/plain" }
+                        ] }
+                    }
+                } })),
+                "/pos": post("postPos", json!({ "multipart/mixed": {
+                    "schema": { "type": "array", "prefixItems": [counter, int64], "items": counter }
+                } })),
+                "/form": post("postForm", json!({ "multipart/form-data": {
+                    "schema": { "type": "array", "prefixItems": [{
+                        "type": "object",
+                        "required": ["doc"],
+                        "properties": { "doc": { "$ref": "#/components/schemas/Counter" } }
+                    }] }
+                } })),
+                "/stream": post("postStream", json!({ "multipart/mixed": { "itemSchema": counter } })),
+                "/lines": post("postLines", json!({
+                    "application/jsonl": { "itemSchema": counter },
+                    "application/json-seq": { "itemSchema": { "$ref": "#/components/schemas/Counter" } }
+                })),
+                "/events": post("postEvents", json!({ "text/event-stream": { "itemSchema": {
+                    "type": "object",
+                    "properties": { "data": {
+                        "type": "string",
+                        "contentMediaType": "application/json",
+                        "contentSchema": { "$ref": "#/components/schemas/Counter" }
+                    } }
+                } } }))
+            }
+        })
+    }
+
+    #[test]
+    fn every_int64_part_or_item_the_operation_encoder_skips_gets_its_own_codec() {
+        let (files, diagnostics, has_errors) = compile_document(slot_document(), bigint_mode);
+        assert!(!has_errors, "{diagnostics:#?}");
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+
+        let named = file(&files, "client/operations/postnamed.ts");
+        for expected in [
+            "import { encodePostNamedInput, encodePostNamedInputPart0, encodePostNamedInputPart1, encodePostNamedInputPart2, encodePostNamedInputPart3, encodePostNamedInputPart4 } from \"../transform/operations/postnamed.js\";\n",
+            // A part sent by its value: the pair is its schema's, on each axis.
+            "export type PostNamedInputPart0 = bigint | {\n  n?: bigint;\n};\n",
+            "export type PostNamedInputPart0Wire = number | bigint | { readonly rawJSON: string } | {\n  n?: number | bigint | { readonly rawJSON: string };\n};\n",
+            // A field repeated by name is sent one part per item, so its pair is the item's.
+            "export type PostNamedInputPart2 = bigint | Counter;\n",
+            "export type PostNamedInputPart2Wire = number | bigint | { readonly rawJSON: string } | CounterWire;\n",
+            "export type PostNamedInputPart3 = {\n  n?: bigint;\n};\n",
+            "export type PostNamedInputPart4 = Counter;\n",
+            "export type PostNamedInputPart4Wire = CounterWire;\n",
+            // A field whose media are all JSON keeps converting through the operation encoder, and renders no member.
+            "    { name: \"meta\", required: false, repeated: false, wrapper: false, payload: \"json\", contentType: { kind: \"fixed\", value: \"application/json\" }, filename: false },\n",
+            "    { name: \"id\", required: false, repeated: false, wrapper: false, payload: \"text\", contentType: { kind: \"by-value\", text: \"text/plain\", json: \"application/json\" }, filename: false, encode: encodePostNamedInputPart0 },\n",
+            "    { name: \"listed\", required: false, repeated: false, wrapper: true, payload: \"json\", contentType: { kind: \"selected\", admitted: [\"application/json\", \"text/plain\"] }, payloads: [\"json\", \"text\"], filename: false, encode: encodePostNamedInputPart1 },\n",
+            "    { name: \"ids\", required: false, repeated: true, wrapper: false, payload: \"text\", contentType: { kind: \"by-value\", text: \"text/plain\", json: \"application/json\" }, filename: false, encode: encodePostNamedInputPart2 },\n",
+            // Inside a nested part, each JSON field or slot carries its codec and a text one none.
+            "    { name: \"inner\", required: false, repeated: false, wrapper: false, payload: \"multipart\", contentType: { kind: \"fixed\", value: \"multipart/form-data\" }, filename: false, nested: [{ name: \"a\", required: false, repeated: false, wrapper: false, payload: \"json\", contentType: { kind: \"fixed\", value: \"application/json\" }, filename: false, encode: encodePostNamedInputPart3 }, { name: \"t\", required: false, repeated: false, wrapper: false, payload: \"text\", contentType: { kind: \"fixed\", value: \"text/plain\" }, filename: false }] },\n",
+            "    { name: \"pos\", required: false, repeated: false, wrapper: false, payload: \"multipart\", contentType: { kind: \"fixed\", value: \"multipart/mixed\" }, filename: false, nested: { prefix: [{ naming: { kind: \"unnamed\" }, payload: \"json\", contentType: { kind: \"fixed\", value: \"application/json\" }, wrapper: false, encode: encodePostNamedInputPart4 }, { naming: { kind: \"unnamed\" }, payload: \"text\", contentType: { kind: \"fixed\", value: \"text/plain\" }, wrapper: false }], rest: null, required: 2 } },\n",
+            // A field the operation encoder does not convert keeps its application type on the wire axis.
+            "export type PostNamedInputWire = {\n  body: {\n    meta?: {\n      n?: number | bigint | { readonly rawJSON: string };\n    };\n    id?: bigint | {\n      n?: bigint;\n    };\n",
+        ] {
+            assert!(named.contains(expected), "{expected}\n{named}");
+        }
+        let named_codecs = file(&files, "client/transform/operations/postnamed.ts");
+        for expected in [
+            "import type { PostNamedInput, PostNamedInputPart0, PostNamedInputPart0Wire, PostNamedInputPart1, PostNamedInputPart1Wire, PostNamedInputPart2, PostNamedInputPart2Wire, PostNamedInputPart3, PostNamedInputPart3Wire, PostNamedInputPart4, PostNamedInputPart4Wire, PostNamedInputWire } from \"../../operations/postnamed.js\";\n",
+            "export function encodePostNamedInputPart0(value: PostNamedInputPart0, path: ApplicationPath = []): PostNamedInputPart0Wire {\n  return guarded(() => (typeof value === \"bigint\" ? encodeInt64(value, P2, path) : (typeof value === \"object\" && value !== null && !Array.isArray(value)) ? {\n    ...omit(value, \"n\"),\n    ...(value.n === undefined ? {} : { n: encodeInt64(value.n, P3, pushPath(path, \"n\")) }),\n  } : value), \"request\", P4);\n}\n",
+            "export function encodePostNamedInputPart2(value: PostNamedInputPart2, path: ApplicationPath = []): PostNamedInputPart2Wire {\n  return guarded(() => (typeof value === \"bigint\" ? encodeInt64(value, P7, path) : (typeof value === \"object\" && value !== null && !Array.isArray(value)) ? encodeCounter(value, path) : value), \"request\", P8);\n}\n",
+            "export function encodePostNamedInputPart4(value: PostNamedInputPart4, path: ApplicationPath = []): PostNamedInputPart4Wire {\n  return guarded(() => (encodeCounter(value, path)), \"request\", P11);\n}\n",
+        ] {
+            assert!(
+                named_codecs.contains(expected),
+                "{expected}\n{named_codecs}"
+            );
+        }
+        // The operation encoder no longer walks into the fields their own codecs convert.
+        assert!(!named_codecs.contains("value.body.inner"), "{named_codecs}");
+        assert!(!named_codecs.contains("value.body.id"), "{named_codecs}");
+
+        // A body encoded by position has no operation encoder, so its module holds only part codecs.
+        let positional = file(&files, "client/operations/postpos.ts");
+        assert!(
+            positional.contains("    prefix: [\n      { naming: { kind: \"unnamed\" }, payload: \"json\", contentType: { kind: \"fixed\", value: \"application/json\" }, wrapper: false, encode: encodePostPosInputPart0 },\n      { naming: { kind: \"unnamed\" }, payload: \"text\", contentType: { kind: \"fixed\", value: \"text/plain\" }, wrapper: false },\n    ],\n    rest: { naming: { kind: \"unnamed\" }, payload: \"json\", contentType: { kind: \"fixed\", value: \"application/json\" }, wrapper: false, encode: encodePostPosInputPart1 },\n"),
+            "{positional}"
+        );
+        let positional_codecs = file(&files, "client/transform/operations/postpos.ts");
+        assert!(
+            positional_codecs.contains("export function encodePostPosInputPart1(value: PostPosInputPart1, path: ApplicationPath = []): PostPosInputPart1Wire {\n  return guarded(() => ({\n    ...omit(value, \"n\"),\n    ...(value.n === undefined ? {} : { n: encodeInt64(value.n, P2, pushPath(path, \"n\")) }),\n  }), \"request\", P3);\n}\n"),
+            "{positional_codecs}"
+        );
+        assert!(
+            !positional_codecs.contains("encodePostPosInput("),
+            "{positional_codecs}"
+        );
+
+        // A named slot of array-modelled form data converts its member's value.
+        let form = file(&files, "client/operations/postform.ts");
+        assert!(
+            form.contains("export type PostFormInputPart0 = Counter;\n"),
+            "{form}"
+        );
+        assert!(
+            form.contains("      { naming: { kind: \"named\", name: \"doc\" }, payload: \"json\", contentType: { kind: \"fixed\", value: \"application/json\" }, wrapper: false, encode: encodePostFormInputPart0 },\n"),
+            "{form}"
+        );
+
+        let stream = file(&files, "client/operations/poststream.ts");
+        assert!(
+            stream.contains("multipartStreamBody(\"multipart/mixed\", { naming: { kind: \"unnamed\" }, payload: \"json\", contentType: { kind: \"fixed\", value: \"application/json\" }, wrapper: false, encode: encodePostStreamInputPart0 }, encodeMultipartStream)"),
+            "{stream}"
+        );
+
+        // Each discriminated arm numbers its item codec in plan order, and the item is typed on the application axis.
+        let lines = file(&files, "client/operations/postlines.ts");
+        for expected in [
+            "    [\"application/json-seq\", iterableBody(\"application/json-seq\", encodeJsonSeq, encodePostLinesInputItem0)],\n",
+            "    [\"application/jsonl\", iterableBody(\"application/jsonl\", encodeJsonLines, encodePostLinesInputItem1)],\n",
+            "body: ReadableStream<Uint8Array> | AsyncIterable<Counter> | Iterable<Counter> }",
+            "export type PostLinesInputItem0 = Counter;\n",
+            "export type PostLinesInputItem0Wire = CounterWire;\n",
+            "export type PostLinesInputItem1Wire = {\n  n?: number | bigint | { readonly rawJSON: string };\n};\n",
+        ] {
+            assert!(lines.contains(expected), "{expected}\n{lines}");
+        }
+        assert!(
+            file(&files, "types/operations/postlines.ts").contains(
+                "  body: ReadableStream<Uint8Array> | AsyncIterable<{\n    n?: bigint;\n  }> | Iterable<{\n    n?: bigint;\n  }>;\n"
+            ),
+            "{}",
+            file(&files, "types/operations/postlines.ts")
+        );
+        assert!(
+            file(&files, "client/transform/operations/postlines.ts").contains("export function encodePostLinesInputItem0(value: PostLinesInputItem0, path: ApplicationPath = []): PostLinesInputItem0Wire {\n  return guarded(() => (encodeCounter(value, path)), \"request\", P0);\n}\n"),
+            "{}",
+            file(&files, "client/transform/operations/postlines.ts")
+        );
+
+        // An event's codec converts its data.
+        let events = file(&files, "client/operations/postevents.ts");
+        for expected in [
+            "iterableBody(\"text/event-stream\", encodeSseEvents, encodePostEventsInputEvent0)",
+            "export type PostEventsInputEvent0 = Counter;\n",
+            "export type PostEventsInputEvent0Wire = CounterWire;\n",
+            "AsyncIterable<SseEvent<Counter>> | Iterable<SseEvent<Counter>>",
+        ] {
+            assert!(events.contains(expected), "{expected}\n{events}");
+        }
+    }
+
+    #[test]
+    fn no_part_or_item_codec_is_planned_where_no_int64_is_converted() {
+        for mode in [
+            (|_: &mut ResolvedConfig| {}) as fn(&mut ResolvedConfig),
+            date_mode,
+        ] {
+            let (files, diagnostics, has_errors) = compile_document(slot_document(), mode);
+            assert!(!has_errors, "{diagnostics:#?}");
+            for file in files
+                .iter()
+                .filter(|file| file.relative_path.starts_with("client/"))
+            {
+                assert!(!file.content.contains("encode: encode"), "{}", file.content);
+                assert!(!file.content.contains("InputPart"), "{}", file.content);
+            }
+            assert!(
+                file(&files, "client/operations/postlines.ts")
+                    .contains("iterableBody(\"application/jsonl\", encodeJsonLines)]"),
+            );
+            assert!(
+                file(&files, "client/operations/postevents.ts")
+                    .contains("iterableBody(\"text/event-stream\", encodeSseEvents),\n"),
+            );
+        }
+    }
+
+    #[test]
+    fn a_styled_int64_part_is_written_as_text_and_plans_no_codec() {
+        let int64 = json!({ "type": "integer", "format": "int64" });
+        let counter = json!({ "type": "object", "properties": { "n": int64 } });
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": { "/styled": post("postStyled", json!({ "multipart/form-data": {
+                "schema": { "type": "object", "properties": {
+                    "inner": { "type": "object", "properties": {
+                        "a": counter,
+                        "id": int64,
+                        "ids": { "type": "array", "items": int64 }
+                    } }
+                } },
+                "encoding": { "inner": {
+                    "contentType": "multipart/form-data",
+                    "encoding": {
+                        "a": { "contentType": "application/json" },
+                        "id": { "style": "form" },
+                        "ids": { "style": "form" }
+                    }
+                } }
+            } })) }
+        });
+        let (files, diagnostics, has_errors) = compile_document(document, bigint_mode);
+        assert!(!has_errors, "{diagnostics:#?}");
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let client = file(&files, "client/operations/poststyled.ts");
+        assert!(
+            client.contains("nested: [{ name: \"a\", required: false, repeated: false, wrapper: false, payload: \"json\", contentType: { kind: \"fixed\", value: \"application/json\" }, filename: false, encode: encodePostStyledInputPart0 }, { name: \"id\", required: false, repeated: false, wrapper: false, payload: \"text\", contentType: { kind: \"none\" }, filename: false }, { name: \"ids\", required: false, repeated: true, wrapper: false, payload: \"text\", contentType: { kind: \"none\" }, filename: false }] },\n"),
+            "{client}"
+        );
+        assert!(!client.contains("InputPart1"), "{client}");
+    }
+
+    #[test]
+    fn a_date_time_only_mixed_part_or_sequence_item_still_generates() {
+        let date = json!({ "type": "string", "format": "date-time" });
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": {
+                "/named": post("postNamed", json!({ "multipart/form-data": {
+                    "schema": { "type": "object", "properties": {
+                        "at": { "anyOf": [date, { "type": "object", "properties": { "at": date } }] }
+                    } }
+                } })),
+                "/lines": post("postLines", json!({ "application/jsonl": {
+                    "itemSchema": { "type": "object", "properties": { "at": date } }
+                } }))
+            }
+        });
+        let (files, diagnostics, has_errors) = compile_document(document, |config| {
+            date_mode(config);
+            bigint_mode(config);
+        });
+        assert!(!has_errors, "{diagnostics:#?}");
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        // The item converts nothing, so it keeps its wire type.
+        let lines = file(&files, "client/operations/postlines.ts");
+        assert!(
+            lines.contains("AsyncIterable<{\n    at?: string;\n  }>"),
+            "{lines}"
+        );
+        assert!(
+            lines.contains("iterableBody(\"application/jsonl\", encodeJsonLines)"),
+            "{lines}"
+        );
+        assert!(
+            !file(&files, "client/operations/postnamed.ts").contains("encode: encode"),
+            "{}",
+            file(&files, "client/operations/postnamed.ts")
+        );
+    }
+
+    #[test]
+    fn a_nullable_slot_types_its_wire_side_with_the_null_its_codec_returns() {
+        let int64 = json!({ "type": "integer", "format": "int64" });
+        let nullable = json!({ "type": ["integer", "null"], "format": "int64" });
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": {
+                "/pos": post("postPos", json!({ "multipart/mixed": {
+                    "schema": { "type": "array", "prefixItems": [int64], "items": nullable },
+                    "prefixEncoding": [{ "contentType": "application/json" }],
+                    "itemEncoding": { "contentType": "application/json" }
+                } })),
+                "/str": post("postStr", json!({ "multipart/mixed": {
+                    "itemSchema": nullable,
+                    "itemEncoding": { "contentType": "application/json" }
+                } })),
+                "/obj": post("postObj", json!({ "multipart/mixed": {
+                    "itemSchema": { "type": ["object", "null"], "properties": { "id": int64 } }
+                } }))
+            }
+        });
+        let (files, diagnostics, has_errors) = compile_document(document, bigint_mode);
+        assert!(!has_errors, "{diagnostics:#?}");
+        // The runtime refuses a null part before its codec runs, so the application side keeps excluding it, while the codec's own walk returns the null its schema admits.
+        let positional = file(&files, "client/operations/postpos.ts");
+        for expected in [
+            "export type PostPosInputPart0 = bigint;\n",
+            "export type PostPosInputPart0Wire = number | bigint | { readonly rawJSON: string };\n",
+            "export type PostPosInputPart1 = NonNullable<bigint | null>;\n",
+            "export type PostPosInputPart1Wire = number | bigint | { readonly rawJSON: string } | null;\n",
+        ] {
+            assert!(positional.contains(expected), "{expected}\n{positional}");
+        }
+        let stream = file(&files, "client/operations/poststr.ts");
+        for expected in [
+            "export type PostStrInputPart0 = NonNullable<bigint | null>;\n",
+            "export type PostStrInputPart0Wire = number | bigint | { readonly rawJSON: string } | null;\n",
+        ] {
+            assert!(stream.contains(expected), "{expected}\n{stream}");
+        }
+        let object = file(&files, "client/operations/postobj.ts");
+        for expected in [
+            "export type PostObjInputPart0 = NonNullable<{\n  id?: bigint;\n} | null>;\n",
+            "export type PostObjInputPart0Wire = {\n  id?: number | bigint | { readonly rawJSON: string };\n} | null;\n",
+        ] {
+            assert!(object.contains(expected), "{expected}\n{object}");
+        }
+        assert!(
+            file(&files, "client/transform/operations/postobj.ts").contains(
+                "export function encodePostObjInputPart0(value: PostObjInputPart0, path: ApplicationPath = []): PostObjInputPart0Wire {\n  return guarded(() => (value === null ? null : {\n"
+            ),
+            "{}",
+            file(&files, "client/transform/operations/postobj.ts")
+        );
+    }
+
+    #[test]
+    fn a_component_named_like_a_part_pair_is_aliased_in_both_modules() {
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "components": { "schemas": { "PostFormInputPart0": {
+                "type": "object",
+                "properties": { "n": { "type": "integer", "format": "int64" } }
+            } } },
+            "paths": { "/form": post("postForm", json!({ "multipart/mixed": {
+                "schema": { "type": "array", "prefixItems": [{ "$ref": "#/components/schemas/PostFormInputPart0" }] }
+            } })) }
+        });
+        let (files, diagnostics, has_errors) = compile_document(document, bigint_mode);
+        assert!(!has_errors, "{diagnostics:#?}");
+        let client = file(&files, "client/operations/postform.ts");
+        for expected in [
+            "import type { PostFormInputPart0 as PostFormInputPart0Body, PostFormInputPart0Wire as PostFormInputPart0WireBody } from \"../../types/components/postforminputpart0.js\";\n",
+            "export type PostFormInputPart0 = PostFormInputPart0Body;\n",
+            "export type PostFormInputPart0Wire = PostFormInputPart0WireBody;\n",
+        ] {
+            assert!(client.contains(expected), "{expected}\n{client}");
+        }
+        let codecs = file(&files, "client/transform/operations/postform.ts");
+        for expected in [
+            "import { encodePostFormInputPart0 as encodePostFormInputPart0Body } from \"../components/postforminputpart0.js\";\n",
+            "export function encodePostFormInputPart0(value: PostFormInputPart0, path: ApplicationPath = []): PostFormInputPart0Wire {\n  return guarded(() => (encodePostFormInputPart0Body(value, path)), \"request\", P0);\n}\n",
+        ] {
+            assert!(codecs.contains(expected), "{expected}\n{codecs}");
         }
     }
 }
@@ -10032,6 +10973,395 @@ mod scalar_codec_tests {
             [
                 "a content-type-discriminated request body mixes media ranges with multiple arms, so its string contentType cannot select one date/time and int64 conversion; use concrete media types, or set the representation back to string and set the integer representation back to number"
             ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod response_part_codec_tests {
+    use serde_json::{Value, json};
+
+    use super::tests::compile_document;
+    use crate::config::{DateTimeRepresentation, IntegerRepresentation, ResolvedConfig};
+    use crate::emit::GeneratedFile;
+
+    fn bigint_mode(config: &mut ResolvedConfig) {
+        config.types.integer = IntegerRepresentation::Bigint;
+    }
+
+    fn date_and_bigint_mode(config: &mut ResolvedConfig) {
+        config.types.date_time = DateTimeRepresentation::Date;
+        bigint_mode(config);
+    }
+
+    fn file<'files>(files: &'files [GeneratedFile], path: &str) -> &'files str {
+        let found = files.iter().find(|file| file.relative_path == path);
+        assert!(found.is_some(), "{path} is emitted");
+        found.map_or("", |file| file.content.as_str())
+    }
+
+    fn refused(diagnostics: &[crate::diag::Diagnostic]) -> Vec<&str> {
+        diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == "OASTS4302")
+            .map(|diagnostic| diagnostic.message.as_str())
+            .collect()
+    }
+
+    fn get(operation_id: &str, media: &str, content: Value) -> Value {
+        json!({ "get": {
+            "operationId": operation_id,
+            "responses": { "200": { "description": "ok", "content": { media: content } } }
+        } })
+    }
+
+    fn document(paths: Value) -> Value {
+        json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": paths
+        })
+    }
+
+    /// `n` is an int64 and `x` a plain `type: number`, so a revive codec reads the exact token at `n` alone.
+    fn counter() -> Value {
+        json!({ "type": "object", "properties": {
+            "n": { "type": "integer", "format": "int64" },
+            "x": { "type": "number" }
+        } })
+    }
+
+    /// Every buffered multipart position a JSON part decodes in: by name, repeated by name, under `additional`, by position in the prefix and the rest, and nested.
+    fn parts_document() -> Value {
+        document(json!({
+            "/tally": get("readTally", "multipart/form-data", json!({
+                "schema": { "type": "object", "properties": {
+                    "doc": counter(),
+                    "docs": { "type": "array", "items": counter() },
+                    "label": { "type": "string" }
+                } },
+                "encoding": {
+                    "doc": { "contentType": "application/json" },
+                    "docs": { "contentType": "application/json" }
+                }
+            })),
+            "/extra": get("readExtra", "multipart/form-data", json!({
+                "schema": { "type": "object", "additionalProperties": counter() }
+            })),
+            "/pos": get("readPos", "multipart/mixed", json!({
+                "schema": {
+                    "type": "array",
+                    "prefixItems": [
+                        counter(),
+                        { "type": "object", "properties": { "inner": counter(), "t": { "type": "string" } } }
+                    ],
+                    "items": counter()
+                },
+                "prefixEncoding": [
+                    { "contentType": "application/json" },
+                    { "contentType": "multipart/form-data", "encoding": { "inner": { "contentType": "application/json" } } }
+                ],
+                "itemEncoding": { "contentType": "application/json" }
+            }))
+        }))
+    }
+
+    #[test]
+    fn every_buffered_json_part_reaching_an_int64_gets_a_hook_and_its_entry_the_reviver() {
+        let (files, diagnostics, has_errors) = compile_document(parts_document(), bigint_mode);
+        assert!(!has_errors, "{diagnostics:#?}");
+        assert!(refused(&diagnostics).is_empty(), "{diagnostics:#?}");
+
+        let tally = file(&files, "client/operations/readtally.ts");
+        for expected in [
+            "import { decodeReadTallyResponse200Part0, decodeReadTallyResponse200Part1, reviveReadTallyResponse200Part0, reviveReadTallyResponse200Part1 } from \"../transform/operations/readtally.js\";\n",
+            "import { losslessInt64Reviver as $losslessInt64Reviver } from \"../transform/runtime.js\";\n",
+            "export type ReadTallyResponse200Part0 = {\n  n?: bigint;\n  x?: number;\n};\n",
+            "export type ReadTallyResponse200Part0Wire = {\n  n?: number | bigint | { readonly rawJSON: string };\n  x?: number;\n};\n",
+            "export type ReadTallyResponse200Part1 = {\n  n?: bigint;\n  x?: number;\n};\n",
+            "function checkReadTallyResponse200Part0(data: ReadTallyResponse200Part0Wire, lossless: unknown): unknown {\n  return decodeReadTallyResponse200Part0(reviveReadTallyResponse200Part0(data, lossless));\n}\n",
+            "function checkReadTallyResponse200Part1(data: ReadTallyResponse200Part1Wire, lossless: unknown): unknown {\n  return decodeReadTallyResponse200Part1(reviveReadTallyResponse200Part1(data, lossless));\n}\n",
+            "media: [[\"multipart/form-data\", { decode: decodeMultipartResponse, plan: { parts: [{ name: \"doc\", payload: \"json\", repeated: false, hook: checkReadTallyResponse200Part0 }, { name: \"docs\", payload: \"json\", repeated: true, hook: checkReadTallyResponse200Part1 }, { name: \"label\", payload: \"text\", repeated: false }], additional: { payload: \"wire\", repeated: false } }, lossless: $losslessInt64Reviver }]]",
+        ] {
+            assert!(tally.contains(expected), "{expected}\n{tally}");
+        }
+        let tally_codecs = file(&files, "client/transform/operations/readtally.ts");
+        for expected in [
+            "export function decodeReadTallyResponse200Part0(value: ReadTallyResponse200Part0Wire, path: ApplicationPath = []): ReadTallyResponse200Part0 {\n",
+            // The repeated part's codec converts one occurrence, the array's item.
+            "export function reviveReadTallyResponse200Part1(value: ReadTallyResponse200Part1Wire, lossless: unknown, path: ApplicationPath = []): ReadTallyResponse200Part1Wire {\n  return guarded(() => (withLosslessJson(lossless, () => ({\n    ...omit(value, \"n\"),\n    ...(value.n === undefined ? {} : { n: losslessInt64(pushPath(path, \"n\")) }),\n  }))), \"response\", P5);\n}\n",
+        ] {
+            assert!(
+                tally_codecs.contains(expected),
+                "{expected}\n{tally_codecs}"
+            );
+        }
+
+        assert!(
+            file(&files, "client/operations/readextra.ts").contains(
+                "{ decode: decodeMultipartResponse, plan: { parts: [], additional: { payload: \"json\", repeated: false, hook: checkReadExtraResponse200Part0 } }, lossless: $losslessInt64Reviver }"
+            )
+        );
+        let pos = file(&files, "client/operations/readpos.ts");
+        assert!(
+            pos.contains(
+                "{ decodeParts: decodePositionalMultipartResponse, plan: { prefix: [{ naming: { kind: \"unnamed\" }, payload: \"json\", hook: checkReadPosResponse200Part0 }, { naming: { kind: \"unnamed\" }, payload: \"multipart\", nested: { parts: [{ name: \"inner\", payload: \"json\", repeated: false, hook: checkReadPosResponse200Part1 }, { name: \"t\", payload: \"text\", repeated: false }], additional: { payload: \"wire\", repeated: false } } }], rest: { naming: { kind: \"unnamed\" }, payload: \"json\", hook: checkReadPosResponse200Part2 }, required: 2 }, lossless: $losslessInt64Reviver }"
+            ),
+            "{pos}"
+        );
+        assert!(
+            file(&files, "client/transform/operations/readpos.ts").contains(
+                "export function reviveReadPosResponse200Part2(value: ReadPosResponse200Part2Wire, lossless: unknown, path: ApplicationPath = []): ReadPosResponse200Part2Wire {\n"
+            )
+        );
+        // The payload type the types artifact declares does not move.
+        assert!(
+            file(&files, "types/operations/readtally.ts")
+                .contains("export type ReadTallyResponse200 = unknown;\n")
+        );
+    }
+
+    #[test]
+    fn the_pre_conversion_result_carries_hooked_parts_as_the_caller_sees_them() {
+        // A converting JSON error body makes the module declare the pre-conversion union `execute` returns, whose multipart arm the hook has already converted.
+        let (files, diagnostics, has_errors) = compile_document(
+            document(json!({
+                "/a": { "get": {
+                    "operationId": "readA",
+                    "responses": {
+                        "200": { "description": "ok", "content": { "multipart/form-data": {
+                            "schema": { "type": "object", "properties": { "doc": counter() } },
+                            "encoding": { "doc": { "contentType": "application/json" } }
+                        } } },
+                        "400": { "description": "bad", "content": { "application/json": { "schema": counter() } } }
+                    }
+                } }
+            })),
+            bigint_mode,
+        );
+        assert!(!has_errors, "{diagnostics:#?}");
+        let client = file(&files, "client/operations/reada.ts");
+        let wire = client
+            .split_once("export type ReadAResultWire =")
+            .map(|(_, wire)| wire);
+        assert!(
+            wire.is_some_and(|wire| wire.starts_with(
+                "\n  | { outcome: 200; ok: true; status: 200; data: {\n    doc?: {\n      n?: bigint;\n      x?: number;\n    };\n"
+            )),
+            "{client}"
+        );
+    }
+
+    #[test]
+    fn a_component_named_like_a_part_codec_is_imported_under_an_alias() {
+        // The module declares the pair `ReadAResponse200Part0` for the hooked part, so a component of that name the part references gives way.
+        let mut document = document(json!({
+            "/a": get("readA", "multipart/form-data", json!({
+                "schema": { "type": "object", "properties": {
+                    "doc": { "$ref": "#/components/schemas/ReadAResponse200Part0" }
+                } },
+                "encoding": { "doc": { "contentType": "application/json" } }
+            }))
+        }));
+        document["components"] = json!({ "schemas": { "ReadAResponse200Part0": counter() } });
+        let (files, diagnostics, has_errors) = compile_document(document, bigint_mode);
+        assert!(!has_errors, "{diagnostics:#?}");
+        let client = file(&files, "client/operations/reada.ts");
+        assert!(
+            client.contains("import type { ReadAResponse200Part0 as ReadAResponse200Part0Body, ReadAResponse200Part0Wire as ReadAResponse200Part0WireBody } from \"../../types/components/readaresponse200part0.js\";\n"),
+            "{client}"
+        );
+    }
+
+    #[test]
+    fn a_selected_part_whose_media_include_no_text_revives_its_json_and_one_with_text_is_refused() {
+        let int64 = json!({ "type": "integer", "format": "int64" });
+        let selected = |schema: Value, content_type: &str| {
+            document(json!({
+                "/a": get("readA", "multipart/mixed", json!({
+                    "schema": { "type": "array", "prefixItems": [schema], "items": false },
+                    "prefixEncoding": [{ "contentType": content_type }]
+                }))
+            }))
+        };
+        // No media is text, so no text arrives to round an unsafe integer and the hook revives the JSON side; the union still fails on its own conversion, which is the only error.
+        let (files, diagnostics, has_errors) = compile_document(
+            selected(
+                json!({ "anyOf": [int64, {}] }),
+                "application/json, image/png",
+            ),
+            bigint_mode,
+        );
+        assert!(has_errors, "{diagnostics:#?}");
+        assert!(refused(&diagnostics).is_empty(), "{diagnostics:#?}");
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:#?}");
+        assert!(
+            diagnostics[0]
+                .message
+                .starts_with("branches 0 and 1 of this union convert int64 values differently"),
+            "{diagnostics:#?}"
+        );
+        let client = file(&files, "client/operations/reada.ts");
+        assert!(
+            client.contains("payload: \"selected\", admitted: [\"application/json\", \"image/png\"], payloads: [\"json\", \"binary\"], hook: checkReadAResponse200Part0 }"),
+            "{client}"
+        );
+        // A text media the part may arrive under reads an open string beside the int64 as that string, which keeps no int64 exact.
+        let (_files, diagnostics, has_errors) = compile_document(
+            selected(
+                json!({ "anyOf": [int64, { "type": "string" }] }),
+                "application/json, text/plain",
+            ),
+            bigint_mode,
+        );
+        assert!(has_errors, "{diagnostics:#?}");
+        assert_eq!(
+            refused(&diagnostics),
+            [
+                "response '200' entry 'multipart/mixed' applies an int64 transform, but its payload is the array its parts decode to rather than the shape its schema renders, and no emitted codec converts that array; set the integer representation back to number"
+            ],
+            "{diagnostics:#?}"
+        );
+    }
+
+    #[test]
+    fn no_hook_or_reviver_is_rendered_where_no_part_converts_an_int64() {
+        let (files, diagnostics, has_errors) =
+            compile_document(parts_document(), |_config: &mut ResolvedConfig| {});
+        assert!(!has_errors, "{diagnostics:#?}");
+        for base in ["readtally", "readextra", "readpos"] {
+            let client = file(&files, &format!("client/operations/{base}.ts"));
+            assert!(!client.contains("hook:"), "{client}");
+            assert!(!client.contains("losslessInt64Reviver"), "{client}");
+        }
+    }
+
+    #[test]
+    fn a_buffered_part_refusal_names_an_int64_only_where_no_hook_could_decode_it() {
+        let int64 = json!({ "type": "integer", "format": "int64" });
+        // A text media reads a part admitting a free string as that string, so its digits never reach the hook.
+        let (_files, diagnostics, has_errors) = compile_document(
+            document(json!({
+                "/tally": get("readTally", "multipart/form-data", json!({
+                    "schema": { "type": "object", "properties": {
+                        "free": { "anyOf": [int64, { "type": "string" }] }
+                    } },
+                    "encoding": { "free": { "contentType": "application/json, text/plain" } }
+                }))
+            })),
+            bigint_mode,
+        );
+        assert!(has_errors, "{diagnostics:#?}");
+        assert_eq!(
+            refused(&diagnostics),
+            [
+                "response '200' entry 'multipart/form-data' applies an int64 transform, but its payload is the object its parts decode to rather than the shape its schema renders, and no emitted codec converts that object; set the integer representation back to number"
+            ],
+        );
+
+        // A JSON part reaching a date/time keeps no hook and is refused for the date/time alone, since its int64 would convert without it, and a nested part is refused through the part of its own body.
+        let (_files, diagnostics, has_errors) = compile_document(
+            document(json!({
+                "/pos": get("readPos", "multipart/mixed", json!({
+                    "schema": { "type": "array", "prefixItems": [{ "type": "object", "properties": {
+                        "inner": { "type": "object", "properties": {
+                            "n": int64,
+                            "at": { "type": "string", "format": "date-time" }
+                        } }
+                    } }] },
+                    "prefixEncoding": [{ "contentType": "multipart/form-data", "encoding": { "inner": { "contentType": "application/json" } } }]
+                }))
+            })),
+            date_and_bigint_mode,
+        );
+        assert!(has_errors, "{diagnostics:#?}");
+        assert_eq!(
+            refused(&diagnostics),
+            [
+                "response '200' entry 'multipart/mixed' applies a date/time transform, but its payload is the array its parts decode to rather than the shape its schema renders, and no emitted codec converts that array; set the representation back to string"
+            ],
+        );
+
+        // A part whose text media reads its digits as a free string loses its int64 whatever happens to the date/time beside it, so the refusal names both.
+        let (_files, diagnostics, has_errors) = compile_document(
+            document(json!({
+                "/tally": get("readTally", "multipart/form-data", json!({
+                    "schema": { "type": "object", "properties": {
+                        "free": { "anyOf": [int64, { "type": "string" }, { "type": "object", "properties": {
+                            "at": { "type": "string", "format": "date-time" }
+                        } }] }
+                    } },
+                    "encoding": { "free": { "contentType": "application/json, text/plain" } }
+                }))
+            })),
+            date_and_bigint_mode,
+        );
+        assert!(has_errors, "{diagnostics:#?}");
+        assert_eq!(
+            refused(&diagnostics),
+            [
+                "response '200' entry 'multipart/form-data' applies a date/time transform and an int64 transform, but its payload is the object its parts decode to rather than the shape its schema renders, and no emitted codec converts that object; set the representation back to string and set the integer representation back to number"
+            ],
+        );
+    }
+
+    #[test]
+    fn a_part_admitting_an_object_beside_an_int64_reads_its_text_as_the_int64_its_digits_spell() {
+        let (files, diagnostics, has_errors) = compile_document(
+            document(json!({
+                "/tally": get("readTally", "multipart/form-data", json!({
+                    "schema": { "type": "object", "properties": {
+                        "either": { "anyOf": [
+                            { "type": "integer", "format": "int64" },
+                            { "type": "object", "properties": { "s": { "type": "string" } } }
+                        ] }
+                    } },
+                    "encoding": { "either": { "contentType": "application/json, text/plain" } }
+                }))
+            })),
+            bigint_mode,
+        );
+        assert!(!has_errors, "{diagnostics:#?}");
+        assert!(refused(&diagnostics).is_empty(), "{diagnostics:#?}");
+        let client = file(&files, "client/operations/readtally.ts");
+        assert!(
+            client.contains(
+                "{ name: \"either\", payload: \"selected\", admitted: [\"application/json\", \"text/plain\"], payloads: [\"json\", \"text\"], scalar: \"int64\", repeated: false, hook: checkReadTallyResponse200Part0 }"
+            ),
+            "{client}"
+        );
+    }
+
+    #[test]
+    fn a_positional_int64_part_mixing_json_and_text_names_the_int64_its_digits_spell() {
+        let int64 = json!({ "type": "integer", "format": "int64" });
+        let selected = json!({ "contentType": "application/json, text/plain" });
+        let (files, diagnostics, has_errors) = compile_document(
+            document(json!({
+                "/pos": get("readPos", "multipart/mixed", json!({
+                    "schema": { "type": "array", "prefixItems": [
+                        int64,
+                        { "anyOf": [int64, { "enum": ["auto"] }] },
+                        { "type": "number" }
+                    ] },
+                    "prefixEncoding": [selected, selected, selected]
+                }))
+            })),
+            bigint_mode,
+        );
+        assert!(!has_errors, "{diagnostics:#?}");
+        let client = file(&files, "client/operations/readpos.ts");
+        for expected in [
+            " An int64 or boolean part whose media mix JSON and text decodes under the declared media its Content-Type matches, a JSON media as JSON and any other as the int64 its digits spell or the boolean its text spells, and one matching none of them fails the decode.",
+            " A part admitting an int64 or boolean and a closed set of strings whose media mix JSON and text decodes under the declared media its Content-Type matches, a JSON media as JSON and any other as the int64 its digits spell or the boolean its text spells or else as its text, except the text null, which fails the decode unless it is one of the part's strings, and one matching none of them fails the decode.",
+            // A part whose number is a JavaScript number keeps its note as it was.
+            " A number or boolean part whose media mix JSON and text decodes under the declared media its Content-Type matches, a JSON media as JSON and any other as the number or boolean its text spells, and one matching none of them fails the decode.",
+        ] {
+            assert!(client.contains(expected), "{expected}\n{client}");
+        }
+        assert!(
+            !client.contains("A part admitting a number or boolean and a closed set of strings"),
+            "{client}"
         );
     }
 }

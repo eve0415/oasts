@@ -311,7 +311,7 @@ await uploadTicks(transport, { body: ticks });
 ```
 
 An event whose `data` stays text is typed by its item schema joined with `{ data: string; event?: string; id?: string; retry?: number }`, the fields the encoder frames, so an event without a string `data` does not type-check even where the item schema leaves `data` optional.
-Where the item schema types the `id`, the join takes `id?: string | number | boolean | bigint` instead, so the `id` takes the schema's type less a `null` it admits, and the encoder writes a number, boolean or bigint `id` as its text and refuses `NaN` and the infinities.
+Where the item schema types the `id`, the join takes `id?: string | number | boolean | bigint` instead, so the `id` takes the schema's type less a `null` it admits, an `int64` under [`types.integer: bigint`](#int64-under-bigint) included, and the encoder writes a number, boolean or bigint `id` as its text and refuses `NaN` and the infinities.
 An MSW resolver returning such events as a response's items takes the same type.
 
 A `ReadableStream` is sent untouched, and stays yours to cancel.
@@ -319,12 +319,14 @@ An iterable is read only as the body is read, which is `fetch` sending it unless
 An item that cannot be framed therefore errors the body `fetch` is already sending, and the result is the `network` outcome.
 A call that ends before `fetch` resolves, because the signal was aborted, a middleware threw or `fetch` rejected, closes the iterable by calling its iterator's `return()`, so a generator's `finally` runs if it had started.
 Once `fetch` resolves, the rest of the iterable is left to `fetch`.
-For the same reason items are typed and sent in their wire form: no per-item request validation or conversion runs.
+For the same reason items are sent as supplied, with no per-item request validation, and the only conversion is the one an `int64` takes under [`types.integer: bigint`](#int64-under-bigint).
 
 ### int64 under `bigint`
 
-`JSON.parse` cannot preserve an integer beyond the safe range, and request items are framed after dispatch without conversion, so a `bigint` never reaches the wire in its JSON form.
-Under [`types.integer: bigint`](/artifacts/types#integer-width), an item schema that reaches a `format: int64` is therefore refused with `OASTS4302`, on a JSON Lines or JSON text sequence response, on server-sent events whose `data` is JSON, and on a sequential request body.
+`JSON.parse` cannot preserve an integer beyond the safe range, so under [`types.integer: bigint`](/artifacts/types#integer-width) a JSON Lines or JSON text sequence response, and server-sent events whose `data` is JSON, parse each item a second time with a reviver that reads each number's source text, and only the item's int64 positions take the `bigint` that text spells: with `n` an int64 and `x` a `type: number`, the item `{"n":9007199254740993,"x":12345678901234567890}` yields `{ n: 9007199254740993n, x: 12345678901234567000 }`.
+On a runtime whose `JSON.parse` gives a reviver no source text, an unsafe int64 fails the stream at its item, with a `TransformError` of code `invalid-wire-value` as the cause, rather than rounding.
+A JSON Lines, JSON text sequence or server-sent events JSON request item takes a `bigint` at its int64 positions and is converted before it is framed, so `JSON.stringify` writes the exact digits and a `type: number` beside them stays a `number`; a value its codec cannot convert errors the body `fetch` is already sending, and the call ends with the `network` outcome.
+A server-sent events request event whose `data` is text takes a `bigint` `id` that the encoder writes as its digits, while an int64 in its `data`, `event` or `retry` is refused with `OASTS4302`, because the encoder writes those only as a string or a safe integer, as is a date/time conversion in the items of any sequential request body.
 
 ### Media Type Object references
 
@@ -454,7 +456,7 @@ Each of these fails the stream with a `SequenceStreamFailure` after the parts be
 
 With response validation on, each part is checked as it is yielded, after a number or boolean text part converts and before its headers wrap it, where every media type its Encoding Object admits is JSON or `text/*`; a part that may arrive as bytes is never checked.
 Under a date/time representation such a part converts as it is yielded where it decodes as written, a part under each JSON media type it admits as JSON and under each `text/*` one as text, with no other media type admitted, so a string part listed as `application/json, text/plain` converts whichever it arrives under, and so does a part admitting a string and an object, which decodes as text under its `text/*` media types and as JSON under `application/json`, while an object part listed so, which decodes as JSON under both, does not; any other part stream reaching a converting schema is refused with `OASTS4302`.
-Under [`types.integer: bigint`](/artifacts/types#integer-width) a text part whose number is a `format: int64` yields the `bigint` its digits spell, as [a part by name](/artifacts/client#multipart-parts) decodes, and a part stream reaching an int64 any other way, through a JSON part or a text part whose strings are open, is refused with `OASTS4302`.
+Under [`types.integer: bigint`](/artifacts/types#integer-width) a text part whose number is a `format: int64` yields the `bigint` its digits spell, as [a part by name](/artifacts/client#multipart-parts) decodes, a JSON part yields the `bigint` at each of its int64 positions, parsed a second time as a JSON Lines item is, and a part stream reaching an int64 through a text part whose strings are open is refused with `OASTS4302`.
 A part admitting a number beside a `date-time` string, such as `anyOf: [integer, {type: string, format: date-time}]`, yields a number for a text that spells one and converts any other text as a date-time, so under `types.dateTime: date` the text `5` yields `5` and `2024-01-02T03:04:05Z` yields a `Date`.
 Breaking out of the loop and aborting the signal cancel the body as for any stream.
 
@@ -484,7 +486,7 @@ A `ReadableStream` of parts is read as a source of parts too, unlike a sequentia
 The client frames the parts under a random boundary, `oxb-` followed by 32 lowercase hexadecimal digits, and sends each part only as the body is read, so no part is taken from the source before `fetch` reads it and a `Blob` is read only when its part is.
 A part that carries the boundary, a part missing a required header, a header value with a control character, a `NaN`, `Infinity` or `-Infinity` in a text part or a part header, `null` or bytes for a part sent [by its value](/artifacts/client#multipart-parts), and a source with no part at all, since a multipart body carries at least one (RFC 2046 §5.1.1), error the body `fetch` is already sending, so the call ends with the `network` outcome, as for [sequential items](#sending-items); an item schema that admits no part, such as `itemSchema: false`, or only `null`, under any media, gets an `OASTS5119` warning, since every call fails that way.
 A `ReadableStream` that another reader has locked fails the call with `request-encode`.
-Parts are sent as you supply them, with no request validation and no conversion beyond the `String(value)` a number or boolean text part is written as, so an item schema that a date/time or `bigint` representation would convert is refused with `OASTS4302`; a text part reaching a `format: int64` under [`types.integer: bigint`](/artifacts/types#integer-width) is the exception, taking a `bigint` sent as its digits.
+Parts are sent as you supply them, with no request validation and no conversion beyond the `String(value)` a number or boolean text part is written as, so an item schema that a date/time representation would convert is refused with `OASTS4302`; under [`types.integer: bigint`](/artifacts/types#integer-width) an int64 is the exception, since a text part takes a `bigint` sent as its digits and a JSON part has its int64 positions converted to exact digits before it is framed.
 
 A streamed body is sent with `duplex: "half"`, which the Fetch Standard requires for a request whose body is a stream, so it depends on the platform's `fetch` accepting a stream as a request body.
 Chromium-based browsers accept one from version 105 and hold the response until the body is sent ([Chrome for Developers, "Streaming requests with the fetch API"](https://developer.chrome.com/docs/capabilities/web-apis/fetch-streaming-requests)), and not every browser supports it ([MDN, `Request.duplex`](https://developer.mozilla.org/en-US/docs/Web/API/Request/duplex)), so feature-detect it before relying on it in a browser.

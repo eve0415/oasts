@@ -141,3 +141,203 @@ paths:
                   - type: integer
                     format: int64
                   - type: 'null'
+  /ledger:
+    get:
+      operationId: readLedger
+      responses:
+        '200':
+          description: The ledger, a JSON part beside a text part; a number sibling stays a number however long its token.
+          content:
+            multipart/form-data:
+              schema:
+                type: object
+                properties:
+                  entry:
+                    type: object
+                    properties:
+                      id:
+                        type: integer
+                        format: int64
+                      ratio:
+                        type: number
+                  count:
+                    type: integer
+                    format: int64
+  /batch:
+    get:
+      operationId: readBatch
+      responses:
+        '200':
+          description: JSON parts by position.
+          content:
+            multipart/mixed:
+              schema:
+                type: array
+                prefixItems:
+                  - type: object
+                    properties:
+                      id:
+                        type: integer
+                        format: int64
+                items:
+                  type: object
+                  properties:
+                    id:
+                      type: integer
+                      format: int64
+                    ratio:
+                      type: number
+    post:
+      operationId: sendBatch
+      requestBody:
+        content:
+          multipart/mixed:
+            schema:
+              type: array
+              prefixItems:
+                - type: object
+                  properties:
+                    id:
+                      type: integer
+                      format: int64
+              items:
+                type: object
+                properties:
+                  id:
+                    type: integer
+                    format: int64
+      responses:
+        '204':
+          description: Sent.
+  /entries:
+    get:
+      operationId: watchEntries
+      responses:
+        '200':
+          description: Each entry as one JSON part, a JSON Lines item, a JSON text sequence item or an event's data.
+          content:
+            multipart/mixed:
+              itemSchema:
+                $ref: '#/components/schemas/Entry'
+            application/jsonl:
+              itemSchema:
+                $ref: '#/components/schemas/Entry'
+            application/json-seq:
+              itemSchema:
+                $ref: '#/components/schemas/Entry'
+            text/event-stream:
+              itemSchema:
+                type: object
+                required:
+                  - data
+                properties:
+                  data:
+                    contentMediaType: application/json
+                    contentSchema:
+                      $ref: '#/components/schemas/Entry'
+    post:
+      operationId: sendEntries
+      requestBody:
+        content:
+          application/jsonl:
+            itemSchema:
+              $ref: '#/components/schemas/Entry'
+      responses:
+        '204':
+          description: Sent.
+  /deliveries:
+    post:
+      operationId: sendDeliveries
+      requestBody:
+        content:
+          multipart/mixed:
+            itemSchema:
+              $ref: '#/components/schemas/Entry'
+      responses:
+        '204':
+          description: Sent.
+  /notices:
+    post:
+      operationId: sendNotices
+      requestBody:
+        content:
+          text/event-stream:
+            itemSchema:
+              type: object
+              required:
+                - data
+              properties:
+                data:
+                  contentMediaType: application/json
+                  contentSchema:
+                    $ref: '#/components/schemas/Entry'
+      responses:
+        '204':
+          description: Sent.
+  /forms:
+    post:
+      operationId: sendForm
+      requestBody:
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                ref:
+                  anyOf:
+                    - type: integer
+                      format: int64
+                    - $ref: '#/components/schemas/Entry'
+                listed:
+                  anyOf:
+                    - type: integer
+                      format: int64
+                    - $ref: '#/components/schemas/Entry'
+                inner:
+                  type: object
+                  properties:
+                    entry:
+                      $ref: '#/components/schemas/Entry'
+                    count:
+                      type: integer
+                      format: int64
+            encoding:
+              listed:
+                contentType: application/json, text/plain
+              inner:
+                contentType: multipart/form-data
+                encoding:
+                  entry:
+                    contentType: application/json
+      responses:
+        '204':
+          description: Sent.
+  /pings:
+    post:
+      operationId: sendPings
+      requestBody:
+        content:
+          text/event-stream:
+            itemSchema:
+              type: object
+              required:
+                - data
+              properties:
+                data:
+                  type: string
+                id:
+                  type: integer
+                  format: int64
+      responses:
+        '204':
+          description: Sent.
+components:
+  schemas:
+    Entry:
+      type: object
+      properties:
+        id:
+          type: integer
+          format: int64
+        ratio:
+          type: number

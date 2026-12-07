@@ -11,7 +11,7 @@ use crate::client_model::{
     ParameterPlan, PartDecodedType, PartHeaderPlan, PartMediaPlan, PartNaming, PartPosition,
     PartValueType, PayloadDisposition, PayloadKind, PositionalPartPlan, PositionalPartsPlan,
     PositionalResponsePart, PositionalResponsePlan, QuerystringEncoding, QuerystringPlan,
-    ResponseMatchKind, ResponseMediaPlan, ResponsePlan, ScalarPartKind, TextArmValue,
+    ResponseMatchKind, ResponseMediaPlan, ResponsePlan, ScalarPartKind, StreamItems, TextArmValue,
     binary_only_media,
 };
 use crate::config::{
@@ -20,14 +20,14 @@ use crate::config::{
 };
 use crate::ir::{
     NamedSecurityScheme, Operation, Param, ParamLocation, ParamStyle, PrimitiveType,
-    QuerystringParam, SchemaNode, SecKind, SegmentPart, ServerVariable,
+    QuerystringParam, SchemaNode, SecKind, SegmentPart, ServerVariable, SourceRef,
 };
 use crate::media::{MediaRangeKind, media_essence};
 use crate::response_media::{SequenceKind, StreamKind};
 use crate::transform::TransformKind;
 use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
-use super::model::{EmissionModel, Registrar};
+use super::model::{EmissionModel, Registrar, TextEventInt64};
 use super::paths::{TRANSFORM_SUBDIR, relative_import};
 use super::runtime_assets::{RuntimeSelection, emit_runtime_files};
 use super::validators::{
@@ -377,6 +377,8 @@ fn emit_operation(
     let conversions = response_conversions(model, plan, &stem);
     let response_transforms = response_transform_bindings(model, plan, &stem, &conversions);
     let request_transforms = request_transform_binding(model, plan);
+    let slot_codecs = request_slot_codecs(model, plan, &stem);
+    let part_codecs = response_part_codecs(model, plan, &stem);
     // The object the request actually dispatches, named once: the validators read it and `execute`
     // receives it, and two spellings of the same choice would disagree as an undeclared binding in
     // the emitted module rather than as a failure here.
@@ -466,6 +468,20 @@ fn emit_operation(
             );
             if request_transforms {
                 collect_body_imports(&renderer, body, TypeAxis::Wire, &mut component_imports);
+            }
+        }
+        // Each part and item codec's pair names the components its value reaches on both axes.
+        for (schema, position) in slot_codecs
+            .iter()
+            .map(|codec| (&codec.schema, TypePosition::Request))
+            .chain(
+                part_codecs
+                    .iter()
+                    .map(|codec| (&codec.schema, TypePosition::Response)),
+            )
+        {
+            for axis in [TypeAxis::Application, TypeAxis::Wire] {
+                renderer.collect_operation_imports(schema, position, axis, &mut component_imports);
             }
         }
         // A content-type-discriminated branch renders each media entry's own schema inline instead
@@ -561,7 +577,14 @@ fn emit_operation(
                 &extended
             };
             assign_import_aliases(
-                &client_declarations(&stem, &operation_type_names, transforming, &conversions),
+                &client_declarations(
+                    &stem,
+                    &operation_type_names,
+                    transforming,
+                    &conversions,
+                    &slot_codecs,
+                    &part_codecs,
+                ),
                 reserved,
                 &component_imports,
                 &operation.source,
@@ -569,8 +592,10 @@ fn emit_operation(
         };
         renderer.set_import_aliases(aliases.clone());
         let arms = response_result_arms(&renderer, plan, &stem, &conversions, false);
-        // Each converting media entry's payload pair, declared above the unions that name it.
-        let entry_pairs = render_entry_payload_pairs(&renderer, plan, &conversions);
+        // Each converting media entry's payload pair, declared above the unions that name it, after the pair of each part and item codec the request body runs.
+        let mut entry_pairs = render_slot_codec_pairs(&renderer, &slot_codecs);
+        entry_pairs.push_str(&render_entry_payload_pairs(&renderer, plan, &conversions));
+        entry_pairs.push_str(&render_part_codec_pairs(&renderer, &part_codecs));
         let mut result_type = render_result_type(&arms, plan, &stem, "");
         // The pre-conversion union is declared next to the converted one so a reader sees both
         // surfaces in the module that converts between them, and so `execute`'s type argument names
@@ -668,7 +693,7 @@ fn emit_operation(
         dispatch_root,
     );
     let response_checks = response_validation_checks(plan, &stem, validate_response);
-    let event_checks = event_pipelines(plan, &stem, validate_response, &conversions);
+    let event_checks = event_pipelines(model, plan, &stem, validate_response, &conversions);
     // Only the checks that name a validator: a per-event pipeline that converts without validating
     // names no validator module, and changes nothing about the functions this module declares —
     // its codec runs inside the runtime, so `orThrow` still delegates straight to the kernel.
@@ -891,6 +916,24 @@ fn emit_operation(
                 .filter_map(|check| check.pair.as_ref())
                 .map(|pair| format!("decode{pair}")),
         )
+        .chain(
+            event_checks
+                .iter()
+                .filter(|check| check.lossless)
+                .filter_map(|check| check.pair.as_ref())
+                .map(|pair| format!("revive{pair}")),
+        )
+        .chain(
+            slot_codecs
+                .iter()
+                .map(|codec| format!("encode{}", codec.name)),
+        )
+        .chain(part_codecs.iter().flat_map(|codec| {
+            [
+                format!("decode{}", codec.name),
+                format!("revive{}", codec.name),
+            ]
+        }))
         .collect::<Vec<_>>();
     if request_transforms {
         codec_names.push(format!("encode{stem}Input"));
@@ -901,6 +944,18 @@ fn emit_operation(
         output.push_str(&render_ts_string(&relative_import(
             self_path,
             &[model.dirs.client, TRANSFORM_SUBDIR, "operations", file_base],
+            &extension,
+        )));
+        output.push_str(";\n");
+    }
+    // The client runtime never imports the transform kernel, so the reviver a lossless entry parses with reaches it through the descriptor, imported only where one renders it.
+    if renders_lossless_reviver(model, plan, &event_checks, &part_codecs) {
+        output.push_str(&format!(
+            "import {{ {LOSSLESS_INT64_REVIVER_IMPORT} }} from "
+        ));
+        output.push_str(&render_ts_string(&relative_import(
+            self_path,
+            &[model.dirs.client, TRANSFORM_SUBDIR, "runtime"],
             &extension,
         )));
         output.push_str(";\n");
@@ -957,6 +1012,10 @@ fn emit_operation(
         write_event_check(&mut output, check);
         output.push('\n');
     }
+    for codec in &part_codecs {
+        write_part_check(&mut output, codec);
+        output.push('\n');
+    }
 
     write_source_metadata(&mut output, &operation.source, 0);
     write_descriptor(
@@ -965,8 +1024,12 @@ fn emit_operation(
         operation,
         plan,
         allocated_name,
-        &event_checks,
-        &response_transforms,
+        DescriptorHooks {
+            event_checks: &event_checks,
+            response_transforms: &response_transforms,
+            slot_codecs: &slot_codecs,
+            part_codecs: &part_codecs,
+        },
     );
     output.push('\n');
 
@@ -1373,13 +1436,346 @@ pub(super) fn form_field_transforms(model: &EmissionModel<'_>, field: &FormField
     }
 }
 
+/// Whether the operation encoder converts this field's int64 leaves, which it does for a field by name whose media are all JSON.
+/// A nested multipart part frames its own parts, and a part by position is sent as the caller supplies it, so the int64 leaves of either are converted, where a JSON payload carries them, by the part codecs `request_slot_codecs` plans instead.
 pub(super) fn form_field_encodes_int64(field: &FormFieldPlan) -> bool {
-    field.serialization.content_media().is_some_and(|media| {
-        media
-            .payloads
+    field.nested.is_none()
+        && field.position == PartPosition::ByName
+        && field.serialization.content_media().is_some_and(|media| {
+            media
+                .payloads
+                .iter()
+                .all(|payload| *payload == PayloadKind::Json)
+        })
+}
+
+/// Whether a field sends JSON under some media and another payload under another: a part sent by its value, or one whose media list JSON beside text or bytes.
+pub(super) fn mixes_json_and_non_json(field: &FormFieldPlan) -> bool {
+    matches!(field.serialization, FieldSerializationPlan::ByValue { .. })
+        || field.serialization.content_media().is_some_and(|media| {
+            media.payloads.contains(&PayloadKind::Json)
+                && media
+                    .payloads
+                    .iter()
+                    .any(|payload| *payload != PayloadKind::Json)
+        })
+}
+
+/// Whether a part's or an item's value reaches an int64 and nothing else a codec converts, so its own codec writes the exact digits; one that reaches a date/time transform too is refused instead (OASTS4302).
+pub(super) fn slot_encodes_int64(model: &EmissionModel<'_>, schema: &SchemaNode) -> bool {
+    model
+        .transform_facts()
+        .reaches_kind(schema, TransformKind::IntegerBigInt)
+        && !reaches_non_integer_transform(model, schema)
+}
+
+/// Whether the items of an OpenAPI 3.2 sequential request body are converted one by one before they are framed: a JSON Lines or JSON text sequence item, or an event's JSON data, that `slot_encodes_int64` holds for.
+pub(crate) fn request_items_encode_int64(
+    model: &EmissionModel<'_>,
+    kind: SequenceKind,
+    schema: &SchemaNode,
+) -> bool {
+    matches!(
+        kind,
+        SequenceKind::JsonLines | SequenceKind::JsonSeq | SequenceKind::SseJson
+    ) && slot_encodes_int64(model, schema)
+}
+
+/// The axis a sequential request body's items are typed on: the application axis where `request_items_encode_int64` converts them, and otherwise the wire axis, since nothing converts them.
+pub(crate) fn request_items_axis(
+    model: &EmissionModel<'_>,
+    kind: SequenceKind,
+    schema: &SchemaNode,
+) -> TypeAxis {
+    if request_items_encode_int64(model, kind, schema)
+        || request_items_frame_int64(model, kind, schema)
+    {
+        TypeAxis::Application
+    } else {
+        TypeAxis::Wire
+    }
+}
+
+/// Whether the items of an OpenAPI 3.2 text-data event request body reach an int64 only where the frame encoder writes a `bigint`: the `id`, written as its digits, or a property it drops. No codec runs on such an item, so it is typed on the application axis and sent as supplied.
+pub(crate) fn request_items_frame_int64(
+    model: &EmissionModel<'_>,
+    kind: SequenceKind,
+    schema: &SchemaNode,
+) -> bool {
+    matches!(kind, SequenceKind::SseText { .. })
+        && model.text_event_int64(schema) == Some(TextEventInt64::Written)
+}
+
+/// One request part or item codec, run by the runtime on a value just before `JSON.stringify` writes it.
+pub(super) struct SlotCodec<'plan> {
+    pub(super) slot: CodecSlot<'plan>,
+    /// The pair's application name, `{Stem}InputPart{k}`, `{Stem}InputItem{k}` or `{Stem}InputEvent{k}`; the codec is `encode{name}` and the wire twin `{name}Wire`.
+    pub(super) name: String,
+    /// The schema the codec converts, which an item of a field repeated by name may resolve through a component.
+    pub(super) schema: SchemaNode,
+    /// Where a failed conversion points when no leaf names a position.
+    pub(super) source: &'plan SourceRef,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum CodecSlot<'plan> {
+    /// A part: a field by name, a slot by position or a stream's slot, at any depth of nesting. Its codec runs on the part body when the part is sent as JSON, one item of a field repeated by name.
+    Part(&'plan FormFieldPlan),
+    /// A sequential body's items: each item of a JSON Lines or JSON text sequence body, or each event's data.
+    Items(&'plan StreamItems),
+}
+
+impl SlotCodec<'_> {
+    /// Whether this is the codec of `field`, the very plan the descriptor writer is at.
+    pub(super) fn converts_part(&self, field: &FormFieldPlan) -> bool {
+        matches!(self.slot, CodecSlot::Part(planned) if std::ptr::eq(planned, field))
+    }
+
+    /// Whether this is the codec of `items`, the very plan the descriptor writer is at.
+    pub(super) fn converts_items(&self, items: &StreamItems) -> bool {
+        matches!(self.slot, CodecSlot::Items(planned) if std::ptr::eq(planned, items))
+    }
+}
+
+/// The part and item codecs of an operation's request body, in plan order, content-type-discriminated arms included; `k` counts from 0 per noun, so the names are deterministic and arms cannot collide.
+/// A field by name converts through the operation encoder unless it mixes JSON with another payload (`mixes_json_and_non_json`), where only its JSON payload converts. A part by position, a stream's part and every part of a nested multipart part get a codec wherever they can be sent as JSON.
+/// The client module declares each pair and names its codec in the descriptor, and the transform module exports the codec, both from this one plan, so the two cannot disagree.
+pub(super) fn request_slot_codecs<'plan>(
+    model: &EmissionModel<'_>,
+    plan: &'plan OperationPlan,
+    stem: &str,
+) -> Vec<SlotCodec<'plan>> {
+    let mut planner = SlotCodecPlanner {
+        model,
+        stem,
+        codecs: Vec::new(),
+        parts: 0,
+        items: 0,
+        events: 0,
+    };
+    if model.transform_facts().enabled()
+        && let Some(body) = &plan.body_plan
+    {
+        planner.body(body);
+    }
+    planner.codecs
+}
+
+struct SlotCodecPlanner<'model, 'input, 'plan, 'stem> {
+    model: &'model EmissionModel<'input>,
+    stem: &'stem str,
+    codecs: Vec<SlotCodec<'plan>>,
+    parts: usize,
+    items: usize,
+    events: usize,
+}
+
+impl<'plan> SlotCodecPlanner<'_, '_, 'plan, '_> {
+    fn body(&mut self, plan: &'plan BodyPlan) {
+        match plan {
+            BodyPlan::Multipart { fields, .. } => {
+                for field in fields {
+                    if field.nested.is_some() || mixes_json_and_non_json(field) {
+                        self.part(field);
+                    }
+                }
+            }
+            BodyPlan::PositionalMultipart { parts, .. } => self.positional(parts),
+            BodyPlan::MultipartSequence { part, .. } => self.part(&part.value),
+            BodyPlan::TopLevelStream {
+                items: Some(items),
+                source,
+                ..
+            }
+            | BodyPlan::Sequence { items, source, .. } => {
+                if request_items_encode_int64(self.model, items.kind, &items.schema) {
+                    let (noun, count) = if items.kind == SequenceKind::SseJson {
+                        ("Event", &mut self.events)
+                    } else {
+                        ("Item", &mut self.items)
+                    };
+                    let name = format!("{}Input{noun}{count}", self.stem);
+                    *count += 1;
+                    self.codecs.push(SlotCodec {
+                        slot: CodecSlot::Items(items),
+                        name,
+                        schema: items.schema.clone(),
+                        source,
+                    });
+                }
+            }
+            BodyPlan::ContentTypeDiscriminated { arms, .. } => {
+                for arm in arms {
+                    self.body(&arm.plan);
+                }
+            }
+            BodyPlan::Json { .. }
+            | BodyPlan::TopLevelText { .. }
+            | BodyPlan::TopLevelBinary { .. }
+            | BodyPlan::TopLevelStream { items: None, .. }
+            | BodyPlan::FormUrlencoded { .. } => {}
+        }
+    }
+
+    fn positional(&mut self, parts: &'plan PositionalPartsPlan) {
+        for part in parts.prefix.iter().chain(&parts.rest) {
+            self.part(&part.value);
+        }
+    }
+
+    /// A part the operation encoder does not convert: its own parts where it nests a multipart body, and otherwise its value where it can be sent as JSON.
+    fn part(&mut self, field: &'plan FormFieldPlan) {
+        match &field.nested {
+            Some(NestedPartsPlan::Positional(parts)) => return self.positional(parts),
+            Some(NestedPartsPlan::Named(fields)) => {
+                for field in fields {
+                    self.part(field);
+                }
+                return;
+            }
+            None => {}
+        }
+        let takes_json = match &field.serialization {
+            FieldSerializationPlan::ByValue { .. } => true,
+            FieldSerializationPlan::Content { media, .. } => {
+                media.payloads.contains(&PayloadKind::Json)
+            }
+            FieldSerializationPlan::Style { .. } => false,
+        };
+        let schema = part_codec_schema(self.model, field);
+        if takes_json && slot_encodes_int64(self.model, schema) {
+            self.codecs.push(SlotCodec {
+                slot: CodecSlot::Part(field),
+                name: format!("{}InputPart{}", self.stem, self.parts),
+                schema: schema.clone(),
+                source: &field.source,
+            });
+            self.parts += 1;
+        }
+    }
+}
+
+/// The schema one part of a field carries: an item of a field repeated by name, which the runtime splits into one part per item, and the field's own schema otherwise.
+fn part_codec_schema<'a>(model: &'a EmissionModel<'_>, field: &'a FormFieldPlan) -> &'a SchemaNode {
+    match field.position {
+        PartPosition::ByName => {
+            schema_array_items(model, &field.schema, &mut HashSet::new()).unwrap_or(&field.schema)
+        }
+        PartPosition::ByPosition => &field.schema,
+    }
+}
+
+/// One JSON part of a multipart response decoded by name or by position whose value reaches an int64: the runtime parses it again with the lossless reviver and calls `check{name}` on both parses, which revives with `revive{name}` and decodes with `decode{name}`.
+pub(super) struct ResponsePartCodec<'plan> {
+    pub(super) response_index: usize,
+    pub(super) media_index: usize,
+    /// The very plan the descriptor writer renders the hook on.
+    pub(super) shape: &'plan MultipartResponseShape,
+    /// The pair's application name, `{Entry}Part{k}`, where `{Entry}` names the entry as its per-entry pair would be named (`response_media_names`); the wire twin is `{name}Wire`.
+    pub(super) name: String,
+    /// The schema of one part's value: an item of a part repeated by name, and the part's own schema otherwise.
+    pub(super) schema: SchemaNode,
+    pub(super) source: &'plan SourceRef,
+}
+
+impl ResponsePartCodec<'_> {
+    /// The hook the plan literal names, declared in the client module.
+    pub(super) fn check(&self) -> String {
+        format!("check{}", self.name)
+    }
+}
+
+/// The part codecs of an operation's multipart responses decoded by name or by position, in plan order with each nested plan and `additional` in place; `k` counts from 0 per entry, so the names are deterministic.
+/// The client module declares each pair and its check and names the check in the plan, and the transform module exports its codecs, both from this one plan.
+pub(super) fn response_part_codecs<'plan>(
+    model: &EmissionModel<'_>,
+    plan: &'plan OperationPlan,
+    stem: &str,
+) -> Vec<ResponsePartCodec<'plan>> {
+    let mut codecs = Vec::new();
+    if !model.transform_facts().enabled() {
+        return codecs;
+    }
+    for (response_index, response) in plan.response_table.iter().enumerate() {
+        if !matches!(response.payload, PayloadDisposition::Payload) {
+            continue;
+        }
+        let media = response
+            .media
             .iter()
-            .all(|payload| *payload == PayloadKind::Json)
-    })
+            .map(|entry| entry.media.as_str())
+            .collect::<Vec<_>>();
+        let names = response_media_names(&response_type_name(stem, response), &media);
+        for ((media_index, entry), entry_name) in response.media.iter().enumerate().zip(names) {
+            let mut shapes = Vec::new();
+            match &entry.multipart {
+                Some(
+                    plan @ (MultipartResponsePlan::Named(_) | MultipartResponsePlan::Positional(_)),
+                ) => {
+                    collect_hooked_shapes(model, plan, &mut shapes);
+                }
+                Some(MultipartResponsePlan::Stream { .. }) | None => {}
+            }
+            for (k, (shape, schema)) in shapes.into_iter().enumerate() {
+                codecs.push(ResponsePartCodec {
+                    response_index,
+                    media_index,
+                    shape,
+                    name: format!("{}Part{k}", entry_name.name),
+                    schema,
+                    source: &entry.source,
+                });
+            }
+        }
+    }
+    codecs
+}
+
+/// Every part of `plan` that takes a hook (`hooked_part_schema`), with the schema of its value, in plan order.
+fn collect_hooked_shapes<'plan>(
+    model: &EmissionModel<'_>,
+    plan: &'plan MultipartResponsePlan,
+    shapes: &mut Vec<(&'plan MultipartResponseShape, SchemaNode)>,
+) {
+    for shape in plan.slots() {
+        if let Some(nested) = &shape.nested {
+            collect_hooked_shapes(model, nested, shapes);
+        } else if let Some(schema) = hooked_part_schema(model, shape) {
+            shapes.push((shape, schema.clone()));
+        }
+    }
+}
+
+/// Whether a received part may decode as JSON: a JSON part, one classified by its own Content-Type, or one selecting among its declared media where one is JSON. A text or binary part is never JSON-parsed, so it has no lossless parse.
+pub(super) fn part_may_decode_json(shape: &MultipartResponseShape) -> bool {
+    match shape.payload {
+        MultipartResponsePayload::Json | MultipartResponsePayload::Wire => true,
+        MultipartResponsePayload::Selected => shape
+            .selected
+            .iter()
+            .any(|(_, payload)| *payload == PayloadKind::Json),
+        MultipartResponsePayload::Text | MultipartResponsePayload::Binary => false,
+    }
+}
+
+/// The schema of one value of a buffered response part that takes a hook: a part that may decode as JSON (fixed, or under a JSON media it selects or its Content-Type names) whose value reaches an int64 and no date/time transform, which stays refused. A part repeated by name takes it once per occurrence, so its schema is the item's.
+pub(super) fn hooked_part_schema<'a>(
+    model: &'a EmissionModel<'_>,
+    shape: &'a MultipartResponseShape,
+) -> Option<&'a SchemaNode> {
+    if shape.nested.is_some() || !part_may_decode_json(shape) {
+        return None;
+    }
+    let schema = if shape.repeated {
+        schema_array_items(model, &shape.schema, &mut HashSet::new()).unwrap_or(&shape.schema)
+    } else {
+        &shape.schema
+    };
+    (model
+        .transform_facts()
+        .reaches_kind(schema, TransformKind::IntegerBigInt)
+        && !reaches_non_integer_transform(model, schema))
+    .then_some(schema)
 }
 
 fn response_transform_bindings(
@@ -2010,6 +2406,8 @@ pub(super) struct EventCheck {
     pub(super) function: String,
     /// The check of an OpenAPI 3.2 JSON-data event's envelope, run on each framed event before its `data` is decoded: the validator it calls and the function declared to wrap it. Present only where response validation is on.
     pub(super) envelope: Option<EnvelopeCheck>,
+    /// Whether the event pair reaches an int64, so the entry's descriptor carries the transform kernel's `losslessInt64Reviver` and the check takes the lossless value as its second argument, revives with `revive{pair}`, and validates and decodes what that returns.
+    pub(super) lossless: bool,
 }
 
 pub(super) struct EnvelopeCheck {
@@ -2026,6 +2424,7 @@ pub(super) struct EnvelopeCheck {
 /// consumer and before the progress counter moves, which is the position the contract puts per-item
 /// checking at.
 fn event_pipelines(
+    model: &EmissionModel<'_>,
     plan: &OperationPlan,
     stem: &str,
     validate: bool,
@@ -2049,6 +2448,7 @@ fn event_pipelines(
                     checks_stream_items(media).then_some((media_index, stream))
                 })
                 .filter_map(move |(media_index, stream)| {
+                    let schema = &response.media[media_index].schema;
                     let validator = validators
                         .iter()
                         .find(|(index, _, _)| *index == media_index)
@@ -2074,6 +2474,18 @@ fn event_pipelines(
                         }
                         _ => None,
                     };
+                    // A text-data event, and a part whose slot cannot arrive as JSON (`part_may_decode_json`), is never parsed, so it has no lossless value to hand the check.
+                    let parsed = match &response.media[media_index].multipart {
+                        Some(MultipartResponsePlan::Stream { slot, .. }) => {
+                            part_may_decode_json(&slot.shape)
+                        }
+                        _ => !matches!(stream, StreamKind::Sequence(SequenceKind::SseText { .. })),
+                    };
+                    let lossless = pair.is_some()
+                        && parsed
+                        && model
+                            .transform_facts()
+                            .reaches_kind(schema, TransformKind::IntegerBigInt);
                     Some(EventCheck {
                         response_index,
                         media_index,
@@ -2081,6 +2493,7 @@ fn event_pipelines(
                         validator,
                         pair,
                         envelope,
+                        lossless,
                     })
                 })
                 .collect::<Vec<_>>()
@@ -2444,29 +2857,59 @@ fn write_response_validation(body: &mut String, response: &[ResponseCheck]) {
 /// The parameter names the event's wire type wherever this converts, because that is what the codec
 /// accepts; the runtime's own `unknown` meets it at the descriptor's hook slot, which is declared
 /// for exactly that.
+///
+/// A check whose pair reaches an int64 (`EventCheck::lossless`) also takes the item's lossless value, which the runtime parses with the descriptor's reviver, and revives the exact int64 tokens into the item before it validates and decodes it.
+/// The hook of one JSON part of a multipart response decoded by name or by position (`ResponsePartCodec`): it revives the part's exact int64 tokens from the lossless value the runtime parsed with the descriptor's reviver, then decodes what that returns.
+fn write_part_check(output: &mut String, codec: &ResponsePartCodec<'_>) {
+    let name = &codec.name;
+    output.push_str(&format!(
+        "function {}(data: {name}Wire, lossless: unknown): unknown {{\n",
+        codec.check()
+    ));
+    output.push_str(&format!(
+        "  return decode{name}(revive{name}(data, lossless));\n"
+    ));
+    output.push_str("}\n");
+}
+
 fn write_event_check(output: &mut String, check: &EventCheck) {
     let EventCheck {
         validator,
         pair,
         function,
+        lossless,
         ..
     } = check;
     let parameter = match pair {
         Some(pair) => format!("{pair}Wire"),
         None => "unknown".to_owned(),
     };
-    output.push_str(&format!(
-        "function {function}(data: {parameter}): unknown {{\n"
-    ));
+    let revived = match pair {
+        Some(pair) if *lossless => {
+            output.push_str(&format!(
+                "function {function}(data: {parameter}, lossless: unknown): unknown {{\n"
+            ));
+            output.push_str(&format!(
+                "  const revived = revive{pair}(data, lossless);\n"
+            ));
+            "revived"
+        }
+        _ => {
+            output.push_str(&format!(
+                "function {function}(data: {parameter}): unknown {{\n"
+            ));
+            "data"
+        }
+    };
     if let Some(validator) = validator {
         output.push_str("  const eventIssues: Issue[] = [];\n");
-        output.push_str(&format!("  {validator}(data, [], eventIssues);\n"));
+        output.push_str(&format!("  {validator}({revived}, [], eventIssues);\n"));
         output.push_str("  if (eventIssues.length > 0) {\n");
         output.push_str("    throw eventIssues;\n");
         output.push_str("  }\n");
     }
     match pair {
-        Some(pair) => output.push_str(&format!("  return decode{pair}(data);\n")),
+        Some(pair) => output.push_str(&format!("  return decode{pair}({revived});\n")),
         None => output.push_str("  return data;\n"),
     }
     output.push_str("}\n");
@@ -2580,6 +3023,8 @@ const CLIENT_MODULE_BINDINGS: &[&str] = &[
     "textQuerystring",
     "urlencodedBody",
     "urlencodedQuerystring",
+    // client/transform/runtime
+    LOSSLESS_INT64_REVIVER,
     // runtime/serialize
     "decodeJsonSequence",
     "decodeMultipartResponse",
@@ -2608,6 +3053,8 @@ fn client_declarations(
     operation_type_names: &BTreeSet<String>,
     transforming: bool,
     conversions: &[ResponseConversion],
+    slot_codecs: &[SlotCodec<'_>],
+    part_codecs: &[ResponsePartCodec<'_>],
 ) -> BTreeSet<String> {
     let mut declared = BTreeSet::from([
         format!("{stem}Input"),
@@ -2637,6 +3084,14 @@ fn client_declarations(
                 declared.insert(entry.name.clone());
             }
         }
+    }
+    for name in slot_codecs
+        .iter()
+        .map(|codec| &codec.name)
+        .chain(part_codecs.iter().map(|codec| &codec.name))
+    {
+        declared.insert(format!("{name}Wire"));
+        declared.insert(name.clone());
     }
     declared.extend(operation_type_names.iter().cloned());
     declared
@@ -2832,7 +3287,7 @@ fn collect_body_imports(
                 collect_discriminated_body_imports(renderer, &arm.plan, axis, inline_json, imports);
             }
         }
-        // The items of an OpenAPI 3.2 sequential body render on the wire surface on either axis, because no conversion runs on them.
+        // The items of an OpenAPI 3.2 sequential body render on the same axis on either axis of the input: the application axis where their own codec converts them, and otherwise the wire axis, because no conversion runs on them.
         BodyPlan::TopLevelStream {
             items: Some(items), ..
         }
@@ -2840,7 +3295,7 @@ fn collect_body_imports(
             renderer.collect_operation_imports(
                 &items.schema,
                 TypePosition::Request,
-                TypeAxis::Wire,
+                request_items_axis(renderer.model, items.kind, &items.schema),
                 imports,
             );
         }
@@ -3626,20 +4081,7 @@ fn body_has_part(plan: &BodyPlan, matches: fn(&FormFieldPlan) -> bool) -> bool {
 /// Whether some multipart response part decodes to bytes, alone or as one member of a part whose media mix text and bytes (`render_multipart_part_type`), so its module names the global `Uint8Array`, which a component import of that name must not shadow.
 fn responses_decode_bytes(responses: &[ResponsePlan]) -> bool {
     fn plan_decodes_bytes(plan: &MultipartResponsePlan) -> bool {
-        match plan {
-            MultipartResponsePlan::Named(plan) => plan
-                .parts
-                .iter()
-                .map(|part| &part.shape)
-                .chain([&plan.additional])
-                .any(shape_decodes_bytes),
-            MultipartResponsePlan::Positional(plan) => plan
-                .prefix
-                .iter()
-                .chain(&plan.rest)
-                .any(|part| shape_decodes_bytes(&part.shape)),
-            MultipartResponsePlan::Stream { slot, .. } => shape_decodes_bytes(&slot.shape),
-        }
+        plan.slots().into_iter().any(shape_decodes_bytes)
     }
     fn shape_decodes_bytes(shape: &MultipartResponseShape) -> bool {
         match &shape.nested {
@@ -3660,20 +4102,7 @@ fn responses_decode_bytes(responses: &[ResponsePlan]) -> bool {
 /// Whether some multipart response part decodes to its schema's type without `null` (`PartDecodedType::WithoutNull`), so its module names the global `NonNullable`, which a component import of that name must not shadow.
 fn responses_exclude_null(responses: &[ResponsePlan]) -> bool {
     fn plan_excludes_null(plan: &MultipartResponsePlan) -> bool {
-        match plan {
-            MultipartResponsePlan::Named(plan) => plan
-                .parts
-                .iter()
-                .map(|part| &part.shape)
-                .chain([&plan.additional])
-                .any(shape_excludes_null),
-            MultipartResponsePlan::Positional(plan) => plan
-                .prefix
-                .iter()
-                .chain(&plan.rest)
-                .any(|part| shape_excludes_null(&part.shape)),
-            MultipartResponsePlan::Stream { slot, .. } => shape_excludes_null(&slot.shape),
-        }
+        plan.slots().into_iter().any(shape_excludes_null)
     }
     fn shape_excludes_null(shape: &MultipartResponseShape) -> bool {
         shape.decoded == PartDecodedType::WithoutNull
@@ -3952,6 +4381,65 @@ struct ResultArm {
 /// Declared here rather than in the types artifact because a discriminated entry's payload is only
 /// ever named by this module's own arms and by the codec that converts between them — the same
 /// reason the request surface's `{Stem}Input` pair lives here.
+/// The pair each part and item codec converts between, on the application axis and the wire axis, rendered from the slot's value as the input renders it.
+fn render_slot_codec_pairs(renderer: &TypesEmitter<'_, '_>, codecs: &[SlotCodec<'_>]) -> String {
+    let mut output = String::new();
+    for codec in codecs {
+        for (declared, axis) in [
+            (codec.name.clone(), TypeAxis::Application),
+            (format!("{}Wire", codec.name), TypeAxis::Wire),
+        ] {
+            write_source_metadata(&mut output, codec.source, 0);
+            output.push_str("export type ");
+            output.push_str(&declared);
+            output.push_str(" = ");
+            output.push_str(&match codec.slot {
+                // The runtime refuses a null part before its codec runs, so the application side excludes `null`, while the codec's walk over the schema returns the `null` it admits.
+                CodecSlot::Part(field)
+                    if axis == TypeAxis::Wire && field.value_type == PartValueType::WithoutNull =>
+                {
+                    renderer.render_type(&codec.schema, PartSender::Client.position(), axis, 0)
+                }
+                CodecSlot::Part(field) => field_value_input(
+                    renderer,
+                    PartSender::Client,
+                    field,
+                    Some(&codec.schema),
+                    axis,
+                    0,
+                ),
+                CodecSlot::Items(items) => {
+                    renderer.render_type(&items.schema, TypePosition::Request, axis, 0)
+                }
+            });
+            output.push_str(";\n\n");
+        }
+    }
+    output
+}
+
+/// The pair each response part codec converts between, rendered from the schema of one part's value on the application axis and the wire axis.
+fn render_part_codec_pairs(
+    renderer: &TypesEmitter<'_, '_>,
+    codecs: &[ResponsePartCodec<'_>],
+) -> String {
+    let mut output = String::new();
+    for codec in codecs {
+        for (declared, axis) in [
+            (codec.name.clone(), TypeAxis::Application),
+            (format!("{}Wire", codec.name), TypeAxis::Wire),
+        ] {
+            write_source_metadata(&mut output, codec.source, 0);
+            output.push_str("export type ");
+            output.push_str(&declared);
+            output.push_str(" = ");
+            output.push_str(&renderer.render_type(&codec.schema, TypePosition::Response, axis, 0));
+            output.push_str(";\n\n");
+        }
+    }
+    output
+}
+
 fn render_entry_payload_pairs(
     renderer: &TypesEmitter<'_, '_>,
     plan: &OperationPlan,
@@ -4215,14 +4703,26 @@ fn push_part_payload_notes(note: &mut String, parts: &[&PositionalResponsePart],
         note.push_str(&format!(" A part whose media mix JSON and text decodes under the declared media its Content-Type matches, a JSON media as JSON and any other as its text, and one matching none of them fails the {failure}."));
     }
     if selected(false, |scalar| {
-        scalar.is_some_and(|kind| kind != ScalarPartKind::Never && !kind.admits_string())
+        scalar.is_some_and(|kind| {
+            kind != ScalarPartKind::Never && !kind.admits_string() && !kind.admits_int64()
+        })
     }) {
         note.push_str(&format!(" A number or boolean part whose media mix JSON and text decodes under the declared media its Content-Type matches, a JSON media as JSON and any other as the number or boolean its text spells, and one matching none of them fails the {failure}."));
     }
     if selected(false, |scalar| {
-        scalar.is_some_and(ScalarPartKind::admits_string)
+        scalar.is_some_and(|kind| kind.admits_int64() && !kind.admits_string())
+    }) {
+        note.push_str(&format!(" An int64 or boolean part whose media mix JSON and text decodes under the declared media its Content-Type matches, a JSON media as JSON and any other as the int64 its digits spell or the boolean its text spells, and one matching none of them fails the {failure}."));
+    }
+    if selected(false, |scalar| {
+        scalar.is_some_and(|kind| kind.admits_string() && !kind.admits_int64())
     }) {
         note.push_str(&format!(" A part admitting a number or boolean and a closed set of strings whose media mix JSON and text decodes under the declared media its Content-Type matches, a JSON media as JSON and any other as the number or boolean its text spells or else as its text, except the text null, which fails the {failure} unless it is one of the part's strings, and one matching none of them fails the {failure}."));
+    }
+    if selected(false, |scalar| {
+        scalar.is_some_and(|kind| kind.admits_string() && kind.admits_int64())
+    }) {
+        note.push_str(&format!(" A part admitting an int64 or boolean and a closed set of strings whose media mix JSON and text decodes under the declared media its Content-Type matches, a JSON media as JSON and any other as the int64 its digits spell or the boolean its text spells or else as its text, except the text null, which fails the {failure} unless it is one of the part's strings, and one matching none of them fails the {failure}."));
     }
     if selected(false, |scalar| scalar == Some(ScalarPartKind::Never)) {
         note.push_str(&format!(" A part admitting only null or nothing whose media mix JSON and text decodes under a JSON media as JSON, and fails the {failure} under any other media or a Content-Type matching none of them, since a text part never decodes to null."));
@@ -4248,6 +4748,10 @@ fn response_entry_payload_type(
     indent: usize,
 ) -> String {
     match &entry.multipart {
+        // The parts of a body decoded by name or by position come out of the runtime already converted, by a hook or by their text's scalar, so the pre-conversion surface `execute` returns carries them as the caller sees them.
+        Some(plan @ (MultipartResponsePlan::Named(_) | MultipartResponsePlan::Positional(_))) => {
+            render_response_plan_type(renderer, plan, TypeAxis::Application, indent)
+        }
         Some(plan) => render_response_plan_type(renderer, plan, axis, indent),
         None => renderer.media_payload_type(
             media_essence(&entry.media),
@@ -4317,7 +4821,7 @@ fn collect_response_shape_imports<'a>(
 }
 
 /// Every part shape a multipart response plan renders: the declared parts and, where the type is open, the fallback; or every slot.
-fn response_plan_shapes(plan: &MultipartResponsePlan) -> Vec<&MultipartResponseShape> {
+pub(super) fn response_plan_shapes(plan: &MultipartResponsePlan) -> Vec<&MultipartResponseShape> {
     match plan {
         MultipartResponsePlan::Named(multipart) => multipart
             .parts
@@ -4709,15 +5213,29 @@ fn successful_envelope_union(arms: &[ResultArm]) -> String {
     }
 }
 
+/// The generated functions a descriptor hands the runtime: each response stream's per-item check, each response conversion, and each request part or item codec.
+#[derive(Clone, Copy)]
+struct DescriptorHooks<'a, 'plan> {
+    event_checks: &'a [EventCheck],
+    response_transforms: &'a [ResponseTransform],
+    slot_codecs: &'a [SlotCodec<'plan>],
+    part_codecs: &'a [ResponsePartCodec<'plan>],
+}
+
 fn write_descriptor(
     output: &mut String,
     model: &EmissionModel<'_>,
     operation: &Operation,
     plan: &OperationPlan,
     allocated_name: &str,
-    event_checks: &[EventCheck],
-    response_transforms: &[ResponseTransform],
+    hooks: DescriptorHooks<'_, '_>,
 ) {
+    let DescriptorHooks {
+        event_checks,
+        response_transforms,
+        slot_codecs,
+        part_codecs,
+    } = hooks;
     output.push_str("const descriptor: OperationDescriptor = {\n  operationId: ");
     output.push_str(&render_ts_string(
         operation.operation_id.as_deref().unwrap_or(allocated_name),
@@ -4798,7 +5316,7 @@ fn write_descriptor(
         if optional {
             output.push_str("optionalBody(");
         }
-        write_body_descriptor(output, model, body, 2);
+        write_body_descriptor(output, model, body, 2, slot_codecs);
         if optional {
             output.push(')');
         }
@@ -4878,11 +5396,16 @@ fn write_descriptor(
                     let on_event = event_checks.iter().find(|check| {
                         check.response_index == response_index && check.media_index == media_index
                     });
-                    let lossless_int64 = !bodyless
-                        && media.decoder == DecoderClass::Json
-                        && model
-                            .transform_facts()
-                            .reaches_kind(&media.schema, TransformKind::IntegerBigInt);
+                    let hooked = part_codecs
+                        .iter()
+                        .filter(|codec| {
+                            codec.response_index == response_index
+                                && codec.media_index == media_index
+                        })
+                        .collect::<Vec<_>>();
+                    let lossless_int64 = !media.decoder.is_streaming()
+                        && media.multipart.is_none()
+                        && carries_lossless_reviver(model, response, media, on_event, false);
                     let outcome = outcome_literal(response);
                     let reviver = lossless_int64.then(|| {
                         // The transform planner creates a reviver on this response/media entry
@@ -4901,7 +5424,7 @@ fn write_descriptor(
                     format!(
                         "[{}, {}]",
                         render_ts_string(&media.content_type),
-                        render_response_decoder(media, on_event, reviver)
+                        render_response_decoder(media, on_event, reviver, &hooked)
                     )
                 })
                 .collect::<Vec<_>>()
@@ -5302,6 +5825,7 @@ fn write_body_descriptor(
     model: &EmissionModel<'_>,
     plan: &BodyPlan,
     indent: usize,
+    codecs: &[SlotCodec<'_>],
 ) {
     match plan {
         BodyPlan::Json { media, .. }
@@ -5322,6 +5846,10 @@ fn write_body_descriptor(
             output.push_str(&render_ts_string(media));
             output.push_str(", ");
             output.push_str(sequence_encoder(items.kind).1);
+            if let Some(codec) = codecs.iter().find(|codec| codec.converts_items(items)) {
+                output.push_str(", encode");
+                output.push_str(&codec.name);
+            }
             output.push(')');
         }
         BodyPlan::FormUrlencoded { media, fields, .. } => {
@@ -5336,7 +5864,7 @@ fn write_body_descriptor(
             output.push_str("multipartBody([\n");
             for field in fields {
                 push_indent(output, indent + 2);
-                write_multipart_field(output, model, field);
+                write_multipart_field(output, model, field, codecs);
                 output.push_str(",\n");
             }
             push_indent(output, indent);
@@ -5354,7 +5882,7 @@ fn write_body_descriptor(
             output.push_str("prefix: [\n");
             for part in &parts.prefix {
                 push_indent(output, indent + 4);
-                write_positional_part(output, model, part);
+                write_positional_part(output, model, part, codecs);
                 output.push_str(",\n");
             }
             push_indent(output, indent + 2);
@@ -5362,7 +5890,7 @@ fn write_body_descriptor(
             push_indent(output, indent + 2);
             output.push_str("rest: ");
             match &parts.rest {
-                Some(rest) => write_positional_part(output, model, rest),
+                Some(rest) => write_positional_part(output, model, rest, codecs),
                 None => output.push_str("null"),
             }
             output.push_str(",\n");
@@ -5379,7 +5907,7 @@ fn write_body_descriptor(
             output.push_str("multipartStreamBody(");
             output.push_str(&render_ts_string(media));
             output.push_str(", ");
-            write_positional_part(output, model, part);
+            write_positional_part(output, model, part, codecs);
             output.push_str(", ");
             output.push_str(sequence_encoder(SequenceKind::Multipart).1);
             output.push(')');
@@ -5391,7 +5919,7 @@ fn write_body_descriptor(
                 output.push('[');
                 output.push_str(&render_ts_string(&arm.media));
                 output.push_str(", ");
-                write_body_descriptor(output, model, &arm.plan, indent + 2);
+                write_body_descriptor(output, model, &arm.plan, indent + 2, codecs);
                 output.push_str("],\n");
             }
             push_indent(output, indent);
@@ -5496,7 +6024,12 @@ fn write_simple_body(output: &mut String, encoder: &str, media: &str) {
 }
 
 /// One multipart field descriptor, on one line.
-fn write_multipart_field(output: &mut String, model: &EmissionModel<'_>, field: &FormFieldPlan) {
+fn write_multipart_field(
+    output: &mut String,
+    model: &EmissionModel<'_>,
+    field: &FormFieldPlan,
+    codecs: &[SlotCodec<'_>],
+) {
     output.push_str("{ name: ");
     output.push_str(&render_ts_string(&field.name));
     output.push_str(", required: ");
@@ -5522,12 +6055,26 @@ fn write_multipart_field(output: &mut String, model: &EmissionModel<'_>, field: 
     } else {
         "false"
     });
-    write_nested_parts(output, model, field);
+    write_nested_parts(output, model, field, codecs);
+    write_part_encode(output, field, codecs);
     output.push_str(" }");
 }
 
+/// The `encode` member of a part whose own codec `codecs` plans, after every other member; any other part renders none.
+fn write_part_encode(output: &mut String, field: &FormFieldPlan, codecs: &[SlotCodec<'_>]) {
+    if let Some(codec) = codecs.iter().find(|codec| codec.converts_part(field)) {
+        output.push_str(", encode: encode");
+        output.push_str(&codec.name);
+    }
+}
+
 /// A nested multipart part's `nested` member: the positional plan or the field list its own body is framed from, on one line.
-fn write_nested_parts(output: &mut String, model: &EmissionModel<'_>, field: &FormFieldPlan) {
+fn write_nested_parts(
+    output: &mut String,
+    model: &EmissionModel<'_>,
+    field: &FormFieldPlan,
+    codecs: &[SlotCodec<'_>],
+) {
     match field.nested.as_ref() {
         None => {}
         Some(NestedPartsPlan::Positional(parts)) => {
@@ -5536,11 +6083,11 @@ fn write_nested_parts(output: &mut String, model: &EmissionModel<'_>, field: &Fo
                 if index > 0 {
                     output.push_str(", ");
                 }
-                write_positional_part(output, model, part);
+                write_positional_part(output, model, part, codecs);
             }
             output.push_str("], rest: ");
             match &parts.rest {
-                Some(rest) => write_positional_part(output, model, rest),
+                Some(rest) => write_positional_part(output, model, rest, codecs),
                 None => output.push_str("null"),
             }
             output.push_str(", required: ");
@@ -5553,18 +6100,19 @@ fn write_nested_parts(output: &mut String, model: &EmissionModel<'_>, field: &Fo
                 if index > 0 {
                     output.push_str(", ");
                 }
-                write_multipart_field(output, model, nested);
+                write_multipart_field(output, model, nested, codecs);
             }
             output.push(']');
         }
     }
 }
 
-/// One part descriptor of a body encoded by position, on one line.
+/// One part descriptor of a body encoded by position, on one line, with the `encode` member of each part `codecs` plans a codec for; a response stream's part, which MSW writes, passes none.
 pub(super) fn write_positional_part(
     output: &mut String,
     model: &EmissionModel<'_>,
     part: &PositionalPartPlan,
+    codecs: &[SlotCodec<'_>],
 ) {
     write_part_naming(output, &part.naming);
     output.push_str(", payload: ");
@@ -5581,7 +6129,8 @@ pub(super) fn write_positional_part(
     if part.value.wrapper.filename {
         output.push_str(", filename: true");
     }
-    write_nested_parts(output, model, &part.value);
+    write_nested_parts(output, model, &part.value, codecs);
+    write_part_encode(output, &part.value, codecs);
     output.push_str(" }");
 }
 
@@ -5852,6 +6401,62 @@ fn style_name(style: ParamStyle) -> &'static str {
     }
 }
 
+/// The binding a client operation module gives the transform kernel's `JSON.parse` reviver, which a response entry an int64 reaches carries in its descriptor.
+/// The module declares its operation's function under the operation's name, which a derived name spells in ASCII letters and digits alone, so the kernel's own name could be taken (`operationId: losslessInt64Reviver`) and the import is bound under a `$` no derived name contains.
+const LOSSLESS_INT64_REVIVER: &str = "$losslessInt64Reviver";
+/// The import specifier binding the kernel's `losslessInt64Reviver` as [`LOSSLESS_INT64_REVIVER`].
+const LOSSLESS_INT64_REVIVER_IMPORT: &str = "losslessInt64Reviver as $losslessInt64Reviver";
+
+/// Whether one rendered response media entry carries `LOSSLESS_INT64_REVIVER`: a buffered JSON entry an int64 reaches, a stream whose per-item check revives (`EventCheck::lossless`), or a multipart entry decoded by name or by position where `hooked`, since a part of it takes a hook (`response_part_codecs`). A statically bodyless branch reads no body, so it carries none.
+fn carries_lossless_reviver(
+    model: &EmissionModel<'_>,
+    response: &ResponsePlan,
+    media: &ResponseMediaPlan,
+    check: Option<&EventCheck>,
+    hooked: bool,
+) -> bool {
+    if matches!(response.payload, PayloadDisposition::StaticBodyless) {
+        return false;
+    }
+    if media.decoder.is_streaming() {
+        return check.is_some_and(|check| check.lossless);
+    }
+    if media.multipart.is_some() {
+        return hooked;
+    }
+    media.decoder == DecoderClass::Json
+        && model
+            .transform_facts()
+            .reaches_kind(&media.schema, TransformKind::IntegerBigInt)
+}
+
+/// Whether the operation's descriptor renders `LOSSLESS_INT64_REVIVER` in any entry, so its module imports it.
+fn renders_lossless_reviver(
+    model: &EmissionModel<'_>,
+    plan: &OperationPlan,
+    event_checks: &[EventCheck],
+    part_codecs: &[ResponsePartCodec<'_>],
+) -> bool {
+    plan.response_table
+        .iter()
+        .enumerate()
+        .any(|(response_index, response)| {
+            response
+                .media
+                .iter()
+                .enumerate()
+                .any(|(media_index, media)| {
+                    let check = event_checks.iter().find(|check| {
+                        check.response_index == response_index && check.media_index == media_index
+                    });
+                    let hooked = part_codecs.iter().any(|codec| {
+                        codec.response_index == response_index && codec.media_index == media_index
+                    });
+                    carries_lossless_reviver(model, response, media, check, hooked)
+                })
+        })
+}
+
 /// The descriptor's decoder slot for one media entry: a tag string for the three built-in decoders,
 /// and for multipart the decoder function itself alongside its plan. Shipping the function through
 /// the descriptor rather than tagging it is what keeps the parser out of every other client — the
@@ -5860,6 +6465,7 @@ fn render_response_decoder(
     media: &ResponseMediaPlan,
     check: Option<&EventCheck>,
     int64_reviver: Option<&str>,
+    hooked: &[&ResponsePartCodec<'_>],
 ) -> String {
     // A streaming entry ships its reader the same way, and for the same reason: the transport never
     // names the SSE parser, so only an operation that declares one links it. `onEvent` is the
@@ -5867,7 +6473,7 @@ fn render_response_decoder(
     // runtime skips per-event checking when it is.
     let on_event = check.map_or("null", |check| check.function.as_str());
     if let Some(stream) = media.decoder.stream() {
-        return match stream {
+        let rendered = match stream {
             StreamKind::Sse => format!("{{ sse: {SSE_DECODER}, onEvent: {on_event} }}"),
             StreamKind::Sequence(SequenceKind::SseJson) => {
                 match check.and_then(|check| check.envelope.as_ref()) {
@@ -5906,33 +6512,53 @@ fn render_response_decoder(
                 media
                     .multipart
                     .as_ref()
-                    .map(render_response_plan)
+                    .map(|plan| render_response_plan(plan, &[]))
                     .unwrap_or_default()
             ),
             StreamKind::Raw => format!("{{ raw: {RAW_STREAM_READER} }}"),
         };
+        // The reviver rides after every other member, so an entry that revives nothing renders as it always has.
+        return match check.filter(|check| check.lossless) {
+            Some(_) => format!(
+                "{}, lossless: {LOSSLESS_INT64_REVIVER} }}",
+                rendered.strip_suffix(" }").unwrap_or(&rendered)
+            ),
+            None => rendered,
+        };
     }
     if let Some(reviver) = int64_reviver {
-        return format!("{{ json: \"int64\", revive: {reviver} }}");
+        return format!("{{ lossless: {LOSSLESS_INT64_REVIVER}, revive: {reviver} }}");
     }
     match &media.multipart {
         // A multipart stream is a streaming entry, whose reader is returned above.
         None | Some(MultipartResponsePlan::Stream { .. }) => {
             render_ts_string(decoder_name(media.decoder))
         }
+        // The reviver rides after the plan only where a part takes a hook, so an entry that hooks nothing renders as it always has.
         Some(plan @ MultipartResponsePlan::Positional(_)) => format!(
-            "{{ decodeParts: {POSITIONAL_RESPONSE_DECODER}, plan: {} }}",
-            render_response_plan(plan)
+            "{{ decodeParts: {POSITIONAL_RESPONSE_DECODER}, plan: {}{} }}",
+            render_response_plan(plan, hooked),
+            lossless_member(hooked)
         ),
         Some(plan @ MultipartResponsePlan::Named(_)) => format!(
-            "{{ decode: {MULTIPART_RESPONSE_DECODER}, plan: {} }}",
-            render_response_plan(plan)
+            "{{ decode: {MULTIPART_RESPONSE_DECODER}, plan: {}{} }}",
+            render_response_plan(plan, hooked),
+            lossless_member(hooked)
         ),
     }
 }
 
-/// The plan literal a multipart response decoder takes, the one a nested part's `nested` member carries too.
-fn render_response_plan(plan: &MultipartResponsePlan) -> String {
+/// The `lossless` member of a multipart decoder whose parts take a hook, or nothing.
+fn lossless_member(hooked: &[&ResponsePartCodec<'_>]) -> String {
+    if hooked.is_empty() {
+        String::new()
+    } else {
+        format!(", lossless: {LOSSLESS_INT64_REVIVER}")
+    }
+}
+
+/// The plan literal a multipart response decoder takes, the one a nested part's `nested` member carries too; a part `hooked` lists ends with the `hook` its check is.
+fn render_response_plan(plan: &MultipartResponsePlan, hooked: &[&ResponsePartCodec<'_>]) -> String {
     match plan {
         MultipartResponsePlan::Named(plan) => {
             let parts = plan
@@ -5942,52 +6568,74 @@ fn render_response_plan(plan: &MultipartResponsePlan) -> String {
                     format!(
                         "{{ name: {}, {} }}",
                         render_ts_string(&part.name),
-                        render_multipart_shape(&part.shape)
+                        render_multipart_shape(&part.shape, hooked)
                     )
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
             format!(
                 "{{ parts: [{parts}], additional: {{ {} }} }}",
-                render_multipart_shape(&plan.additional)
+                render_multipart_shape(&plan.additional, hooked)
             )
         }
         MultipartResponsePlan::Positional(plan) => format!(
             "{{ prefix: [{}], rest: {}, required: {} }}",
             plan.prefix
                 .iter()
-                .map(render_positional_part_plan)
+                .map(|part| render_positional_part_plan(part, hooked))
                 .collect::<Vec<_>>()
                 .join(", "),
-            plan.rest
-                .as_ref()
-                .map_or_else(|| "null".to_owned(), render_positional_part_plan),
+            plan.rest.as_ref().map_or_else(
+                || "null".to_owned(),
+                |part| render_positional_part_plan(part, hooked)
+            ),
             plan.required
         ),
         MultipartResponsePlan::Stream { slot, limit, .. } => format!(
             "{{ slot: {}, limit: {limit} }}",
-            render_positional_part_plan(slot)
+            render_positional_part_plan(slot, &[])
         ),
     }
 }
 
 /// The `PositionalResponsePartPlan` literal one part decoded by position or streamed is decoded under.
-fn render_positional_part_plan(part: &PositionalResponsePart) -> String {
+fn render_positional_part_plan(
+    part: &PositionalResponsePart,
+    hooked: &[&ResponsePartCodec<'_>],
+) -> String {
     let mut output = String::new();
     write_part_naming(&mut output, &part.naming);
     output.push_str(", payload: ");
-    output.push_str(&render_response_content(&part.shape));
+    output.push_str(&render_response_content(&part.shape, hooked));
     write_part_headers(&mut output, &part.headers);
+    write_part_hook(&mut output, &part.shape, hooked);
     output.push_str(" }");
     output
 }
 
-fn render_multipart_shape(shape: &MultipartResponseShape) -> String {
-    format!(
+fn render_multipart_shape(
+    shape: &MultipartResponseShape,
+    hooked: &[&ResponsePartCodec<'_>],
+) -> String {
+    let mut output = format!(
         "payload: {}, repeated: {}",
-        render_response_content(shape),
+        render_response_content(shape, hooked),
         if shape.repeated { "true" } else { "false" }
-    )
+    );
+    write_part_hook(&mut output, shape, hooked);
+    output
+}
+
+/// The `hook` member of the very part one of `hooked` was planned for.
+fn write_part_hook(
+    output: &mut String,
+    shape: &MultipartResponseShape,
+    hooked: &[&ResponsePartCodec<'_>],
+) {
+    if let Some(codec) = hooked.iter().find(|codec| std::ptr::eq(codec.shape, shape)) {
+        output.push_str(", hook: ");
+        output.push_str(&codec.check());
+    }
 }
 
 /// Whether a part decoded by the media it arrives under lists a byte media beside its text ones, which only a part constraining nothing does, so it decodes each listed media to its own type and an unlisted one to its raw bytes.
@@ -6000,7 +6648,10 @@ fn mixes_bytes(shape: &MultipartResponseShape) -> bool {
 
 /// A part's `payload` value, followed by its `nested` plan for a nested multipart part.
 /// A part decoded by the media it arrives under follows its `payload` with the admitted media and the payload each decodes to, and a part carrying a number or a boolean as text ends with its `scalar` kind and the string literals it keeps as strings.
-fn render_response_content(shape: &MultipartResponseShape) -> String {
+fn render_response_content(
+    shape: &MultipartResponseShape,
+    hooked: &[&ResponsePartCodec<'_>],
+) -> String {
     let mut content = match &shape.nested {
         None if shape.payload == MultipartResponsePayload::Selected => format!(
             "{}, admitted: [{}], payloads: [{}]",
@@ -6019,7 +6670,10 @@ fn render_response_content(shape: &MultipartResponseShape) -> String {
                 .join(", ")
         ),
         None => render_ts_string(shape.payload.as_str()),
-        Some(plan) => format!("\"multipart\", nested: {}", render_response_plan(plan)),
+        Some(plan) => format!(
+            "\"multipart\", nested: {}",
+            render_response_plan(plan, hooked)
+        ),
     };
     crate::emit::push_part_scalar(&mut content, shape.scalar, &shape.scalar_literals);
     content
@@ -6488,7 +7142,11 @@ mod tests {
         assert!(diagnostics.is_empty(), "{diagnostics:#?}");
         let bigint = operation_file(&files, "readcounter");
         assert!(
-            bigint.contains("media: [[\"application/json\", { json: \"int64\", revive: reviveReadCounterResponse200ApplicationJson }], [\"text/plain\", \"text\"]], hasContentTypeDiscriminant: true"),
+            bigint.contains("media: [[\"application/json\", { lossless: $losslessInt64Reviver, revive: reviveReadCounterResponse200ApplicationJson }], [\"text/plain\", \"text\"]], hasContentTypeDiscriminant: true"),
+            "{bigint}"
+        );
+        assert!(
+            bigint.contains("import { losslessInt64Reviver as $losslessInt64Reviver } from \"../transform/runtime.js\";\n"),
             "{bigint}"
         );
 
@@ -6499,6 +7157,36 @@ mod tests {
             date.contains("media: [[\"application/json\", \"json\"]]"),
             "{date}"
         );
+        assert!(!date.contains("losslessInt64Reviver"), "{date}");
+    }
+
+    #[test]
+    fn an_operation_named_like_the_reviver_keeps_its_name_beside_the_reviver_binding() {
+        let document = json!({
+            "openapi": "3.1.0",
+            "info": { "title": "T", "version": "1.0.0" },
+            "paths": { "/a": { "get": {
+                "operationId": "losslessInt64Reviver",
+                "responses": { "200": {
+                    "description": "ok",
+                    "content": { "application/json": { "schema": {
+                        "type": "object",
+                        "properties": { "id": { "type": "integer", "format": "int64" } }
+                    } } }
+                } }
+            } } }
+        });
+        let (files, diagnostics) =
+            emit_files_with_types(document, false, json!({ "integer": "bigint" }));
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let module = operation_file(&files, "losslessint64reviver");
+        for expected in [
+            "import { losslessInt64Reviver as $losslessInt64Reviver } from \"../transform/runtime.js\";\n",
+            "export async function losslessInt64Reviver<S extends string = never>(",
+            "media: [[\"application/json\", { lossless: $losslessInt64Reviver, revive: reviveLosslessInt64ReviverResponse200 }]]",
+        ] {
+            assert!(module.contains(expected), "{expected}\n{module}");
+        }
     }
 
     #[test]
@@ -6540,6 +7228,180 @@ mod tests {
             ),
             "{operation}"
         );
+        assert!(!operation.contains("losslessInt64Reviver"), "{operation}");
+    }
+
+    fn int64_stream_document() -> Value {
+        let counter = json!({
+            "type": "object",
+            "required": ["n", "x"],
+            "properties": {
+                "n": { "type": "integer", "format": "int64" },
+                "x": { "type": "number" }
+            }
+        });
+        let get = |operation_id: &str, media: &str, content: Value| {
+            json!({ "get": {
+                "operationId": operation_id,
+                "responses": { "200": { "description": "ok", "content": { media: content } } }
+            } })
+        };
+        json!({
+            "openapi": "3.2.0",
+            "info": { "title": "T", "version": "1.0.0" },
+            "paths": {
+                "/feed": get("watchFeed", "application/jsonl", json!({ "itemSchema": counter })),
+                "/notices": get("watchNotices", "application/json-seq", json!({ "itemSchema": counter })),
+                "/events": get("watchEvents", "text/event-stream", json!({ "itemSchema": {
+                    "type": "object",
+                    "properties": { "data": {
+                        "type": "string",
+                        "contentMediaType": "application/json",
+                        "contentSchema": counter
+                    } }
+                } })),
+                "/parts": get("readParts", "multipart/mixed", json!({
+                    "itemSchema": counter,
+                    "itemEncoding": { "contentType": "application/json" }
+                })),
+                "/labels": get("watchLabels", "application/jsonl", json!({
+                    "itemSchema": { "type": "object", "properties": { "label": { "type": "string" } } }
+                }))
+            }
+        })
+    }
+
+    #[test]
+    fn an_int64_stream_entry_carries_the_reviver_and_its_check_revives_first() {
+        let (files, diagnostics) = emit_files_with_types(
+            int64_stream_document(),
+            false,
+            json!({ "integer": "bigint" }),
+        );
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        for (file, pair, entry) in [
+            (
+                "watchfeed",
+                "WatchFeedResponse200Item",
+                "{ sequence: decodeJsonSequence, framing: \"json-lines\", onItem: checkWatchFeedResponse200Item, lossless: $losslessInt64Reviver }",
+            ),
+            (
+                "watchnotices",
+                "WatchNoticesResponse200Item",
+                "{ sequence: decodeJsonSequence, framing: \"json-seq\", onItem: checkWatchNoticesResponse200Item, lossless: $losslessInt64Reviver }",
+            ),
+            (
+                "watchevents",
+                "WatchEventsResponse200Event",
+                "{ sse: decodeSseStream, onEvent: checkWatchEventsResponse200Event, lossless: $losslessInt64Reviver }",
+            ),
+            (
+                "readparts",
+                "ReadPartsResponse200Part",
+                "{ multipartStream: decodeMultipartStream, plan: { slot: { naming: { kind: \"unnamed\" }, payload: \"json\" }, limit: 67108864 }, onItem: checkReadPartsResponse200Part, lossless: $losslessInt64Reviver }",
+            ),
+        ] {
+            let module = operation_file(&files, file);
+            assert!(module.contains(entry), "{file}: {module}");
+            assert!(
+                module.contains(&format!(
+                    "function check{pair}(data: {pair}Wire, lossless: unknown): unknown {{\n  const revived = revive{pair}(data, lossless);\n  return decode{pair}(revived);\n}}\n"
+                )),
+                "{file}: {module}"
+            );
+            assert!(
+                module.contains(&format!(
+                    "import {{ decode{pair}, revive{pair} }} from \"../transform/operations/{file}.js\";\nimport {{ losslessInt64Reviver as $losslessInt64Reviver }} from \"../transform/runtime.js\";\n"
+                )),
+                "{file}: {module}"
+            );
+        }
+        // A stream no int64 reaches converts nothing, so it binds no check and carries no reviver.
+        let labels = operation_file(&files, "watchlabels");
+        assert!(
+            labels.contains(
+                "{ sequence: decodeJsonSequence, framing: \"json-lines\", onItem: null }"
+            ),
+            "{labels}"
+        );
+        assert!(!labels.contains("losslessInt64Reviver"), "{labels}");
+    }
+
+    #[test]
+    fn a_part_stream_whose_slot_is_never_json_parsed_carries_no_reviver() {
+        let int64 = json!({ "type": "integer", "format": "int64" });
+        let parts = |operation_id: &str, content_type: &str| {
+            json!({ "get": {
+                "operationId": operation_id,
+                "responses": { "200": { "description": "ok", "content": { "multipart/mixed": {
+                    "itemSchema": int64,
+                    "itemEncoding": { "contentType": content_type }
+                } } } }
+            } })
+        };
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "T", "version": "1.0.0" },
+            "paths": {
+                "/text": parts("readText", "text/plain"),
+                "/selected": parts("readSelected", "application/json, text/plain"),
+                "/json": parts("readJson", "application/json")
+            }
+        });
+        let (files, diagnostics) =
+            emit_files_with_types(document, false, json!({ "integer": "bigint" }));
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        // A text part's value is its decoded value, so its check only decodes.
+        let text = operation_file(&files, "readtext");
+        for expected in [
+            "import { decodeReadTextResponse200Part } from \"../transform/operations/readtext.js\";\n\n",
+            "function checkReadTextResponse200Part(data: ReadTextResponse200PartWire): unknown {\n  return decodeReadTextResponse200Part(data);\n}\n",
+            "{ multipartStream: decodeMultipartStream, plan: { slot: { naming: { kind: \"unnamed\" }, payload: \"text\", scalar: \"int64\" }, limit: 67108864 }, onItem: checkReadTextResponse200Part }",
+        ] {
+            assert!(text.contains(expected), "{expected}\n{text}");
+        }
+        assert!(!text.contains("losslessInt64Reviver"), "{text}");
+        // A slot that may arrive as JSON is parsed again with the reviver, and its check revives first.
+        for (file, pair) in [
+            ("readselected", "ReadSelectedResponse200Part"),
+            ("readjson", "ReadJsonResponse200Part"),
+        ] {
+            let module = operation_file(&files, file);
+            for expected in [
+                format!("onItem: check{pair}, lossless: $losslessInt64Reviver }}"),
+                format!(
+                    "function check{pair}(data: {pair}Wire, lossless: unknown): unknown {{\n  const revived = revive{pair}(data, lossless);\n  return decode{pair}(revived);\n}}\n"
+                ),
+            ] {
+                assert!(module.contains(&expected), "{expected}\n{module}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_validated_int64_stream_check_validates_the_revived_item() {
+        let (files, diagnostics) = emit_files_with_types(
+            int64_stream_document(),
+            true,
+            json!({ "integer": "bigint" }),
+        );
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let feed = operation_file(&files, "watchfeed");
+        assert!(
+            feed.contains(
+                "function checkWatchFeedResponse200Item(data: WatchFeedResponse200ItemWire, lossless: unknown): unknown {\n  const revived = reviveWatchFeedResponse200Item(data, lossless);\n  const eventIssues: Issue[] = [];\n  validateWatchFeedResponse200(revived, [], eventIssues);\n  if (eventIssues.length > 0) {\n    throw eventIssues;\n  }\n  return decodeWatchFeedResponse200Item(revived);\n}\n"
+            ),
+            "{feed}"
+        );
+        // A validated stream that converts nothing still checks the item as it was parsed.
+        let labels = operation_file(&files, "watchlabels");
+        assert!(
+            labels.contains(
+                "function checkWatchLabelsResponse200Item(data: unknown): unknown {\n  const eventIssues: Issue[] = [];\n  validateWatchLabelsResponse200(data, [], eventIssues);\n"
+            ),
+            "{labels}"
+        );
+        assert!(!labels.contains("losslessInt64Reviver"), "{labels}");
     }
 
     #[test]
@@ -9333,7 +10195,7 @@ mod tests {
             assert!(import_text.is_empty(), "{import_text}");
         }
         let mut descriptor = String::new();
-        write_body_descriptor(&mut descriptor, &model, &body, 2);
+        write_body_descriptor(&mut descriptor, &model, &body, 2, &[]);
         assert!(descriptor.contains("discriminatedBody("));
         assert!(descriptor.contains("urlencodedBody(\"application/x-www-form-urlencoded\", ["));
         // The runtime multipart field plan carries no Content-Transfer-Encoding, so the descriptor
@@ -9507,8 +10369,12 @@ mod tests {
             &analyzed.ir.operations[0],
             &plan,
             "descriptorProbe",
-            &[],
-            &[],
+            DescriptorHooks {
+                event_checks: &[],
+                response_transforms: &[],
+                slot_codecs: &[],
+                part_codecs: &[],
+            },
         );
         assert!(output.contains("allowReserved: true"));
         assert!(output.contains("bodyless: true"));

@@ -126,19 +126,6 @@ impl StreamKind {
         }
     }
 
-    /// Whether each item is produced by `JSON.parse`, which cannot preserve an integer beyond the safe range.
-    pub(crate) fn parses_json(self) -> bool {
-        match self {
-            Self::Sse
-            | Self::Sequence(
-                SequenceKind::JsonLines | SequenceKind::JsonSeq | SequenceKind::SseJson,
-            ) => true,
-            Self::Sequence(SequenceKind::SseText { .. } | SequenceKind::Multipart) | Self::Raw => {
-                false
-            }
-        }
-    }
-
     /// Whether this stream's rendered type names `SseEvent` in the given direction. An OpenAPI 3.0/3.1 request stream is bytes, and a declared text-data event renders its own schema instead.
     pub(crate) fn names_sse_event(self, request: bool) -> bool {
         match self {
@@ -699,22 +686,21 @@ mod tests {
             StreamKind::Sequence(SequenceKind::Multipart),
             StreamKind::Raw,
         ];
-        // (checks items, parses JSON, names SseEvent as a response, as a request body, noun)
+        // (checks items, names SseEvent as a response, as a request body, noun)
         let expected = [
-            (true, true, true, false, "Event"),
-            (true, true, false, false, "Item"),
-            (true, true, false, false, "Item"),
-            (true, true, true, true, "Event"),
-            (true, false, false, false, "Event"),
-            (true, false, true, true, "Event"),
-            (true, false, false, false, "Part"),
-            (false, false, false, false, "Item"),
+            (true, true, false, "Event"),
+            (true, false, false, "Item"),
+            (true, false, false, "Item"),
+            (true, true, true, "Event"),
+            (true, false, false, "Event"),
+            (true, true, true, "Event"),
+            (true, false, false, "Part"),
+            (false, false, false, "Item"),
         ];
         for (kind, expected) in kinds.into_iter().zip(expected) {
             assert_eq!(
                 (
                     kind.checks_items(),
-                    kind.parses_json(),
                     kind.names_sse_event(false),
                     kind.names_sse_event(true),
                     kind.item_noun(),
