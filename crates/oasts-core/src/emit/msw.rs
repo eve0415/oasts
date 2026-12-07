@@ -1088,7 +1088,6 @@ fn emit_operation(
     if responses_name_sse_event(operation, projector) {
         write_sse_event_import(&mut output, &extension, &relative_path, model.dirs.types);
     }
-    let codec_path = format!("{}/{TRANSFORM_SUBDIR}/{file_base}.ts", model.dirs.msw);
     if has_codecs {
         let mut codec_names = BTreeSet::new();
         for codec in request_codecs {
@@ -1325,6 +1324,7 @@ fn emit_operation(
                 direction,
             })
             .collect::<Vec<_>>();
+        let codec_path = format!("{}/{TRANSFORM_SUBDIR}/{file_base}.ts", model.dirs.msw);
         let (file, diagnostics) =
             emit_handler_codecs(&factory.worker(), &codecs, &codec_path, &operation.source);
         emission.diagnostics.extend(diagnostics);
