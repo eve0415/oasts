@@ -233,17 +233,32 @@ function sseField(name: "event" | "id", value: unknown): string {
   return `${name}: ${value}\n`;
 }
 
+// A text-data event's `id` is a string, or the scalar its item schema types it as, written as the text the client decodes back by that schema; no receiver reads `NaN` or an infinity back as the number it was.
+function sseIdText(value: unknown): unknown {
+  if (typeof value === "number" && !Number.isFinite(value)) {
+    throw new TypeError("SSE id field must be a finite number");
+  }
+  if (typeof value === "number" || typeof value === "boolean" || typeof value === "bigint") {
+    return String(value);
+  }
+  if (typeof value !== "string") {
+    throw new TypeError("SSE id field must be a string, number, boolean or bigint");
+  }
+  return value;
+}
+
 /**
  * The `event`, `id` and `retry` lines that precede an event's data, checked as the client encoder checks them.
  * The items here are untyped, so a member that is not a string or a number is refused too, where the typed client encoder never sees one.
+ * A text-data event's `id` may also be the scalar its item schema types it as (`scalarId`); a JSON-data event's is the string its envelope carries.
  */
-function sseFieldLines(event: object): string {
+function sseFieldLines(event: object, scalarId: boolean): string {
   let frame = "";
   if ("event" in event && event.event !== undefined) {
     frame += sseField("event", event.event);
   }
   if ("id" in event && event.id !== undefined) {
-    frame += sseField("id", event.id);
+    frame += sseField("id", scalarId ? sseIdText(event.id) : event.id);
   }
   if ("retry" in event && event.retry !== undefined) {
     if (typeof event.retry !== "number" || !Number.isSafeInteger(event.retry) || event.retry < 0) {
@@ -264,7 +279,7 @@ function sseEventOf(value: unknown): object & { readonly data: unknown } {
 function sseJsonFrame(value: unknown): string {
   const event = sseEventOf(value);
   const data = jsonText(event.data, "SSE event data is not JSON-serializable");
-  return `${sseFieldLines(event)}data: ${data}\n\n`;
+  return `${sseFieldLines(event, false)}data: ${data}\n\n`;
 }
 
 function sseTextFrame(value: unknown): string {
@@ -276,7 +291,7 @@ function sseTextFrame(value: unknown): string {
   if (event.data.includes("\r")) {
     throw new TypeError("SSE text data carries a CR, which cannot be framed");
   }
-  const fields = sseFieldLines(event);
+  const fields = sseFieldLines(event, true);
   let lines = "";
   for (const line of event.data.split("\n")) {
     lines += `data: ${line}\n`;
