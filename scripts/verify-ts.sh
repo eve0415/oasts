@@ -330,7 +330,7 @@ generate_and_verify anchors-3.1 oasts.yaml "$work/anchors-3.1" types "anchors-3.
 # Both configs matter: the types/validators artifacts break in the module that declares the
 # component, the client artifact in the operation module that imports one as a parameter type.
 generate_and_verify builtin-name-shadow-3.0 oasts.yaml "$work/builtin-name-shadow-3.0" types "builtin-name-shadow-3.0"
-generate_and_verify builtin-name-shadow-3.0 oasts-client.yaml "$work/client-builtin-name-shadow-3.0" client "builtin-name-shadow-3.0 (client)"
+generate_and_verify builtin-name-shadow-3.0 oasts-client.yaml "$work/client-builtin-name-shadow-3.0" client "builtin-name-shadow-3.0 (client)" link
 # The handler modules type request and response bytes with `Uint8Array` beside a component of that name, and the date representation renders `Date` inside the module declaring a component named `Date`. The compile assertions read the handler tree beside the client one.
 generate_and_verify builtin-name-shadow-3.0 oasts-msw.yaml "$work/msw-builtin-name-shadow-3.0" msw "builtin-name-shadow-3.0 (msw)" link
 generate_and_verify builtin-name-shadow-3.0 oasts-date.yaml "$work/date-builtin-name-shadow-3.0" client "builtin-name-shadow-3.0 (date)"
