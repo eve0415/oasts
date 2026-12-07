@@ -1,0 +1,114 @@
+openapi: 3.2.0
+info:
+  title: int64 multipart text parts under the bigint representation
+  version: 1.0.0
+servers:
+  - url: https://int64.example.test
+paths:
+  /tally:
+    get:
+      operationId: readTally
+      responses:
+        '200':
+          description: The tally, one text part per property; each defaults to text/plain (Encoding Object, default values).
+          content:
+            multipart/form-data:
+              schema:
+                type: object
+                required:
+                  - count
+                properties:
+                  count:
+                    type: integer
+                    format: int64
+                  maybe:
+                    type:
+                      - integer
+                      - 'null'
+                    format: int64
+                  flag:
+                    anyOf:
+                      - type: integer
+                        format: int64
+                      - type: boolean
+                  mode:
+                    anyOf:
+                      - type: integer
+                        format: int64
+                      - type: string
+                        enum:
+                          - auto
+                          - '5'
+                  any:
+                    anyOf:
+                      - type: integer
+                        format: int64
+                      - type: boolean
+                      - type: string
+                        enum:
+                          - auto
+                  counts:
+                    type: array
+                    items:
+                      type: integer
+                      format: int64
+                  # An int64 enum and a typeless literal set stay numbers under every integer representation.
+                  level:
+                    type: integer
+                    format: int64
+                    enum:
+                      - 1
+                      - 2
+                  typeless:
+                    enum:
+                      - 1
+                      - 2
+                  plain:
+                    type: integer
+  /extras:
+    get:
+      operationId: readExtras
+      responses:
+        '200':
+          description: Counts under names the server picks.
+          content:
+            multipart/form-data:
+              schema:
+                type: object
+                additionalProperties:
+                  type: integer
+                  format: int64
+  /window:
+    get:
+      operationId: readWindow
+      responses:
+        '200':
+          description: The window by position, an int64, a nullable one, then int64s past the prefix.
+          content:
+            multipart/mixed:
+              schema:
+                type: array
+                prefixItems:
+                  - type: integer
+                    format: int64
+                  - anyOf:
+                      - type: integer
+                        format: int64
+                      - type: 'null'
+                items:
+                  type: integer
+                  format: int64
+  /marks:
+    get:
+      operationId: watchMarks
+      responses:
+        '200':
+          description: Each mark as one named form-data part, as it happens.
+          content:
+            multipart/form-data:
+              itemSchema:
+                type: object
+                properties:
+                  mark:
+                    type: integer
+                    format: int64

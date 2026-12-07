@@ -4,6 +4,7 @@ import "./client.test.ts";
 import "./discriminated-validation.test.ts";
 import "./int64.test.ts";
 import "./int64-bounds.test.ts";
+import "./int64-text-parts.test.ts";
 import "./json-text-parts.test.ts";
 import "./media-classification.test.ts";
 import "./media-validation.test.ts";
