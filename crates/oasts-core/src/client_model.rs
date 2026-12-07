@@ -1870,16 +1870,28 @@ pub(crate) enum PartAdmits {
     /// Some value that side can carry.
     Value,
     /// Only null: the sending side refuses a null part, and a part decoded as text never decodes to null.
-    OnlyNull,
+    OnlyNull(NullBound),
     /// No value at all.
     Nothing,
+}
+
+/// Whether a part projected to null alone admits null, or may admit nothing at all.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum NullBound {
+    /// The schema is plainly null alone, so it admits null.
+    Exact,
+    /// The projection, which reads neither `not`, `if`, nor `oneOf`'s exclusivity, bounds the schema by null, so it admits null or nothing.
+    Upper,
 }
 
 /// What a schema admits by its projection alone, before the way its part is carried is considered.
 fn projected_admits(schema: &SchemaNode, projector: &PrimitiveDomainProjector<'_>) -> PartAdmits {
     match projector.project(schema) {
         Projection::Known(Domain::EMPTY) => PartAdmits::Nothing,
-        Projection::Known(Domain::NULL) => PartAdmits::OnlyNull,
+        Projection::Known(Domain::NULL) if projector.plainly_null(schema, &mut HashSet::new()) => {
+            PartAdmits::OnlyNull(NullBound::Exact)
+        }
+        Projection::Known(Domain::NULL) => PartAdmits::OnlyNull(NullBound::Upper),
         _ => PartAdmits::Value,
     }
 }
@@ -2079,15 +2091,47 @@ pub(crate) struct DeadPart {
 /// What a part no call can carry admits.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DeadValue {
-    OnlyNull,
+    OnlyNull(NullBound),
     Nothing,
+}
+
+impl NullBound {
+    /// What a part projected to null alone admits, true whether it admits null or, for `Upper`, nothing.
+    const fn clause(self) -> &'static str {
+        match self {
+            Self::Exact => "admits only null",
+            Self::Upper => "admits no value other than null",
+        }
+    }
+
+    /// The same, for a part a body encoded by name requires.
+    const fn named_clause(self) -> &'static str {
+        match self {
+            Self::Exact => "whose value admits only null",
+            Self::Upper => "whose schema admits no value other than null",
+        }
+    }
+}
+
+/// The first part a body encoded by name requires whose value admits only null, and how sure that is.
+fn required_null_field<'a>(
+    fields: &'a [FormFieldPlan],
+    projector: &PrimitiveDomainProjector<'_>,
+) -> Option<(&'a FormFieldPlan, NullBound)> {
+    fields
+        .iter()
+        .filter(|field| field.required)
+        .find_map(|field| match field.sent_admits(projector) {
+            PartAdmits::OnlyNull(bound) => Some((field, bound)),
+            PartAdmits::Value | PartAdmits::Nothing => None,
+        })
 }
 
 impl DeadPart {
     /// What the dead part admits, `never` saying why null cannot be carried.
     fn clause(self, never: &str) -> String {
         match self.admits {
-            DeadValue::OnlyNull => format!("admits only null, which {never}"),
+            DeadValue::OnlyNull(bound) => format!("{}, which {never}", bound.clause()),
             DeadValue::Nothing => "admits no value".to_owned(),
         }
     }
@@ -2097,7 +2141,7 @@ impl DeadPart {
         let member = "takes its name from a member the caller supplies, and that member";
         let subject = match (self.caller_named, self.admits) {
             (false, _) => format!("part {index}"),
-            (true, DeadValue::OnlyNull) => format!("part {index} {member}'s value"),
+            (true, DeadValue::OnlyNull(_)) => format!("part {index} {member}'s value"),
             (true, DeadValue::Nothing) => format!("part {index} {member}"),
         };
         format!("{subject} {}", self.clause(never))
@@ -2149,7 +2193,7 @@ impl SlotFact {
     /// The way no call can carry this slot, if none can: only null, which is never sent, or, for a slot validation does not check, nothing at all.
     fn dead(self) -> Option<DeadPart> {
         let admits = match (self.admits, self.checked) {
-            (PartAdmits::OnlyNull, _) => DeadValue::OnlyNull,
+            (PartAdmits::OnlyNull(bound), _) => DeadValue::OnlyNull(bound),
             (PartAdmits::Nothing, false) => DeadValue::Nothing,
             (PartAdmits::Value, _) | (PartAdmits::Nothing, true) => return None,
         };
@@ -2163,18 +2207,30 @@ impl SlotFact {
     fn refused(self) -> bool {
         self.admits == PartAdmits::Nothing && self.checked
     }
+
+    /// Whether the slot's validator may refuse its every value: it admits null at most, and may admit nothing.
+    fn may_refuse_all(self) -> bool {
+        self.admits == PartAdmits::OnlyNull(NullBound::Upper) && self.checked
+    }
 }
 
-/// Which type-correct calls request validation refuses for their part count before the encoder runs: a `minItems` above the tuple type's folded length leaves shorter tuples type-correct, and `maxItems` never bounds the tuple type.
+/// Which type-correct calls request validation refuses before the encoder runs: by their part count, since a `minItems` above the tuple type's folded length leaves shorter tuples type-correct and `maxItems` never bounds the tuple type, or, with `possibly_all`, possibly all of them, since a needed part it checks admits null at most and may admit nothing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct CountEscapes {
     fewer_than: Option<usize>,
     more_than: Option<usize>,
+    possibly_all: bool,
 }
+
+/// The tail of a warning whose every type-correct call request validation may refuse, and whose every call it passes fails with outcome `request-encode`.
+const VALIDATION_OR_ENCODE_TAIL: &str = "every call with this body fails with outcome \"request-validation\" where request validation refuses it first, and otherwise with outcome \"request-encode\"";
 
 impl CountEscapes {
     /// The tail of a warning whose every type-correct call fails with outcome `request-encode` once request validation passes it; `compared` names the body's keywords comparing part values, which request validation also refuses a call for first.
     fn request_encode_tail(self, compared: Option<&str>) -> String {
+        if self.possibly_all {
+            return VALIDATION_OR_ENCODE_TAIL.to_owned();
+        }
         let parts = |last: usize| if last == 1 { "part" } else { "parts" };
         let count = match (self.fewer_than, self.more_than) {
             (None, None) => None,
@@ -2286,6 +2342,7 @@ fn positional_inhabitance(
                 fewer_than: (rest.is_some() && counts.min_items > sent + MAX_FOLDED_REST_ELEMENTS)
                     .then_some(counts.min_items),
                 more_than: counts.max_items.filter(|max| rest.is_some() || sent > *max),
+                possibly_all: needed().any(|(_, slot)| slot.may_refuse_all()),
             },
         },
         None => refusal.map_or(Inhabitance::Inhabited, Inhabitance::Refused),
@@ -2458,21 +2515,29 @@ fn diagnose_named_inhabitance(
             .iter()
             .find(|field| field.required && field.sent_admits(projector) == admits)
     };
-    let Some(null) = required(PartAdmits::OnlyNull) else {
+    let Some((null, bound)) = required_null_field(&fields, projector) else {
         return;
     };
-    let tail = match required(PartAdmits::Nothing) {
-        Some(nothing) => format!(
+    let tail = match (
+        required(PartAdmits::Nothing),
+        required(PartAdmits::OnlyNull(NullBound::Upper)),
+    ) {
+        (Some(nothing), _) => format!(
             "and part '{}' admits no value, so request validation refuses every call with this body, and without it every call fails with outcome \"request-encode\"",
             nothing.name
         ),
-        None => "so every call with this body fails with outcome \"request-encode\"".to_owned(),
+        (None, Some(_)) => format!("so {VALIDATION_OR_ENCODE_TAIL}"),
+        (None, None) => {
+            "so every call with this body fails with outcome \"request-encode\"".to_owned()
+        }
     };
     sink.push(source_diagnostic(
         CODE_MULTIPART_BODY_UNSENDABLE,
         format!(
-            "request body media '{}' requires part '{}', whose value admits only null, which {CLIENT_NEVER_SENDS}, {tail}",
-            media.full, null.name
+            "request body media '{}' requires part '{}', {}, which {CLIENT_NEVER_SENDS}, {tail}",
+            media.full,
+            null.name,
+            bound.named_clause()
         ),
         &media.source,
         Severity::Warning,
@@ -3850,9 +3915,9 @@ impl MultipartResponseShape {
             return PartAdmits::Value;
         }
         match projected_admits(&self.schema, projector) {
-            PartAdmits::OnlyNull if self.never_decodes() => PartAdmits::OnlyNull,
+            PartAdmits::OnlyNull(bound) if self.never_decodes() => PartAdmits::OnlyNull(bound),
             PartAdmits::Nothing => PartAdmits::Nothing,
-            PartAdmits::OnlyNull | PartAdmits::Value => PartAdmits::Value,
+            PartAdmits::OnlyNull(_) | PartAdmits::Value => PartAdmits::Value,
         }
     }
 }
@@ -5913,19 +5978,18 @@ fn diagnose_nested_part(
         }
         Err(reason) => match collect_form_properties(&nested.schema, projector) {
             Ok(properties) if form_data => {
-                if let Some(null) = form_fields(&nested, FieldFraming::PerMedia, projector)
-                    .into_iter()
-                    .find(|field| {
-                        field.required && field.sent_admits(projector) == PartAdmits::OnlyNull
-                    })
-                {
+                if let Some((null, bound)) = required_null_field(
+                    &form_fields(&nested, FieldFraming::PerMedia, projector),
+                    projector,
+                ) {
                     push_once(
                         sink,
                         source_diagnostic(
                             CODE_MULTIPART_BODY_UNSENDABLE,
                             format!(
-                                "the nested 'multipart/form-data' body of multipart part {label} requires part '{}', whose value admits only null, which {CLIENT_NEVER_SENDS}, so every call that sends part {label} fails with outcome \"request-encode\"",
-                                null.name
+                                "the nested 'multipart/form-data' body of multipart part {label} requires part '{}', {}, which {CLIENT_NEVER_SENDS}, so every call that sends part {label} fails with outcome \"request-encode\"",
+                                null.name,
+                                bound.named_clause()
                             ),
                             &source.source,
                             Severity::Warning,
@@ -6876,6 +6940,28 @@ impl<'ir> PrimitiveDomainProjector<'ir> {
 
     fn project(&self, schema: &SchemaNode) -> Projection {
         project_schema(schema, &self.indices, &self.domains)
+    }
+
+    /// Whether a schema projected to null alone is plainly null, and so admits null: through `$ref`s and single-branch `allOf`s, which pass the values of their target or branch through unless `nullable` adds null, down to a type, `enum` or `const`, which the projection reads exactly, with no applicator on the way that the projection does not read.
+    fn plainly_null(&self, schema: &SchemaNode, seen: &mut HashSet<usize>) -> bool {
+        let meta = schema.meta();
+        meta.validation_applicators.is_none()
+            && meta.rejected_validation_keywords.is_empty()
+            && match schema {
+                SchemaNode::Ref { target, .. } => {
+                    !meta.nullable
+                        && schema_index(&self.indices, &target.source_id, &target.json_pointer)
+                            .filter(|index| seen.insert(*index))
+                            .and_then(|index| self.schemas.get(index))
+                            .is_some_and(|named| self.plainly_null(&named.schema, seen))
+                }
+                SchemaNode::AllOf { branches, .. } => {
+                    !meta.nullable
+                        && matches!(branches.as_slice(), [branch] if self.plainly_null(branch, seen))
+                }
+                SchemaNode::Primitive { .. } | SchemaNode::Finite { .. } => true,
+                _ => false,
+            }
     }
 
     /// Whether the value may be an array or an object: true unless the schema is proven to admit only scalars, so a schema the projection cannot read counts as one that may.
@@ -17871,6 +17957,206 @@ mod tests {
         )]);
         oldest["openapi"] = json!("3.0.3");
         assert_eq!(inhabitance_warnings(&oldest), expected[1..]);
+    }
+
+    #[test]
+    fn a_part_projected_to_null_alone_is_worded_as_admitting_only_null_only_where_its_schema_is_plainly_null()
+     {
+        // The projection reads neither `not`, `if`, nor `oneOf`'s exclusivity, so a slot it bounds by null may admit nothing, which request validation refuses first; only a schema plainly null, through `$ref` and a single-branch `allOf`, is said to admit only null.
+        let bounded = json!({ "type": "null", "not": { "const": null } });
+        let slot = |schema: Value| {
+            mixed(json!({ "type": "array", "prefixItems": [schema], "items": false }))
+        };
+        let form = |required: Value, properties: Value| json!({ "multipart/form-data": { "schema": { "type": "object", "required": required, "properties": properties } } });
+        let operations = [
+            (
+                "exactRef",
+                slot(json!({ "$ref": "#/components/schemas/Null" })),
+            ),
+            (
+                "exactAllOf",
+                slot(json!({ "allOf": [{ "$ref": "#/components/schemas/Null" }] })),
+            ),
+            ("boundedNot", slot(bounded.clone())),
+            (
+                "boundedIf",
+                slot(json!({ "type": "null", "if": {}, "then": false })),
+            ),
+            (
+                "boundedOneOf",
+                slot(json!({ "oneOf": [{ "type": "null" }, { "type": "null" }] })),
+            ),
+            (
+                "boundedRefSibling",
+                slot(json!({ "$ref": "#/components/schemas/Null", "not": { "const": null } })),
+            ),
+            (
+                "boundedRefTarget",
+                slot(json!({ "$ref": "#/components/schemas/NotNull" })),
+            ),
+            // The hedged tail covers the calls validation refuses for their count too.
+            (
+                "boundedMax",
+                mixed(
+                    json!({ "type": "array", "prefixItems": [bounded.clone()], "items": { "type": "string" }, "maxItems": 3 }),
+                ),
+            ),
+            // A needed bounded slot past a plainly null one still lets validation refuse every call first.
+            (
+                "boundedLater",
+                mixed(
+                    json!({ "type": "array", "prefixItems": [{ "type": "null" }, bounded.clone()], "items": false }),
+                ),
+            ),
+            // A caller-named, nested or streamed part is not validated, so its encoder outcome stays.
+            (
+                "boundedCaller",
+                json!({ "multipart/form-data": { "schema": {
+                "type": "array",
+                "items": { "type": "object", "additionalProperties": bounded.clone(), "maxProperties": 1 }
+            } } }),
+            ),
+            (
+                "boundedNested",
+                json!({ "multipart/mixed": {
+                "schema": { "type": "array", "prefixItems": [{ "type": "string" }, { "type": "array", "prefixItems": [bounded.clone()] }] },
+                "prefixEncoding": [{}, { "contentType": "multipart/mixed", "prefixEncoding": [{}] }]
+            } }),
+            ),
+            (
+                "boundedStream",
+                json!({ "multipart/mixed": { "itemSchema": bounded.clone() } }),
+            ),
+            (
+                "namedExact",
+                form(
+                    json!(["a"]),
+                    json!({ "a": { "$ref": "#/components/schemas/Null" } }),
+                ),
+            ),
+            (
+                "namedBounded",
+                form(json!(["a"]), json!({ "a": bounded.clone() })),
+            ),
+            (
+                "namedLater",
+                form(
+                    json!(["a", "b"]),
+                    json!({ "a": { "type": "null" }, "b": bounded.clone() }),
+                ),
+            ),
+        ];
+        let mut document = operation_document(&operations);
+        document["components"] = json!({ "schemas": {
+            "Null": { "type": "null" },
+            "NotNull": bounded.clone()
+        } });
+        let at = |id: &str, media: &str| format!("/paths/~1{id}/post/requestBody/content/{media}");
+        let mixed_at = |id: &str| at(id, "multipart~1mixed");
+        let lead = "request body media 'multipart/mixed' is encoded by position but";
+        let needs = "and every body needs part 0 (one per prefixItems entry, each required here)";
+        let exact = format!(
+            "{lead} part 0 admits only null, which the client never sends as a part, {needs}, so every call with this body fails with outcome \"request-encode\""
+        );
+        let hedged = "every call with this body fails with outcome \"request-validation\" where request validation refuses it first, and otherwise with outcome \"request-encode\"";
+        let bounded_slot = format!(
+            "{lead} part 0 admits no value other than null, which the client never sends as a part, {needs}, so {hedged}"
+        );
+        let unsendable = |pointer: String, message: &str| {
+            warning(CODE_MULTIPART_BODY_UNSENDABLE, &pointer, message)
+        };
+        assert_eq!(
+            inhabitance_warnings(&document),
+            [
+                unsendable(
+                    at("boundedCaller", "multipart~1form-data"),
+                    "request body media 'multipart/form-data' is encoded by position but part 0 takes its name from a member the caller supplies, and that member's value admits no value other than null, which the client never sends as a part, and every body needs part 0 (a multipart body carries at least one part, per RFC 2046 §5.1.1), so every call with this body fails with outcome \"request-encode\""
+                ),
+                unsendable(mixed_at("boundedIf"), &bounded_slot),
+                unsendable(
+                    mixed_at("boundedLater"),
+                    &format!(
+                        "{lead} part 0 admits only null, which the client never sends as a part, {needs}, so {hedged}"
+                    )
+                ),
+                unsendable(mixed_at("boundedMax"), &bounded_slot),
+                unsendable(
+                    format!("{}/prefixEncoding/1", mixed_at("boundedNested")),
+                    "the nested 'multipart/mixed' body of multipart part 1 is encoded by position but part 0 admits no value other than null, which the client never sends as a part, and every nested body needs part 0 (one per prefixItems entry, each required here), so every call that sends part 1 fails with outcome \"request-encode\""
+                ),
+                unsendable(mixed_at("boundedNot"), &bounded_slot),
+                unsendable(mixed_at("boundedOneOf"), &bounded_slot),
+                unsendable(mixed_at("boundedRefSibling"), &bounded_slot),
+                unsendable(mixed_at("boundedRefTarget"), &bounded_slot),
+                unsendable(
+                    mixed_at("boundedStream"),
+                    "request body media 'multipart/mixed' streams its parts by itemSchema but its item schema admits no value other than null, which the client never sends as a part, and a multipart body carries at least one part (RFC 2046 §5.1.1), so every call with this body fails with outcome \"network\" once its stream is read"
+                ),
+                unsendable(mixed_at("exactAllOf"), &exact),
+                unsendable(mixed_at("exactRef"), &exact),
+                unsendable(
+                    at("namedBounded", "multipart~1form-data"),
+                    &format!(
+                        "request body media 'multipart/form-data' requires part 'a', whose schema admits no value other than null, which the client never sends as a part, so {hedged}"
+                    )
+                ),
+                unsendable(
+                    at("namedExact", "multipart~1form-data"),
+                    "request body media 'multipart/form-data' requires part 'a', whose value admits only null, which the client never sends as a part, so every call with this body fails with outcome \"request-encode\""
+                ),
+                unsendable(
+                    at("namedLater", "multipart~1form-data"),
+                    &format!(
+                        "request body media 'multipart/form-data' requires part 'a', whose value admits only null, which the client never sends as a part, so {hedged}"
+                    )
+                ),
+            ]
+        );
+        // A keyword the validators cannot check, such as `const` before OpenAPI 3.1, leaves the schema not plainly null, and so does a `nullable` wrapper, whose null need not come from what it wraps.
+        let mut oldest = operation_document(&[
+            (
+                "namedRejected",
+                form(
+                    json!(["a"]),
+                    json!({ "a": { "type": "string", "nullable": true, "enum": [null], "const": "x" } }),
+                ),
+            ),
+            (
+                "namedWrapped",
+                form(
+                    json!(["a"]),
+                    json!({ "a": { "nullable": true, "allOf": [{ "type": "string", "nullable": true, "enum": [null] }] } }),
+                ),
+            ),
+        ]);
+        oldest["openapi"] = json!("3.0.3");
+        let bounded_named = format!(
+            "request body media 'multipart/form-data' requires part 'a', whose schema admits no value other than null, which the client never sends as a part, so {hedged}"
+        );
+        assert_eq!(
+            inhabitance_warnings(&oldest),
+            [
+                unsendable(at("namedRejected", "multipart~1form-data"), &bounded_named),
+                unsendable(at("namedWrapped", "multipart~1form-data"), &bounded_named),
+            ]
+        );
+        // The client validates no multipart response, so a bounded response part keeps its outcome and takes the same clause.
+        let (_, mut diagnostics) = response_plans(&response_document(
+            "3.2.0",
+            &[(
+                "readBounded",
+                json!({ "multipart/mixed": { "schema": { "type": "array", "prefixItems": [bounded], "items": false } } }),
+            )],
+        ));
+        diagnostics.retain(|(code, ..)| code == CODE_RESPONSE_BODY_UNSATISFIABLE);
+        assert_eq!(
+            diagnostics,
+            [warning(
+                CODE_RESPONSE_BODY_UNSATISFIABLE,
+                "/paths/~1readBounded/get/responses/200/content/multipart~1mixed",
+                "response '200' media 'multipart/mixed' is decoded by position but no body the client can decode satisfies its schema: part 0 admits no value other than null, which a text part never decodes to, and every body needs part 0 (one per prefixItems entry, each required here), and the client validates no multipart response, so every response under this media fails with outcome \"response-decode\" or resolves with parts its schema refuses",
+            )]
+        );
     }
 
     #[test]
