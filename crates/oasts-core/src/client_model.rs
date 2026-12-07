@@ -3338,10 +3338,14 @@ fn field_plan(
     });
     let value_type = if framing == FieldFraming::PerMedia {
         match projector.project(schema) {
-            Projection::Known(Domain::FULL) if text_only => PartValueType::Text,
-            Projection::Known(domain)
-                if domain.contains(Domain::NULL) && domain != Domain::FULL =>
-            {
+            _ if constrains_nothing(schema, projector) => {
+                if text_only {
+                    PartValueType::Text
+                } else {
+                    PartValueType::Schema
+                }
+            }
+            Projection::Known(domain) if domain.contains(Domain::NULL) => {
                 PartValueType::WithoutNull
             }
             _ => PartValueType::Schema,
@@ -3416,12 +3420,22 @@ fn text_part_decoded_type(
 ) -> PartDecodedType {
     match projector.project(part) {
         Projection::Known(domain)
-            if text && domain.contains(Domain::NULL) && domain != Domain::FULL =>
+            if text && domain.contains(Domain::NULL) && !constrains_nothing(part, projector) =>
         {
             PartDecodedType::WithoutNull
         }
         _ => PartDecodedType::Schema,
     }
+}
+
+/// Whether a part schema is known to admit every JSON value because it constrains nothing, such as `{}`.
+/// A typeless `enum` or `const` listing a value of every JSON type, written as the schema itself or reached through `$ref`, projects to the same domain but admits only the values it lists, so it is planned by them, as any other literal set is.
+fn constrains_nothing(schema: &SchemaNode, projector: &PrimitiveDomainProjector<'_>) -> bool {
+    projector.project(schema) == Projection::Known(Domain::FULL)
+        && !matches!(
+            projector.resolve_schema(schema).unwrap_or(schema),
+            SchemaNode::Finite { .. }
+        )
 }
 
 /// Which values with and without a text form a multipart part admits, the one classification the planners on both sides and the request diagnoser read: a string, a number and a boolean have a text form, while an object and an array have none (OAS 3.2 Appendix B) and the Encoding Object's default table sends them as `application/json`.
@@ -3445,7 +3459,7 @@ fn part_forms(part: &SchemaNode, projector: &PrimitiveDomainProjector<'_>) -> Pa
     let text = Domain::STRING.union(Domain::NUMBER).union(Domain::BOOLEAN);
     match projection {
         Projection::Known(domain)
-            if domain != Domain::FULL
+            if !constrains_nothing(part, projector)
                 && domain.intersect(structured) != Domain::EMPTY
                 && domain.intersect(text) != Domain::EMPTY =>
         {
@@ -3460,17 +3474,12 @@ fn part_forms(part: &SchemaNode, projector: &PrimitiveDomainProjector<'_>) -> Pa
 }
 
 /// The forms of a part a request sends, as `part_forms` reads them, with the bytes `content_field_parts` planned for it read first: a part carried as bytes is the caller's bytes whatever values its schema admits.
-/// A part the OpenAPI 3.1 and later default table reads as schemaless (`schemaless_part`), such as a typeless `enum`, keeps the plan its media give it under every declared media too.
 fn content_part_forms(
     part: &SchemaNode,
     media: &PartMediaPlan,
-    version: OasVersion,
     projector: &PrimitiveDomainProjector<'_>,
 ) -> PartForms {
-    if media.binary_upload
-        || media.payloads.contains(&PayloadKind::Binary)
-        || schemaless_part(projector.resolve_schema(part).unwrap_or(part), version)
-    {
+    if media.binary_upload || media.payloads.contains(&PayloadKind::Binary) {
         PartForms::Other
     } else {
         part_forms(part, projector)
@@ -3563,12 +3572,7 @@ fn sent_part_media(
     let forms = if framing == FieldFraming::Urlencoded {
         PartForms::Other
     } else {
-        content_part_forms(
-            part_schema(schema, position, projector),
-            &media,
-            version,
-            projector,
-        )
+        content_part_forms(part_schema(schema, position, projector), &media, projector)
     };
     let (mut media, json_aliases) = match text_media_outcome(forms, &media) {
         TextMediaOutcome::ObjectOnly { .. } | TextMediaOutcome::Dropped { .. } => {
@@ -4274,8 +4278,7 @@ fn binary_only_part(
 
 /// The schema half of `binary_only_part`: the part schema is known to admit every JSON type and has no `contentEncoding` or typeless `format: byte`, so its declared media alone say what the part carries.
 fn unconstrained_part(schema: &SchemaNode, projector: &PrimitiveDomainProjector<'_>) -> bool {
-    let resolved = projector.resolve_schema(schema).unwrap_or(schema);
-    projector.project(resolved) == Projection::Known(Domain::FULL)
+    constrains_nothing(schema, projector)
         && resolved_content_encoding(schema, projector, &mut HashSet::new()).is_none()
         && !resolved_byte_format(schema, projector, &mut HashSet::new())
 }
@@ -4483,7 +4486,18 @@ fn default_part_media_of<'e>(
             )
         }
         SchemaNode::Array { .. } => ("text/plain", false),
-        resolved if schemaless_part(resolved, version) => {
+        // A typeless `enum` or `const` of strings carrying `contentEncoding` is the already-encoded string, as a `type: string` one is above.
+        SchemaNode::Finite { .. }
+            if version >= OasVersion::V3_1
+                && encoding.is_some()
+                && matches!(
+                    projector.project(resolved),
+                    Projection::Known(domain) if Domain::STRING.union(Domain::NULL).contains(domain)
+                ) =>
+        {
+            ("application/octet-stream", false)
+        }
+        resolved if schemaless_part(resolved, version, projector) => {
             // Mirror the `Primitive{String}` arm above: a schemaless 3.1 field carrying
             // `contentEncoding` transmits the already-encoded string on the wire (OAS 3.1.1), so it
             // is not a binary upload. Without the annotation the schemaless default stays binary.
@@ -4520,10 +4534,22 @@ fn default_part_media_of<'e>(
     }
 }
 
-/// Whether the OpenAPI 3.1 and later default table reads a resolved part schema as schemaless: one constraining nothing, or an `enum` or `const` with no `type` (`SchemaNode::Finite`), whatever values it lists.
-fn schemaless_part(resolved: &SchemaNode, version: OasVersion) -> bool {
+/// Whether a resolved part schema takes the OpenAPI 3.1 and later default table's row for an absent `type`: one constraining nothing, or an `enum` or `const` with no `type` (`SchemaNode::Finite`) admitting no value but `null`, which no rule sends as a part.
+/// Any other typeless `enum` or `const` admits only JSON values, never the raw binary that row exists for, so it takes the default of its values' JSON types, as in OpenAPI 3.0.
+fn schemaless_part(
+    resolved: &SchemaNode,
+    version: OasVersion,
+    projector: &PrimitiveDomainProjector<'_>,
+) -> bool {
     version >= OasVersion::V3_1
-        && matches!(resolved, SchemaNode::Any { .. } | SchemaNode::Finite { .. })
+        && match resolved {
+            SchemaNode::Any { .. } => true,
+            SchemaNode::Finite { .. } => matches!(
+                projector.project(resolved),
+                Projection::Known(domain) if Domain::NULL.contains(domain)
+            ),
+            _ => false,
+        }
 }
 
 /// Whether a projected part value admits an object or an array and nothing with a text form, a string, a number or a boolean, beside perhaps `null`.
@@ -5476,11 +5502,11 @@ fn declared_response_payload(
 /// request encoder's classifier does — a part carries one element of a repeated property, so the
 /// item schema, not the array, is what decides.
 ///
-/// The two arms that diverge from `default_part_media` are deliberate, because that function answers
+/// The arms that diverge from `default_part_media` are deliberate, because that function answers
 /// "what may a caller hand in", and this one answers "what does the decoder produce":
 ///   - an unconstrained schema is `Wire` rather than a binary upload, since its rendered type is
 ///     `unknown` and a `Uint8Array` claim would be unfounded;
-///   - a bare `enum`/`const` without a declared type stays a value, never bytes.
+///   - a bare `enum`/`const` without a declared type admitting nothing but `null`, which a request sends as bytes, decodes as text, where its text refuses every value.
 fn multipart_response_payload(
     schema: &SchemaNode,
     version: OasVersion,
@@ -6405,7 +6431,7 @@ fn has_relative_server_url(base_url: &BaseUrlPlan) -> bool {
 ///   - An allOf-of-objects schema lowers to a synthetic `AllOf` node, never a `SchemaNode::Object`;
 ///     `default_part_media`'s catch-all (`projector.project(resolved) == Known(OBJECT)`) already
 ///     handles it, so this stays caught as object-shaped instead of falling through as unclassified.
-///   - A schemaless 3.1 field (`SchemaNode::Any`/`Finite`) is the *only* way to express a binary
+///   - A schemaless 3.1 field (`SchemaNode::Any`) is the usual way to express a binary
 ///     upload in 3.1 (`default_part_media`'s dedicated arm), but projects to `Domain::FULL` — which
 ///     includes the `OBJECT` bit. A domain-bit test would misclassify it as object-shaped and
 ///     reject the binary-passthrough case the admission matrix must support; `default_part_media`
@@ -7025,7 +7051,7 @@ fn report_text_media_without_text_form(
         PartPosition::ByPosition,
         projector,
     );
-    let forms = content_part_forms(schema, &media, version, projector);
+    let forms = content_part_forms(schema, &media, projector);
     let message = match text_media_outcome(forms, &media) {
         TextMediaOutcome::Unaffected => return,
         TextMediaOutcome::ObjectOnly { text } => format!(
@@ -8885,8 +8911,7 @@ mod tests {
             part_payload("3.1.0", json!({ "type": "integer" })),
             MultipartResponsePayload::Text
         );
-        // A bare enum without a declared type is a value, never bytes — the arm where this
-        // classifier deliberately parts company with `default_part_media`.
+        // A bare enum without a declared type is a value, never bytes, as `default_part_media` plans it.
         assert_eq!(
             part_payload("3.1.0", json!({ "enum": ["a", "b"] })),
             MultipartResponsePayload::Text
@@ -10620,7 +10645,8 @@ mod tests {
             media31,
             [
                 ("application/octet-stream", true, PayloadKind::Binary),
-                ("application/octet-stream", true, PayloadKind::Binary),
+                // A typeless `enum` listing only strings takes the string row, as in OAS 3.0.
+                ("text/plain", false, PayloadKind::Text),
                 // Schemaless 3.1 field with `contentEncoding`: the instance is the already-encoded
                 // string, so it is a text payload without a CTE header, matching the typed row.
                 ("application/octet-stream", false, PayloadKind::Text),
@@ -14469,6 +14495,65 @@ mod tests {
                 messages.iter().any(|message| message.contains(name)),
                 "missing {name}"
             );
+        }
+    }
+
+    /// A typeless `enum` or `const` urlencoded field is text in OpenAPI 3.1 and later as in 3.0, in a body and in a form querystring, unless it admits nothing but `null`, which keeps the binary payload that urlencoded cannot represent.
+    #[test]
+    fn a_typeless_enum_urlencoded_field_is_binary_only_when_it_admits_nothing_but_null() {
+        for version in ["3.0.4", "3.1.2", "3.2.0"] {
+            let mut schema = json!({ "type": "object", "properties": {
+                "numbers": { "enum": [1, 2] },
+                "spelled": { "enum": [1, "5"] }
+            } });
+            let text = "[\"text/plain\"] [Text] wrapped=false upload=false scalar=None";
+            let mut expected_sent = vec![text, text];
+            let mut sources = Vec::new();
+            if version != "3.0.4" {
+                schema["properties"]["nullOnly"] = json!({ "const": null });
+                expected_sent.push(
+                    "[\"application/octet-stream\"] [Binary] wrapped=false upload=true scalar=None",
+                );
+                sources.push("/paths/~1forms/post/requestBody");
+            }
+            let content = |schema: Value| json!({ "application/x-www-form-urlencoded": { "schema": schema } });
+            let mut document = json!({
+                "openapi": version,
+                "info": { "title": "t", "version": "1" },
+                "paths": { "/forms": { "post": {
+                    "operationId": "sendForm",
+                    "requestBody": { "required": true, "content": content(schema.clone()) },
+                    "responses": { "204": { "description": "ok" } }
+                } } }
+            });
+            if version == "3.2.0" {
+                document["paths"]["/query"] = json!({ "get": {
+                    "operationId": "query",
+                    "parameters": [{ "in": "querystring", "name": "q", "content": content(schema) }],
+                    "responses": { "204": { "description": "ok" } }
+                } });
+                sources.push("/paths/~1query/get/parameters/0");
+            }
+            let (bodies, diagnostics) = positional_bodies(&document);
+            assert_eq!(
+                sent_summaries(bodies["sendForm"].as_ref()),
+                expected_sent,
+                "{version}"
+            );
+            let expected = sources
+                .iter()
+                .map(|source| {
+                    (
+                        "OASTS5107".to_owned(),
+                        Severity::Error,
+                        format!(
+                            "{source}/content/application~1x-www-form-urlencoded/schema/properties/nullOnly"
+                        ),
+                        "form field 'nullOnly' has a binary payload that application/x-www-form-urlencoded cannot represent; use multipart/form-data for binary uploads or base64-encode the value (type: string, contentEncoding: base64url)".to_owned(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(diagnostics, expected, "{version}");
         }
     }
 
@@ -22999,6 +23084,598 @@ mod tests {
         )
     }
 
+    /// A typeless `enum` or `const` part is planned by the JSON types of the values it lists, in OpenAPI 3.1 and later as in 3.0: a scalar set is text with its scalar, an object set JSON, and a set with both, a set listing a value of every JSON type among them, is sent and decoded by its value.
+    /// Only a set admitting nothing but `null` keeps the absent-type row of 3.1 and later and is sent as bytes.
+    #[test]
+    fn a_typeless_enum_or_const_part_is_planned_by_the_json_types_of_its_values() {
+        let obj = json!({ "a": 1 });
+        for version in ["3.0.4", "3.1.2", "3.2.0"] {
+            let mut properties = json!({
+                "numbers": { "enum": [1, 2.5] },
+                "flag": { "enum": [true] },
+                "words": { "enum": ["a", "b"] },
+                "mixed": { "enum": [1, "a"] },
+                "spelled": { "enum": [1, "5"] },
+                "nullableNumbers": { "enum": [1, null] },
+                "objects": { "enum": [obj.clone(), [1]] },
+                "nullableObjects": { "enum": [obj.clone(), null] },
+                "objectsText": { "enum": [obj.clone()] },
+                "scalarObject": { "enum": [1, obj.clone()] },
+                "scalarObjectListed": { "enum": [1, obj.clone()] },
+                "everyType": { "enum": [null, true, 1, "a", obj.clone(), [1]] }
+            });
+            if version != "3.0.4" {
+                properties["flag"] = json!({ "const": true });
+                properties["nullOnly"] = json!({ "const": null });
+                properties["nullList"] = json!({ "enum": [null] });
+            }
+            let document = form_parts_document(
+                version,
+                properties,
+                json!({
+                    "objectsText": { "contentType": "text/plain" },
+                    "scalarObjectListed": { "contentType": "text/plain, image/png" }
+                }),
+            );
+            let (requests, responses, diagnostics) = form_part_plans(&document);
+            let sent = requests
+                .iter()
+                .map(|(name, field)| format!("{name}: {}", sent_summary(field)))
+                .collect::<Vec<_>>();
+            let received = responses
+                .iter()
+                .map(|(name, shape)| format!("{name}: {}", received_summary(shape)))
+                .collect::<Vec<_>>();
+            let text = |scalar: &str| {
+                format!("[\"text/plain\"] [Text] wrapped=false upload=false scalar={scalar}")
+            };
+            let json_part = "[\"application/json\"] [Json] wrapped=false upload=false scalar=None";
+            let mut expected_sent = vec![
+                "everyType: by-value text/plain | application/json wrapped=false scalar=Some(NumberOrBooleanOrString)".to_owned(),
+                format!("flag: {}", text("Some(Boolean)")),
+                format!("mixed: {}", text("Some(NumberOrString)")),
+                format!("nullableNumbers: {}", text("Some(Number)")),
+                format!("nullableObjects: {json_part}"),
+                format!("numbers: {}", text("Some(Number)")),
+                format!("objects: {json_part}"),
+                format!("objectsText: {json_part} json_aliases=[\"text/plain\"]"),
+                "scalarObject: by-value text/plain | application/json wrapped=false scalar=Some(Number)".to_owned(),
+                "scalarObjectListed: [\"text/plain\", \"image/png\", \"application/json\"] [Text, Text, Json] wrapped=true upload=false scalar=Some(Number) text_arms=TextForm".to_owned(),
+                format!("spelled: {}", text("Some(NumberOrString)")),
+                format!("words: {}", text("None")),
+            ];
+            let text_decoded =
+                |scalar: &str, decoded: &str| format!("text [] scalar={scalar} decoded={decoded}");
+            let by_value_decoded = "selected [(\"text/plain\", Text), (\"application/json\", Json)] scalar=Some(Number) decoded=Schema";
+            let mut expected_received = vec![
+                "everyType: selected [(\"text/plain\", Text), (\"application/json\", Json)] scalar=Some(NumberOrBooleanOrString) decoded=Schema".to_owned(),
+                format!("flag: {}", text_decoded("Some(Boolean)", "Schema")),
+                format!("mixed: {}", text_decoded("Some(NumberOrString)", "Schema")),
+                format!(
+                    "nullableNumbers: {}",
+                    text_decoded("Some(Number)", "WithoutNull")
+                ),
+                "nullableObjects: json [] scalar=None decoded=Schema".to_owned(),
+                format!("numbers: {}", text_decoded("Some(Number)", "Schema")),
+                "objects: json [] scalar=None decoded=Schema".to_owned(),
+                "objectsText: json [] scalar=None decoded=Schema".to_owned(),
+                format!("scalarObject: {by_value_decoded}"),
+                // Before OpenAPI 3.2 a response part's Encoding Object is not read.
+                if version == "3.2.0" {
+                    "scalarObjectListed: selected [(\"text/plain\", Text), (\"image/png\", Text), (\"application/json\", Json)] scalar=Some(Number) decoded=Schema".to_owned()
+                } else {
+                    format!("scalarObjectListed: {by_value_decoded}")
+                },
+                format!(
+                    "spelled: {}",
+                    text_decoded("Some(NumberOrString)", "Schema")
+                ),
+                format!("words: {}", text_decoded("None", "Schema")),
+            ];
+            if version != "3.0.4" {
+                let bytes =
+                    "[\"application/octet-stream\"] [Binary] wrapped=false upload=true scalar=None";
+                expected_sent.insert(3, format!("nullList: {bytes}"));
+                expected_sent.insert(4, format!("nullOnly: {bytes}"));
+                let never = text_decoded("Some(Never)", "WithoutNull");
+                expected_received.insert(3, format!("nullList: {never}"));
+                expected_received.insert(4, format!("nullOnly: {never}"));
+            }
+            assert_eq!(sent, expected_sent, "{version}");
+            assert_eq!(received, expected_received, "{version}");
+            let pointer = |name: &str| {
+                format!(
+                    "/paths/~1parts/post/requestBody/content/multipart~1form-data/encoding/{name}"
+                )
+            };
+            let mut expected_diagnostics = vec![
+                (
+                    CODE_TEXT_MEDIA_WITHOUT_TEXT_FORM.to_owned(),
+                    Severity::Warning,
+                    pointer("objectsText"),
+                    "multipart request part 'objectsText' declares contentType \"text/plain\", but its schema admits only objects or arrays, which have no text form, so the part is sent as application/json instead".to_owned(),
+                ),
+                (
+                    CODE_TEXT_MEDIA_WITHOUT_TEXT_FORM.to_owned(),
+                    Severity::Warning,
+                    pointer("scalarObjectListed"),
+                    "multipart request part 'scalarObjectListed' lists \"text/plain\" in its contentType, but its schema also admits objects or arrays, which have no text form, so such a value is sent as application/json instead".to_owned(),
+                ),
+            ];
+            if version == "3.2.0" {
+                expected_diagnostics.push((
+                    CODE_RESPONSE_PART_CONTENT_TYPE_IGNORED.to_owned(),
+                    Severity::Warning,
+                    "/paths/~1parts/post/responses/200/content/multipart~1form-data/encoding/objectsText".to_owned(),
+                    "multipart response part 'objectsText' declares contentType \"text/plain\", but its schema admits no string, so the part decodes as json instead".to_owned(),
+                ));
+            }
+            assert_eq!(diagnostics, expected_diagnostics, "{version}");
+        }
+    }
+
+    /// An OpenAPI 3.2 typeless `enum` or `const` part is planned by the JSON types of its values by position and streamed by `itemSchema` too, on the request and the response.
+    /// A part admitting nothing but `null` stays bytes on the request, and its response keeps the warning that no text part decodes to it.
+    #[test]
+    fn an_openapi_3_2_typeless_enum_part_is_planned_by_its_values_by_position_and_streamed() {
+        let obj = json!({ "a": 1 });
+        let positional = json!({ "multipart/mixed": {
+            "schema": { "type": "array", "prefixItems": [
+                { "enum": [1, 2] },
+                { "enum": [1, obj.clone()] },
+                { "enum": [obj.clone()] },
+                { "const": null }
+            ], "items": false },
+            "prefixEncoding": [{}, { "contentType": "text/plain, image/png" }, {}, {}]
+        } });
+        let stream = json!({ "multipart/mixed": { "itemSchema": { "enum": [1, null] } } });
+        let object_stream = json!({ "multipart/mixed": {
+            "itemSchema": { "enum": [obj] },
+            "itemEncoding": { "contentType": "text/plain" }
+        } });
+        let null_stream = json!({ "multipart/mixed": { "itemSchema": { "enum": [null] } } });
+        let operations = [
+            ("sendPositional", positional),
+            ("sendStream", stream),
+            ("sendObjectStream", object_stream),
+            ("sendNullStream", null_stream),
+        ];
+        let mut document = operation_document(&operations);
+        for (id, content) in operations {
+            document["paths"][format!("/{id}")]["post"]["responses"] =
+                json!({ "200": { "description": "ok", "content": content } });
+        }
+        let (bodies, sent_diagnostics) = positional_bodies(&document);
+        let sent = |id: &str| sent_summaries(bodies[id].as_ref());
+        let bytes = "[\"application/octet-stream\"] [Binary] wrapped=false upload=true scalar=None";
+        let number = "[\"text/plain\"] [Text] wrapped=false upload=false scalar=Some(Number)";
+        assert_eq!(
+            sent("sendPositional"),
+            [
+                number,
+                "[\"text/plain\", \"image/png\", \"application/json\"] [Text, Text, Json] wrapped=true upload=false scalar=Some(Number) text_arms=TextForm",
+                "[\"application/json\"] [Json] wrapped=false upload=false scalar=None",
+                bytes,
+            ]
+        );
+        assert_eq!(sent("sendStream"), [number]);
+        assert_eq!(
+            sent("sendObjectStream"),
+            [
+                "[\"application/json\"] [Json] wrapped=false upload=false scalar=None json_aliases=[\"text/plain\"]"
+            ]
+        );
+        assert_eq!(sent("sendNullStream"), [bytes]);
+        let (plans, diagnostics) = response_plans(&document);
+        let received = |id: &str| -> Vec<String> {
+            let multipart = plans[id].multipart.as_ref().expect("a multipart response");
+            if let MultipartResponsePlan::Stream { slot, converts, .. } = multipart {
+                return vec![format!(
+                    "{} converts={converts}",
+                    received_summary(&slot.shape)
+                )];
+            }
+            multipart
+                .as_positional()
+                .expect("a positional response")
+                .prefix
+                .iter()
+                .map(|part| received_summary(&part.shape))
+                .collect()
+        };
+        let never = "text [] scalar=Some(Never) decoded=WithoutNull";
+        assert_eq!(
+            received("sendPositional"),
+            [
+                "text [] scalar=Some(Number) decoded=Schema",
+                "selected [(\"text/plain\", Text), (\"image/png\", Text), (\"application/json\", Json)] scalar=Some(Number) decoded=Schema",
+                "json [] scalar=None decoded=Schema",
+                never,
+            ]
+        );
+        assert_eq!(
+            received("sendStream"),
+            ["text [] scalar=Some(Number) decoded=WithoutNull converts=true"]
+        );
+        assert_eq!(
+            received("sendObjectStream"),
+            ["json [] scalar=None decoded=Schema converts=false"]
+        );
+        assert_eq!(
+            received("sendNullStream"),
+            [format!("{never} converts=false")]
+        );
+        let warning = |pointer: &str, code: &str, message: &str| {
+            (
+                code.to_owned(),
+                Severity::Warning,
+                format!("/paths/~1{pointer}"),
+                message.to_owned(),
+            )
+        };
+        assert_eq!(
+            diagnostics,
+            vec![
+                warning(
+                    "sendPositional/post/requestBody/content/multipart~1mixed/prefixEncoding/1",
+                    CODE_TEXT_MEDIA_WITHOUT_TEXT_FORM,
+                    "multipart request part 1 lists \"text/plain\" in its contentType, but its schema also admits objects or arrays, which have no text form, so such a value is sent as application/json instead"
+                ),
+                warning(
+                    "sendPositional/post/responses/200/content/multipart~1mixed",
+                    CODE_RESPONSE_BODY_UNSATISFIABLE,
+                    "response '200' media 'multipart/mixed' is decoded by position but no body the client can decode satisfies its schema: part 3 admits only null, which a text part never decodes to, and every body needs part 3 (one per prefixItems entry, each required here), and the client validates no multipart response, so every response under this media fails with outcome \"response-decode\" or resolves with parts its schema refuses"
+                ),
+                warning(
+                    "sendObjectStream/post/requestBody/content/multipart~1mixed/itemEncoding",
+                    CODE_TEXT_MEDIA_WITHOUT_TEXT_FORM,
+                    "multipart request part streamed by itemSchema declares contentType \"text/plain\", but its schema admits only objects or arrays, which have no text form, so the part is sent as application/json instead"
+                ),
+                warning(
+                    "sendObjectStream/post/responses/200/content/multipart~1mixed/itemEncoding",
+                    CODE_RESPONSE_PART_CONTENT_TYPE_IGNORED,
+                    "multipart response part streamed by itemSchema declares contentType \"text/plain\", but its schema admits no string, so the part decodes as json instead"
+                ),
+                warning(
+                    "sendNullStream/post/responses/200/content/multipart~1mixed",
+                    CODE_RESPONSE_BODY_UNSATISFIABLE,
+                    "response '200' media 'multipart/mixed' streams its parts by itemSchema but its item schema admits only null, which a text part never decodes to, so every part a response streams under this media fails decoding and ends the iteration with a SequenceStreamFailure"
+                ),
+            ]
+        );
+        // The model reports its request diagnostics beside the response ones.
+        assert_eq!(diagnostics, sent_diagnostics);
+    }
+
+    /// A typeless set listing a value of every JSON type admits only the values it lists, so in every OpenAPI version it is planned by name as the same set without `null` is, a part admitting a text form and an object or array, with no `contentType`, under `text/plain`, under `image/png` and under `text/plain, image/png`, and through a `$ref`.
+    /// A text-only decode drops the `null` the set lists, and a `{}` part declared `image/png`, which constrains nothing, stays an upload.
+    #[test]
+    fn a_typeless_set_listing_every_json_type_is_planned_by_name_as_the_same_set_without_null() {
+        let every = json!([null, true, 1, "x", [], {}]);
+        let twin = json!([true, 1, "x", [], {}]);
+        for version in ["3.0.4", "3.1.2", "3.2.0"] {
+            let mut document = form_parts_document(
+                version,
+                json!({
+                    "anyPng": {},
+                    "everyNone": { "enum": every },
+                    "twinNone": { "enum": twin },
+                    "everyText": { "enum": every },
+                    "twinText": { "enum": twin },
+                    "everyPng": { "enum": every },
+                    "everyRefPng": { "$ref": "#/components/schemas/EveryType" },
+                    "twinPng": { "enum": twin },
+                    "everyListed": { "enum": every },
+                    "twinListed": { "enum": twin }
+                }),
+                json!({
+                    "anyPng": { "contentType": "image/png" },
+                    "everyText": { "contentType": "text/plain" },
+                    "twinText": { "contentType": "text/plain" },
+                    "everyPng": { "contentType": "image/png" },
+                    "everyRefPng": { "contentType": "image/png" },
+                    "twinPng": { "contentType": "image/png" },
+                    "everyListed": { "contentType": "text/plain, image/png" },
+                    "twinListed": { "contentType": "text/plain, image/png" }
+                }),
+            );
+            document["components"]["schemas"]["EveryType"] = json!({ "enum": every });
+            let (requests, responses, diagnostics) = form_part_plans(&document);
+            let sent = requests
+                .iter()
+                .map(|(name, field)| format!("{name}: {}", sent_summary(field)))
+                .collect::<Vec<_>>();
+            let received = responses
+                .iter()
+                .map(|(name, shape)| format!("{name}: {}", received_summary(shape)))
+                .collect::<Vec<_>>();
+            let by_value = "by-value text/plain | application/json wrapped=false scalar=Some(NumberOrBooleanOrString)";
+            let listed = "[\"text/plain\", \"image/png\", \"application/json\"] [Text, Text, Json] wrapped=true upload=false scalar=Some(NumberOrBooleanOrString) text_arms=TextForm";
+            let png = "[\"image/png\"] [Text] wrapped=false upload=false scalar=None";
+            assert_eq!(
+                sent,
+                [
+                    (
+                        "anyPng",
+                        "[\"image/png\"] [Binary] wrapped=false upload=true scalar=None"
+                    ),
+                    ("everyListed", listed),
+                    ("everyNone", by_value),
+                    ("everyPng", png),
+                    ("everyRefPng", png),
+                    ("everyText", by_value),
+                    ("twinListed", listed),
+                    ("twinNone", by_value),
+                    ("twinPng", png),
+                    ("twinText", by_value),
+                ]
+                .map(|(name, summary)| format!("{name}: {summary}")),
+                "{version}"
+            );
+            let selected = "selected [(\"text/plain\", Text), (\"application/json\", Json)] scalar=Some(NumberOrBooleanOrString) decoded=Schema";
+            // Before OpenAPI 3.2 a response part's Encoding Object is not read, so every set decodes as one with no `contentType`.
+            let (any_png, listed, every_png, twin_png) = if version == "3.2.0" {
+                (
+                    "binary [] scalar=None decoded=Schema",
+                    "selected [(\"text/plain\", Text), (\"image/png\", Text), (\"application/json\", Json)] scalar=Some(NumberOrBooleanOrString) decoded=Schema",
+                    "text [] scalar=None decoded=WithoutNull",
+                    "text [] scalar=None decoded=Schema",
+                )
+            } else {
+                (
+                    "wire [] scalar=None decoded=Schema",
+                    selected,
+                    selected,
+                    selected,
+                )
+            };
+            assert_eq!(
+                received,
+                [
+                    ("anyPng", any_png),
+                    ("everyListed", listed),
+                    ("everyNone", selected),
+                    ("everyPng", every_png),
+                    ("everyRefPng", every_png),
+                    ("everyText", selected),
+                    ("twinListed", listed),
+                    ("twinNone", selected),
+                    ("twinPng", twin_png),
+                    ("twinText", selected),
+                ]
+                .map(|(name, summary)| format!("{name}: {summary}")),
+                "{version}"
+            );
+            // The message is pinned by the tests of the diagnostic itself; here it is enough that each part declaring `text/plain` is reported, and no other.
+            assert_eq!(
+                diagnostics
+                    .into_iter()
+                    .map(|(code, severity, pointer, _)| (code, severity, pointer))
+                    .collect::<Vec<_>>(),
+                ["everyText", "twinText", "everyListed", "twinListed"].map(|name| (
+                    CODE_TEXT_MEDIA_WITHOUT_TEXT_FORM.to_owned(),
+                    Severity::Warning,
+                    format!("/paths/~1parts/post/requestBody/content/multipart~1form-data/encoding/{name}")
+                )),
+                "{version}"
+            );
+        }
+    }
+
+    /// An OpenAPI 3.2 typeless set listing a value of every JSON type is planned by position and streamed by `itemSchema` as the same set without `null` is, on the request and the response, with no `contentType`, under `text/plain`, under `image/png` and under `text/plain, image/png`.
+    /// A text-only decode drops the `null` the set lists, and a `{}` part declared `image/png` stays an upload.
+    #[test]
+    fn an_openapi_3_2_typeless_set_listing_every_json_type_is_planned_by_position_and_streamed_as_the_same_set_without_null()
+     {
+        let every = json!([null, true, 1, "x", [], {}]);
+        let twin = json!([true, 1, "x", [], {}]);
+        let png = json!({ "contentType": "image/png" });
+        let text = json!({ "contentType": "text/plain" });
+        let listed = json!({ "contentType": "text/plain, image/png" });
+        let positional = json!({ "multipart/mixed": {
+            "schema": { "type": "array", "prefixItems": [
+                { "enum": every }, { "enum": twin },
+                { "enum": every }, { "enum": twin },
+                { "enum": every }, { "enum": twin },
+                { "enum": every }, { "enum": twin },
+                {}
+            ], "items": false },
+            "prefixEncoding": [{}, {}, text, text, png, png, listed, listed, png]
+        } });
+        let operations = [
+            ("sendPositional", positional),
+            (
+                "sendStream",
+                json!({ "multipart/mixed": { "itemSchema": { "enum": every } } }),
+            ),
+            (
+                "sendTwinStream",
+                json!({ "multipart/mixed": { "itemSchema": { "enum": twin } } }),
+            ),
+        ];
+        let mut document = operation_document(&operations);
+        for (id, content) in operations {
+            document["paths"][format!("/{id}")]["post"]["responses"] =
+                json!({ "200": { "description": "ok", "content": content } });
+        }
+        let (bodies, sent_diagnostics) = positional_bodies(&document);
+        let sent = |id: &str| sent_summaries(bodies[id].as_ref());
+        let by_value = "by-value text/plain | application/json wrapped=false scalar=Some(NumberOrBooleanOrString)";
+        let listed_sent = "[\"text/plain\", \"image/png\", \"application/json\"] [Text, Text, Json] wrapped=true upload=false scalar=Some(NumberOrBooleanOrString) text_arms=TextForm";
+        let png_sent = "[\"image/png\"] [Text] wrapped=false upload=false scalar=None";
+        assert_eq!(
+            sent("sendPositional"),
+            [
+                by_value,
+                by_value,
+                by_value,
+                by_value,
+                png_sent,
+                png_sent,
+                listed_sent,
+                listed_sent,
+                "[\"image/png\"] [Binary] wrapped=false upload=true scalar=None",
+            ]
+        );
+        assert_eq!(sent("sendStream"), [by_value]);
+        assert_eq!(sent("sendTwinStream"), [by_value]);
+        let (plans, diagnostics) = response_plans(&document);
+        let received = |id: &str| -> Vec<String> {
+            let multipart = plans[id].multipart.as_ref().expect("a multipart response");
+            if let MultipartResponsePlan::Stream { slot, converts, .. } = multipart {
+                return vec![format!(
+                    "{} converts={converts}",
+                    received_summary(&slot.shape)
+                )];
+            }
+            multipart
+                .as_positional()
+                .expect("a positional response")
+                .prefix
+                .iter()
+                .map(|part| received_summary(&part.shape))
+                .collect()
+        };
+        let selected = "selected [(\"text/plain\", Text), (\"application/json\", Json)] scalar=Some(NumberOrBooleanOrString) decoded=Schema";
+        let listed_received = "selected [(\"text/plain\", Text), (\"image/png\", Text), (\"application/json\", Json)] scalar=Some(NumberOrBooleanOrString) decoded=Schema";
+        assert_eq!(
+            received("sendPositional"),
+            [
+                selected,
+                selected,
+                selected,
+                selected,
+                "text [] scalar=None decoded=WithoutNull",
+                "text [] scalar=None decoded=Schema",
+                listed_received,
+                listed_received,
+                "binary [] scalar=None decoded=Schema",
+            ]
+        );
+        assert_eq!(
+            received("sendStream"),
+            [format!("{selected} converts=true")]
+        );
+        assert_eq!(
+            received("sendTwinStream"),
+            [format!("{selected} converts=true")]
+        );
+        // The model reports its request diagnostics beside the response ones.
+        assert_eq!(diagnostics, sent_diagnostics);
+        assert_eq!(
+            diagnostics
+                .into_iter()
+                .map(|(code, severity, pointer, _)| (code, severity, pointer))
+                .collect::<Vec<_>>(),
+            [2, 3, 6, 7].map(|index| (
+                CODE_TEXT_MEDIA_WITHOUT_TEXT_FORM.to_owned(),
+                Severity::Warning,
+                format!("/paths/~1sendPositional/post/requestBody/content/multipart~1mixed/prefixEncoding/{index}")
+            ))
+        );
+    }
+
+    /// In OpenAPI 3.1 and later a typeless `enum` or `const` of strings carrying `contentEncoding` is the already-encoded string a `type: string` one is, so it keeps `application/octet-stream` with a text payload and no upload, perhaps beside `null`, while a typeless number set carrying it stays `text/plain` with its scalar, as a typed integer does.
+    /// In OpenAPI 3.0, where `contentEncoding` is no keyword, every set is `text/plain` as its typed twin is.
+    #[test]
+    fn a_typeless_string_set_with_content_encoding_is_sent_by_name_as_its_typed_twin_is() {
+        for version in ["3.0.4", "3.1.2", "3.2.0"] {
+            let typed_nullable_string = if version == "3.0.4" {
+                json!({ "type": "string", "nullable": true, "enum": ["aGk=", null], "contentEncoding": "base64" })
+            } else {
+                json!({ "type": ["string", "null"], "enum": ["aGk=", null], "contentEncoding": "base64" })
+            };
+            let mut properties = json!({
+                    "typelessString": { "enum": ["aGk="], "contentEncoding": "base64" },
+                    "typedString": { "type": "string", "enum": ["aGk="], "contentEncoding": "base64" },
+                    "typelessNullableString": { "enum": ["aGk=", null], "contentEncoding": "base64" },
+                    "typedNullableString": typed_nullable_string,
+                    "typelessNumber": { "enum": [1, 2], "contentEncoding": "base64" },
+                    "typedInteger": { "type": "integer", "enum": [1, 2], "contentEncoding": "base64" }
+            });
+            if version != "3.0.4" {
+                properties["typelessConst"] =
+                    json!({ "const": "aGk=", "contentEncoding": "base64" });
+                // A set listing a number beside its strings is no encoded string, as a typed string or integer is not.
+                properties["typelessMixed"] =
+                    json!({ "enum": ["aGk=", 1], "contentEncoding": "base64" });
+                properties["typedMixed"] = json!({ "type": ["string", "integer"], "enum": ["aGk=", 1], "contentEncoding": "base64" });
+            }
+            let document = form_parts_document(version, properties, json!({}));
+            let (requests, _, diagnostics) = form_part_plans(&document);
+            let sent = requests
+                .iter()
+                .map(|(name, field)| format!("{name}: {}", sent_summary(field)))
+                .collect::<Vec<_>>();
+            let encoded = if version == "3.0.4" {
+                "[\"text/plain\"] [Text] wrapped=false upload=false scalar=None"
+            } else {
+                "[\"application/octet-stream\"] [Text] wrapped=false upload=false scalar=None"
+            };
+            let number = "[\"text/plain\"] [Text] wrapped=false upload=false scalar=Some(Number)";
+            let mut expected = vec![
+                ("typedInteger", number),
+                ("typedNullableString", encoded),
+                ("typedString", encoded),
+                ("typelessNullableString", encoded),
+                ("typelessNumber", number),
+                ("typelessString", encoded),
+            ];
+            if version != "3.0.4" {
+                let mixed = "[\"text/plain\"] [Text] wrapped=false upload=false scalar=Some(NumberOrString)";
+                expected.insert(1, ("typedMixed", mixed));
+                expected.insert(4, ("typelessConst", encoded));
+                expected.insert(5, ("typelessMixed", mixed));
+            }
+            assert_eq!(
+                sent,
+                expected
+                    .into_iter()
+                    .map(|(name, summary)| format!("{name}: {summary}"))
+                    .collect::<Vec<_>>(),
+                "{version}"
+            );
+            assert_eq!(diagnostics, vec![], "{version}");
+        }
+    }
+
+    /// An OpenAPI 3.2 typeless string set carrying `contentEncoding` keeps the `application/octet-stream` of the already-encoded string by position and streamed by `itemSchema`, as its typed twin does, while a typeless number set carrying it stays `text/plain` like a typed integer.
+    #[test]
+    fn an_openapi_3_2_typeless_string_set_with_content_encoding_is_sent_by_position_and_streamed_as_its_typed_twin_is()
+     {
+        let typeless = json!({ "enum": ["aGk="], "contentEncoding": "base64" });
+        let typed = json!({ "type": "string", "enum": ["aGk="], "contentEncoding": "base64" });
+        let positional = json!({ "multipart/mixed": {
+            "schema": { "type": "array", "prefixItems": [
+                typeless,
+                typed,
+                { "enum": [1, 2], "contentEncoding": "base64" },
+                { "type": "integer", "enum": [1, 2], "contentEncoding": "base64" }
+            ], "items": false }
+        } });
+        let operations = [
+            ("sendPositional", positional),
+            (
+                "sendStream",
+                json!({ "multipart/mixed": { "itemSchema": typeless } }),
+            ),
+            (
+                "sendTypedStream",
+                json!({ "multipart/mixed": { "itemSchema": typed } }),
+            ),
+        ];
+        let document = operation_document(&operations);
+        let (bodies, diagnostics) = positional_bodies(&document);
+        let sent = |id: &str| sent_summaries(bodies[id].as_ref());
+        let encoded =
+            "[\"application/octet-stream\"] [Text] wrapped=false upload=false scalar=None";
+        let number = "[\"text/plain\"] [Text] wrapped=false upload=false scalar=Some(Number)";
+        assert_eq!(sent("sendPositional"), [encoded, encoded, number, number]);
+        assert_eq!(sent("sendStream"), [encoded]);
+        assert_eq!(sent("sendTypedStream"), [encoded]);
+        assert_eq!(diagnostics, vec![]);
+    }
+
     #[test]
     fn a_part_admitting_a_scalar_and_an_object_is_sent_and_decoded_by_its_value() {
         let obj = || json!({ "$ref": "#/components/schemas/Obj" });
@@ -23064,7 +23741,7 @@ mod tests {
                 format!("mixed: {}", by_value("text/plain", "Some(Number)")),
                 format!("mixedList: {}", by_value("text/plain", "Some(Number)")),
                 format!("nullableMixed: {}", by_value("text/plain", "Some(Number)")),
-                // OpenAPI 3.0 has no absent-type row, so a typeless `enum` is a value; 3.1 and later send it as bytes.
+                // A typeless `enum` listing a number and an object is a value in every version.
                 format!("typelessEnum: {}", by_value("text/plain", "Some(Number)")),
                 format!("words: {}", by_value("text/plain", "None")),
             ];
@@ -23075,7 +23752,6 @@ mod tests {
                         .to_owned(),
                 );
                 expected_sent.insert(11, "styled: styled scalar=None".to_owned());
-                expected_sent[12] = "typelessEnum: [\"application/octet-stream\"] [Binary] wrapped=false upload=true scalar=None".to_owned();
             }
             assert_eq!(sent, expected_sent, "{version}");
             let selected = |text: &str, scalar: &str| {

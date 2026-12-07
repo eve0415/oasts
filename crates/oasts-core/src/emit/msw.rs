@@ -9432,8 +9432,730 @@ components:
         }
     }
 
+    /// The expectations `file` does not contain, so that a failure lists every descriptor that differs and leaves out the ones that agree.
+    fn missing_from<'expected>(file: &str, expected: &'expected [String]) -> Vec<&'expected str> {
+        expected
+            .iter()
+            .map(String::as_str)
+            .filter(|expected| !file.contains(expected))
+            .collect()
+    }
+
+    /// An OpenAPI 3.1 typeless `enum` or `const` part named by its property carries the media and the scalar of the JSON types of its values on the client's request and response descriptors and on the handler's request descriptor, with the literals a closed set of strings spells as a number, and is typed by its values where it used to be a file.
+    /// A part admitting nothing but `null` is still sent as the caller's bytes.
     #[test]
-    fn a_typeless_enum_part_keeps_the_plan_its_media_give_it_under_every_declared_media() {
+    fn an_openapi_3_1_typeless_enum_part_carries_the_scalar_of_its_values_on_its_client_and_handler_descriptors()
+     {
+        let document = r#"
+openapi: 3.1.0
+info: { title: Typeless literal parts, version: 1.0.0 }
+paths:
+  /upload:
+    post:
+      operationId: upload
+      requestBody:
+        required: true
+        content:
+          multipart/form-data: &parts
+            schema:
+              type: object
+              properties:
+                numbers: { enum: [1, 2] }
+                flag: { const: true }
+                words: { enum: [a, b] }
+                mixed: { enum: [1, a] }
+                spelled: { enum: [1, "5"] }
+                nullableNumbers: { enum: [1, null] }
+                nullOnly: { const: null }
+                objects: { enum: [{ a: 1 }] }
+                scalarObject: { enum: [1, { a: 1 }] }
+      responses:
+        "200":
+          description: ok
+          content:
+            multipart/form-data: *parts
+"#;
+        let (files, diagnostics) = generate_with_diagnostics(document, CLIENT_AND_MSW_CONFIG);
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let text = "contentType: { kind: \"fixed\", value: \"text/plain\" }, filename: false";
+        let by_value = "contentType: { kind: \"by-value\", text: \"text/plain\", json: \"application/json\" }, filename: false";
+        let bytes = "payload: \"binary\", contentType: { kind: \"fixed\", value: \"application/octet-stream\" }, filename: true";
+        let json_part = "payload: \"json\", contentType: { kind: \"fixed\", value: \"application/json\" }, filename: false";
+        let sent = |name: &str, content: &str| {
+            format!(
+                "    {{ name: \"{name}\", required: false, repeated: false, wrapper: false, {content} }},\n"
+            )
+        };
+        let client = generated(&files, "client/operations/upload.ts");
+        let sent_text = format!("payload: \"text\", {text}");
+        assert_eq!(
+            missing_from(
+                client,
+                &[
+                    sent("numbers", &sent_text),
+                    sent("flag", &sent_text),
+                    sent("words", &sent_text),
+                    sent("mixed", &sent_text),
+                    sent("spelled", &sent_text),
+                    sent("nullableNumbers", &sent_text),
+                    sent("nullOnly", bytes),
+                    sent("objects", json_part),
+                    sent("scalarObject", &format!("payload: \"text\", {by_value}")),
+                    "export type UploadInput = {\n  body: {\n    numbers?: 1 | 2;\n    flag?: true;\n    words?: \"a\" | \"b\";\n    mixed?: 1 | \"a\";\n    spelled?: 1 | \"5\";\n    nullableNumbers?: 1 | null;\n    nullOnly?: Blob | File;\n    objects?: {\"a\":1};\n    scalarObject?: 1 | {\"a\":1};\n  };\n};\n".to_owned(),
+                    "plan: { parts: [{ name: \"numbers\", payload: \"text\", scalar: \"number\", repeated: false }, { name: \"flag\", payload: \"text\", scalar: \"boolean\", repeated: false }, { name: \"words\", payload: \"text\", repeated: false }, { name: \"mixed\", payload: \"text\", scalar: \"number|string\", repeated: false }, { name: \"spelled\", payload: \"text\", scalar: \"number|string\", literals: [\"5\"], repeated: false }, { name: \"nullableNumbers\", payload: \"text\", scalar: \"number\", repeated: false }, { name: \"nullOnly\", payload: \"text\", scalar: \"never\", repeated: false }, { name: \"objects\", payload: \"json\", repeated: false }, { name: \"scalarObject\", payload: \"selected\", admitted: [\"text/plain\", \"application/json\"], payloads: [\"text\", \"json\"], scalar: \"number\", repeated: false }]".to_owned(),
+                ]
+            ),
+            Vec::<&str>::new(),
+            "{client}"
+        );
+        let handler = generated(&files, "msw/handlers/upload.ts");
+        let decoded = |name: &str, content: &str| scalar_part_field(name, false, content);
+        assert_eq!(
+            missing_from(
+                handler,
+                &[
+                    decoded(
+                        "numbers",
+                        &format!("payload: \"text\", scalar: \"number\", {text}")
+                    ),
+                    decoded(
+                        "flag",
+                        &format!("payload: \"text\", scalar: \"boolean\", {text}")
+                    ),
+                    decoded("words", &format!("payload: \"text\", {text}")),
+                    decoded(
+                        "mixed",
+                        &format!("payload: \"text\", scalar: \"number|string\", {text}")
+                    ),
+                    decoded(
+                        "spelled",
+                        &format!(
+                            "payload: \"text\", scalar: \"number|string\", literals: [\"5\"], {text}"
+                        )
+                    ),
+                    decoded(
+                        "nullableNumbers",
+                        &format!("payload: \"text\", scalar: \"number\", {text}")
+                    ),
+                    decoded("nullOnly", bytes),
+                    decoded("objects", json_part),
+                    decoded(
+                        "scalarObject",
+                        &format!("payload: \"text\", scalar: \"number\", {by_value}")
+                    ),
+                    "  body: {\n    numbers?: 1 | 2;\n    flag?: true;\n    words?: \"a\" | \"b\";\n    mixed?: 1 | \"a\";\n    spelled?: 1 | \"5\";\n    nullableNumbers?: NonNullable<1 | null>;\n    nullOnly?: Uint8Array;\n    objects?: {\"a\":1};\n    scalarObject?: 1 | {\"a\":1};\n  };\n  cookies".to_owned(),
+                ]
+            ),
+            Vec::<&str>::new(),
+            "{handler}"
+        );
+    }
+
+    /// An OpenAPI 3.2 typeless `enum` or `const` part sent by position or streamed by `itemSchema` carries the media and the scalar of the JSON types of its values on every descriptor: a number set beside `null` is text decoded without `null`, and a set listing a number and an object declared `text/plain, image/png` also admits `application/json`.
+    /// A part admitting nothing but `null` is still sent as the caller's bytes.
+    #[test]
+    fn an_openapi_3_2_typeless_enum_part_by_position_or_streamed_carries_the_scalar_of_its_values()
+    {
+        let document = r#"
+openapi: 3.2.0
+info: { title: Typeless literal parts, version: 1.0.0 }
+paths:
+  /positional:
+    post:
+      operationId: positional
+      requestBody:
+        required: true
+        content:
+          multipart/mixed: &positional
+            schema:
+              type: array
+              prefixItems: [{ enum: [1, "5"] }, { enum: [1, { a: 1 }] }, { const: null }]
+              items: false
+            prefixEncoding: [{}, { contentType: "text/plain, image/png" }, {}]
+      responses:
+        "200":
+          description: ok
+          content:
+            multipart/mixed: *positional
+  /stream:
+    post:
+      operationId: stream
+      requestBody:
+        required: true
+        content:
+          multipart/mixed: &stream
+            itemSchema: { enum: [1, null] }
+      responses:
+        "200":
+          description: ok
+          content:
+            multipart/mixed: *stream
+"#;
+        let (files, diagnostics) = generate_with_diagnostics(document, CLIENT_AND_MSW_CONFIG);
+        let unnamed = "naming: { kind: \"unnamed\" }";
+        let text = "contentType: { kind: \"fixed\", value: \"text/plain\" }";
+        let listed = "contentType: { kind: \"selected\", admitted: [\"text/plain\", \"image/png\", \"application/json\"] }, payloads: [\"text\", \"text\", \"json\"]";
+        let bytes = "payload: \"binary\", contentType: { kind: \"fixed\", value: \"application/octet-stream\" }";
+        let positional = generated(&files, "client/operations/positional.ts");
+        assert_eq!(
+            missing_from(
+                positional,
+                &[
+                    format!("      {{ {unnamed}, payload: \"text\", {text}, wrapper: false }},\n"),
+                    format!("      {{ {unnamed}, payload: \"text\", {listed}, wrapper: true }},\n"),
+                    format!("      {{ {unnamed}, {bytes}, wrapper: false }},\n"),
+                    format!(
+                        "plan: {{ prefix: [{{ {unnamed}, payload: \"text\", scalar: \"number|string\", literals: [\"5\"] }}, {{ {unnamed}, payload: \"selected\", admitted: [\"text/plain\", \"image/png\", \"application/json\"], payloads: [\"text\", \"text\", \"json\"], scalar: \"number\" }}, {{ {unnamed}, payload: \"text\", scalar: \"never\" }}], rest: null, required: 3 }}"
+                    ),
+                ]
+            ),
+            Vec::<&str>::new(),
+            "{positional}"
+        );
+        let positional_handler = generated(&files, "msw/handlers/positional.ts");
+        assert_eq!(
+            missing_from(
+                positional_handler,
+                &[format!(
+                    "parts: {{ prefix: [{{ {unnamed}, payload: \"text\", scalar: \"number|string\", literals: [\"5\"], {text} }}, {{ {unnamed}, payload: \"text\", scalar: \"number\", {listed} }}, {{ {unnamed}, {bytes} }}], rest: null, closed: true, required: 3 }} }},"
+                )]
+            ),
+            Vec::<&str>::new(),
+            "{positional_handler}"
+        );
+        let stream = generated(&files, "client/operations/stream.ts");
+        assert_eq!(
+            missing_from(
+                stream,
+                &[
+                    format!(
+                        "body: multipartStreamBody(\"multipart/mixed\", {{ {unnamed}, payload: \"text\", {text}, wrapper: false }}, encodeMultipartStream),"
+                    ),
+                    format!(
+                        "plan: {{ slot: {{ {unnamed}, payload: \"text\", scalar: \"number\" }}, limit: 67108864 }}"
+                    ),
+                ]
+            ),
+            Vec::<&str>::new(),
+            "{stream}"
+        );
+        let stream_handler = generated(&files, "msw/handlers/stream.ts");
+        assert_eq!(
+            missing_from(
+                stream_handler,
+                &[
+                    "body: AsyncIterable<NonNullable<1 | null>> | Iterable<NonNullable<1 | null>> };".to_owned(),
+                    format!(
+                        "part: {{ {unnamed}, payload: \"text\", {text}, wrapper: false }} }} }} as const;"
+                    ),
+                    format!(
+                        "part: {{ {unnamed}, payload: \"text\", scalar: \"number\", {text} }}, limit: 67108864 }},"
+                    ),
+                ]
+            ),
+            Vec::<&str>::new(),
+            "{stream_handler}"
+        );
+        assert_eq!(
+            diagnostics
+                .iter()
+                .map(|diagnostic| diagnostic.code)
+                .collect::<Vec<_>>(),
+            ["OASTS5122", "OASTS5209"],
+            "{diagnostics:#?}"
+        );
+    }
+
+    /// An OpenAPI 3.1 typeless set listing a value of every JSON type, named by its property, admits only the values it lists, so it carries the descriptors of the same set without `null` on the client's request and response and on the handler's request, with no `contentType`, under `text/plain`, under `image/png` and under `text/plain, image/png`: sent by its value with the scalar of its text forms where it used to be plain text, and typed by its values under `image/png` where it used to be a file.
+    /// The handler's text-only decode under `image/png` drops the `null` the set lists, and a `{}` part declared `image/png`, which constrains nothing, stays an upload.
+    #[test]
+    fn an_openapi_3_1_typeless_set_listing_every_json_type_carries_the_descriptors_of_the_same_set_without_null()
+     {
+        let document = r#"
+openapi: 3.1.0
+info: { title: Every type parts, version: 1.0.0 }
+paths:
+  /upload:
+    post:
+      operationId: upload
+      requestBody:
+        required: true
+        content:
+          multipart/form-data: &parts
+            schema:
+              type: object
+              properties:
+                anyPng: {}
+                everyNone: { enum: [null, true, 1, x, [], {}] }
+                twinNone: { enum: [true, 1, x, [], {}] }
+                everyText: { enum: [null, true, 1, x, [], {}] }
+                twinText: { enum: [true, 1, x, [], {}] }
+                everyPng: { enum: [null, true, 1, x, [], {}] }
+                twinPng: { enum: [true, 1, x, [], {}] }
+                everyListed: { enum: [null, true, 1, x, [], {}] }
+                twinListed: { enum: [true, 1, x, [], {}] }
+            encoding:
+              anyPng: { contentType: image/png }
+              everyText: { contentType: text/plain }
+              twinText: { contentType: text/plain }
+              everyPng: { contentType: image/png }
+              twinPng: { contentType: image/png }
+              everyListed: { contentType: "text/plain, image/png" }
+              twinListed: { contentType: "text/plain, image/png" }
+      responses:
+        "200":
+          description: ok
+          content:
+            multipart/form-data: *parts
+"#;
+        let (files, diagnostics) = generate_with_diagnostics(document, CLIENT_AND_MSW_CONFIG);
+        assert_eq!(
+            diagnostics
+                .iter()
+                .map(|diagnostic| (diagnostic.code, diagnostic.json_pointer.as_deref()))
+                .collect::<Vec<_>>(),
+            ["everyListed", "everyText", "twinListed", "twinText"]
+                .map(|name| format!(
+                    "/paths/~1upload/post/requestBody/content/multipart~1form-data/encoding/{name}"
+                ))
+                .iter()
+                .map(|pointer| ("OASTS5122", Some(pointer.as_str())))
+                .collect::<Vec<_>>(),
+            "{diagnostics:#?}"
+        );
+        let by_value =
+            "contentType: { kind: \"by-value\", text: \"text/plain\", json: \"application/json\" }";
+        let png = "contentType: { kind: \"fixed\", value: \"image/png\" }";
+        let listed = "contentType: { kind: \"selected\", admitted: [\"text/plain\", \"image/png\", \"application/json\"] }, payloads: [\"text\", \"text\", \"json\"]";
+        let upload = format!("payload: \"binary\", {png}, filename: true");
+        let client = generated(&files, "client/operations/upload.ts");
+        let sent = |name: &str, wrapper: bool, content: &str| {
+            format!(
+                "    {{ name: \"{name}\", required: false, repeated: false, wrapper: {wrapper}, {content} }},\n"
+            )
+        };
+        let sent_by_value = format!("payload: \"text\", {by_value}, filename: false");
+        let sent_png = format!("payload: \"text\", {png}, filename: false");
+        let sent_listed = format!("payload: \"text\", {listed}, filename: false");
+        let decoded_selected = |name: &str, admitted: &str, payloads: &str| {
+            format!(
+                "{{ name: \"{name}\", payload: \"selected\", admitted: [{admitted}], payloads: [{payloads}], scalar: \"number|boolean|string\", repeated: false }}"
+            )
+        };
+        // Before OpenAPI 3.2 a response part's Encoding Object is not read, so every set decodes as one with no `contentType`.
+        let decoded = [
+            "everyNone",
+            "twinNone",
+            "everyText",
+            "twinText",
+            "everyPng",
+            "twinPng",
+            "everyListed",
+            "twinListed",
+        ]
+        .map(|name| {
+            decoded_selected(
+                name,
+                "\"text/plain\", \"application/json\"",
+                "\"text\", \"json\"",
+            )
+        })
+        .join(", ");
+        assert_eq!(
+            missing_from(
+                client,
+                &[
+                    sent("anyPng", false, &upload),
+                    sent("everyNone", false, &sent_by_value),
+                    sent("twinNone", false, &sent_by_value),
+                    sent("everyText", false, &sent_by_value),
+                    sent("twinText", false, &sent_by_value),
+                    sent("everyPng", false, &sent_png),
+                    sent("twinPng", false, &sent_png),
+                    sent("everyListed", true, &sent_listed),
+                    sent("twinListed", true, &sent_listed),
+                    "export type UploadInput = {\n  body: {\n    anyPng?: Blob | File;\n    everyNone?: null | true | 1 | \"x\" | [] | {};\n    twinNone?: true | 1 | \"x\" | [] | {};\n    everyText?: null | true | 1 | \"x\" | [] | {};\n    twinText?: true | 1 | \"x\" | [] | {};\n    everyPng?: null | true | 1 | \"x\" | [] | {};\n    twinPng?: true | 1 | \"x\" | [] | {};\n    everyListed?: { body: Exclude<null | true | 1 | \"x\" | [] | {}, object>; contentType: \"text/plain\" | \"image/png\" } | { body: null | true | 1 | \"x\" | [] | {}; contentType: \"application/json\" };\n    twinListed?: { body: Exclude<true | 1 | \"x\" | [] | {}, object>; contentType: \"text/plain\" | \"image/png\" } | { body: true | 1 | \"x\" | [] | {}; contentType: \"application/json\" };\n  };\n};\n".to_owned(),
+                    format!(
+                        "plan: {{ parts: [{{ name: \"anyPng\", payload: \"wire\", repeated: false }}, {decoded}], additional: {{ payload: \"wire\", repeated: false }} }}"
+                    ),
+                ]
+            ),
+            Vec::<&str>::new(),
+            "{client}"
+        );
+        let handler = generated(&files, "msw/handlers/upload.ts");
+        let received = |name: &str, content: &str| scalar_part_field(name, false, content);
+        let received_by_value = format!(
+            "payload: \"text\", scalar: \"number|boolean|string\", {by_value}, filename: false"
+        );
+        let received_listed = format!(
+            "payload: \"text\", scalar: \"number|boolean|string\", {listed}, filename: false"
+        );
+        assert_eq!(
+            missing_from(
+                handler,
+                &[
+                    received("anyPng", &upload),
+                    received("everyNone", &received_by_value),
+                    received("twinNone", &received_by_value),
+                    received("everyText", &received_by_value),
+                    received("twinText", &received_by_value),
+                    received("everyPng", &sent_png),
+                    received("twinPng", &sent_png),
+                    received("everyListed", &received_listed),
+                    received("twinListed", &received_listed),
+                    "  body: {\n    anyPng?: Uint8Array;\n    everyNone?: null | true | 1 | \"x\" | [] | {};\n    twinNone?: true | 1 | \"x\" | [] | {};\n    everyText?: null | true | 1 | \"x\" | [] | {};\n    twinText?: true | 1 | \"x\" | [] | {};\n    everyPng?: NonNullable<null | true | 1 | \"x\" | [] | {}>;\n    twinPng?: true | 1 | \"x\" | [] | {};\n    everyListed?: null | true | 1 | \"x\" | [] | {};\n    twinListed?: true | 1 | \"x\" | [] | {};\n  };\n  cookies".to_owned(),
+                ]
+            ),
+            Vec::<&str>::new(),
+            "{handler}"
+        );
+    }
+
+    /// An OpenAPI 3.2 typeless set listing a value of every JSON type, sent by position or streamed by `itemSchema`, carries the descriptors of the same set without `null` on the client's request and response and on the handler's request, with no `contentType`, under `text/plain`, under `image/png` and under `text/plain, image/png`, and is typed by its values where it used to be a string or a file.
+    /// A text-only decode under `image/png` drops the `null` the set lists, and a `{}` part declared `image/png` stays an upload.
+    #[test]
+    fn an_openapi_3_2_typeless_set_listing_every_json_type_by_position_or_streamed_carries_the_descriptors_of_the_same_set_without_null()
+     {
+        let document = r#"
+openapi: 3.2.0
+info: { title: Every type parts, version: 1.0.0 }
+paths:
+  /positional:
+    post:
+      operationId: positional
+      requestBody:
+        required: true
+        content:
+          multipart/mixed: &positional
+            schema:
+              type: array
+              prefixItems:
+                - { enum: [null, true, 1, x, [], {}] }
+                - { enum: [true, 1, x, [], {}] }
+                - { enum: [null, true, 1, x, [], {}] }
+                - { enum: [true, 1, x, [], {}] }
+                - { enum: [null, true, 1, x, [], {}] }
+                - { enum: [true, 1, x, [], {}] }
+                - { enum: [null, true, 1, x, [], {}] }
+                - { enum: [true, 1, x, [], {}] }
+                - {}
+              items: false
+            prefixEncoding:
+              - {}
+              - {}
+              - { contentType: text/plain }
+              - { contentType: text/plain }
+              - { contentType: image/png }
+              - { contentType: image/png }
+              - { contentType: "text/plain, image/png" }
+              - { contentType: "text/plain, image/png" }
+              - { contentType: image/png }
+      responses:
+        "200":
+          description: ok
+          content:
+            multipart/mixed: *positional
+  /stream:
+    post:
+      operationId: stream
+      requestBody:
+        required: true
+        content:
+          multipart/mixed: &stream
+            itemSchema: { enum: [null, true, 1, x, [], {}] }
+      responses:
+        "200":
+          description: ok
+          content:
+            multipart/mixed: *stream
+  /twin-stream:
+    post:
+      operationId: twinStream
+      requestBody:
+        required: true
+        content:
+          multipart/mixed: &twinStream
+            itemSchema: { enum: [true, 1, x, [], {}] }
+      responses:
+        "200":
+          description: ok
+          content:
+            multipart/mixed: *twinStream
+"#;
+        let (files, diagnostics) = generate_with_diagnostics(document, CLIENT_AND_MSW_CONFIG);
+        assert_eq!(
+            diagnostics
+                .iter()
+                .map(|diagnostic| (diagnostic.code, diagnostic.json_pointer.as_deref()))
+                .collect::<Vec<_>>(),
+            [2, 3, 6, 7]
+                .map(|index| format!(
+                    "/paths/~1positional/post/requestBody/content/multipart~1mixed/prefixEncoding/{index}"
+                ))
+                .iter()
+                .map(|pointer| ("OASTS5122", Some(pointer.as_str())))
+                .collect::<Vec<_>>(),
+            "{diagnostics:#?}"
+        );
+        let unnamed = "naming: { kind: \"unnamed\" }";
+        let by_value =
+            "contentType: { kind: \"by-value\", text: \"text/plain\", json: \"application/json\" }";
+        let png = "contentType: { kind: \"fixed\", value: \"image/png\" }";
+        let listed = "contentType: { kind: \"selected\", admitted: [\"text/plain\", \"image/png\", \"application/json\"] }, payloads: [\"text\", \"text\", \"json\"]";
+        let scalar = "scalar: \"number|boolean|string\"";
+        let every = "null | true | 1 | \"x\" | [] | {}";
+        let twin = "true | 1 | \"x\" | [] | {}";
+        let sent_by_value =
+            format!("      {{ {unnamed}, payload: \"text\", {by_value}, wrapper: false }},\n");
+        let sent_png =
+            format!("      {{ {unnamed}, payload: \"text\", {png}, wrapper: false }},\n");
+        let sent_listed =
+            format!("      {{ {unnamed}, payload: \"text\", {listed}, wrapper: true }},\n");
+        let decoded_selected = format!(
+            "{{ {unnamed}, payload: \"selected\", admitted: [\"text/plain\", \"application/json\"], payloads: [\"text\", \"json\"], {scalar} }}"
+        );
+        let decoded_listed = format!(
+            "{{ {unnamed}, payload: \"selected\", admitted: [\"text/plain\", \"image/png\", \"application/json\"], payloads: [\"text\", \"text\", \"json\"], {scalar} }}"
+        );
+        let decoded_png = format!("{{ {unnamed}, payload: \"text\" }}");
+        let positional = generated(&files, "client/operations/positional.ts");
+        assert_eq!(
+            missing_from(
+                positional,
+                &[
+                    format!(
+                        "    prefix: [\n{sent_by_value}{sent_by_value}{sent_by_value}{sent_by_value}{sent_png}{sent_png}{sent_listed}{sent_listed}      {{ {unnamed}, payload: \"binary\", {png}, wrapper: false }},\n"
+                    ),
+                    format!(
+                        "  body: [NonNullable<{every}>, {twin}, NonNullable<{every}>, {twin}, NonNullable<{every}>, {twin}, {{ body: Exclude<NonNullable<{every}>, object>; contentType: \"text/plain\" | \"image/png\" }} | {{ body: NonNullable<{every}>; contentType: \"application/json\" }}, {{ body: Exclude<{twin}, object>; contentType: \"text/plain\" | \"image/png\" }} | {{ body: {twin}; contentType: \"application/json\" }}, Blob | File];\n"
+                    ),
+                    format!(
+                        "plan: {{ prefix: [{decoded_selected}, {decoded_selected}, {decoded_selected}, {decoded_selected}, {decoded_png}, {decoded_png}, {decoded_listed}, {decoded_listed}, {{ {unnamed}, payload: \"binary\" }}], rest: null, required: 9 }}"
+                    ),
+                    format!(
+                        "data: [{every}, {twin}, {every}, {twin}, NonNullable<{every}>, {twin}, {every}, {twin}, Uint8Array]; meta"
+                    ),
+                ]
+            ),
+            Vec::<&str>::new(),
+            "{positional}"
+        );
+        let received_by_value = format!("{{ {unnamed}, payload: \"text\", {scalar}, {by_value} }}");
+        let received_png = format!("{{ {unnamed}, payload: \"text\", {png} }}");
+        let received_listed = format!("{{ {unnamed}, payload: \"text\", {scalar}, {listed} }}");
+        let positional_handler = generated(&files, "msw/handlers/positional.ts");
+        assert_eq!(
+            missing_from(
+                positional_handler,
+                &[
+                    format!(
+                        "parts: {{ prefix: [{received_by_value}, {received_by_value}, {received_by_value}, {received_by_value}, {received_png}, {received_png}, {received_listed}, {received_listed}, {{ {unnamed}, payload: \"binary\", {png} }}], rest: null, closed: true, required: 9 }} }},"
+                    ),
+                    format!(
+                        "  body: [{every}, {twin}, {every}, {twin}, NonNullable<{every}>, {twin}, {every}, {twin}, Uint8Array];\n"
+                    ),
+                ]
+            ),
+            Vec::<&str>::new(),
+            "{positional_handler}"
+        );
+        for (operation, item) in [
+            ("stream", format!("NonNullable<{every}>")),
+            ("twinstream", twin.to_owned()),
+        ] {
+            let stream = generated(&files, &format!("client/operations/{operation}.ts"));
+            assert_eq!(
+                missing_from(
+                    stream,
+                    &[
+                        format!("  body: AsyncIterable<{item}> | Iterable<{item}>;\n"),
+                        format!(
+                            "body: multipartStreamBody(\"multipart/mixed\", {{ {unnamed}, payload: \"text\", {by_value}, wrapper: false }}, encodeMultipartStream),"
+                        ),
+                        format!("plan: {{ slot: {decoded_selected}, limit: 67108864 }}"),
+                    ]
+                ),
+                Vec::<&str>::new(),
+                "{stream}"
+            );
+            let stream_handler = generated(&files, &format!("msw/handlers/{operation}.ts"));
+            assert_eq!(
+                missing_from(
+                    stream_handler,
+                    &[format!("part: {received_by_value}, limit: 67108864 }},")]
+                ),
+                Vec::<&str>::new(),
+                "{stream_handler}"
+            );
+        }
+    }
+
+    /// A typeless `enum` of strings carrying `contentEncoding` is the already-encoded string a `type: string` one is, so the client sends it and the handler decodes it under `application/octet-stream` as a text payload, by name in OpenAPI 3.1 and by position and streamed in 3.2, where it used to be `text/plain`.
+    /// A typeless number set carrying `contentEncoding` stays `text/plain` with its scalar, as a typed integer does.
+    #[test]
+    fn a_typeless_string_set_with_content_encoding_carries_the_encoded_string_media_of_its_typed_twin()
+     {
+        let by_name = r#"
+openapi: 3.1.0
+info: { title: Encoded typeless parts, version: 1.0.0 }
+paths:
+  /upload:
+    post:
+      operationId: upload
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                typelessString: { enum: [aGk=], contentEncoding: base64 }
+                typedString: { type: string, enum: [aGk=], contentEncoding: base64 }
+                typelessNumber: { enum: [1, 2], contentEncoding: base64 }
+                typedInteger: { type: integer, enum: [1, 2], contentEncoding: base64 }
+      responses: { "204": { description: ok } }
+"#;
+        let encoded = "payload: \"text\", contentType: { kind: \"fixed\", value: \"application/octet-stream\" }";
+        let text = "contentType: { kind: \"fixed\", value: \"text/plain\" }";
+        let (files, diagnostics) = generate_with_diagnostics(by_name, CLIENT_AND_MSW_CONFIG);
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let sent = |name: &str, content: &str| {
+            format!(
+                "    {{ name: \"{name}\", required: false, repeated: false, wrapper: false, {content}, filename: false }},\n"
+            )
+        };
+        let client = generated(&files, "client/operations/upload.ts");
+        let sent_text = format!("payload: \"text\", {text}");
+        assert_eq!(
+            missing_from(
+                client,
+                &[
+                    sent("typelessString", encoded),
+                    sent("typedString", encoded),
+                    sent("typelessNumber", &sent_text),
+                    sent("typedInteger", &sent_text),
+                ]
+            ),
+            Vec::<&str>::new(),
+            "{client}"
+        );
+        let handler = generated(&files, "msw/handlers/upload.ts");
+        let received_encoded = format!("{encoded}, filename: false");
+        let received_number =
+            format!("payload: \"text\", scalar: \"number\", {text}, filename: false");
+        assert_eq!(
+            missing_from(
+                handler,
+                &[
+                    scalar_part_field("typelessString", false, &received_encoded),
+                    scalar_part_field("typedString", false, &received_encoded),
+                    scalar_part_field("typelessNumber", false, &received_number),
+                    scalar_part_field("typedInteger", false, &received_number),
+                ]
+            ),
+            Vec::<&str>::new(),
+            "{handler}"
+        );
+        let by_position = r#"
+openapi: 3.2.0
+info: { title: Encoded typeless parts, version: 1.0.0 }
+paths:
+  /positional:
+    post:
+      operationId: positional
+      requestBody:
+        required: true
+        content:
+          multipart/mixed:
+            schema:
+              type: array
+              prefixItems:
+                - { enum: [aGk=], contentEncoding: base64 }
+                - { type: string, enum: [aGk=], contentEncoding: base64 }
+                - { enum: [1, 2], contentEncoding: base64 }
+                - { type: integer, enum: [1, 2], contentEncoding: base64 }
+              items: false
+      responses: { "204": { description: ok } }
+  /stream:
+    post:
+      operationId: stream
+      requestBody:
+        required: true
+        content:
+          multipart/mixed:
+            itemSchema: { enum: [aGk=], contentEncoding: base64 }
+      responses: { "204": { description: ok } }
+  /typed-stream:
+    post:
+      operationId: typedStream
+      requestBody:
+        required: true
+        content:
+          multipart/mixed:
+            itemSchema: { type: string, enum: [aGk=], contentEncoding: base64 }
+      responses: { "204": { description: ok } }
+"#;
+        let (files, diagnostics) = generate_with_diagnostics(by_position, CLIENT_AND_MSW_CONFIG);
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let unnamed = "naming: { kind: \"unnamed\" }";
+        let positional = generated(&files, "client/operations/positional.ts");
+        let sent_encoded = format!("      {{ {unnamed}, {encoded}, wrapper: false }},\n");
+        let sent_number =
+            format!("      {{ {unnamed}, payload: \"text\", {text}, wrapper: false }},\n");
+        assert_eq!(
+            missing_from(
+                positional,
+                &[format!(
+                    "    prefix: [\n{sent_encoded}{sent_encoded}{sent_number}{sent_number}    ],\n"
+                )]
+            ),
+            Vec::<&str>::new(),
+            "{positional}"
+        );
+        let received_encoded = format!("{{ {unnamed}, {encoded} }}");
+        let received_number =
+            format!("{{ {unnamed}, payload: \"text\", scalar: \"number\", {text} }}");
+        let positional_handler = generated(&files, "msw/handlers/positional.ts");
+        assert_eq!(
+            missing_from(
+                positional_handler,
+                &[format!(
+                    "parts: {{ prefix: [{received_encoded}, {received_encoded}, {received_number}, {received_number}], rest: null, closed: true, required: 4 }} }},"
+                )]
+            ),
+            Vec::<&str>::new(),
+            "{positional_handler}"
+        );
+        for operation in ["stream", "typedstream"] {
+            let stream = generated(&files, &format!("client/operations/{operation}.ts"));
+            assert_eq!(
+                missing_from(
+                    stream,
+                    &[format!(
+                        "body: multipartStreamBody(\"multipart/mixed\", {{ {unnamed}, {encoded}, wrapper: false }}, encodeMultipartStream),"
+                    )]
+                ),
+                Vec::<&str>::new(),
+                "{stream}"
+            );
+            let stream_handler = generated(&files, &format!("msw/handlers/{operation}.ts"));
+            assert_eq!(
+                missing_from(
+                    stream_handler,
+                    &[format!("part: {received_encoded}, limit: 67108864 }},")]
+                ),
+                Vec::<&str>::new(),
+                "{stream_handler}"
+            );
+        }
+    }
+
+    /// A typeless `enum` listing only objects is planned as a typed part admitting only objects or arrays, under every media it declares: sent and decoded as JSON.
+    /// A `text/plain` it declares alone is reported and sent as `application/json`, and one listed beside another media type is reported and dropped.
+    #[test]
+    fn a_typeless_enum_part_listing_only_objects_is_planned_as_a_typed_object_part_under_every_declared_media()
+     {
         let document = r#"
 openapi: 3.2.0
 info: { title: Typeless enum parts, version: 1.0.0 }
@@ -9453,12 +10175,14 @@ paths:
                 listed: { $ref: '#/components/schemas/Choice' }
                 union: { $ref: '#/components/schemas/Union' }
                 unionText: { $ref: '#/components/schemas/Union' }
+                unionListed: { $ref: '#/components/schemas/Union' }
             encoding:
               choice: { contentType: image/png }
               text: { contentType: text/plain }
               listed: { contentType: "text/plain, image/png" }
               union: { contentType: image/png }
               unionText: { contentType: text/plain }
+              unionListed: { contentType: "text/plain, image/png" }
       responses: { "204": { description: ok } }
   /upload:
     post:
@@ -9507,80 +10231,109 @@ components:
     Union: { anyOf: [{ $ref: '#/components/schemas/Obj' }, { type: array, items: { type: integer } }] }
 "#;
         let (files, diagnostics) = generate_with_diagnostics(document, CLIENT_AND_MSW_CONFIG);
-        // Only the union declared as text is reported: a typeless `enum` keeps its `text/plain`.
+        let dropped = |label: &str| {
+            (
+                "OASTS5122",
+                format!(
+                    "multipart request part {label} lists \"text/plain\" in its contentType, but its schema admits only objects or arrays, which have no text form, so that media type is dropped"
+                ),
+            )
+        };
+        let sent_as_json = |label: &str| {
+            (
+                "OASTS5122",
+                format!(
+                    "multipart request part {label} declares contentType \"text/plain\", but its schema admits only objects or arrays, which have no text form, so the part is sent as application/json instead"
+                ),
+            )
+        };
         assert_eq!(
             diagnostics
                 .iter()
-                .map(|diagnostic| (diagnostic.code, diagnostic.message.as_str()))
+                .map(|diagnostic| (diagnostic.code, diagnostic.message.clone()))
                 .collect::<Vec<_>>(),
-            [(
-                "OASTS5122",
-                "multipart request part 'unionText' declares contentType \"text/plain\", but its schema admits only objects or arrays, which have no text form, so the part is sent as application/json instead"
-            )],
+            [
+                (
+                    "OASTS5114",
+                    "multipart response part streamed by itemSchema declares contentType \"text/plain\", but its schema admits no string, so the part decodes as json instead".to_owned()
+                ),
+                dropped("'listed'"),
+                sent_as_json("'text'"),
+                dropped("'unionListed'"),
+                sent_as_json("'unionText'"),
+                sent_as_json("streamed by itemSchema"),
+            ],
             "{diagnostics:#?}"
         );
-        // A typeless `enum` is sent as text under each media it declares, as its response part decodes, while a union admitting only objects or arrays is sent as JSON.
         let sender = generated(&files, "client/operations/sendparts.ts");
-        for expected in [
-            "    { name: \"choice\", required: false, repeated: false, wrapper: false, payload: \"text\", contentType: { kind: \"fixed\", value: \"image/png\" }, filename: false },\n",
-            "    { name: \"text\", required: false, repeated: false, wrapper: false, payload: \"text\", contentType: { kind: \"fixed\", value: \"text/plain\" }, filename: false },\n",
-            "    { name: \"listed\", required: false, repeated: false, wrapper: true, payload: \"text\", contentType: { kind: \"selected\", admitted: [\"text/plain\", \"image/png\"] }, payloads: [\"text\", \"text\"], filename: false },\n",
-            "    { name: \"union\", required: false, repeated: false, wrapper: false, payload: \"json\", contentType: { kind: \"fixed\", value: \"image/png\" }, filename: false },\n",
-            "    { name: \"unionText\", required: false, repeated: false, wrapper: false, payload: \"json\", contentType: { kind: \"fixed\", value: \"application/json\" }, filename: false },\n",
-        ] {
-            assert!(sender.contains(expected), "{expected}\n{sender}");
-        }
-        let decoder = generated(&files, "msw/handlers/sendparts.ts");
-        let pointer = |name: &str| {
+        let sent = |name: &str, media: &str| {
             format!(
-                "sourcePointer: {{ logicalSourceId: \"workspace/openapi.yaml\", jsonPointer: \"/paths/~1send/post/requestBody/content/multipart~1form-data/schema/properties/{name}\" }}"
+                "    {{ name: \"{name}\", required: false, repeated: false, wrapper: false, payload: \"json\", contentType: {{ kind: \"fixed\", value: \"{media}\" }}, filename: false }},\n"
             )
         };
         for expected in [
+            sent("choice", "image/png"),
+            sent("text", "application/json"),
+            sent("listed", "image/png"),
+            sent("union", "image/png"),
+            sent("unionText", "application/json"),
+            sent("unionListed", "image/png"),
+        ] {
+            assert!(sender.contains(&expected), "{expected}\n{sender}");
+        }
+        let decoder = generated(&files, "msw/handlers/sendparts.ts");
+        let decoded = |name: &str, content_type: &str| {
             format!(
-                "{{ name: \"choice\", required: false, {}, repeated: false, payload: \"text\", contentType: {{ kind: \"fixed\", value: \"image/png\" }}, filename: false }},",
-                pointer("choice")
-            ),
-            format!(
-                "{{ name: \"text\", required: false, {}, repeated: false, payload: \"text\", contentType: {{ kind: \"fixed\", value: \"text/plain\" }}, filename: false }},",
-                pointer("text")
-            ),
-            format!(
-                "{{ name: \"listed\", required: false, {}, repeated: false, payload: \"text\", contentType: {{ kind: \"selected\", admitted: [\"text/plain\", \"image/png\"] }}, payloads: [\"text\", \"text\"], filename: false }},",
-                pointer("listed")
-            ),
-            format!(
-                "{{ name: \"union\", required: false, {}, repeated: false, payload: \"json\", contentType: {{ kind: \"fixed\", value: \"image/png\" }}, filename: false }},",
-                pointer("union")
-            ),
-            format!(
-                "{{ name: \"unionText\", required: false, {}, repeated: false, payload: \"json\", contentType: {{ kind: \"selected\", admitted: [\"application/json\", \"text/plain\"] }}, payloads: [\"json\", \"json\"], filename: false }},",
-                pointer("unionText")
-            ),
+                "{{ name: \"{name}\", required: false, sourcePointer: {{ logicalSourceId: \"workspace/openapi.yaml\", jsonPointer: \"/paths/~1send/post/requestBody/content/multipart~1form-data/schema/properties/{name}\" }}, repeated: false, payload: \"json\", contentType: {content_type}, filename: false }},"
+            )
+        };
+        let fixed_png = "{ kind: \"fixed\", value: \"image/png\" }";
+        let json_or_text = "{ kind: \"selected\", admitted: [\"application/json\", \"text/plain\"] }, payloads: [\"json\", \"json\"]";
+        let png_or_text = "{ kind: \"selected\", admitted: [\"image/png\", \"text/plain\"] }, payloads: [\"json\", \"json\"]";
+        for expected in [
+            decoded("choice", fixed_png),
+            decoded("text", json_or_text),
+            decoded("listed", png_or_text),
+            decoded("union", fixed_png),
+            decoded("unionText", json_or_text),
+            decoded("unionListed", png_or_text),
         ] {
             assert!(decoder.contains(&expected), "{expected}\n{decoder}");
         }
-        for (operation, media) in [("uploadparts", "image/png"), ("uploadtext", "text/plain")] {
+        for (operation, media, admitted) in [
+            (
+                "uploadparts",
+                "image/png",
+                "{ kind: \"fixed\", value: \"image/png\" }",
+            ),
+            ("uploadtext", "application/json", json_or_text),
+        ] {
             let upload = generated(&files, &format!("client/operations/{operation}.ts"));
             let expected = format!(
-                "body: multipartStreamBody(\"multipart/mixed\", {{ naming: {{ kind: \"unnamed\" }}, payload: \"text\", contentType: {{ kind: \"fixed\", value: \"{media}\" }}, wrapper: false }}, encodeMultipartStream),"
+                "body: multipartStreamBody(\"multipart/mixed\", {{ naming: {{ kind: \"unnamed\" }}, payload: \"json\", contentType: {{ kind: \"fixed\", value: \"{media}\" }}, wrapper: false }}, encodeMultipartStream),"
             );
             assert!(upload.contains(&expected), "{expected}\n{upload}");
             let upload_decoder = generated(&files, &format!("msw/handlers/{operation}.ts"));
             let expected = format!(
-                "part: {{ naming: {{ kind: \"unnamed\" }}, payload: \"text\", contentType: {{ kind: \"fixed\", value: \"{media}\" }} }}, limit: 67108864 }},"
+                "part: {{ naming: {{ kind: \"unnamed\" }}, payload: \"json\", contentType: {admitted} }}, limit: 67108864 }},"
             );
             assert!(
                 upload_decoder.contains(&expected),
                 "{expected}\n{upload_decoder}"
             );
         }
-        for (operation, media) in [("streamparts", "image/png"), ("streamtext", "text/plain")] {
+        for (operation, media) in [
+            ("streamparts", "image/png"),
+            ("streamtext", "application/json"),
+        ] {
             let stream = generated(&files, &format!("msw/handlers/{operation}.ts"));
             let expected = format!(
-                "part: {{ naming: {{ kind: \"unnamed\" }}, payload: \"text\", contentType: {{ kind: \"fixed\", value: \"{media}\" }}, wrapper: false }} }} }} as const;"
+                "part: {{ naming: {{ kind: \"unnamed\" }}, payload: \"json\", contentType: {{ kind: \"fixed\", value: \"{media}\" }}, wrapper: false }} }} }} as const;"
             );
             assert!(stream.contains(&expected), "{expected}\n{stream}");
+            let reader = generated(&files, &format!("client/operations/{operation}.ts"));
+            let expected = "plan: { slot: { naming: { kind: \"unnamed\" }, payload: \"json\" }, limit: 67108864 }";
+            assert!(reader.contains(expected), "{expected}\n{reader}");
         }
     }
 
