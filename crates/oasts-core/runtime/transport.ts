@@ -1010,6 +1010,18 @@ function isParamValue(value: unknown): value is ParamValue {
   return isRecord(value) && Object.values(value).every(isParamPrimitive);
 }
 
+function isNonFiniteNumber(value: ParamPrimitive): boolean {
+  return typeof value === 'number' && !Number.isFinite(value);
+}
+
+// A value is written as the text `String` gives it, and no receiver reads `NaN` or `Infinity` back as a number, so a value carrying either, itself or as an item or member, is refused rather than sent.
+function hasNonFiniteNumber(value: ParamValue): boolean {
+  if (isParamPrimitive(value)) {
+    return isNonFiniteNumber(value);
+  }
+  return (Array.isArray(value) ? value : Object.values(value)).some(isNonFiniteNumber);
+}
+
 function encodeFailure(cause: unknown): RequestPhaseFailure {
   const message = cause instanceof Error ? cause.message : 'request encoding failed';
   return { outcome: 'request-encode', ok: false, message, cause };
@@ -1110,6 +1122,9 @@ function serializedParam(plan: ParamPlan, input: Readonly<Record<string, unknown
   }
   if (!isParamValue(value)) {
     throw new TypeError(`parameter ${plan.name} has an unsupported value`);
+  }
+  if (hasNonFiniteNumber(value)) {
+    throw new TypeError(`parameter ${plan.name} requires a finite number`);
   }
   return plan.serialize(plan.name, value, plan.allowReserved);
 }
@@ -1504,6 +1519,9 @@ function urlencodedFields(
         if (!isParamValue(body)) {
           throw new TypeError(`form field ${field.name} has an unsupported value`);
         }
+        if (hasNonFiniteNumber(body)) {
+          throw new TypeError(`form field ${field.name} requires a finite number`);
+        }
         // Text delegates to the form-style serializer: byte-identical to plain strings and
         // preserving arrays as repeated pairs.
         fields.push({
@@ -1518,6 +1536,9 @@ function urlencodedFields(
     }
     if (!isParamValue(value)) {
       throw new TypeError(`form field ${field.name} has an unsupported value`);
+    }
+    if (hasNonFiniteNumber(value)) {
+      throw new TypeError(`form field ${field.name} requires a finite number`);
     }
     // Spread rather than assign: a field that declares no style is not a field whose style is
     // undefined, and exactOptionalPropertyTypes makes a consumer's compiler say so.
@@ -2005,6 +2026,9 @@ function positionalHeaders(
       throw new TypeError(
         `positional multipart part ${index} header ${header.name} must be a string, number, boolean or bigint`,
       );
+    }
+    if (typeof value === 'number' && !Number.isFinite(value)) {
+      throw new TypeError(`positional multipart part ${index} header ${header.name} must be a finite number`);
     }
     lines.push([header.name, String(value)]);
   }

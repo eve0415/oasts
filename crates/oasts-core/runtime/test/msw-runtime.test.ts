@@ -126,6 +126,26 @@ describe("respondWith", () => {
     assert.equal(await response.text(), "accepted");
   });
 
+  test("writes a number text body as String writes it, and refuses a non-finite one", async () => {
+    const written = await Promise.all(
+      [-0, 1e21, 9007199254740993n].map((body) =>
+        respondWith(200, "text/plain; charset=iso-8859-1", body, PAYLOADS).text(),
+      ),
+    );
+    assert.deepEqual(written, ["0", "1e+21", "9007199254740993"]);
+    for (const body of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      assert.throws(
+        () => respondWith(200, "text/plain; charset=iso-8859-1", body, PAYLOADS),
+        new TypeError("text body must be a finite number"),
+      );
+    }
+  });
+
+  test("keeps writing a non-finite number in a JSON body as null", async () => {
+    const response = respondWith(200, "application/json", { n: Number.NaN }, PAYLOADS);
+    assert.equal(await response.text(), '{"n":null}');
+  });
+
   test("preserves binary bytes and their declared content type", async () => {
     const response = respondWith(
       200,
