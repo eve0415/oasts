@@ -518,7 +518,7 @@ pub struct PartMediaPlan {
     pub all_concrete: bool,
     pub binary_upload: bool,
     pub declared: bool,
-    /// Which admitted media types are OpenAPI 3.2 `multipart/*` types oasts does not frame (`unframed_multipart_media`), index-aligned with `values`, or empty when none is: the caller's bytes are already a multipart body, so the caller names its boundary in the part's `contentType`.
+    /// Which admitted media types are concrete `multipart/*` types whose body the caller frames (`caller_framed_multipart_media`), index-aligned with `values`, or empty when none is: the caller names the boundary of that body in the part's `contentType`.
     pub caller_boundary: Vec<bool>,
 }
 
@@ -1949,9 +1949,10 @@ impl FormFieldPlan {
     /// What this part admits on the side that sends it, the client or an MSW handler.
     /// A part carried as bytes under some media it admits, an upload or a `multipart/*` media oasts does not frame, takes the caller's bytes whatever its schema says, so it admits a value; a nested part's value is an array or an object, which it admits too.
     pub(crate) fn sent_admits(&self, projector: &PrimitiveDomainProjector<'_>) -> PartAdmits {
-        let bytes = self.serialization.content_media().is_some_and(|media| {
-            media.payloads.contains(&PayloadKind::Binary) || media.caller_boundary.contains(&true)
-        });
+        let bytes = self
+            .serialization
+            .content_media()
+            .is_some_and(|media| media.payloads.contains(&PayloadKind::Binary));
         if bytes {
             PartAdmits::Value
         } else {
@@ -3408,6 +3409,33 @@ fn unframed_multipart_media(
     }
 }
 
+/// Which of a multipart part's declared `contentType` values are concrete `multipart/*` media types whose body the caller frames, index-aligned with the declared list, so the caller names that body's boundary in the part's `contentType` (RFC 2046 §5.1.1 makes the boundary the one mandatory parameter of every `multipart/*` type).
+/// In OpenAPI 3.2 that is every such value, by name, by position, nested and streamed, whatever the part's payload, except the one value of a part that declares nested fields and is not sent as bytes, which oasts frames (`nested_media`) or, where the nesting cannot apply, sends as declared; an upload's nesting is ignored, so its value stays the caller's bytes. Before 3.2, where oasts frames no part's own multipart body, only the values of a part sent as bytes (`binary_upload`), whose plan the mark leaves unchanged.
+/// Empty for a urlencoded field and when no value is marked.
+fn caller_framed_multipart_media(
+    encoding: &EncodingObject,
+    declared: &[String],
+    version: OasVersion,
+    framing: FieldFraming,
+    binary_upload: bool,
+) -> Vec<bool> {
+    if framing == FieldFraming::Urlencoded
+        || !(version >= OasVersion::V3_2 || binary_upload)
+        || (declared.len() == 1 && declares_nesting(encoding) && !binary_upload)
+    {
+        return Vec::new();
+    }
+    let marked = declared
+        .iter()
+        .map(|value| concrete_multipart(value))
+        .collect::<Vec<_>>();
+    if marked.contains(&true) {
+        marked
+    } else {
+        Vec::new()
+    }
+}
+
 /// Whether every declared media of a part is carried as bytes, with at least one an unframed `multipart/*` media type (`unframed_multipart_media`): the part is then bytes as a whole, as a part declared with byte media only is.
 fn unframed_multipart_bytes(
     schema: &SchemaNode,
@@ -3553,10 +3581,13 @@ fn content_field_parts(
         Some(values) => {
             let mut canonicals = Vec::with_capacity(values.len());
             let mut all_concrete = true;
+            let mut any_multipart = false;
             for value in values {
                 match crate::media::canonical_encoding_content_type(value) {
                     Ok(parsed) => {
                         all_concrete &= parsed.range_kind == MediaRangeKind::Concrete;
+                        any_multipart |= parsed.range_kind == MediaRangeKind::Concrete
+                            && media_essence(&parsed.full).starts_with("multipart/");
                         canonicals.push(parsed.full);
                     }
                     Err(()) => {
@@ -3590,10 +3621,11 @@ fn content_field_parts(
             } else {
                 Vec::new()
             };
-            let caller_boundary = if unframed.contains(&true) {
-                unframed
-            } else {
-                Vec::new()
+            let caller_boundary = match encoding {
+                Some(encoding) if any_multipart => {
+                    caller_framed_multipart_media(encoding, values, version, framing, binary_upload)
+                }
+                _ => Vec::new(),
             };
             (
                 canonicals,

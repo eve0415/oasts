@@ -13517,17 +13517,122 @@ mod tests {
             ),
             "{content}"
         );
-        // Before OpenAPI 3.2 an upload under a multipart media type is sent under it as declared.
+        // Before OpenAPI 3.2 an upload under a multipart media type is the caller's bytes too, so the caller names their boundary; a value part keeps its fixed media type.
+        for version in ["3.0.3", "3.1.0"] {
+            let (files, _) = emit_validated_files(
+                &by_name(version, json!({ "type": "string", "format": "binary" })),
+                true,
+                false,
+            );
+            let content = operation_file(&files, "upload");
+            assert!(
+                content.contains(
+                    "    archive: { body: Blob | File; contentType: `multipart/mixed; boundary=${string}`; filename?: string };"
+                ),
+                "{version}: {content}"
+            );
+            assert!(
+                content.contains(
+                    r#"{ name: "archive", required: true, repeated: false, wrapper: true, payload: "binary", contentType: { kind: "selected", admitted: ["multipart/mixed"], callerBoundary: [true] }, payloads: ["binary"], filename: true },"#
+                ),
+                "{version}: {content}"
+            );
+            let (files, _) =
+                emit_validated_files(&by_name(version, json!({ "type": "string" })), true, false);
+            let content = operation_file(&files, "upload");
+            assert!(
+                content.contains("    archive: string;"),
+                "{version}: {content}"
+            );
+            assert!(
+                content.contains(
+                    r#"{ name: "archive", required: true, repeated: false, wrapper: false, payload: "text", contentType: { kind: "fixed", value: "multipart/mixed" }, filename: false },"#
+                ),
+                "{version}: {content}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_multipart_media_a_3_2_part_lists_takes_the_callers_boundary_whatever_its_payload() {
+        let document = positional_document(
+            json!({ "multipart/mixed": {
+                "schema": {
+                    "type": "array",
+                    "prefixItems": [{ "type": "string", "format": "binary" }, { "type": "string" }, { "type": "object" }]
+                },
+                "prefixEncoding": [
+                    { "contentType": "image/png, multipart/mixed" },
+                    { "contentType": "text/plain, multipart/mixed" },
+                    { "contentType": "application/json, multipart/related" }
+                ]
+            } }),
+            json!({}),
+        );
+        let (files, _) = emit_validated_files(&document, true, false);
+        let content = operation_file(&files, "upload");
+        // An upload stays bytes, a string stays text and an object stays JSON under every listed media: only the multipart one's `contentType` changes.
+        assert!(
+            content.contains(
+                r#"body: [{ body: Blob | File; contentType: "image/png" | `multipart/mixed; boundary=${string}` }, { body: string; contentType: "text/plain" | `multipart/mixed; boundary=${string}` }, { body: { [key: string]: unknown }; contentType: "application/json" | `multipart/related; boundary=${string}` }];"#
+            ),
+            "{content}"
+        );
+        assert!(
+            content.contains(
+                r#"    prefix: [
+      { naming: { kind: "unnamed" }, payload: "binary", contentType: { kind: "selected", admitted: ["image/png", "multipart/mixed"], callerBoundary: [false, true] }, payloads: ["binary", "binary"], wrapper: true },
+      { naming: { kind: "unnamed" }, payload: "text", contentType: { kind: "selected", admitted: ["text/plain", "multipart/mixed"], callerBoundary: [false, true] }, payloads: ["text", "text"], wrapper: true },
+      { naming: { kind: "unnamed" }, payload: "json", contentType: { kind: "selected", admitted: ["application/json", "multipart/related"], callerBoundary: [false, true] }, payloads: ["json", "json"], wrapper: true },
+    ],"#
+            ),
+            "{content}"
+        );
+
+        let by_name = |part: Value| {
+            json!({
+                "openapi": "3.2.0",
+                "info": { "title": "t", "version": "1" },
+                "paths": { "/upload": { "post": {
+                    "operationId": "upload",
+                    "requestBody": { "required": true, "content": { "multipart/form-data": {
+                        "schema": { "type": "object", "required": ["archive"], "properties": { "archive": part } },
+                        "encoding": { "archive": { "contentType": "image/png, multipart/mixed" } }
+                    } } },
+                    "responses": { "204": { "description": "ok" } }
+                } } }
+            })
+        };
         let (files, _) = emit_validated_files(
-            &by_name("3.1.0", json!({ "type": "string", "format": "binary" })),
+            &by_name(json!({ "type": "string", "format": "binary" })),
             true,
             false,
         );
         let content = operation_file(&files, "upload");
-        assert!(content.contains("    archive: Blob | File;"), "{content}");
         assert!(
             content.contains(
-                r#"{ name: "archive", required: true, repeated: false, wrapper: false, payload: "binary", contentType: { kind: "fixed", value: "multipart/mixed" }, filename: true },"#
+                "    archive: { body: Blob | File; contentType: \"image/png\" | `multipart/mixed; boundary=${string}`; filename?: string };"
+            ),
+            "{content}"
+        );
+        assert!(
+            content.contains(
+                r#"{ name: "archive", required: true, repeated: false, wrapper: true, payload: "binary", contentType: { kind: "selected", admitted: ["image/png", "multipart/mixed"], callerBoundary: [false, true] }, payloads: ["binary", "binary"], filename: true },"#
+            ),
+            "{content}"
+        );
+        // By name one payload serves every listed media, so a part that constrains nothing stays text under both.
+        let (files, _) = emit_validated_files(&by_name(json!({})), true, false);
+        let content = operation_file(&files, "upload");
+        assert!(
+            content.contains(
+                "    archive: { body: unknown; contentType: \"image/png\" | `multipart/mixed; boundary=${string}` };"
+            ),
+            "{content}"
+        );
+        assert!(
+            content.contains(
+                r#"{ name: "archive", required: true, repeated: false, wrapper: true, payload: "text", contentType: { kind: "selected", admitted: ["image/png", "multipart/mixed"], callerBoundary: [false, true] }, payloads: ["text", "text"], filename: false },"#
             ),
             "{content}"
         );
@@ -15695,10 +15800,16 @@ mod tests {
         );
         let (files, diagnostics) = emit_validated_files(&document, true, false);
         let content = operation_file(&files, "upload");
-        assert!(content.contains("    upload?: Blob | File;\n"), "{content}");
+        // Its nesting is ignored, so the caller frames the multipart body and names its boundary.
         assert!(
             content.contains(
-                r#"    { name: "upload", required: false, repeated: false, wrapper: false, payload: "binary", contentType: { kind: "fixed", value: "multipart/mixed" }, filename: true },
+                "    upload?: { body: Blob | File; contentType: `multipart/mixed; boundary=${string}`; filename?: string };\n"
+            ),
+            "{content}"
+        );
+        assert!(
+            content.contains(
+                r#"    { name: "upload", required: false, repeated: false, wrapper: true, payload: "binary", contentType: { kind: "selected", admitted: ["multipart/mixed"], callerBoundary: [true] }, payloads: ["binary"], filename: true },
 "#
             ),
             "{content}"
