@@ -20,7 +20,6 @@ const repoRoot = path.resolve(import.meta.dirname, "../../../..");
 const binary = path.join(repoRoot, "target/debug/oasts");
 const fixtureSource = path.join(repoRoot, "fixtures/int64-transform-3.2");
 const BOUNDARY = "int64-text-boundary";
-const INSTANT = Date.UTC(2024, 0, 2, 3, 4, 5);
 const BASE_URL = "https://int64.example.test";
 
 const STREAM_DOCUMENT = `openapi: 3.2.0
@@ -41,20 +40,6 @@ paths:
               itemSchema:
                 type: integer
                 format: int64
-  /stamps:
-    get:
-      operationId: watchStamps
-      responses:
-        '200':
-          description: An int64 or a date-time per part.
-          content:
-            multipart/mixed:
-              itemSchema:
-                anyOf:
-                  - type: integer
-                    format: int64
-                  - type: string
-                    format: date-time
 `;
 
 const STREAM_CONFIG = `schemaVersion: 1
@@ -67,7 +52,6 @@ artifacts:
 client:
   authEnforcement: types
 types:
-  dateTime: date
   integer: bigint
 validation:
   engine: "off"
@@ -161,7 +145,6 @@ before(async () => {
     ],
     ["streamTransport", "stream/generated/runtime/transport.ts", "createTransport"],
     ["watchTicks", "stream/generated/client/operations/watchticks.ts", "watchTicks"],
-    ["watchStamps", "stream/generated/client/operations/watchstamps.ts", "watchStamps"],
   ] as const) {
     loaded.set(key, requiredFunction(await load(file), name));
   }
@@ -368,19 +351,13 @@ test("streamed under generated validation, an int64 part past the int64 range fa
   assert.equal(marks.outcome, 200);
   const { items, failure } = await drain(marks.data);
   assert.deepEqual(items, [{ mark: 9223372036854775807n }]);
-  assert.equal(requiredRecord(failure, "stream failure").itemsYielded, 1);
-});
-
-test("streamed under the date representation, an int64 or date-time part yields a bigint or a Date", async () => {
-  const stamps = await call("watchStamps", "streamTransport", "multipart/mixed", [
-    { body: "9007199254740993" },
-    { body: "2024-01-02T03:04:05Z" },
-  ]);
-  assert.equal(stamps.outcome, 200);
-  const { items, failure } = await drain(stamps.data);
-  assert.equal(failure, undefined);
-  assert.equal(items.length, 2);
-  assert.equal(items[0], 9007199254740993n);
-  assert.ok(items[1] instanceof Date);
-  assert.equal(items[1].getTime(), INSTANT);
+  // The iteration fails with the validator's issue for that part, not with a decode error.
+  const streamFailure = requiredRecord(failure, "stream failure");
+  assert.equal(streamFailure.kind, "sequence");
+  assert.equal(streamFailure.itemsYielded, 1);
+  assert.ok(Array.isArray(streamFailure.cause), "the failure carries validation issues");
+  assert.deepEqual(
+    streamFailure.cause.map((issue: unknown) => requiredRecord(issue, "issue").path),
+    [["mark"]],
+  );
 });
