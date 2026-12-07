@@ -39,6 +39,8 @@ use crate::semantic::Analyzed;
 use crate::transform::is_int64_site;
 
 const CODE_DEEP_OBJECT_FALSE_EXPLODE: &str = "OASTS5005";
+/// An operation uses a method Fetch forbids sending (`TRACE`, `CONNECT` or `TRACK`, in any capitalization), so `new Request` throws for every call and the client plans no function for it, which also leaves it without a TanStack descriptor.
+const CODE_FETCH_FORBIDDEN_METHOD: &str = "OASTS5501";
 const CODE_CONTENT_CALLER_SERIALIZED: &str = "OASTS5006";
 /// An `in: cookie` parameter declaring `explode: false`, in the form or the cookie style. A non-exploded value joins with `,`, which a Cookie header cannot carry unencoded, so OAS 3.2 §4.12.2.2 makes the combination invalid.
 const CODE_COOKIE_FALSE_EXPLODE: &str = "OASTS5007";
@@ -945,7 +947,13 @@ pub fn build_client_model(
         .validation
         .as_ref()
         .map_or(UncheckedPolicy::Warn, |validation| validation.unchecked);
-    for operation in &analyzed.ir.operations {
+    // An operation whose method Fetch forbids gets no plan below, so nothing reads its responses; MSW skips it in its own copy of the media check the same way.
+    for operation in analyzed
+        .ir
+        .operations
+        .iter()
+        .filter(|operation| !crate::fetch_method::is_forbidden(&operation.method))
+    {
         diagnose_operation_response_media(operation, &projector, sink);
         if unchecked != UncheckedPolicy::Allow {
             diagnose_unchecked_raw_streams(
@@ -962,7 +970,20 @@ pub fn build_client_model(
         .operations
         .iter()
         .enumerate()
-        .map(|(operation_index, operation)| {
+        .filter_map(|(operation_index, operation)| {
+            // Fetch §2.2.1: the Request constructor throws a TypeError for a forbidden method before anything is sent, so a function for it could only fail; it is reported here and planned for no artifact.
+            if crate::fetch_method::is_forbidden(&operation.method) {
+                sink.push(source_diagnostic(
+                    CODE_FETCH_FORBIDDEN_METHOD,
+                    format!(
+                        "HTTP method '{}' gets no client function: Fetch forbids sending it, so every call would fail before a request is made",
+                        operation.wire_method()
+                    ),
+                    &operation.source,
+                    Severity::Warning,
+                ));
+                return None;
+            }
             let effective_security = operation
                 .security
                 .as_ref()
@@ -1051,7 +1072,7 @@ pub fn build_client_model(
                     .iter()
                     .map(|media| (media.content_type.as_str(), media.range_kind))
             }));
-            OperationPlan {
+            Some(OperationPlan {
                 operation_index,
                 param_plans,
                 querystring_plan,
@@ -1062,7 +1083,7 @@ pub fn build_client_model(
                 credential_headers: credential_headers(&effective_security, &analyzed.ir),
                 credential_cookies,
                 auth_plan,
-            }
+            })
         })
         .collect();
     let base_url_required = operations

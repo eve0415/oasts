@@ -1103,7 +1103,12 @@ pub(crate) fn emit_transform_from_model(
         for plan in &client.operations {
             unconvertible_transform_diagnostics(emitter.model, plan, &mut refusals);
         }
-        for operation in &ir.operations {
+        // Only the operations the client plans get codecs, so a union inline in one it omits refuses nothing; a component it names is still walked above.
+        for operation in client
+            .operations
+            .iter()
+            .map(|plan| &ir.operations[plan.operation_index])
+        {
             for schema in operation.parameter_schemas() {
                 collect_union_refusals(&emitter, facts, schema, &mut refusals);
             }
@@ -4168,6 +4173,51 @@ mod tests {
         assert_eq!(
             flagged[0].json_pointer.as_deref(),
             Some("/paths/~1notices/get/responses/200/content/application~1json/schema")
+        );
+    }
+
+    #[test]
+    fn an_inline_union_under_a_method_fetch_forbids_is_not_refused() {
+        // The client omits the `trace` operation, so only the `get` beside it carries the union into a codec.
+        let operation = |operation_id: &str| {
+            json!({
+                "operationId": operation_id,
+                "responses": {
+                    "200": {
+                        "description": "ok",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "oneOf": [
+                                        { "type": "object", "properties": { "at": { "type": "string", "format": "date-time" } } },
+                                        { "type": "object", "properties": { "on": { "type": "string", "format": "date-time" } } }
+                                    ]
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+        };
+        let (_files, diagnostics, _has_errors) = compile_document(
+            json!({
+                "openapi": "3.1.0",
+                "info": { "title": "t", "version": "1" },
+                "paths": {
+                    "/notices": {
+                        "get": operation("listNotices"),
+                        "trace": operation("traceNotices")
+                    }
+                }
+            }),
+            |config| config.types.date_time = DateTimeRepresentation::Date,
+        );
+        assert_eq!(
+            refusals(&diagnostics)
+                .iter()
+                .map(|diagnostic| diagnostic.json_pointer.as_deref().unwrap_or_default())
+                .collect::<Vec<_>>(),
+            ["/paths/~1notices/get/responses/200/content/application~1json/schema"]
         );
     }
 

@@ -2032,6 +2032,56 @@ content:
     }
 
     #[test]
+    fn neither_client_nor_msw_refuses_the_response_media_of_a_method_fetch_forbids() {
+        // Both artifacts omit the `trace` operation, so only the `get` beside it is refused for its XML object response, with the client on or off.
+        let operation = |operation_id: &str| {
+            json!({
+                "operationId": operation_id,
+                "responses": {
+                    "200": {
+                        "description": "ok",
+                        "content": {
+                            "application/xml": {
+                                "schema": { "type": "object", "properties": { "id": { "type": "string" } } }
+                            }
+                        }
+                    }
+                }
+            })
+        };
+        let spec = serde_json::to_vec(&json!({
+            "openapi": "3.1.1",
+            "info": { "title": "t", "version": "1" },
+            "paths": { "/locks": { "get": operation("getLocks"), "trace": operation("traceLocks") } }
+        }))
+        .expect("document JSON");
+        for client in [true, false] {
+            let mut config = json!({
+                "schemaVersion": 1,
+                "input": { "path": "openapi.yaml" },
+                "output": "generated",
+                "typescript": { "tsconfig": "off" },
+                "artifacts": { "types": true, "client": client, "msw": true }
+            });
+            if client {
+                config["validation"] = json!({ "engine": "off", "unchecked": "allow" });
+            }
+            let diagnostics =
+                compile_in_memory(&spec, &serde_json::to_vec(&config).expect("config JSON"))
+                    .expect_err("the get response is refused");
+            assert_eq!(
+                diagnostics
+                    .iter()
+                    .filter(|diagnostic| diagnostic.code == "OASTS5201")
+                    .map(|diagnostic| diagnostic.json_pointer.as_deref().unwrap_or_default())
+                    .collect::<Vec<_>>(),
+                ["/paths/~1locks/get/responses/200/content/application~1xml"],
+                "client: {client}"
+            );
+        }
+    }
+
+    #[test]
     fn client_and_msw_reject_the_same_structural_xml_response() {
         let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../fixtures/msw-response-media-parity-3.1");
