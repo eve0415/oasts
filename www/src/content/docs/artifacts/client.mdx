@@ -123,7 +123,8 @@ client:
 
 An OpenAPI 3.2 `query` operation and each `additionalOperations` entry get an operation function like any other.
 The request goes out with the method the document spells: `QUERY` for `query`, and an `additionalOperations` key exactly as written, so `COPY` is sent as `COPY` and `lock` as `lock`.
-Fetch forbids `CONNECT`, `TRACE` and `TRACK`, so an operation declared with one of them gets a function but cannot be sent, whatever `fetch` the transport uses.
+Fetch forbids `CONNECT`, `TRACE` and `TRACK` in any capitalization, and `new Request` throws a `TypeError` for them whatever `fetch` the transport uses.
+An operation declared with one of them, through a `trace` field or an `additionalOperations` key such as `CONNECT` or `Track`, gets no function and an `OASTS5501` warning naming the method, while the types artifact still declares its types.
 How the other artifacts treat these methods is under [TanStack Query](/artifacts/tanstack#query-is-a-read) and [MSW](/artifacts/msw#methods-without-an-http-factory).
 
 ## Parameter serialization

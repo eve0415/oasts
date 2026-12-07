@@ -21,7 +21,7 @@ Any `3.0.x`, `3.1.x` or `3.2.x` patch release is accepted, and any other `openap
 
 A 3.2 document is compiled under the 3.1 rules plus what 3.2 adds and changes:
 
-- **Methods.** The `query` method and `additionalOperations` generate operations in every artifact, and a `QUERY` is [a read](/artifacts/tanstack#query-is-a-read) in TanStack Query.
+- **Methods.** The `query` method and `additionalOperations` generate operations in every artifact, and a `QUERY` is [a read](/artifacts/tanstack#query-is-a-read) in TanStack Query. A method Fetch forbids sending, such as a `CONNECT` key, keeps its types but gets no [client function](/artifacts/client#http-methods), descriptor or MSW handler.
 - **Parameters.** [`in: querystring`](/artifacts/client#querystring-parameters), [`style: cookie`](/artifacts/client#cookie-style), and `allowReserved` on path and `form` cookie parameters; a cookie's `explode: false` is refused with `OASTS5007`.
 - **Responses.** `description` is optional, `summary` documents a response, and responses read Encoding Objects.
 - **Media types.** A `$ref` to `components.mediaTypes` is followed, and JSON Lines, JSON text sequences and server-sent events [stream item by item](/guides/streaming#openapi-32-sequential-media-types), typed by `itemSchema`.
