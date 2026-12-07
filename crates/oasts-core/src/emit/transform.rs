@@ -1279,12 +1279,26 @@ fn render_component_pairs(
             rendered.helpers = builder.helpers;
             rendered.pair_imports = builder.pair_imports;
             rendered.bodies.push_str(&format!(
-                "\nexport function revive{}(value: {wire}, path: {path_type} = []): {wire} {{\n  return {expression};\n}}\n",
+                "\nexport function revive{}({}: {wire}, path: {path_type} = []): {wire} {{\n  return {expression};\n}}\n",
                 export_name,
+                revive_parameter(&expression),
             ));
         }
     }
     rendered
+}
+
+/// The name a reviver's wire-value parameter is declared under.
+///
+/// A revive walk reads the wire value everywhere except at a bare int64 site, which reads its exact
+/// token from the lossless parse by path alone; there the parameter is unused, and the underscore is
+/// what keeps `noUnusedParameters` from refusing the emitted module.
+fn revive_parameter(expression: &str) -> &'static str {
+    if expression.contains("value") {
+        "value"
+    } else {
+        "_value"
+    }
 }
 
 /// The encode/decode pair module for one transforming component, or `None` when the component
@@ -1603,6 +1617,7 @@ fn render_operation_pairs(
             rendered.helpers = builder.helpers;
             rendered.pair_imports = builder.pair_imports;
             let with_lossless = local_import_name("withLosslessJson", &aliases.kernel);
+            let parameter = revive_parameter(&expression);
             let body = guarded_body(
                 Some(format!("{with_lossless}(lossless, () => ({expression}))")),
                 Direction::Revive,
@@ -1611,7 +1626,7 @@ fn render_operation_pairs(
                 &codec.source,
             );
             rendered.bodies.push_str(&format!(
-                "\nexport function revive{application}(value: {wire}, lossless: unknown, path: {path_type} = []): {wire} {{\n  return {body};\n}}\n"
+                "\nexport function revive{application}({parameter}: {wire}, lossless: unknown, path: {path_type} = []): {wire} {{\n  return {body};\n}}\n"
             ));
         }
     }
@@ -9230,6 +9245,80 @@ mod scalar_codec_tests {
             ),
             "{content}"
         );
+    }
+
+    #[test]
+    fn a_reviver_reading_its_int64_by_path_alone_marks_its_value_parameter_unused() {
+        let (files, diagnostics, has_errors) = compile_document(
+            json!({
+                "openapi": "3.1.0",
+                "info": { "title": "t", "version": "1" },
+                "paths": {
+                    "/p": {
+                        "get": {
+                            "operationId": "probe",
+                            "responses": {
+                                "200": {
+                                    "description": "ok",
+                                    "content": {
+                                        "application/json": {
+                                            "schema": { "type": "integer", "format": "int64" }
+                                        }
+                                    }
+                                },
+                                "201": {
+                                    "description": "ok",
+                                    "content": {
+                                        "application/json": {
+                                            "schema": { "$ref": "#/components/schemas/Id" }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                "components": {
+                    "schemas": {
+                        "Id": { "type": "integer", "format": "int64" },
+                        "NullableId": { "type": ["integer", "null"], "format": "int64" }
+                    }
+                }
+            }),
+            bigint_mode,
+        );
+        assert!(!has_errors, "{diagnostics:#?}");
+        let file = |path: &str| {
+            files
+                .iter()
+                .find(|file| file.relative_path == path)
+                .map(|file| file.content.as_str())
+                .expect(path)
+        };
+        for (path, signature) in [
+            (
+                "client/transform/components/id.ts",
+                "export function reviveId(_value: IdWire, path: ApplicationPath = []): IdWire {",
+            ),
+            (
+                "client/transform/operations/probe.ts",
+                "export function reviveProbeResponse200(_value: ProbeResponse200Wire, lossless: unknown, path: ApplicationPath = []): ProbeResponse200Wire {",
+            ),
+            (
+                "client/transform/operations/probe.ts",
+                "export function reviveProbeResponse201(value: ProbeResponse201Wire, lossless: unknown, path: ApplicationPath = []): ProbeResponse201Wire {",
+            ),
+            (
+                "client/transform/components/nullableid.ts",
+                "export function reviveNullableId(value: NullableIdWire, path: ApplicationPath = []): NullableIdWire {",
+            ),
+        ] {
+            let content = file(path);
+            assert!(
+                content.lines().any(|line| line == signature),
+                "{signature}\n{content}"
+            );
+        }
     }
 
 }
