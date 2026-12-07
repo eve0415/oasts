@@ -12,7 +12,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::client::{ResponseBody, request_transform_binding, response_body_side};
+use super::client::{
+    ResponseBody, part_uploads, positional_parts_upload, request_transform_binding,
+    response_body_side,
+};
 use super::import_extension;
 use super::model::{EmissionModel, Registrar};
 use super::paths::{TRANSFORM_SUBDIR, relative_import};
@@ -22,10 +25,7 @@ use super::{
     parameter_group_name, render_literal_key, render_property_key, render_ts_string,
     source_diagnostic, uppercase_first, warning_diagnostic, write_source_metadata,
 };
-use crate::client_model::{
-    BodyPlan, ClientModel, FormFieldPlan, NestedPartsPlan, OperationPlan, PayloadDisposition,
-    PositionalPartsPlan,
-};
+use crate::client_model::{BodyPlan, ClientModel, OperationPlan, PayloadDisposition};
 use crate::ir::{
     MethodKind, Operation, ParamLocation, QUERY_METHOD, Segment, SegmentPart, SourceRef,
 };
@@ -1061,25 +1061,6 @@ fn body_is_keyable(plan: &BodyPlan) -> bool {
         | BodyPlan::Sequence { .. }
         | BodyPlan::MultipartSequence { .. } => false,
     }
-}
-
-/// Whether a multipart part takes a `Blob | File`, itself or through any part it nests.
-fn part_uploads(field: &FormFieldPlan) -> bool {
-    field.is_binary_upload()
-        || field.admits_upload()
-        || match &field.nested {
-            Some(NestedPartsPlan::Positional(parts)) => positional_parts_upload(parts),
-            Some(NestedPartsPlan::Named(fields)) => fields.iter().any(part_uploads),
-            None => false,
-        }
-}
-
-fn positional_parts_upload(parts: &PositionalPartsPlan) -> bool {
-    parts
-        .prefix
-        .iter()
-        .chain(&parts.rest)
-        .any(|part| part_uploads(&part.value))
 }
 
 /// Whether any arm of this body can be a stream. A discriminated body is checked arm by arm: the

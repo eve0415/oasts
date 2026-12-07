@@ -3214,6 +3214,25 @@ impl PartSender {
     }
 }
 
+/// Whether a multipart part takes an upload (`PartSender::upload`), itself or through any part it nests: a binary upload takes one under every media, and a part whose media mix text and bytes is wrapped and takes one under each byte media.
+pub(super) fn part_uploads(field: &FormFieldPlan) -> bool {
+    field.is_binary_upload()
+        || field.admits_upload()
+        || match &field.nested {
+            Some(NestedPartsPlan::Positional(parts)) => positional_parts_upload(parts),
+            Some(NestedPartsPlan::Named(fields)) => fields.iter().any(part_uploads),
+            None => false,
+        }
+}
+
+pub(super) fn positional_parts_upload(parts: &PositionalPartsPlan) -> bool {
+    parts
+        .prefix
+        .iter()
+        .chain(&parts.rest)
+        .any(|part| part_uploads(&part.value))
+}
+
 /// The object a form body or a nested multipart part by name takes, its fields framed by `framing`.
 fn render_form_input(
     renderer: &TypesEmitter<'_, '_>,
