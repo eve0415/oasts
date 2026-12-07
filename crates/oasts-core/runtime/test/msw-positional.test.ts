@@ -16,7 +16,7 @@ import {
   type BodyEncoder,
   type PositionalMultipartPlan,
 } from "../transport.ts";
-import { PART_MEDIA_VECTORS } from "./vectors-part-media.ts";
+import { JSON_TEXT_PART_MEDIA_VECTORS, PART_MEDIA_VECTORS } from "./vectors-part-media.ts";
 import { NESTED_BOUNDARY_VECTORS } from "./vectors-nested-boundary.ts";
 
 const SOURCE = {
@@ -83,6 +83,13 @@ function framedAs(media: string, ...encapsulations: readonly Encapsulation[]): R
   }
   chunks.push("--b--");
   return handBuilt(`${media}; boundary=b`, bytes(...chunks));
+}
+
+// One encapsulation carrying `"a"` under `contentType`, or under none.
+function quotedPart(contentType: string | undefined): Encapsulation {
+  return contentType === undefined
+    ? ["\r\n", '"a"']
+    : [`Content-Type: ${contentType}\r\n\r\n`, '"a"'];
 }
 
 // The handler error a refused body raises, its code `multipart-decode`, and the reason its cause gives.
@@ -214,6 +221,38 @@ describe("MSW request bodies ordered by position", () => {
         ),
         vector.parts.map(([, payload]) => expected[payload]),
       );
+    });
+  }
+
+  for (const vector of JSON_TEXT_PART_MEDIA_VECTORS) {
+    test(`decodes a part listed as JSON and text by its media as the client decoder does: ${vector.cite}`, async () => {
+      const listed = {
+        naming: { kind: "unnamed" },
+        payload: "text",
+        contentType: { kind: "selected", admitted: vector.admitted },
+        payloads: vector.payloads,
+      } as const satisfies PositionalPartDescriptor;
+      const body = descriptor({ prefix: [], rest: listed, closed: false, required: 0 });
+      // Every part carries `"a"`, which is the string `a` as JSON and keeps its quotes as text.
+      const expected = { json: "a", text: '"a"' };
+
+      assert.deepEqual(
+        await projectRequestBody(
+          framedAs(
+            "multipart/mixed",
+            ...vector.parts.map(([contentType]) => quotedPart(contentType)),
+          ),
+          body,
+        ),
+        vector.parts.map(([, payload]) => expected[payload]),
+      );
+      for (const contentType of vector.refused) {
+        await refused(
+          framed(quotedPart(contentType)),
+          body,
+          /^multipart part Content-Type matches no declared media type$/u,
+        );
+      }
     });
   }
 

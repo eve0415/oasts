@@ -9,7 +9,7 @@ import {
   type PositionalResponsePlan,
 } from "../serialize.ts";
 import { createTransport, execute, type OperationDescriptor } from "../transport.ts";
-import { PART_MEDIA_VECTORS } from "./vectors-part-media.ts";
+import { JSON_TEXT_PART_MEDIA_VECTORS, PART_MEDIA_VECTORS } from "./vectors-part-media.ts";
 
 const ENCODER = new TextEncoder();
 const PNG = [0x89, 0x50, 0x4e, 0x47];
@@ -54,6 +54,13 @@ function decodeError(body: Uint8Array, plan: PositionalResponsePlan): DecodeErro
   }
   assert.ok(caught instanceof DecodeError);
   return caught;
+}
+
+// One encapsulation at boundary `b` carrying `"a"` under `contentType`, or under none.
+function quotedPart(contentType: string | undefined): string {
+  return contentType === undefined
+    ? '--b\r\n\r\n"a"\r\n'
+    : `--b\r\nContent-Type: ${contentType}\r\n\r\n"a"\r\n`;
 }
 
 describe("positional multipart response", () => {
@@ -172,6 +179,39 @@ describe("positional multipart response", () => {
         decode(body, { prefix: [], rest: mixed, required: 0 }),
         vector.parts.map(([, payload]) => expected[payload]),
       );
+    });
+  }
+
+  for (const vector of JSON_TEXT_PART_MEDIA_VECTORS) {
+    test(`decodes a part listed as JSON and text by its media as the MSW decoder does: ${vector.cite}`, () => {
+      const listed: PositionalResponsePartPlan = {
+        naming: UNNAMED,
+        payload: "selected",
+        admitted: vector.admitted,
+        payloads: vector.payloads,
+      };
+      // Every part carries `"a"`, which is the string `a` as JSON and keeps its quotes as text.
+      const expected = { json: "a", text: '"a"' };
+
+      assert.deepEqual(
+        decode(bytes(...vector.parts.map(([contentType]) => quotedPart(contentType)), "--b--"), {
+          prefix: [],
+          rest: listed,
+          required: 0,
+        }),
+        vector.parts.map(([, payload]) => expected[payload]),
+      );
+      for (const contentType of vector.refused) {
+        assert.equal(
+          decodeError(bytes(quotedPart(contentType), "--b--"), {
+            prefix: [],
+            rest: listed,
+            required: 0,
+          }).message,
+          "multipart part 0 has a Content-Type its Encoding Object does not declare",
+          String(contentType),
+        );
+      }
     });
   }
 
