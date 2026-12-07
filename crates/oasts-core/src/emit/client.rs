@@ -7,10 +7,10 @@ use crate::client_model::{
     AuthAlternative, AuthKind, AuthSchemeUse, BaseUrlPlan, BodyPlan, ClientModel, DecoderClass,
     FieldSerializationPlan, FormFieldPlan, HelperId, MultipartResponsePayload,
     MultipartResponsePlan, MultipartResponseShape, NamedMultipartResponsePlan, NestedPartsPlan,
-    OperationPlan, ParameterPlan, PartHeaderPlan, PartMediaPlan, PartNaming, PartPosition,
-    PartValueType, PayloadDisposition, PayloadKind, PositionalPartPlan, PositionalPartsPlan,
-    PositionalResponsePart, PositionalResponsePlan, QuerystringEncoding, QuerystringPlan,
-    ResponseMatchKind, ResponseMediaPlan, ResponsePlan,
+    OperationPlan, ParameterPlan, PartDecodedType, PartHeaderPlan, PartMediaPlan, PartNaming,
+    PartPosition, PartValueType, PayloadDisposition, PayloadKind, PositionalPartPlan,
+    PositionalPartsPlan, PositionalResponsePart, PositionalResponsePlan, QuerystringEncoding,
+    QuerystringPlan, ResponseMatchKind, ResponseMediaPlan, ResponsePlan, ScalarPartKind,
 };
 use crate::config::{
     AuthEnforcement, CacheMode, CredentialsMode, DocumentationConfig, FetchDefaults, RedirectMode,
@@ -515,7 +515,9 @@ fn emit_operation(
             // `string` default still borrows it and owns nothing per module.
             let mut globals = super::representation_globals(&model.config.types);
             globals.extend(super::querystring_globals(model, operation));
-            if plan.body_plan.as_ref().is_some_and(body_excludes_null) {
+            if plan.body_plan.as_ref().is_some_and(body_excludes_null)
+                || responses_exclude_null(&plan.response_table)
+            {
                 globals.insert(NULL_EXCLUDING_GENERIC);
             }
             let extended;
@@ -3440,6 +3442,35 @@ fn body_excludes_null(plan: &BodyPlan) -> bool {
     }
 }
 
+/// Whether some multipart response part decodes to its schema's type without `null` (`PartDecodedType::WithoutNull`), so its module names the global `NonNullable`, which a component import of that name must not shadow.
+fn responses_exclude_null(responses: &[ResponsePlan]) -> bool {
+    fn plan_excludes_null(plan: &MultipartResponsePlan) -> bool {
+        match plan {
+            MultipartResponsePlan::Named(plan) => plan
+                .parts
+                .iter()
+                .map(|part| &part.shape)
+                .chain([&plan.additional])
+                .any(shape_excludes_null),
+            MultipartResponsePlan::Positional(plan) => plan
+                .prefix
+                .iter()
+                .chain(&plan.rest)
+                .any(|part| shape_excludes_null(&part.shape)),
+            MultipartResponsePlan::Stream { slot, .. } => shape_excludes_null(&slot.shape),
+        }
+    }
+    fn shape_excludes_null(shape: &MultipartResponseShape) -> bool {
+        shape.decoded == PartDecodedType::WithoutNull
+            || shape.nested.as_ref().is_some_and(plan_excludes_null)
+    }
+    responses
+        .iter()
+        .flat_map(|response| &response.media)
+        .filter_map(|media| media.multipart.as_ref())
+        .any(plan_excludes_null)
+}
+
 /// The value one part of a form field or a positional slot takes: its schema's type, `Blob | File` for an upload, or, for a nested multipart part, the tuple or object its own parts make up.
 /// A part taking a payload per media can take a string or its schema's type without `null` instead (`PartValueType`).
 fn field_value_input(
@@ -3933,17 +3964,19 @@ fn push_part_payload_notes(note: &mut String, parts: &[&PositionalResponsePart],
     {
         note.push_str(" A binary part decodes to Uint8Array.");
     }
-    let selected = |scalar: bool| {
+    let selected = |scalar: fn(Option<ScalarPartKind>) -> bool| {
         parts.iter().any(|part| {
-            part.shape.payload == MultipartResponsePayload::Selected
-                && part.shape.scalar.is_some() == scalar
+            part.shape.payload == MultipartResponsePayload::Selected && scalar(part.shape.scalar)
         })
     };
-    if selected(false) {
+    if selected(|scalar| scalar.is_none()) {
         note.push_str(" A part whose media mix text and bytes decodes under the declared media its Content-Type matches, a text media to a string and a byte media to Uint8Array, and one matching none of them to its raw bytes as Uint8Array.");
     }
-    if selected(true) {
+    if selected(|scalar| scalar.is_some_and(|kind| kind != ScalarPartKind::Never)) {
         note.push_str(&format!(" A number or boolean part whose media mix JSON and text decodes under the declared media its Content-Type matches, a JSON media as JSON and any other as the number or boolean its text spells, and one matching none of them fails the {failure}."));
+    }
+    if selected(|scalar| scalar == Some(ScalarPartKind::Never)) {
+        note.push_str(&format!(" A part admitting only null or nothing whose media mix JSON and text decodes under a JSON media as JSON, and fails the {failure} under any other media or a Content-Type matching none of them, since a text part never decodes to null."));
     }
     if parts.iter().any(|part| !part.headers.is_empty()) {
         note.push_str(&format!(" A part whose Encoding Object declares headers decodes to an object of its body and those headers, as the raw strings received; a missing required header fails the {failure}."));
@@ -4220,7 +4253,7 @@ fn render_multipart_part_type(
             "Uint8Array".to_owned()
         };
     }
-    // A part carrying a number or a boolean decodes to the value its schema types under every media it lists.
+    // A part whose text carries a scalar, or no value at all (`ScalarPartKind::Never`), decodes to the value its schema types under every media it lists, JSON `null` included.
     if shape.payload == MultipartResponsePayload::Selected && shape.scalar.is_none() {
         // Text media decode to a string, byte media to bytes, and JSON media to the value the schema types, one item of it for a part repeated by name.
         let schema = if shape.repeated {
@@ -4249,7 +4282,24 @@ fn render_multipart_part_type(
             union
         };
     }
-    renderer.render_type(&shape.schema, TypePosition::Response, axis, indent)
+    match shape.decoded {
+        PartDecodedType::Schema => {
+            renderer.render_type(&shape.schema, TypePosition::Response, axis, indent)
+        }
+        // A text part never decodes to `null`; a part repeated by name drops it from each item, as the array itself always arrives.
+        PartDecodedType::WithoutNull if shape.repeated => {
+            let item = schema_array_items(renderer.model, &shape.schema, &mut HashSet::new())
+                .unwrap_or(&shape.schema);
+            format!(
+                "{NULL_EXCLUDING_GENERIC}<{}>[]",
+                renderer.render_type(item, TypePosition::Response, axis, indent)
+            )
+        }
+        PartDecodedType::WithoutNull => format!(
+            "{NULL_EXCLUDING_GENERIC}<{}>",
+            renderer.render_type(&shape.schema, TypePosition::Response, axis, indent)
+        ),
+    }
 }
 
 fn render_result_type(
@@ -7823,6 +7873,7 @@ mod tests {
             nested: None,
             value_type: PartValueType::Schema,
             scalar: None,
+            decoded: crate::client_model::PartDecodedType::Schema,
             source: SourceRef::default(),
         }
     }
@@ -7847,6 +7898,7 @@ mod tests {
             nested: None,
             value_type: PartValueType::Schema,
             scalar: None,
+            decoded: crate::client_model::PartDecodedType::Schema,
             source: SourceRef::default(),
         }
     }
@@ -12642,6 +12694,64 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_component_named_like_the_null_excluding_generic_is_aliased_where_a_response_part_drops_null()
+     {
+        let choice = json!({ "$ref": "#/components/schemas/NonNullable" });
+        let operation = |id: &str, content: Value| json!({ "get": { "operationId": id, "responses": { "200": { "description": "ok", "content": content } } } });
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "test", "version": "1" },
+            "components": {
+                "schemas": {
+                    "NonNullable": { "type": ["string", "null"], "enum": ["a", null] }
+                }
+            },
+            "paths": {
+                "/named": operation("named", json!({ "multipart/form-data": {
+                    "schema": { "type": "object", "properties": { "choice": choice } }
+                } })),
+                "/ordered": operation("ordered", json!({ "multipart/mixed": {
+                    "schema": { "type": "array", "prefixItems": [choice], "items": false }
+                } })),
+                "/streamed": operation("streamed", json!({ "multipart/mixed": { "itemSchema": choice } })),
+                "/nested": operation("nested", json!({ "multipart/form-data": {
+                    "schema": {
+                        "type": "object",
+                        "properties": { "inner": { "type": "object", "properties": { "choice": choice } } }
+                    },
+                    "encoding": {
+                        "inner": {
+                            "contentType": "multipart/form-data",
+                            "encoding": { "choice": { "contentType": "text/plain" } }
+                        }
+                    }
+                } }))
+            }
+        });
+        let (files, diagnostics) = emit_files_with_types(document, false, json!({}));
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        for (id, data) in [
+            (
+                "named",
+                "{\n    choice?: NonNullable<NonNullableBody>;\n    [key: string]: unknown;\n  }",
+            ),
+            ("ordered", "[NonNullable<NonNullableBody>]"),
+            ("streamed", "AsyncIterable<NonNullable<NonNullableBody>>"),
+            (
+                "nested",
+                "{\n    inner?: {\n      choice?: NonNullable<NonNullableBody>;\n      [key: string]: unknown;\n    };\n    [key: string]: unknown;\n  }",
+            ),
+        ] {
+            let content = operation_file(&files, id);
+            assert!(
+                content.contains("import type { NonNullable as NonNullableBody } from \"../../types/components/nonnullable.js\";\n"),
+                "{content}"
+            );
+            assert_eq!(read_data_type(&content), data, "{id}");
+        }
+    }
+
     /// The text from the first line starting with `start` through the next line equal to `end`.
     fn block<'a>(content: &'a str, start: &str, end: &str) -> &'a str {
         let from = content.find(start).expect("the block's first line");
@@ -14489,9 +14599,9 @@ mod tests {
     }
 
     #[test]
-    fn a_streamed_multipart_response_whose_item_schema_is_false_checks_its_parts_only_under_response_validation()
+    fn a_streamed_multipart_response_whose_item_schema_is_false_fails_every_part_and_checks_them_only_under_response_validation()
      {
-        // An item schema of `false` admits no item, so its parts are checked and the first fails only under response validation, as a JSON Lines response's items are; without it they are yielded unchecked.
+        // An item schema of `false` admits no item, so no text converts (`scalar: "never"`) and every part fails to decode in both modes; its parts are checked only under response validation, as a JSON Lines response's items are.
         let parts = positional_response_document(
             json!({ "multipart/mixed": { "itemSchema": false } }),
             json!({}),
@@ -14506,7 +14616,7 @@ mod tests {
         assert_eq!(read_data_type(&content), "AsyncIterable<never>");
         assert!(
             content.contains(
-                r#"media: [["multipart/mixed", { multipartStream: decodeMultipartStream, plan: { slot: { naming: { kind: "unnamed" }, payload: "text" }, limit: 67108864 }, onItem: checkReadResponse200Part }]]"#
+                r#"media: [["multipart/mixed", { multipartStream: decodeMultipartStream, plan: { slot: { naming: { kind: "unnamed" }, payload: "text", scalar: "never" }, limit: 67108864 }, onItem: checkReadResponse200Part }]]"#
             ),
             "{content}"
         );
@@ -14528,7 +14638,7 @@ mod tests {
         assert_eq!(read_data_type(&content), "AsyncIterable<never>");
         assert!(
             content.contains(
-                r#"media: [["multipart/mixed", { multipartStream: decodeMultipartStream, plan: { slot: { naming: { kind: "unnamed" }, payload: "text" }, limit: 67108864 }, onItem: null }]]"#
+                r#"media: [["multipart/mixed", { multipartStream: decodeMultipartStream, plan: { slot: { naming: { kind: "unnamed" }, payload: "text", scalar: "never" }, limit: 67108864 }, onItem: null }]]"#
             ),
             "{content}"
         );
@@ -15221,9 +15331,10 @@ mod tests {
             true,
             false,
         );
+        // A nullable text slot decodes without `null`, parenthesized before its suffix.
         assert_eq!(
             read_data_type(&unions),
-            "[string, (string | null)?, ...(string | null)[]]"
+            "[string, (NonNullable<string | null>)?, ...(NonNullable<string | null>)[]]"
         );
     }
 
@@ -15674,9 +15785,15 @@ mod tests {
             ),
             "{module}"
         );
-        // The decoded type is unchanged: a converted part still has its schema's type.
+        // A converted part still has its schema's type, without `null`, which a text part never decodes to.
         assert!(
             module.contains("count?: number;\n    ratio?: number;\n    flag?: boolean;"),
+            "{module}"
+        );
+        assert!(
+            module.contains(
+                "    maybe?: NonNullable<number | null>;\n    either?: number | boolean;\n"
+            ),
             "{module}"
         );
     }
@@ -15739,7 +15856,8 @@ mod tests {
                     "properties": {
                         "picked": { "type": "integer" },
                         "json": { "type": "integer" },
-                        "styled": { "type": "boolean" }
+                        "styled": { "type": "boolean" },
+                        "gone": { "type": "null" }
                     }
                 },
                 "encoding": {
@@ -15762,8 +15880,14 @@ mod tests {
         // A request part is written from its value whatever its kind, so its descriptor names no scalar.
         assert!(
             operation_file(&files, "upload").contains(
-                "{ name: \"picked\", required: false, repeated: false, wrapper: true, payload: \"json\", contentType: { kind: \"selected\", admitted: [\"application/json\", \"text/plain\"] }, payloads: [\"json\", \"text\"], filename: false },\n    { name: \"json\", required: false, repeated: false, wrapper: false, payload: \"json\", contentType: { kind: \"fixed\", value: \"application/json\" }, filename: false },\n    { name: \"styled\", required: false, repeated: false, wrapper: false, payload: \"text\", contentType: { kind: \"none\" }, filename: false },"
+                "{ name: \"picked\", required: false, repeated: false, wrapper: true, payload: \"json\", contentType: { kind: \"selected\", admitted: [\"application/json\", \"text/plain\"] }, payloads: [\"json\", \"text\"], filename: false },\n    { name: \"json\", required: false, repeated: false, wrapper: false, payload: \"json\", contentType: { kind: \"fixed\", value: \"application/json\" }, filename: false },\n    { name: \"styled\", required: false, repeated: false, wrapper: false, payload: \"text\", contentType: { kind: \"none\" }, filename: false },\n    { name: \"gone\", required: false, repeated: false, wrapper: false, payload: \"text\", contentType: { kind: \"fixed\", value: \"text/plain\" }, filename: false },"
             ),
+            "{}",
+            operation_file(&files, "upload")
+        );
+        // What a request sends keeps its schema's type.
+        assert!(
+            operation_file(&files, "upload").contains("    gone?: null;\n"),
             "{}",
             operation_file(&files, "upload")
         );
@@ -15938,7 +16062,7 @@ mod tests {
 
     #[test]
     fn a_scalar_response_part_listed_as_json_and_text_before_3_2_decodes_as_text() {
-        // Before OpenAPI 3.2 a response's Encoding Objects are not read, so each part takes its schema's text default.
+        // Before OpenAPI 3.2 a response's Encoding Objects are not read, so each part takes its schema's text default, and a nullable one decodes without `null`, since no JSON media is listed.
         let plan = "plan: { parts: [{ name: \"picked\", payload: \"text\", scalar: \"number\", repeated: false }, { name: \"flags\", payload: \"text\", scalar: \"boolean\", repeated: true }, { name: \"ratio\", payload: \"text\", scalar: \"number\", repeated: false }, { name: \"label\", payload: \"text\", repeated: false }, { name: \"only\", payload: \"text\", scalar: \"number\", repeated: false }, { name: \"odd\", payload: \"text\", scalar: \"number\", repeated: false }], additional: { payload: \"wire\", repeated: false } }";
         for (version, picked) in [
             ("3.0.3", json!({ "type": "integer", "nullable": true })),
@@ -15947,7 +16071,7 @@ mod tests {
             let (bundle, _) = mixed_list_response_modules(version, picked);
             assert!(bundle.contains(plan), "{version}: {bundle}");
             assert!(
-                bundle.contains("picked?: number | null;\n    flags?: boolean[];\n    ratio?: Count;\n    label?: string;\n    only?: number;\n    odd?: number;"),
+                bundle.contains("picked?: NonNullable<number | null>;\n    flags?: boolean[];\n    ratio?: Count;\n    label?: string;\n    only?: number;\n    odd?: number;"),
                 "{version}: {bundle}"
             );
         }
@@ -15993,5 +16117,129 @@ mod tests {
             ),
             "{upload}"
         );
+    }
+
+    /// An OpenAPI 3.2 document whose responses carry text parts admitting `null`, by name, by position, streamed and nested.
+    fn nullable_text_part_response_document() -> Value {
+        let response =
+            |content: Value| json!({ "200": { "description": "ok", "content": content } });
+        json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": {
+                "/named": { "get": { "operationId": "named", "responses": response(json!({ "multipart/form-data": {
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            "label": { "type": ["string", "null"] },
+                            "level": { "type": ["integer", "null"] },
+                            "gone": { "type": "null" },
+                            "nothing": false,
+                            "tags": { "type": "array", "items": { "type": ["string", "null"] } },
+                            "meta": { "type": ["object", "null"], "properties": { "a": { "type": "integer" } } },
+                            "picked": { "type": ["string", "null"] },
+                            "either": { "type": "null" }
+                        },
+                        "additionalProperties": { "type": "null" }
+                    },
+                    "encoding": {
+                        "picked": { "contentType": "application/json, text/plain" },
+                        "either": { "contentType": "application/json, text/plain" }
+                    }
+                } })) } },
+                "/ordered": { "get": { "operationId": "ordered", "responses": response(json!({ "multipart/mixed": {
+                    "schema": {
+                        "type": "array",
+                        "prefixItems": [{ "type": "null" }, { "type": ["string", "null"] }],
+                        "items": { "type": ["integer", "null"] }
+                    }
+                } })) } },
+                "/streamed": { "get": { "operationId": "streamed", "responses": response(json!({ "multipart/mixed": {
+                    "itemSchema": { "type": ["string", "null"] }
+                } })) } },
+                "/nested": { "get": { "operationId": "nested", "responses": response(json!({ "multipart/form-data": {
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            "inner": {
+                                "type": "object",
+                                "properties": { "note": { "type": ["string", "null"] } }
+                            }
+                        }
+                    },
+                    "encoding": {
+                        "inner": {
+                            "contentType": "multipart/form-data",
+                            "encoding": { "note": { "contentType": "text/plain" } }
+                        }
+                    }
+                } })) } }
+            }
+        })
+    }
+
+    #[test]
+    fn a_text_response_part_never_decodes_to_null_in_any_shape() {
+        let (files, diagnostics) =
+            emit_files_with_types(nullable_text_part_response_document(), false, json!({}));
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let named = operation_file(&files, "named");
+        // A nullable text part, each item of a repeated one and an `additionalProperties` one decode without `null`; a part admitting only null or nothing converts no text; a JSON part, and a part listing a JSON media, keep `null`, which JSON parses.
+        assert_eq!(
+            read_data_type(&named),
+            "{\n    label?: NonNullable<string | null>;\n    level?: NonNullable<number | null>;\n    gone?: NonNullable<null>;\n    nothing?: never;\n    tags?: NonNullable<string | null>[];\n    meta?: {\n      a?: number;\n    } | null;\n    picked?: string | null;\n    either?: null;\n    [key: string]: NonNullable<null> | NonNullable<string | null> | NonNullable<number | null> | never | NonNullable<string | null>[] | {\n      a?: number;\n    } | null | string | null | null;\n  }"
+        );
+        assert!(
+            named.contains(
+                "plan: { parts: [{ name: \"label\", payload: \"text\", repeated: false }, { name: \"level\", payload: \"text\", scalar: \"number\", repeated: false }, { name: \"gone\", payload: \"text\", scalar: \"never\", repeated: false }, { name: \"nothing\", payload: \"text\", scalar: \"never\", repeated: false }, { name: \"tags\", payload: \"text\", repeated: true }, { name: \"meta\", payload: \"json\", repeated: false }, { name: \"picked\", payload: \"text\", repeated: false }, { name: \"either\", payload: \"selected\", admitted: [\"application/json\", \"text/plain\"], payloads: [\"json\", \"text\"], scalar: \"never\", repeated: false }], additional: { payload: \"text\", scalar: \"never\", repeated: false } }"
+            ),
+            "{named}"
+        );
+        let ordered = operation_file(&files, "ordered");
+        assert_eq!(
+            read_data_type(&ordered),
+            "[NonNullable<null>, NonNullable<string | null>, ...(NonNullable<number | null>)[]]"
+        );
+        assert!(
+            ordered.contains(
+                "plan: { prefix: [{ naming: { kind: \"unnamed\" }, payload: \"text\", scalar: \"never\" }, { naming: { kind: \"unnamed\" }, payload: \"text\" }], rest: { naming: { kind: \"unnamed\" }, payload: \"text\", scalar: \"number\" }, required: 2 }"
+            ),
+            "{ordered}"
+        );
+        assert_eq!(
+            read_data_type(&operation_file(&files, "streamed")),
+            "AsyncIterable<NonNullable<string | null>>"
+        );
+        assert_eq!(
+            read_data_type(&operation_file(&files, "nested")),
+            "{\n    inner?: {\n      note?: NonNullable<string | null>;\n      [key: string]: unknown;\n    };\n    [key: string]: unknown;\n  }"
+        );
+    }
+
+    #[test]
+    fn a_null_only_response_part_listing_json_and_text_decodes_null_under_its_json_media_alone() {
+        let mut document = nullable_text_part_response_document();
+        document["paths"]["/picked"] = json!({ "get": { "operationId": "picked", "responses": { "200": {
+            "description": "ok",
+            "content": { "multipart/mixed": {
+                "schema": { "type": "array", "prefixItems": [{ "type": "null" }], "items": false },
+                "prefixEncoding": [{ "contentType": "application/json, text/plain" }]
+            } }
+        } } } });
+        let (files, diagnostics) = emit_files_with_types(document, false, json!({}));
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let picked = operation_file(&files, "picked");
+        assert_eq!(read_data_type(&picked), "[null]");
+        assert!(
+            picked.contains(
+                "plan: { prefix: [{ naming: { kind: \"unnamed\" }, payload: \"selected\", admitted: [\"application/json\", \"text/plain\"], payloads: [\"json\", \"text\"], scalar: \"never\" }], rest: null, required: 1 }"
+            ),
+            "{picked}"
+        );
+        assert!(
+            picked.contains(" A part admitting only null or nothing whose media mix JSON and text decodes under a JSON media as JSON, and fails the decode under any other media or a Content-Type matching none of them, since a text part never decodes to null.\n"),
+            "{picked}"
+        );
+        assert!(!picked.contains("A number or boolean part"), "{picked}");
     }
 }

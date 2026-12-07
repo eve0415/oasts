@@ -30,6 +30,7 @@ import type { ClosedPartsResolverInput } from "../generated-msw/msw/handlers/clo
 import type { PublishPageResolverInput } from "../generated-msw/msw/handlers/publishpage.js";
 import type { SendBundleResolverInput } from "../generated-msw/msw/handlers/sendbundle.js";
 import type { SendDigestResolverInput } from "../generated-msw/msw/handlers/senddigest.js";
+import type { SendRemarksResolverInput } from "../generated-msw/msw/handlers/sendremarks.js";
 import type { SubmitArchiveResolverInput } from "../generated-msw/msw/handlers/submitarchive.js";
 import type { SubmitAttachmentsResolverInput } from "../generated-msw/msw/handlers/submitattachments.js";
 import type { SubmitFormResolverInput } from "../generated-msw/msw/handlers/submitform.js";
@@ -218,6 +219,8 @@ type AssertSubmitAttachmentsResolver = Expect<
     [{ meta: MswMetadata }, ...{ [name: string]: Uint8Array }[]]
   >
 >;
+// A text part never decodes to `null`, so a nullable text slot arrives as its schema's type without it.
+type AssertSendRemarksResolver = Expect<Equal<SendRemarksResolverInput["body"], [string]>>;
 
 // 5. The types artifact represents a multipart payload as `unknown`.
 type AssertUploadDocumentRequest = Expect<Equal<UploadDocumentRequest["body"], unknown>>;

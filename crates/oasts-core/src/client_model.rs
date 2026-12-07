@@ -352,6 +352,8 @@ pub struct FormFieldPlan {
     pub value_type: PartValueType,
     /// The scalar a text payload of this multipart part carries (`ScalarPartKind`), or `None` for a part that carries no scalar text.
     pub scalar: Option<ScalarPartKind>,
+    /// The type the receiving side decodes this multipart part to, beside its schema's; the sending side reads `value_type` instead.
+    pub decoded: PartDecodedType,
     pub source: SourceRef,
 }
 
@@ -362,6 +364,8 @@ pub enum ScalarPartKind {
     Number,
     Boolean,
     NumberOrBoolean,
+    /// The schema admits only null or nothing, and a text part never decodes to `null`, so no text converts.
+    Never,
 }
 
 impl ScalarPartKind {
@@ -371,8 +375,18 @@ impl ScalarPartKind {
             Self::Number => "number",
             Self::Boolean => "boolean",
             Self::NumberOrBoolean => "number|boolean",
+            Self::Never => "never",
         }
     }
+}
+
+/// The type a received multipart part decodes to beside its schema's (`FormFieldPlan::decoded`, `MultipartResponseShape::decoded`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PartDecodedType {
+    /// The schema's own type.
+    Schema,
+    /// The schema's type without `null`: the part decodes as text, which never decodes to `null`, its schema admits null and constrains something, and no media type it lists is JSON, under which `null` would parse.
+    WithoutNull,
 }
 
 /// The type a part's value takes beside its schema's (`FormFieldPlan::value_type`).
@@ -638,6 +652,8 @@ pub struct MultipartResponseShape {
     pub selected: Vec<(String, PayloadKind)>,
     /// The scalar a part decoded as text, or under its text media when `payload` is `Selected`, carries (`ScalarPartKind`), or `None` for a part that does not decode as scalar text.
     pub scalar: Option<ScalarPartKind>,
+    /// The type the part decodes to beside its schema's (`PartDecodedType`), one item of it for a part repeated by name.
+    pub decoded: PartDecodedType,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -2368,6 +2384,16 @@ fn field_plan(
     let scalar = (multipart && nested.is_none() && writes_text)
         .then(|| scalar_part_kind(part_schema(schema, position, projector), projector))
         .flatten();
+    // A part decodes as text only where every media it admits carries text, or where it is styled.
+    let decodes_text = match &serialization {
+        FieldSerializationPlan::Style { .. } => true,
+        FieldSerializationPlan::Content { media, .. } => text_only && !lists_json(&media.values),
+    };
+    let decoded = text_part_decoded_type(
+        multipart && nested.is_none() && decodes_text,
+        part_schema(schema, position, projector),
+        projector,
+    );
     FormFieldPlan {
         name: property.name.to_owned(),
         required: property.required,
@@ -2378,11 +2404,36 @@ fn field_plan(
         nested,
         value_type,
         scalar,
+        decoded,
         source: meta_source(schema).clone(),
     }
 }
 
-/// The scalar a multipart part carried as text holds (`ScalarPartKind`): `part` is the schema of one part's value, an item of a repeated property, and its projection must admit a number or a boolean, perhaps `null`, and nothing else.
+/// Whether a part's media list names a JSON media type, under which a part's `null` parses.
+fn lists_json(values: &[String]) -> bool {
+    values.iter().any(|value| {
+        crate::media::canonical_encoding_content_type(value)
+            .is_ok_and(|parsed| is_json(&parsed.full))
+    })
+}
+
+/// The type a received multipart part decodes to (`PartDecodedType`): `text` says whether it decodes as text under every media it lists, none of them JSON, and `part` is the schema of one part's value.
+fn text_part_decoded_type(
+    text: bool,
+    part: &SchemaNode,
+    projector: &PrimitiveDomainProjector<'_>,
+) -> PartDecodedType {
+    match projector.project(part) {
+        Projection::Known(domain)
+            if text && domain.contains(Domain::NULL) && domain != Domain::FULL =>
+        {
+            PartDecodedType::WithoutNull
+        }
+        _ => PartDecodedType::Schema,
+    }
+}
+
+/// The scalar a multipart part carried as text holds (`ScalarPartKind`): `part` is the schema of one part's value, an item of a repeated property, and its projection must admit a number or a boolean, perhaps `null`, and nothing else, or only null or nothing, which no text converts to.
 fn scalar_part_kind(
     part: &SchemaNode,
     projector: &PrimitiveDomainProjector<'_>,
@@ -2397,7 +2448,7 @@ fn scalar_part_kind(
     match domain.intersect(scalars) {
         Domain::NUMBER => Some(ScalarPartKind::Number),
         Domain::BOOLEAN => Some(ScalarPartKind::Boolean),
-        Domain::EMPTY => None,
+        Domain::EMPTY => Some(ScalarPartKind::Never),
         _ => Some(ScalarPartKind::NumberOrBoolean),
     }
 }
@@ -3051,6 +3102,7 @@ fn multipart_response_plan(
         nested: None,
         selected: Vec::new(),
         scalar: None,
+        decoded: PartDecodedType::Schema,
     };
     let Some(SchemaNode::Object {
         properties,
@@ -3374,6 +3426,13 @@ fn multipart_response_shape(
     ) && nested.is_none())
     .then(|| scalar_part_kind(part, projector))
     .flatten();
+    let decoded = text_part_decoded_type(
+        payload == MultipartResponsePayload::Text
+            && nested.is_none()
+            && !declared.is_some_and(lists_json),
+        part,
+        projector,
+    );
     let shape = MultipartResponseShape {
         payload,
         repeated,
@@ -3381,13 +3440,14 @@ fn multipart_response_shape(
         nested,
         selected,
         scalar,
+        decoded,
     };
     (shape, refused)
 }
 
 /// The payload each declared media type of a part decodes to, when the part decodes by the media it arrives under, and nothing otherwise.
 /// Under `FieldFraming::PerMedia`, a part that constrains nothing and whose media mix text and byte media does: bytes for a byte-only media type (`binary_only_media`) or an unframed `multipart/*` one (`unframed`, from `unframed_multipart_media`), JSON for a JSON one and text for any other, as the request side sends them, unless one of them leaves the payload undecided.
-/// In any framing, so does a part carrying a number or a boolean (`scalar_part_kind`) whose media mix JSON and text (`scalar_media_payloads`).
+/// In any framing, so does a part carrying a scalar text (`scalar_part_kind`), a number, a boolean or no value at all, whose media mix JSON and text (`scalar_media_payloads`).
 fn per_media_response_payloads(
     schema: &SchemaNode,
     declared: &[String],
@@ -3437,7 +3497,7 @@ fn per_media_response_payloads(
     arms
 }
 
-/// The payload each declared media type of a part carrying a number or a boolean (`scalar_part_kind`) decodes to, classified as the request side sends it (`content_payload_kind`): JSON for a JSON media type and text for any other, whose text converts by the part's scalar kind.
+/// The payload each declared media type of a part carrying a scalar text (`scalar_part_kind`) decodes to, classified as the request side sends it (`content_payload_kind`): JSON for a JSON media type and text for any other, whose text converts by the part's scalar kind, so a part admitting only null decodes `null` under its JSON media and fails under its text one.
 /// Nothing when the part carries no scalar or when the list does not mix JSON and text, since one payload then serves every declared media type.
 fn scalar_media_payloads(
     schema: &SchemaNode,
@@ -8535,11 +8595,18 @@ mod tests {
     }
 
     #[test]
-    fn scalar_part_kinds_are_for_multipart_parts_alone() {
+    fn scalar_part_kinds_and_decoded_types_are_for_multipart_parts_alone() {
         let content = json!({
             "schema": {
                 "type": "object",
-                "properties": { "count": { "type": "integer" }, "flag": { "type": "boolean" } }
+                "properties": {
+                    "count": { "type": "integer" },
+                    "flag": { "type": "boolean" },
+                    "gone": { "type": "null" },
+                    "nothing": false,
+                    "maybe": { "type": ["string", "null"] },
+                    "level": { "type": ["integer", "null"] }
+                }
             }
         });
         let document = json!({
@@ -8567,19 +8634,63 @@ mod tests {
             .as_ref()
             .and_then(BodyPlan::discriminated_arms)
             .expect("one arm per media type");
-        let scalars = |plan: &BodyPlan| {
+        let fields = |plan: &BodyPlan| {
             urlencoded_fields(plan)
                 .or_else(|| plan.multipart_fields())
                 .expect("a form body")
                 .iter()
-                .map(|field| field.scalar)
+                .map(|field| (field.scalar, field.decoded))
                 .collect::<Vec<_>>()
         };
-        // A urlencoded field keeps its canonical text rule.
-        assert_eq!(scalars(&arms[0].plan), [None, None]);
+        // A urlencoded field keeps its canonical text rule and its schema's type.
+        assert_eq!(fields(&arms[0].plan), [(None, PartDecodedType::Schema); 6]);
+        // A text part never decodes to `null`: one admitting only null or nothing converts no text, and a nullable one decodes without `null`.
         assert_eq!(
-            scalars(&arms[1].plan),
-            [Some(ScalarPartKind::Number), Some(ScalarPartKind::Boolean)]
+            fields(&arms[1].plan),
+            [
+                (Some(ScalarPartKind::Number), PartDecodedType::Schema),
+                (Some(ScalarPartKind::Boolean), PartDecodedType::Schema),
+                (Some(ScalarPartKind::Never), PartDecodedType::WithoutNull),
+                (Some(ScalarPartKind::Never), PartDecodedType::Schema),
+                (None, PartDecodedType::WithoutNull),
+                (Some(ScalarPartKind::Number), PartDecodedType::WithoutNull),
+            ]
+        );
+        assert!(!sink.has_errors(), "{:#?}", sink.as_slice());
+    }
+
+    #[test]
+    fn a_multipart_part_carried_as_bytes_keeps_its_schema_type_when_received() {
+        // A typeless part admitting only null is carried as bytes, never as text, so it converts no text and keeps `null` in its type.
+        let document = json!({
+            "openapi": "3.1.0",
+            "paths": {
+                "/forms": {
+                    "post": {
+                        "requestBody": { "content": { "multipart/form-data": { "schema": {
+                            "type": "object",
+                            "properties": { "typeless": { "const": null } }
+                        } } } },
+                        "responses": { "204": { "description": "ok" } }
+                    }
+                }
+            }
+        });
+        let (_temp, analyzed, config) = analyzed(
+            &document,
+            json!({ "authEnforcement": "types", "baseUrl": { "source": "runtime" } }),
+        );
+        let mut sink = DiagnosticSink::new();
+        let model = build_client_model(&analyzed, &config, &mut sink);
+        let field = &model.operations[0]
+            .body_plan
+            .as_ref()
+            .and_then(BodyPlan::multipart_fields)
+            .expect("a multipart body")[0];
+        assert!(field.is_binary_upload());
+        assert_eq!(
+            (field.scalar, field.decoded),
+            (None, PartDecodedType::Schema)
         );
         assert!(!sink.has_errors(), "{:#?}", sink.as_slice());
     }
