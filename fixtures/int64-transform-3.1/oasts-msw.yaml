@@ -8,7 +8,10 @@ artifacts:
   msw: true
 client:
   authEnforcement: types
+  baseUrl:
+    source: runtime
 types:
+  dateTime: date
   integer: bigint
 validation:
   engine: 'off'
