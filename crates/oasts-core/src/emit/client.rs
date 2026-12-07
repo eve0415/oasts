@@ -16960,10 +16960,8 @@ mod tests {
             json!({ "schema": { "type": "object", "properties": { "p": property } } }),
         );
         document["components"]["schemas"]["Auto"] = json!({ "type": "string", "enum": ["auto"] });
-        if let Value::Object(schemas) = schemas {
-            for (name, schema) in schemas {
-                document["components"]["schemas"][name] = schema;
-            }
+        for (name, schema) in schemas.as_object().into_iter().flatten() {
+            document["components"]["schemas"][name] = schema.clone();
         }
         let (files, diagnostics) = emit_files_with_types(document, false, json!({}));
         assert!(diagnostics.is_empty(), "{case}: {diagnostics:#?}");
@@ -17056,6 +17054,12 @@ mod tests {
                 text("number|string"),
             ),
             (
+                "a const among an enum",
+                json!({ "anyOf": [number(), { "type": "string", "enum": ["5", "a"], "const": "5" }] }),
+                "payload: \"text\", scalar: \"number|string\", literals: [\"5\"], repeated: false"
+                    .to_owned(),
+            ),
+            (
                 "a closed format beside an enum",
                 json!({ "anyOf": [number(), { "type": "string", "format": "date-time", "enum": ["5", "2024-01-02T03:04:05Z"] }] }),
                 text("number|string"),
@@ -17102,10 +17106,8 @@ mod tests {
     fn closed_string_parts_stay_text_where_a_named_response_part_admits_an_open_string() {
         let number = || json!({ "type": "number" });
         let string = |constraint: Value| {
-            let mut schema = json!({ "type": "string" });
-            if let (Value::Object(schema), Value::Object(constraint)) = (&mut schema, constraint) {
-                schema.extend(constraint);
-            }
+            let mut schema = constraint;
+            schema["type"] = json!("string");
             json!({ "anyOf": [number(), schema] })
         };
         let plan = closed_string_named_plan("payload: \"text\", repeated: false");
