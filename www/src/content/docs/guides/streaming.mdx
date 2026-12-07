@@ -280,6 +280,16 @@ The `properties` that decide are those of the first schema along the item schema
 An item schema that declares `properties` without `data` beside its `$ref` therefore reads `data` as text, even when the referenced event schema declares JSON `data`.
 A `data` declared inside an `allOf`, `oneOf` or `anyOf` branch is never consulted, so the specification's own example in section 4.14.6.3, which declares its JSON `data` in one `oneOf` branch beside a `$ref` to a generic event schema, is read as text data.
 
+A text-data event's `id` the item schema types as a number, an integer or a boolean is decoded from its field text, because OpenAPI 3.2 section 4.14.4 handles only a field given no explicit value type as a string: `id: 42` under `id: { type: integer }` yields the number `42`.
+An integer past `Number.MAX_SAFE_INTEGER` loses digits as a number, so declare such an `id` with `format: int64` under `types.integer: bigint`, where it yields the bigint its digits spell.
+The text must be a JSON number token, an integer one for an int64 under bigint, so `007`, `+1` and `0x1f` are refused, and an event whose `id` text is not what its schema declares fails the stream with the `sse` arm of `StreamFailure`, its `cause` a `SyntaxError`, as a `data` that is not JSON does.
+Each event carries the stream's last event ID, as the standard defines it, so an event with no `id` line decodes the earlier `id` again and an empty `id` line leaves the `id` absent.
+A decoded number does not always spell the text it came from (`1.0`, `1e3` and `-0` do not), and the text is not kept beside it, so type the `id` as a string where you resume a stream by sending it back as `Last-Event-ID`.
+
+Unlike `data`, the `id` is looked up through composition: the `id` under `properties`, following each `$ref`, of the item schema or of any `allOf` branch, or an `id` that every `oneOf` or `anyOf` branch declares, which takes the union of their types.
+An `id` typed as a string, left untyped, admitting any string, declared in only some `oneOf` or `anyOf` branches, or reached only through `additionalProperties` or `patternProperties` stays the field text.
+So does the `id` of a JSON-data event, which `SseEvent` types as a string; declare it as a string in a JSON-data event schema, since a number there fails a validated response.
+
 ### Sending items
 
 A 3.2 sequential request body takes the items, synchronous or asynchronous, or bytes you have already framed:
@@ -301,6 +311,7 @@ await uploadTicks(transport, { body: ticks });
 ```
 
 An event whose `data` stays text is typed by its item schema joined with `{ data: string; event?: string; id?: string; retry?: number }`, the fields the encoder frames, so an event without a string `data` does not type-check even where the item schema leaves `data` optional.
+Where the item schema types the `id`, the join takes `id?: string | number | boolean | bigint` instead, so the `id` takes the schema's type less a `null` it admits, and the encoder writes a number, boolean or bigint `id` as its text and refuses `NaN` and the infinities.
 An MSW resolver returning such events as a response's items takes the same type.
 
 A `ReadableStream` is sent untouched, and stays yours to cancel.

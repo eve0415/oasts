@@ -4,6 +4,11 @@
 // Imports use `.js` suffixes because emit.importExtension resolves to `.js` over the on-disk `.ts`.
 
 import type { Notice } from "../generated/types/components/notice.js";
+import type { Counter } from "../generated/types/components/counter.js";
+import type { Counter as MswCounter } from "../generated-msw/types/components/counter.js";
+import type { PublishCountersInput } from "../generated/client/operations/publishcounters.js";
+import type { WatchCountersResponse200 } from "../generated/types/operations/watchcounters.js";
+import type { WatchCountersResponse } from "../generated-msw/msw/handlers/watchcounters.js";
 import type { Tick, TickWire } from "../generated/types/components/tick.js";
 import type { TickEventResponse } from "../generated/types/components/tickevent.js";
 import type { SseEvent } from "../generated/types/stream.js";
@@ -132,5 +137,28 @@ type AssertStampsHandlerBody = Expect<
     | ReadableStream<Uint8Array>
     | AsyncIterable<MswDateStampWire & SseTextEventShape>
     | Iterable<MswDateStampWire & SseTextEventShape>
+  >
+>;
+
+// 7. A text-data event whose item schema types its `id` yields that `id` as the schema types it, and a sender, the client or an MSW resolver, supplies it so rather than as a string.
+type TypedIdEventShape = {
+  data: string;
+  event?: string;
+  id?: string | number | boolean | bigint;
+  retry?: number;
+};
+type AssertTypedIdEvent = Expect<Equal<WatchCountersResponse200, AsyncIterable<Counter>>>;
+type AssertTypedIdNumber = Expect<Equal<Counter["id"], number | undefined>>;
+export const publishesANumberedEvent: PublishCountersInput["body"] = [{ data: "x", id: 7 }];
+// @ts-expect-error A typed `id` takes the number, not its text.
+export const publishesATextId: PublishCountersInput["body"] = [{ data: "x", id: "7" }];
+// @ts-expect-error Nor `null`, which its schema admits but no event text carries.
+export const publishesANullId: PublishCountersInput["body"] = [{ data: "x", id: null }];
+type AssertTypedIdHandlerBody = Expect<
+  Equal<
+    WatchCountersResponse["body"],
+    | ReadableStream<Uint8Array>
+    | AsyncIterable<MswCounter & TypedIdEventShape>
+    | Iterable<MswCounter & TypedIdEventShape>
   >
 >;

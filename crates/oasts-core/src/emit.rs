@@ -549,6 +549,9 @@ pub(super) enum SequenceSide {
 
 /// The event members the text-data frame encoders check: a string `data`, and `event`, `id` and `retry` of their framed types when present.
 const SSE_TEXT_EVENT_SHAPE: &str = "{ data: string; event?: string; id?: string; retry?: number }";
+/// The same members for an event whose item schema types its `id`, which the encoders write as the text of that scalar: joined with the schema's own `id`, it keeps only the scalars they write, so a `null` the schema admits is refused.
+const SSE_TYPED_ID_EVENT_SHAPE: &str =
+    "{ data: string; event?: string; id?: string | number | boolean | bigint; retry?: number }";
 
 /// The discriminators, by source, whose property an `allOf` sibling of their union requires.
 struct ConjoinedRequirements(HashSet<SourceRef>);
@@ -4308,8 +4311,13 @@ impl Emitter<'_, '_> {
             ),
             (SequenceKind::SseText { typed: false }, _) => "SseEvent<string>".to_owned(),
             (SequenceKind::SseText { typed: true }, SequenceSide::Sent) => format!(
-                "({}) & {SSE_TEXT_EVENT_SHAPE}",
-                self.render_type(schema, position, axis, indent)
+                "({}) & {}",
+                self.render_type(schema, position, axis, indent),
+                if self.model.event_id_typed(schema) {
+                    SSE_TYPED_ID_EVENT_SHAPE
+                } else {
+                    SSE_TEXT_EVENT_SHAPE
+                }
             ),
             (SequenceKind::SseText { typed: true }, SequenceSide::Received)
             | (SequenceKind::JsonLines | SequenceKind::JsonSeq, _) => {
@@ -14782,6 +14790,59 @@ mod tests {
                 "export type WatchMessagesResponse200 = AsyncIterable<{\n  data?: string;\n}>;\n"
             ),
             "{watch}"
+        );
+    }
+
+    #[test]
+    fn a_text_data_event_sent_with_an_id_its_schema_types_leaves_the_id_to_that_schema() {
+        let typed = json!({ "type": "object", "properties": { "id": { "type": "integer" } } });
+        let post = |operation_id: &str, item: Value| {
+            json!({ "post": {
+                "operationId": operation_id,
+                "requestBody": { "required": true, "content": { "text/event-stream": { "itemSchema": item } } },
+                "responses": { "204": { "description": "accepted" } }
+            } })
+        };
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "test", "version": "1" },
+            "components": { "schemas": { "Counter": typed } },
+            "paths": {
+                "/inline": post("sendInline", typed),
+                "/referenced": post("sendReferenced", json!({ "$ref": "#/components/schemas/Counter" })),
+                "/text": post("sendText", json!({ "type": "object", "properties": { "id": { "type": "string" } } }))
+            }
+        });
+        let (files, diagnostics) = compile(document, json!({ "artifacts": { "types": true } }));
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        let file = |path: &str| {
+            files
+                .iter()
+                .find(|file| file.relative_path == format!("types/operations/{path}.ts"))
+                .expect("types operation file")
+                .content
+                .clone()
+        };
+        let inline = file("sendinline");
+        assert!(
+            inline.contains(
+                "  body: ReadableStream<Uint8Array> | AsyncIterable<({\n    id?: number;\n  }) & { data: string; event?: string; id?: string | number | boolean | bigint; retry?: number }> | Iterable<({\n    id?: number;\n  }) & { data: string; event?: string; id?: string | number | boolean | bigint; retry?: number }>;\n"
+            ),
+            "{inline}"
+        );
+        let referenced = file("sendreferenced");
+        assert!(
+            referenced.contains(
+                "  body: ReadableStream<Uint8Array> | AsyncIterable<(Counter) & { data: string; event?: string; id?: string | number | boolean | bigint; retry?: number }> | Iterable<(Counter) & { data: string; event?: string; id?: string | number | boolean | bigint; retry?: number }>;\n"
+            ),
+            "{referenced}"
+        );
+        let text = file("sendtext");
+        assert!(
+            text.contains(
+                "  body: ReadableStream<Uint8Array> | AsyncIterable<({\n    id?: string;\n  }) & { data: string; event?: string; id?: string; retry?: number }> | Iterable<({\n    id?: string;\n  }) & { data: string; event?: string; id?: string; retry?: number }>;\n"
+            ),
+            "{text}"
         );
     }
 

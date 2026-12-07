@@ -769,6 +769,9 @@ fn emit_operation(
     if plan_decodes_sse(plan) {
         helper_names.insert(SSE_DECODER);
     }
+    if plan_decodes_event_id(plan) {
+        helper_names.insert(SSE_EVENT_ID_DECODER);
+    }
     if plan_decodes_sequence(plan) {
         helper_names.insert(SEQUENCE_DECODER);
     }
@@ -5875,9 +5878,22 @@ fn render_response_decoder(
                     None => format!("{{ sse: {SSE_DECODER}, onEvent: {on_event} }}"),
                 }
             }
-            StreamKind::Sequence(SequenceKind::SseText { .. }) => {
-                format!("{{ sse: {SSE_DECODER}, onEvent: {on_event}, data: \"text\" }}")
-            }
+            StreamKind::Sequence(SequenceKind::SseText { .. }) => match &media.event_id {
+                // The `id` decodes before the per-event pipeline, which checks and converts the event its schema describes.
+                Some(id) => {
+                    let literals = if id.literals.is_empty() {
+                        String::new()
+                    } else {
+                        let rendered = id.literals.iter().map(|literal| render_ts_string(literal));
+                        format!(", [{}]", rendered.collect::<Vec<_>>().join(", "))
+                    };
+                    format!(
+                        "{{ sse: {SSE_DECODER}, onEvent: {SSE_EVENT_ID_DECODER}({on_event}, {}{literals}), data: \"text\" }}",
+                        render_ts_string(id.scalar.as_str()),
+                    )
+                }
+                None => format!("{{ sse: {SSE_DECODER}, onEvent: {on_event}, data: \"text\" }}"),
+            },
             StreamKind::Sequence(kind @ (SequenceKind::JsonLines | SequenceKind::JsonSeq)) => {
                 format!(
                     "{{ sequence: {SEQUENCE_DECODER}, framing: {}, onItem: {on_event} }}",
@@ -6041,6 +6057,8 @@ const MULTIPART_STREAM_ENCODE_REGION: &str = "multipart-stream-encode";
 /// `stream-raw` alone and never carries the event parser.
 const SSE_DECODE_REGION: &str = "sse-decode";
 const SSE_DECODER: &str = "decodeSseStream";
+/// The `sse-decode` export that decodes a text-data event's `id` by the scalar its item schema types it as, wrapped around the event's pipeline.
+const SSE_EVENT_ID_DECODER: &str = "decodeSseEventId";
 /// The OpenAPI 3.2 JSON Lines and JSON text sequence decoder, which builds on `stream-raw` exactly as the event parser does.
 const SEQUENCE_DECODE_REGION: &str = "sequence-decode";
 const SEQUENCE_DECODER: &str = "decodeJsonSequence";
@@ -6127,6 +6145,14 @@ fn plan_decodes_sse(plan: &OperationPlan) -> bool {
     plan.response_table
         .iter()
         .any(|response| response_streams(response, |kind| stream_reader(kind) == StreamReader::Sse))
+}
+
+/// Whether a branch that creates an event stream handle decodes its events' `id` (`ResponseMediaPlan::event_id`).
+fn plan_decodes_event_id(plan: &OperationPlan) -> bool {
+    plan.response_table.iter().any(|response| {
+        matches!(response.payload, PayloadDisposition::Payload)
+            && response.media.iter().any(|media| media.event_id.is_some())
+    })
 }
 
 fn plan_decodes_multipart_stream(plan: &OperationPlan) -> bool {
@@ -8207,6 +8233,7 @@ mod tests {
             range_kind: MediaRangeKind::Concrete,
             decoder,
             multipart: None,
+            event_id: None,
             schema: string_schema(None),
             streaming_marked: false,
             source: SourceRef::default(),
@@ -13399,6 +13426,163 @@ mod tests {
             "export function decodeSseStream(",
         ] {
             assert!(serialize.contains(export), "{export}");
+        }
+    }
+
+    /// One OpenAPI 3.2 text-data event stream response per item schema: operation `watch{index}` streams `items[index]`.
+    fn event_id_document(items: &[Value]) -> Value {
+        let paths = items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| {
+                (
+                    format!("/events/{index}"),
+                    json!({ "get": {
+                        "operationId": format!("watch{index}"),
+                        "responses": { "200": { "description": "streamed", "content": {
+                            "text/event-stream": { "itemSchema": item }
+                        } } }
+                    } }),
+                )
+            })
+            .collect::<serde_json::Map<_, _>>();
+        json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "components": { "schemas": {
+                "Event": {
+                    "type": "object",
+                    "required": ["data"],
+                    "properties": { "data": { "type": "string" }, "id": { "type": "integer" } }
+                },
+                "Chain": { "anyOf": [
+                    { "properties": { "id": { "type": "integer" } } },
+                    { "$ref": "#/components/schemas/Chain" }
+                ] }
+            } },
+            "paths": paths
+        })
+    }
+
+    #[test]
+    fn a_text_data_event_decodes_the_id_its_item_schema_types_before_its_pipeline() {
+        let string_id =
+            |id: Value| json!({ "properties": { "data": { "type": "string" }, "id": id } });
+        let rows = [
+            (string_id(json!({ "type": "integer" })), Some("\"number\"")),
+            // A typeless object schema, a `$ref`, and an `allOf` adding a keyword to a referenced `id`, read the same way.
+            (
+                json!({ "properties": { "id": { "type": "integer" } } }),
+                Some("\"number\""),
+            ),
+            (
+                json!({ "$ref": "#/components/schemas/Event" }),
+                Some("\"number\""),
+            ),
+            (
+                json!({ "allOf": [
+                    { "$ref": "#/components/schemas/Event" },
+                    { "properties": { "id": { "minimum": 0 } } }
+                ] }),
+                Some("\"number\""),
+            ),
+            (
+                json!({ "oneOf": [
+                    { "properties": { "id": { "type": "integer" } } },
+                    { "properties": { "id": { "type": "boolean" } } }
+                ] }),
+                Some("\"number|boolean\""),
+            ),
+            // A branch declaring no `id` admits any text, so the id stays the field text.
+            (
+                json!({ "oneOf": [
+                    { "properties": { "id": { "type": "integer" } } },
+                    { "properties": { "data": { "type": "string" } } }
+                ] }),
+                None,
+            ),
+            (string_id(json!({ "type": "string" })), None),
+            (
+                string_id(json!({ "anyOf": [{ "type": "integer" }, { "type": "string" }] })),
+                None,
+            ),
+            (
+                string_id(json!({ "anyOf": [{ "type": "integer" }, { "enum": ["5", "auto"] }] })),
+                Some("\"number|string\", [\"5\"]"),
+            ),
+            (
+                json!({ "properties": { "data": { "type": "string" } } }),
+                None,
+            ),
+            (
+                string_id(json!({ "type": "integer", "format": "int64" })),
+                Some("\"number\""),
+            ),
+            // One `allOf` branch declaring the `id` decides it, and none leaves it the field text.
+            (
+                json!({ "allOf": [
+                    { "$ref": "#/components/schemas/Event" },
+                    { "required": ["data"] }
+                ] }),
+                Some("\"number\""),
+            ),
+            (
+                json!({ "allOf": [{ "required": ["data"] }, { "properties": { "data": { "type": "string" } } }] }),
+                None,
+            ),
+            // A branch admitting no object, or one that only reaches its own schema again, declares no `id`.
+            (
+                json!({ "anyOf": [{ "properties": { "id": { "type": "integer" } } }, { "type": "null" }] }),
+                None,
+            ),
+            (json!({ "$ref": "#/components/schemas/Chain" }), None),
+        ];
+        let items = rows
+            .iter()
+            .map(|(item, _)| item.clone())
+            .collect::<Vec<_>>();
+        let (files, diagnostics) =
+            emit_files_with_types(event_id_document(&items), false, json!({}));
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        for (index, (_, decoded)) in rows.iter().enumerate() {
+            let operation = operation_file(&files, &format!("watch{index}"));
+            let (on_event, import) = match decoded {
+                Some(arguments) => (
+                    format!("decodeSseEventId(null, {arguments})"),
+                    "import { decodeSseEventId, decodeSseStream } from",
+                ),
+                None => ("null".to_owned(), "import { decodeSseStream } from"),
+            };
+            assert!(
+                operation.contains(&format!(
+                    "media: [[\"text/event-stream\", {{ sse: decodeSseStream, onEvent: {on_event}, data: \"text\" }}]]"
+                )),
+                "row {index}: {operation}"
+            );
+            assert!(operation.contains(import), "row {index}: {operation}");
+        }
+    }
+
+    #[test]
+    fn a_text_data_event_decodes_an_int64_id_by_its_digits_under_the_bigint_representation() {
+        let int64 = json!({ "type": "integer", "format": "int64" });
+        let (files, diagnostics) = emit_files_with_types(
+            event_id_document(&[
+                json!({ "properties": { "data": { "type": "string" }, "id": int64 } }),
+                json!({ "properties": { "id": { "anyOf": [int64, { "type": "boolean" }] } } }),
+            ]),
+            false,
+            json!({ "integer": "bigint" }),
+        );
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        for (index, kind) in [(0, "int64"), (1, "int64|boolean")] {
+            let operation = operation_file(&files, &format!("watch{index}"));
+            assert!(
+                operation.contains(&format!(
+                    "onEvent: decodeSseEventId(checkWatch{index}Response200Event, \"{kind}\"), data: \"text\""
+                )),
+                "{operation}"
+            );
         }
     }
 

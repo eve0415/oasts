@@ -124,6 +124,46 @@ describe("respondWith sequential bodies", () => {
     assert.equal(await response.text(), "event: a\u0000b\ndata: 1\n\n");
   });
 
+  test("a text-data event writes an id its item schema types as a scalar as that scalar's text", async () => {
+    const response = respondWith(
+      200,
+      "text/event-stream; charset=utf-8",
+      [
+        { data: "a", id: 42 },
+        { data: "b", id: 9007199254740993n },
+        { data: "c", id: false },
+        { data: "d", id: "7" },
+      ],
+      PAYLOADS,
+    );
+    assert.equal(
+      await response.text(),
+      "id: 42\ndata: a\n\nid: 9007199254740993\ndata: b\n\nid: false\ndata: c\n\nid: 7\ndata: d\n\n",
+    );
+  });
+
+  for (const [label, id, message] of [
+    ["a NaN id", Number.NaN, /id field must be a finite number/u],
+    ["an infinite id", Infinity, /id field must be a finite number/u],
+    ["a null id", null, /id field must be a string, number, boolean or bigint/u],
+    ["an object id", {}, /id field must be a string, number, boolean or bigint/u],
+  ] as const) {
+    test(`a text-data event: ${label} is refused`, async () => {
+      const response = respondWith(
+        200,
+        "text/event-stream; charset=utf-8",
+        [{ data: "x", id }],
+        PAYLOADS,
+      );
+      await assert.rejects(response.text(), message);
+    });
+  }
+
+  test("a JSON-data event keeps its id the string its envelope carries", async () => {
+    const response = respondWith(200, "text/event-stream", [{ data: 1, id: 42 }], PAYLOADS);
+    await assert.rejects(response.text(), /id field must be a string$/u);
+  });
+
   test("optional members that are present but undefined are absent", async () => {
     const response = respondWith(
       200,

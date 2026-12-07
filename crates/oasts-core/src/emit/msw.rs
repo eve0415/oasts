@@ -9089,6 +9089,40 @@ paths:
     }
 
     #[test]
+    fn a_text_data_event_with_an_id_its_schema_types_is_supplied_with_that_id() {
+        let document = r#"
+openapi: 3.2.0
+info:
+  title: t
+  version: '1'
+paths:
+  /counters:
+    get:
+      operationId: watchCounters
+      responses:
+        '200':
+          description: streamed
+          content:
+            text/event-stream:
+              itemSchema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: string
+                  id:
+                    type: integer
+"#;
+        let (files, diagnostics) = generate_with_config(document, |_| {});
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let counters = generated(&files, "msw/handlers/watchcounters.ts");
+        assert!(
+            counters.contains("AsyncIterable<({\n      data: string;\n      id?: number;\n    }) & { data: string; event?: string; id?: string | number | boolean | bigint; retry?: number }> | Iterable<({\n      data: string;\n      id?: number;\n    }) & { data: string; event?: string; id?: string | number | boolean | bigint; retry?: number }> }"),
+            "{counters}"
+        );
+    }
+
+    #[test]
     fn a_text_data_event_is_supplied_in_the_wire_form_the_kernel_writes_unconverted() {
         let document = r#"
 openapi: 3.2.0

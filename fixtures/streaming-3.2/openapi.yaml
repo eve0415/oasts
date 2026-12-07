@@ -61,6 +61,19 @@ components:
         id:
           type: string
           format: date-time
+    # A text-data event whose `id` is typed as an integer, beside a field that converts under a date/time representation, so its pipeline names the event's wire type.
+    Counter:
+      type: object
+      required:
+        - data
+      properties:
+        data:
+          type: string
+        id:
+          type: integer
+        at:
+          type: string
+          format: date-time
   mediaTypes:
     # One Media Type Object shared by reference: a request body and a response both read it.
     TickLines:
@@ -167,6 +180,39 @@ paths:
             text/event-stream:
               itemSchema:
                 $ref: '#/components/schemas/Stamp'
+  # Text-data events whose item schema types the `id`, which each event yields as the number its field text spells.
+  /counters:
+    get:
+      operationId: watchCounters
+      responses:
+        '200':
+          description: One counter per event, numbered by its id.
+          content:
+            text/event-stream:
+              itemSchema:
+                $ref: '#/components/schemas/Counter'
+  # Text-data events as a request body, whose caller supplies each `id` as a number and never as `null`, which the encoder cannot write although the schema admits it.
+  /counters/publish:
+    post:
+      operationId: publishCounters
+      requestBody:
+        required: true
+        content:
+          text/event-stream:
+            itemSchema:
+              type: object
+              required:
+                - data
+              properties:
+                data:
+                  type: string
+                id:
+                  type:
+                    - integer
+                    - 'null'
+      responses:
+        '204':
+          description: Accepted.
   # The shared Media Type Object as a JSON Lines request body...
   /ticks/upload:
     post:

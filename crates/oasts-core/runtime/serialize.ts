@@ -2646,6 +2646,65 @@ function sseJsonEvent(
   return { ...framed, data };
 }
 
+// The JSON number token and its integers, as a multipart text part reads them; restated here because `oxs:helper:multipart-response`, which holds that reader, is not selected beside this region.
+const SSE_ID_NUMBER = /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$/u;
+const SSE_ID_INT64 = /^-?(?:0|[1-9][0-9]*)$/u;
+
+// The scalar an `id` field text carries, read as a multipart text part's text is: a finite number by the JSON number token, or under an `int64` kind a bigint by its integers, then exactly `true` or `false`, and for a `|string` kind one of its `literals` or any other text spelling no scalar, the text `null` aside.
+function sseIdValue(
+  scalar: ScalarPartKind,
+  text: string,
+  literals: readonly string[],
+): number | bigint | boolean | string {
+  if (scalar === "never") {
+    throw new SyntaxError("SSE id field admits no value its text decodes to");
+  }
+  const strings = scalar.endsWith("|string");
+  if (strings && literals.includes(text)) {
+    return text;
+  }
+  if (scalar.startsWith("number") && SSE_ID_NUMBER.test(text)) {
+    const value = Number(text);
+    if (Number.isFinite(value)) {
+      return value;
+    }
+  }
+  if (scalar.startsWith("int64") && SSE_ID_INT64.test(text)) {
+    return BigInt(text);
+  }
+  if (scalar.includes("boolean") && (text === "true" || text === "false")) {
+    return text === "true";
+  }
+  if (strings && text !== "null") {
+    return text;
+  }
+  throw new SyntaxError(`SSE id field is not the ${scalar} text its schema declares`);
+}
+
+// Declared as a method so its parameter is compared bivariantly, as the descriptor's own `onEvent` slot is: a converting pipeline names its event's wire type while the parser hands it what it framed.
+type SseEventIdHookHost = {
+  hook(event: unknown): unknown;
+};
+
+/**
+ * The per-event pipeline of a text-data event stream whose item schema types the event's `id` (OpenAPI 3.2 §4.14.4: only a field given no explicit value type is a string).
+ * Each event's `id` field text decodes by `scalar` before `onEvent` checks and converts the event, and an event with no `id` is passed on unchanged.
+ * A text that is not that scalar throws a `SyntaxError`, which fails the stream as a `data` that is not JSON does.
+ */
+export function decodeSseEventId(
+  onEvent: SseEventIdHookHost["hook"] | null,
+  scalar: ScalarPartKind,
+  literals: readonly string[] = [],
+): (event: unknown) => unknown {
+  return (framed) => {
+    const event =
+      typeof framed === "object" && framed !== null && "id" in framed && typeof framed.id === "string"
+        ? { ...framed, id: sseIdValue(scalar, framed.id, literals) }
+        : framed;
+    return onEvent === null ? event : onEvent(event);
+  };
+}
+
 // In text mode the declared schema describes the whole event with `data` as its raw field text, so the pipeline receives the framed event and what it returns is the item.
 function sseTextEvent(
   framed: StreamedSseEvent<string>,
@@ -2837,6 +2896,20 @@ function encodeSseFrame<TData>(event: SseEvent<TData>): string {
   return `${sseFieldLines(event)}data: ${data}\n\n`;
 }
 
+// A text event's `id` is a string, or the scalar its item schema types it as, written as the text the receiving side decodes back by that schema; no receiver reads `NaN` or an infinity back as the number it was.
+function sseIdText(value: unknown): string {
+  if (typeof value === "string") {
+    return value;
+  }
+  if (typeof value === "number" && !Number.isFinite(value)) {
+    throw new TypeError("SSE id field must be a finite number");
+  }
+  if (typeof value === "number" || typeof value === "boolean" || typeof value === "bigint") {
+    return String(value);
+  }
+  throw new TypeError("SSE id field must be a string, number, boolean or bigint");
+}
+
 // A text event arrives untyped, so each member is checked before it is framed and a fresh event is built from the checked members only.
 function sseTextEventOf(value: unknown): SseEvent<string> {
   if (
@@ -2855,10 +2928,7 @@ function sseTextEventOf(value: unknown): SseEvent<string> {
     event.event = value.event;
   }
   if ("id" in value && value.id !== undefined) {
-    if (typeof value.id !== "string") {
-      throw new TypeError("SSE id field must be a string");
-    }
-    event.id = value.id;
+    event.id = sseIdText(value.id);
   }
   if ("retry" in value && value.retry !== undefined) {
     if (typeof value.retry !== "number") {

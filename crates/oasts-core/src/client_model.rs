@@ -501,6 +501,13 @@ impl ScalarPartKind {
     }
 }
 
+/// How a field text that carries a scalar decodes: by its `ScalarPartKind`, keeping the string literals its scalar rule would otherwise take (`closed_string_literals`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ScalarText {
+    pub scalar: ScalarPartKind,
+    pub literals: Vec<String>,
+}
+
 /// The type a received multipart part decodes to beside its schema's (`FormFieldPlan::decoded`, `MultipartResponseShape::decoded`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PartDecodedType {
@@ -747,6 +754,8 @@ pub struct ResponseMediaPlan {
     /// descriptor and the emitted payload type read it, so the bytes the runtime produces and the
     /// type the caller sees are derived from one classification.
     pub multipart: Option<MultipartResponsePlan>,
+    /// How each event's `id` field text decodes, present exactly when the entry is an OpenAPI 3.2 text-data event stream whose item schema types the `id` (`sse_event_id_text`).
+    pub event_id: Option<ScalarText>,
     pub streaming_marked: bool,
     pub source: SourceRef,
 }
@@ -3722,6 +3731,78 @@ fn closed_string_kind(
     matches!(projector.string_side(part), StringSide::Closed(_)).then_some(kind)
 }
 
+/// How the `id` field text of an OpenAPI 3.2 text-data event decodes, where its item schema types the `id` (OAS 3.2 §4.14.4: a field "not given an explicit value type" is a string): the scalar its text carries, read as a text part's is (`scalar_part_kind`), so an int64 under `types.integer: bigint` reads its digits as a bigint, and the string literals that keep their string reading.
+/// `None` where the `id` stays the field text: the item schema declares no `id`, declares it in only some `anyOf`/`oneOf` branches, or admits a string its text could be.
+pub(crate) fn sse_event_id_text(
+    item: &SchemaNode,
+    projector: &PrimitiveDomainProjector<'_>,
+) -> Option<ScalarText> {
+    let id = sse_event_id_schema(item, projector, &mut HashSet::new())?;
+    let scalar = scalar_part_kind(&id, projector)?;
+    Some(ScalarText {
+        scalar,
+        literals: closed_string_literals(&id, Some(scalar), projector),
+    })
+}
+
+/// The schema the `id` property of an event schema carries: its `properties.id` through `$ref`s, every `allOf` branch declaring one, or, for `anyOf`/`oneOf`, every branch, which must each declare one.
+fn sse_event_id_schema<'a>(
+    schema: &'a SchemaNode,
+    projector: &'a PrimitiveDomainProjector<'_>,
+    visiting: &mut HashSet<usize>,
+) -> Option<Cow<'a, SchemaNode>> {
+    match schema {
+        SchemaNode::Ref { target, .. } => {
+            let index = schema_index(&projector.indices, &target.source_id, &target.json_pointer)?;
+            if !visiting.insert(index) {
+                return None;
+            }
+            let id = projector
+                .schemas
+                .get(index)
+                .and_then(|resolved| sse_event_id_schema(&resolved.schema, projector, visiting));
+            visiting.remove(&index);
+            id
+        }
+        SchemaNode::Object { properties, .. } => properties
+            .iter()
+            .find(|(name, ..)| name == "id")
+            .map(|(_, id, _)| Cow::Borrowed(id)),
+        SchemaNode::AllOf { branches, .. } => {
+            let mut ids = branches
+                .iter()
+                .filter_map(|branch| sse_event_id_schema(branch, projector, visiting))
+                .collect::<Vec<_>>();
+            match ids.len() {
+                0 => None,
+                1 => ids.pop(),
+                _ => Some(Cow::Owned(SchemaNode::AllOf {
+                    branches: ids.into_iter().map(Cow::into_owned).collect(),
+                    meta: SchemaMeta::default(),
+                })),
+            }
+        }
+        SchemaNode::AnyOf { branches, .. } | SchemaNode::OneOf { branches, .. } => {
+            let ids = branches
+                .iter()
+                .map(|branch| sse_event_id_schema(branch, projector, visiting))
+                .collect::<Option<Vec<_>>>()?;
+            Some(Cow::Owned(SchemaNode::AnyOf {
+                branches: ids.into_iter().map(Cow::into_owned).collect(),
+                discriminator: None,
+                meta: SchemaMeta::default(),
+            }))
+        }
+        SchemaNode::Primitive { .. }
+        | SchemaNode::Finite { .. }
+        | SchemaNode::Array { .. }
+        | SchemaNode::Tuple { .. }
+        | SchemaNode::Any { .. }
+        | SchemaNode::Never { .. }
+        | SchemaNode::Unknown { .. } => None,
+    }
+}
+
 /// The string literals a part carrying `kind` admits that its scalar rule or the text `null` would otherwise take, in order: a JSON number token beside a number, an integer token beside an int64, `true` or `false` beside a boolean, and `null`, each of which the receiving side keeps as that string; empty for a kind that admits no string.
 fn closed_string_literals(
     part: &SchemaNode,
@@ -5699,6 +5780,14 @@ fn response_table(
                         range_kind: media.range_kind,
                         decoder,
                         multipart,
+                        event_id: matches!(
+                            decoder,
+                            DecoderClass::Streaming(StreamKind::Sequence(SequenceKind::SseText {
+                                typed: true
+                            }))
+                        )
+                        .then(|| sse_event_id_text(&media.schema, projector))
+                        .flatten(),
                         schema: media.schema.clone(),
                         streaming_marked: media.streaming_marked,
                         source: media.source.clone(),
