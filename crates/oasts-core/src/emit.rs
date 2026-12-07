@@ -5964,9 +5964,6 @@ pub(super) enum RequestBodyAccess {
     /// because a wrapped field renders `{ body, contentType }` and the schema describes the payload
     /// rather than the wrapper.
     Field { key: String, wrapped: bool },
-    /// One content-type arm: `<root>.body.body`, selected by testing `<root>.body.contentType`
-    /// against `media` rather than by a presence guard.
-    Arm { media: String },
     /// One prefix slot of an OpenAPI 3.2 body ordered by position: `<root>.body[index]`, then `[key]` for a named part of array-modelled form data, then `.body` when the element is a wrapper, because the slot schema describes the part's value.
     Item {
         index: usize,
@@ -6011,6 +6008,8 @@ pub(super) struct RequestBodyPosition<'a> {
     pub access: RequestBodyAccess,
     /// Whether the client must test the value for presence before calling.
     pub guarded: bool,
+    /// The media of the content-type arm the position belongs to: the client selects the arm by testing `<root>.body.contentType` against it rather than by a presence guard, and reads the arm's payload `<root>.body.body` as `access` reads a body that is the only media.
+    pub arm: Option<String>,
     /// The admitted media of a part whose media mix text and bytes: the client skips the call when the caller's `contentType` selects a byte media, whose upload the schema does not describe.
     pub uploads: Option<&'a PartMediaPlan>,
 }
@@ -6028,8 +6027,7 @@ pub(super) struct RequestBodyPosition<'a> {
 /// `{stem}RequestBody{Field}`, which cannot collide with a parameter's `{stem}{Location}{Name}`
 /// because `Location` is one of the four fixed titles and none of them is `RequestBody`; the same
 /// bump loop as `operation_parameter_validator_names` resolves fields that collapse onto one
-/// identifier under Pascal normalization. Discriminated arms go through `response_media_names`, so
-/// a lone JSON arm keeps the bare name and two or more are tagged by media.
+/// identifier under Pascal normalization. A discriminated arm takes the positions its media would take as the only one: JSON arms go through `response_media_names`, so a lone JSON arm keeps the bare name and two or more are tagged by media, and every other arm's names start `{stem}RequestBody{MediaTag}`.
 ///
 /// *Order*: `build_body_plan` sorts discriminated arms by media type, so arm order is **not**
 /// declaration order. Both emitters read that same sorted slice, so positional derivation agrees —
@@ -6061,6 +6059,7 @@ pub(super) fn request_body_validator_positions<'a>(
                     access: RequestBodyAccess::Whole,
                     guarded: !body.required,
                     uploads: None,
+                    arm: None,
                 }]
             })
             .unwrap_or_default(),
@@ -6122,6 +6121,7 @@ pub(super) fn form_field_positions<'a>(
             // the guard when the body itself is optional.
             guarded: !field.required || !body_required,
             uploads: None,
+            arm: None,
         });
     }
     positions
@@ -6160,6 +6160,7 @@ pub(super) fn positional_part_positions<'a>(
                 },
                 guarded: !part.value.required || !body_required,
                 uploads: part.value.upload_media(),
+                arm: None,
             });
         }
     }
@@ -6177,6 +6178,7 @@ pub(super) fn positional_part_positions<'a>(
             // The client walks the elements that are present, through an absent body as through none.
             guarded: false,
             uploads: rest.value.upload_media(),
+            arm: None,
         });
     }
     // The array keywords are checked after every slot's own schema, as a tuple's are.
@@ -6198,16 +6200,20 @@ pub(super) fn positional_part_positions<'a>(
             },
             guarded: !body_required,
             uploads: None,
+            arm: None,
         });
     }
     positions
 }
 
-/// One position per arm whose own plan is JSON. A text or binary arm carries nothing to check.
+/// One set of positions per arm, the ones its plan would produce as the body's only media; a text, binary or streamed arm carries none.
 ///
-/// The schema comes from the arm's IR media entry rather than from `BodyPlan::Json::schema`, which
+/// A JSON arm's schema comes from its IR media entry rather than from `BodyPlan::Json::schema`, which
 /// is `None` for a media object that declared no schema — taking it from the plan would delete the
 /// export such a body already has.
+///
+/// JSON arms are named by `response_media_names`, so a lone JSON arm keeps the bare name and two or more are tagged by media.
+/// Every other arm's positions are named from `{base}{media tag}`, as that media's own body would be from `{base}`; they are bumped past any name already taken, so a JSON arm's name never moves.
 fn discriminated_arm_positions<'a>(
     body: &'a Body,
     arms: &'a [BodyPlanArm],
@@ -6215,30 +6221,87 @@ fn discriminated_arm_positions<'a>(
 ) -> Vec<RequestBodyPosition<'a>> {
     let json = arms
         .iter()
-        .filter(|arm| matches!(arm.plan, BodyPlan::Json { .. }))
-        .filter_map(|arm| {
+        .enumerate()
+        .filter(|(_, arm)| matches!(arm.plan, BodyPlan::Json { .. }))
+        .filter_map(|(index, arm)| {
             body.media_types
                 .iter()
                 .find(|entry| entry.full == arm.media)
-                .map(|entry| (arm, &entry.schema))
+                .map(|entry| (index, arm, &entry.schema))
         })
         .collect::<Vec<_>>();
     let medias = json
         .iter()
-        .map(|(arm, _)| arm.media.as_str())
+        .map(|(_, arm, _)| arm.media.as_str())
         .collect::<Vec<_>>();
-    json.iter()
-        .zip(response_media_names(base, &medias))
-        .map(|((arm, schema), name)| RequestBodyPosition {
-            name: name.name,
-            schema,
-            // The content-type test doubles as the presence guard: an absent body has no
-            // `contentType` to match.
-            access: RequestBodyAccess::Arm {
-                media: arm.media.clone(),
-            },
-            guarded: false,
-            uploads: None,
+    let names = response_media_names(base, &medias);
+    let mut used: HashSet<String> = names.iter().map(|name| name.name.clone()).collect();
+    let mut json = json
+        .into_iter()
+        .zip(names)
+        .map(|((index, _, schema), name)| {
+            (
+                index,
+                RequestBodyPosition {
+                    name: name.name,
+                    schema,
+                    access: RequestBodyAccess::Whole,
+                    guarded: false,
+                    uploads: None,
+                    arm: None,
+                },
+            )
+        })
+        .peekable();
+    let mut positions = Vec::new();
+    for (index, arm) in arms.iter().enumerate() {
+        let tagged = || format!("{base}{}", media_tag(&arm.media));
+        let arm_positions = match &arm.plan {
+            BodyPlan::Json { .. } => json
+                .next_if(|(json_index, _)| *json_index == index)
+                .map(|(_, position)| position)
+                .into_iter()
+                .collect(),
+            BodyPlan::FormUrlencoded { fields, .. } | BodyPlan::Multipart { fields, .. } => {
+                bump_names(form_field_positions(fields, &tagged(), true), &mut used)
+            }
+            BodyPlan::PositionalMultipart { parts, .. } => {
+                bump_names(positional_part_positions(parts, &tagged(), true), &mut used)
+            }
+            BodyPlan::TopLevelText { .. }
+            | BodyPlan::TopLevelBinary { .. }
+            | BodyPlan::TopLevelStream { .. }
+            | BodyPlan::Sequence { .. }
+            | BodyPlan::MultipartSequence { .. }
+            | BodyPlan::ContentTypeDiscriminated { .. } => Vec::new(),
+        };
+        positions.extend(
+            arm_positions
+                .into_iter()
+                .map(|position| RequestBodyPosition {
+                    arm: Some(arm.media.clone()),
+                    ..position
+                }),
+        );
+    }
+    positions
+}
+
+/// Gives each position a name no earlier position of the body took, bumping a taken one with a numeric suffix.
+fn bump_names<'a>(
+    positions: Vec<RequestBodyPosition<'a>>,
+    used: &mut HashSet<String>,
+) -> Vec<RequestBodyPosition<'a>> {
+    positions
+        .into_iter()
+        .map(|mut position| {
+            let plain = position.name.clone();
+            let mut next = 2;
+            while !used.insert(position.name.clone()) {
+                position.name = format!("{plain}{next}");
+                next += 1;
+            }
+            position
         })
         .collect()
 }

@@ -1533,23 +1533,31 @@ fn request_validation_checks(
         )
         .then(|| format!("{body_access} != null"))
         .filter(|_| body.required);
+        let arms = match body_plan {
+            Some(BodyPlan::ContentTypeDiscriminated { arms, .. }) => arms.as_slice(),
+            _ => &[],
+        };
         for position in request_body_validator_positions(body, body_plan, stem) {
-            let check = match position.access {
+            let check = match &position.arm {
                 // The arm's test doubles as the presence guard, optional-chained whether or not the body is required: a missing or `null` body selects no arm.
-                RequestBodyAccess::Arm { media } => {
+                // Inside it the arm's payload is read as a body that is the only media; a payload that is not JSON is read through, so it is tested for `null` first.
+                Some(media) => {
+                    let arm_plan = arms.iter().find(|arm| &arm.media == media);
+                    let payload = format!("{body_access}.body");
+                    let mut scope =
+                        format!("{body_access}?.contentType === {}", render_ts_string(media));
+                    if !matches!(arm_plan.map(|arm| &arm.plan), Some(BodyPlan::Json { .. })) {
+                        scope.push_str(&format!(" && {payload} != null"));
+                    }
                     let arm = BodyRoot {
-                        access: format!("{body_access}.body"),
+                        access: payload,
                         required: true,
                         path: format!("{}, {}", whole.path, render_ts_string("body")),
-                        fields: None,
+                        fields: arm_plan.and_then(|arm| form_fields(&arm.plan)),
                     };
-                    let scope = format!(
-                        "{body_access}?.contentType === {}",
-                        render_ts_string(&media)
-                    );
                     request_body_check(
                         model,
-                        RequestBodyAccess::Whole,
+                        position.access,
                         &position.name,
                         position.guarded,
                         position.uploads,
@@ -1557,9 +1565,9 @@ fn request_validation_checks(
                         Some(scope),
                     )
                 }
-                access => request_body_check(
+                None => request_body_check(
                     model,
-                    access,
+                    position.access,
                     &position.name,
                     position.guarded,
                     position.uploads,
@@ -1630,7 +1638,6 @@ fn request_body_check(
         }
         RequestBodyAccess::Whole
         | RequestBodyAccess::Field { .. }
-        | RequestBodyAccess::Arm { .. }
         | RequestBodyAccess::Item { .. }
         | RequestBodyAccess::Parts { .. } => None,
     };
@@ -1648,7 +1655,6 @@ fn request_body_check(
         )),
         RequestBodyAccess::Whole
         | RequestBodyAccess::Field { .. }
-        | RequestBodyAccess::Arm { .. }
         | RequestBodyAccess::Parts { .. } => None,
     };
     // The parts read from an optional body are checked only when it is present, the body being what the encoder skips; a `null` body is the encoder's to refuse.
@@ -1711,7 +1717,6 @@ fn body_member_access(
             }
             access
         }
-        RequestBodyAccess::Arm { .. } => format!("{base}{chain}body"),
         RequestBodyAccess::Item {
             index,
             wrapped,
@@ -1830,7 +1835,6 @@ fn body_member_path(access: &RequestBodyAccess, group: &str, repeated_wrapper: b
                 format!("[{group}, {key}]")
             }
         }
-        RequestBodyAccess::Arm { .. } => format!("[{group}, \"body\"]"),
         RequestBodyAccess::Item {
             index,
             wrapped,
@@ -11099,6 +11103,190 @@ mod tests {
         );
         // A lone JSON arm keeps the bare name, and the `text/plain` arm carries no validator at all.
         assert!(!content.contains("TextPlain"), "{content}");
+    }
+
+    /// The request checks of one emitted operation, between the issue list and its verdict.
+    fn request_check_block(content: &str) -> Option<String> {
+        let open = "  const requestIssues: Issue[] = [];\n";
+        let start = content.find(open).map(|start| start + open.len());
+        let end = content.find("  if (requestIssues.length > 0) {");
+        start
+            .zip(end)
+            .map(|(start, end)| content[start..end].to_owned())
+    }
+
+    fn exported_validators(files: &[GeneratedFile], directory: &str, stem: &str) -> Vec<String> {
+        generated_file(files, &format!("{directory}/operations/{stem}.ts"))
+            .lines()
+            .filter_map(|line| line.strip_prefix("export function "))
+            .filter_map(|line| line.split_once('(').map(|(name, _)| name.to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn a_discriminated_body_checks_its_form_arms_as_their_own_bodies() {
+        // Each form arm is checked field by field under its own `contentType` test, as that media is when it is the only one; the payload is read through, so it is tested for `null`, and inside the arm a field is guarded by its own `required` alone.
+        // The test is optional-chained whether or not the body is required, and the JSON arm keeps its bare name.
+        let field = json!({ "type": "string", "maxLength": 3 });
+        let mut document = json!({
+            "openapi": "3.1.2",
+            "info": { "title": "t", "version": "1" },
+            "paths": { "/arms": { "post": {
+                "operationId": "upload",
+                "requestBody": { "required": true, "content": {
+                    "application/json": { "schema": {
+                        "type": "object", "required": ["name"], "properties": { "name": field }
+                    } },
+                    "multipart/form-data": { "schema": {
+                        "type": "object",
+                        "required": ["name"],
+                        "properties": {
+                            "name": field,
+                            "note": { "type": "string", "minLength": 2 },
+                            "file": { "type": "string", "format": "binary" }
+                        }
+                    } },
+                    "application/x-www-form-urlencoded": { "schema": {
+                        "type": "object", "required": ["name"], "properties": { "name": field }
+                    } },
+                    "text/plain": { "schema": { "type": "string", "maxLength": 3 } }
+                } },
+                "responses": { "204": { "description": "ok" } }
+            } } }
+        });
+        let expected = concat!(
+            "  if (input.body?.contentType === \"application/json\") {\n",
+            "    validateUploadRequestBody(input.body.body, [\"body\", \"body\"], requestIssues);\n",
+            "  }\n",
+            "  if (input.body?.contentType === \"application/x-www-form-urlencoded\" && input.body.body != null) {\n",
+            "    validateUploadRequestBodyApplicationXWwwFormUrlencodedName(input.body.body.name, [\"body\", \"body\", \"name\"], requestIssues);\n",
+            "  }\n",
+            "  if (input.body?.contentType === \"multipart/form-data\" && input.body.body != null) {\n",
+            "    validateUploadRequestBodyMultipartFormDataName(input.body.body.name, [\"body\", \"body\", \"name\"], requestIssues);\n",
+            "    if (input.body.body.note !== undefined) {\n",
+            "      validateUploadRequestBodyMultipartFormDataNote(input.body.body.note, [\"body\", \"body\", \"note\"], requestIssues);\n",
+            "    }\n",
+            "  }\n",
+        );
+        for required in [true, false] {
+            document["paths"]["/arms"]["post"]["requestBody"]["required"] = json!(required);
+            for (engine, directory) in [("generated", "validators"), ("zod", "zod")] {
+                let (files, diagnostics) = emit_validation_files(&document, true, false, engine);
+                assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+                assert_eq!(
+                    request_check_block(&operation_file(&files, "upload")).as_deref(),
+                    Some(expected),
+                    "{engine} required={required}"
+                );
+                assert_eq!(
+                    exported_validators(&files, directory, "upload"),
+                    [
+                        "validateUploadRequestBody",
+                        "validateUploadRequestBodyApplicationXWwwFormUrlencodedName",
+                        "validateUploadRequestBodyMultipartFormDataName",
+                        "validateUploadRequestBodyMultipartFormDataNote",
+                    ],
+                    "{engine} required={required}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_discriminated_body_checks_its_positional_arms_inside_their_own_blocks() {
+        // Each positional arm reads its slots, its rest and its parts from the arm's payload, inside its own block, so two arms each declare their own `bodyItems`.
+        let arm = |prefix: Value| {
+            json!({ "schema": {
+                "type": "array",
+                "minItems": 2,
+                "prefixItems": prefix,
+                "items": { "type": "string", "minLength": 4 }
+            } })
+        };
+        let document = positional_document(
+            json!({
+                "application/json": { "schema": { "type": "object" } },
+                "multipart/mixed": arm(json!([
+                    { "type": "string", "maxLength": 3 },
+                    { "type": "string", "pattern": "^x$" }
+                ])),
+                "multipart/related": arm(json!([{ "type": "string", "maxLength": 3 }]))
+            }),
+            json!({}),
+        );
+        for (engine, directory) in [("generated", "validators"), ("zod", "zod")] {
+            let (files, diagnostics) = emit_validation_files(&document, true, false, engine);
+            assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+            assert_eq!(
+                request_check_block(&operation_file(&files, "upload")).as_deref(),
+                Some(concat!(
+                    "  if (input.body?.contentType === \"application/json\") {\n",
+                    "    validateUploadRequestBody(input.body.body, [\"body\", \"body\"], requestIssues);\n",
+                    "  }\n",
+                    "  if (input.body?.contentType === \"multipart/mixed\" && input.body.body != null) {\n",
+                    "    validateUploadRequestBodyMultipartMixedItem0(input.body.body[0], [\"body\", \"body\", 0], requestIssues);\n",
+                    "    validateUploadRequestBodyMultipartMixedItem1(input.body.body[1], [\"body\", \"body\", 1], requestIssues);\n",
+                    "    const [, , ...bodyItems] = input.body.body;\n",
+                    "    for (const [index, item] of bodyItems.entries()) {\n",
+                    "      validateUploadRequestBodyMultipartMixedItems(item, [\"body\", \"body\", 2 + index], requestIssues);\n",
+                    "    }\n",
+                    "    validateUploadRequestBodyMultipartMixedParts(positionalPartValues(input.body.body, [{ wrapped: false }, { wrapped: false }], { wrapped: false }), [\"body\", \"body\"], requestIssues);\n",
+                    "  }\n",
+                    "  if (input.body?.contentType === \"multipart/related\" && input.body.body != null) {\n",
+                    "    validateUploadRequestBodyMultipartRelatedItem0(input.body.body[0], [\"body\", \"body\", 0], requestIssues);\n",
+                    "    const [, ...bodyItems] = input.body.body;\n",
+                    "    for (const [index, item] of bodyItems.entries()) {\n",
+                    "      validateUploadRequestBodyMultipartRelatedItems(item, [\"body\", \"body\", 1 + index], requestIssues);\n",
+                    "    }\n",
+                    "    validateUploadRequestBodyMultipartRelatedParts(positionalPartValues(input.body.body, [{ wrapped: false }], { wrapped: false }), [\"body\", \"body\"], requestIssues);\n",
+                    "  }\n",
+                )),
+                "{engine}"
+            );
+            assert_eq!(
+                exported_validators(&files, directory, "upload").len(),
+                8,
+                "{engine}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_arm_name_another_arm_already_took_is_bumped_and_a_json_arm_keeps_its_own() {
+        // `multipart/form-data` with a field `json` derives the name the `multipart/form-data+json` arm already has, though it sorts first; the JSON arm keeps its name and the field's is bumped.
+        let document = json!({
+            "openapi": "3.1.2",
+            "info": { "title": "t", "version": "1" },
+            "paths": { "/arms": { "post": {
+                "operationId": "upload",
+                "requestBody": { "required": true, "content": {
+                    "application/json": { "schema": { "type": "object" } },
+                    "multipart/form-data": { "schema": {
+                        "type": "object", "properties": { "json": { "type": "string" } }
+                    } },
+                    "multipart/form-data+json": { "schema": { "type": "object" } }
+                } },
+                "responses": { "204": { "description": "ok" } }
+            } } }
+        });
+        let (files, diagnostics) = emit_validated_files(&document, true, false);
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        assert_eq!(
+            request_check_block(&operation_file(&files, "upload")).as_deref(),
+            Some(concat!(
+                "  if (input.body?.contentType === \"application/json\") {\n",
+                "    validateUploadRequestBodyApplicationJson(input.body.body, [\"body\", \"body\"], requestIssues);\n",
+                "  }\n",
+                "  if (input.body?.contentType === \"multipart/form-data\" && input.body.body != null) {\n",
+                "    if (input.body.body.json !== undefined) {\n",
+                "      validateUploadRequestBodyMultipartFormDataJson2(input.body.body.json, [\"body\", \"body\", \"json\"], requestIssues);\n",
+                "    }\n",
+                "  }\n",
+                "  if (input.body?.contentType === \"multipart/form-data+json\") {\n",
+                "    validateUploadRequestBodyMultipartFormDataJson(input.body.body, [\"body\", \"body\"], requestIssues);\n",
+                "  }\n",
+            ))
+        );
     }
 
     #[test]
