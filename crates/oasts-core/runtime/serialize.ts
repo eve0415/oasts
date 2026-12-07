@@ -2454,6 +2454,7 @@ async function* sequenceFromSync(items: Iterable<unknown>): AsyncGenerator {
 function encodeSequence(
   items: AsyncIterable<unknown> | Iterable<unknown>,
   separator: string,
+  item: ((value: unknown) => unknown) | undefined,
 ): ReadableStream<Uint8Array> {
   // Taken here rather than in `start`, so `pull` has no case for an iterator that does not exist yet.
   const iterator =
@@ -2467,7 +2468,7 @@ function encodeSequence(
       }
       let text: string | undefined;
       try {
-        text = JSON.stringify(step.value);
+        text = JSON.stringify(item === undefined ? step.value : item(step.value));
         if (text === undefined) {
           throw new TypeError("sequence item is not JSON-serializable");
         }
@@ -2488,18 +2489,20 @@ function encodeSequence(
   }, { highWaterMark: 0 });
 }
 
-/** Writes each item as one JSON text followed by LF, as `application/jsonl` and `application/x-ndjson` frame it. */
+/** Writes each item as one JSON text followed by LF, as `application/jsonl` and `application/x-ndjson` frame it, after running `item` on it when given. */
 export function encodeJsonLines(
   items: AsyncIterable<unknown> | Iterable<unknown>,
+  item?: (value: unknown) => unknown,
 ): ReadableStream<Uint8Array> {
-  return encodeSequence(items, "");
+  return encodeSequence(items, "", item);
 }
 
-/** Writes each item as RS, one JSON text and LF, as RFC 7464 section 2.2 frames a JSON text sequence. */
+/** Writes each item as RS, one JSON text and LF, as RFC 7464 section 2.2 frames a JSON text sequence, after running `item` on it when given. */
 export function encodeJsonSeq(
   items: AsyncIterable<unknown> | Iterable<unknown>,
+  item?: (value: unknown) => unknown,
 ): ReadableStream<Uint8Array> {
-  return encodeSequence(items, "\u001e");
+  return encodeSequence(items, "\u001e", item);
 }
 //#endregion
 
@@ -2945,8 +2948,11 @@ function sseFieldLines(event: {
   return frame;
 }
 
-function encodeSseFrame<TData>(event: SseEvent<TData>): string {
-  const data = JSON.stringify(event.data);
+function encodeSseFrame<TData>(
+  event: SseEvent<TData>,
+  item: ((value: unknown) => unknown) | undefined,
+): string {
+  const data = JSON.stringify(item === undefined ? event.data : item(event.data));
   if (data === undefined) {
     throw new TypeError("SSE event data is not JSON-serializable");
   }
@@ -3015,11 +3021,12 @@ async function* sseFromSync<T>(events: Iterable<T>): AsyncGenerator<T> {
   yield* events;
 }
 
-/** Frames typed events as a `text/event-stream` byte stream, with each event's data written as JSON. */
+/** Frames typed events as a `text/event-stream` byte stream, with each event's data written as JSON, after running `item` on it when given. */
 export function encodeSseEvents<TData>(
   events: AsyncIterable<SseEvent<TData>> | Iterable<SseEvent<TData>>,
+  item?: (value: unknown) => unknown,
 ): ReadableStream<Uint8Array> {
-  return sseFrameStream(events, encodeSseFrame);
+  return sseFrameStream(events, (event) => encodeSseFrame(event, item));
 }
 
 /**

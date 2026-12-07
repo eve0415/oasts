@@ -3622,7 +3622,7 @@ impl Emitter<'_, '_> {
         if let Some(body) = &operation.request_body
             && let Some(media_type) = select_request_media(&body.media_types)
         {
-            // An OpenAPI 3.2 sequential body renders its item on the wire surface, because the item is framed after dispatch where no conversion runs.
+            // An OpenAPI 3.2 sequential body renders its item on the axis `client::request_items_axis` names, the wire surface unless the item's own codec converts it.
             if media_carries_json_value(media_type) {
                 self.collect_operation_imports(
                     &media_type.schema,
@@ -3636,7 +3636,7 @@ impl Emitter<'_, '_> {
                 self.collect_operation_imports(
                     &media_type.schema,
                     TypePosition::Request,
-                    TypeAxis::Wire,
+                    client::request_items_axis(self.model, kind, &media_type.schema),
                     &mut imports,
                 );
             }
@@ -4229,7 +4229,7 @@ impl Emitter<'_, '_> {
         // The two directions deliberately disagree, and this is the one place that says so.
         // A response stream is the thing the client hands back, so SSE arrives as typed events.
         // An OpenAPI 3.0/3.1 request stream is bytes in both families, because framing typed events would put every framing, transform and validation failure after the request was already dispatched, where the result model has no arm to report it in; the frame encoder is a separate export the caller composes instead.
-        // An OpenAPI 3.2 sequential request body takes that tradeoff the other way: it accepts the items themselves, framed only as fetch reads the body, with no per-item transform or validation, so they are typed on the wire surface, and a framing failure surfaces as fetch's own rejection, which the result reports as the `network` outcome.
+        // An OpenAPI 3.2 sequential request body takes that tradeoff the other way: it accepts the items themselves, framed only as fetch reads the body, with no per-item validation, and a framing failure surfaces as fetch's own rejection, which the result reports as the `network` outcome. The items are typed on the wire surface, except where the item's own codec converts its int64 leaves before it is framed (`client::request_items_axis`).
         // A byte stream is still accepted as items the caller already framed.
         match (stream, position) {
             // An OpenAPI 3.2 multipart stream request body is rendered by its essence, as a buffered multipart body is: the part type the caller hands over is the client plan's, not the schema's alone.
@@ -4243,7 +4243,7 @@ impl Emitter<'_, '_> {
                     SequenceSide::Sent,
                     schema,
                     position,
-                    TypeAxis::Wire,
+                    client::request_items_axis(self.model, kind, schema),
                     indent,
                 );
                 return format!(

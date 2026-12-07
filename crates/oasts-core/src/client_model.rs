@@ -211,13 +211,13 @@ pub enum BodyPlan {
     /// schema on purpose — the bytes are never validated and never transformed, because both are
     /// whole-value operations over a value that does not exist yet at dispatch time, so a schema
     /// here would only invite a check that has no failure branch to report into.
-    /// An OpenAPI 3.2 event stream also accepts the events themselves, which `items` then describes: they are framed after dispatch, for the same reason never validated or transformed, and the schema is only what their type renders from.
+    /// An OpenAPI 3.2 event stream also accepts the events themselves, which `items` then describes: they are framed after dispatch, for the same reason never validated, and transformed only where their JSON data's own codec writes its int64 values; the schema is otherwise only what their type renders from.
     TopLevelStream {
         media: String,
         items: Option<StreamItems>,
         source: SourceRef,
     },
-    /// An OpenAPI 3.2 JSON Lines or JSON text sequence request body: the caller's items, framed after dispatch, or bytes it already framed. Like a stream, the items are never validated or transformed.
+    /// An OpenAPI 3.2 JSON Lines or JSON text sequence request body: the caller's items, framed after dispatch, or bytes it already framed. Like a stream's events, the items are never validated, and transformed only where their own codec writes their int64 values.
     Sequence {
         media: String,
         items: StreamItems,
@@ -240,7 +240,7 @@ pub enum BodyPlan {
         parts: Box<PositionalPartsPlan>,
         source: SourceRef,
     },
-    /// An OpenAPI 3.2 multipart request body streamed by `itemSchema` (§4.14.3.1.1): the caller's items, one part each, framed after dispatch under a random boundary. The one slot is planned as the rest slot of a body encoded by position, and like a sequence's items the parts are never validated or transformed.
+    /// An OpenAPI 3.2 multipart request body streamed by `itemSchema` (§4.14.3.1.1): the caller's items, one part each, framed after dispatch under a random boundary. The one slot is planned as the rest slot of a body encoded by position, and like a sequence's items the parts are never validated, and transformed only where a part's own codec writes the int64 values of a part sent as JSON.
     MultipartSequence {
         media: String,
         /// Boxed: a part plan is much larger than any other body plan's fields.

@@ -11,7 +11,7 @@ use crate::client_model::{
     ParameterPlan, PartDecodedType, PartHeaderPlan, PartMediaPlan, PartNaming, PartPosition,
     PartValueType, PayloadDisposition, PayloadKind, PositionalPartPlan, PositionalPartsPlan,
     PositionalResponsePart, PositionalResponsePlan, QuerystringEncoding, QuerystringPlan,
-    ResponseMatchKind, ResponseMediaPlan, ResponsePlan, ScalarPartKind, TextArmValue,
+    ResponseMatchKind, ResponseMediaPlan, ResponsePlan, ScalarPartKind, StreamItems, TextArmValue,
     binary_only_media,
 };
 use crate::config::{
@@ -20,7 +20,7 @@ use crate::config::{
 };
 use crate::ir::{
     NamedSecurityScheme, Operation, Param, ParamLocation, ParamStyle, PrimitiveType,
-    QuerystringParam, SchemaNode, SecKind, SegmentPart, ServerVariable,
+    QuerystringParam, SchemaNode, SecKind, SegmentPart, ServerVariable, SourceRef,
 };
 use crate::media::{MediaRangeKind, media_essence};
 use crate::response_media::{SequenceKind, StreamKind};
@@ -377,6 +377,7 @@ fn emit_operation(
     let conversions = response_conversions(model, plan, &stem);
     let response_transforms = response_transform_bindings(model, plan, &stem, &conversions);
     let request_transforms = request_transform_binding(model, plan);
+    let slot_codecs = request_slot_codecs(model, plan, &stem);
     // The object the request actually dispatches, named once: the validators read it and `execute`
     // receives it, and two spellings of the same choice would disagree as an undeclared binding in
     // the emitted module rather than as a failure here.
@@ -466,6 +467,17 @@ fn emit_operation(
             );
             if request_transforms {
                 collect_body_imports(&renderer, body, TypeAxis::Wire, &mut component_imports);
+            }
+        }
+        // Each part and item codec's pair names the components its value reaches on both axes.
+        for codec in &slot_codecs {
+            for axis in [TypeAxis::Application, TypeAxis::Wire] {
+                renderer.collect_operation_imports(
+                    &codec.schema,
+                    TypePosition::Request,
+                    axis,
+                    &mut component_imports,
+                );
             }
         }
         // A content-type-discriminated branch renders each media entry's own schema inline instead
@@ -561,7 +573,13 @@ fn emit_operation(
                 &extended
             };
             assign_import_aliases(
-                &client_declarations(&stem, &operation_type_names, transforming, &conversions),
+                &client_declarations(
+                    &stem,
+                    &operation_type_names,
+                    transforming,
+                    &conversions,
+                    &slot_codecs,
+                ),
                 reserved,
                 &component_imports,
                 &operation.source,
@@ -569,8 +587,9 @@ fn emit_operation(
         };
         renderer.set_import_aliases(aliases.clone());
         let arms = response_result_arms(&renderer, plan, &stem, &conversions, false);
-        // Each converting media entry's payload pair, declared above the unions that name it.
-        let entry_pairs = render_entry_payload_pairs(&renderer, plan, &conversions);
+        // Each converting media entry's payload pair, declared above the unions that name it, after the pair of each part and item codec the request body runs.
+        let mut entry_pairs = render_slot_codec_pairs(&renderer, &slot_codecs);
+        entry_pairs.push_str(&render_entry_payload_pairs(&renderer, plan, &conversions));
         let mut result_type = render_result_type(&arms, plan, &stem, "");
         // The pre-conversion union is declared next to the converted one so a reader sees both
         // surfaces in the module that converts between them, and so `execute`'s type argument names
@@ -898,6 +917,11 @@ fn emit_operation(
                 .filter_map(|check| check.pair.as_ref())
                 .map(|pair| format!("revive{pair}")),
         )
+        .chain(
+            slot_codecs
+                .iter()
+                .map(|codec| format!("encode{}", codec.name)),
+        )
         .collect::<Vec<_>>();
     if request_transforms {
         codec_names.push(format!("encode{stem}Input"));
@@ -982,8 +1006,11 @@ fn emit_operation(
         operation,
         plan,
         allocated_name,
-        &event_checks,
-        &response_transforms,
+        DescriptorHooks {
+            event_checks: &event_checks,
+            response_transforms: &response_transforms,
+            slot_codecs: &slot_codecs,
+        },
     );
     output.push('\n');
 
@@ -1390,13 +1417,221 @@ pub(super) fn form_field_transforms(model: &EmissionModel<'_>, field: &FormField
     }
 }
 
+/// Whether the operation encoder converts this field's int64 leaves, which it does for a field by name whose media are all JSON.
+/// A nested multipart part frames its own parts, and a part by position is sent as the caller supplies it, so the int64 leaves of either are converted, where a JSON payload carries them, by the part codecs `request_slot_codecs` plans instead.
 pub(super) fn form_field_encodes_int64(field: &FormFieldPlan) -> bool {
-    field.serialization.content_media().is_some_and(|media| {
-        media
-            .payloads
-            .iter()
-            .all(|payload| *payload == PayloadKind::Json)
-    })
+    field.nested.is_none()
+        && field.position == PartPosition::ByName
+        && field.serialization.content_media().is_some_and(|media| {
+            media
+                .payloads
+                .iter()
+                .all(|payload| *payload == PayloadKind::Json)
+        })
+}
+
+/// Whether a field sends JSON under some media and another payload under another: a part sent by its value, or one whose media list JSON beside text or bytes.
+pub(super) fn mixes_json_and_non_json(field: &FormFieldPlan) -> bool {
+    matches!(field.serialization, FieldSerializationPlan::ByValue { .. })
+        || field.serialization.content_media().is_some_and(|media| {
+            media.payloads.contains(&PayloadKind::Json)
+                && media
+                    .payloads
+                    .iter()
+                    .any(|payload| *payload != PayloadKind::Json)
+        })
+}
+
+/// Whether a part's or an item's value reaches an int64 and nothing else a codec converts, so its own codec writes the exact digits; one that reaches a date/time transform too is refused instead (OASTS4302).
+pub(super) fn slot_encodes_int64(model: &EmissionModel<'_>, schema: &SchemaNode) -> bool {
+    model
+        .transform_facts()
+        .reaches_kind(schema, TransformKind::IntegerBigInt)
+        && !reaches_non_integer_transform(model, schema)
+}
+
+/// Whether the items of an OpenAPI 3.2 sequential request body are converted one by one before they are framed: a JSON Lines or JSON text sequence item, or an event's JSON data, that `slot_encodes_int64` holds for.
+pub(crate) fn request_items_encode_int64(
+    model: &EmissionModel<'_>,
+    kind: SequenceKind,
+    schema: &SchemaNode,
+) -> bool {
+    matches!(
+        kind,
+        SequenceKind::JsonLines | SequenceKind::JsonSeq | SequenceKind::SseJson
+    ) && slot_encodes_int64(model, schema)
+}
+
+/// The axis a sequential request body's items are typed on: the application axis where `request_items_encode_int64` converts them, and otherwise the wire axis, since nothing converts them.
+pub(crate) fn request_items_axis(
+    model: &EmissionModel<'_>,
+    kind: SequenceKind,
+    schema: &SchemaNode,
+) -> TypeAxis {
+    if request_items_encode_int64(model, kind, schema) {
+        TypeAxis::Application
+    } else {
+        TypeAxis::Wire
+    }
+}
+
+/// One request part or item codec, run by the runtime on a value just before `JSON.stringify` writes it.
+pub(super) struct SlotCodec<'plan> {
+    pub(super) slot: CodecSlot<'plan>,
+    /// The pair's application name, `{Stem}InputPart{k}`, `{Stem}InputItem{k}` or `{Stem}InputEvent{k}`; the codec is `encode{name}` and the wire twin `{name}Wire`.
+    pub(super) name: String,
+    /// The schema the codec converts, which an item of a field repeated by name may resolve through a component.
+    pub(super) schema: SchemaNode,
+    /// Where a failed conversion points when no leaf names a position.
+    pub(super) source: &'plan SourceRef,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum CodecSlot<'plan> {
+    /// A part: a field by name, a slot by position or a stream's slot, at any depth of nesting. Its codec runs on the part body when the part is sent as JSON, one item of a field repeated by name.
+    Part(&'plan FormFieldPlan),
+    /// A sequential body's items: each item of a JSON Lines or JSON text sequence body, or each event's data.
+    Items(&'plan StreamItems),
+}
+
+impl SlotCodec<'_> {
+    /// Whether this is the codec of `field`, the very plan the descriptor writer is at.
+    pub(super) fn converts_part(&self, field: &FormFieldPlan) -> bool {
+        matches!(self.slot, CodecSlot::Part(planned) if std::ptr::eq(planned, field))
+    }
+
+    /// Whether this is the codec of `items`, the very plan the descriptor writer is at.
+    pub(super) fn converts_items(&self, items: &StreamItems) -> bool {
+        matches!(self.slot, CodecSlot::Items(planned) if std::ptr::eq(planned, items))
+    }
+}
+
+/// The part and item codecs of an operation's request body, in plan order, content-type-discriminated arms included; `k` counts from 0 per noun, so the names are deterministic and arms cannot collide.
+/// A field by name converts through the operation encoder unless it mixes JSON with another payload (`mixes_json_and_non_json`), where only its JSON payload converts. A part by position, a stream's part and every part of a nested multipart part get a codec wherever they can be sent as JSON.
+/// The client module declares each pair and names its codec in the descriptor, and the transform module exports the codec, both from this one plan, so the two cannot disagree.
+pub(super) fn request_slot_codecs<'plan>(
+    model: &EmissionModel<'_>,
+    plan: &'plan OperationPlan,
+    stem: &str,
+) -> Vec<SlotCodec<'plan>> {
+    let mut planner = SlotCodecPlanner {
+        model,
+        stem,
+        codecs: Vec::new(),
+        parts: 0,
+        items: 0,
+        events: 0,
+    };
+    if model.transform_facts().enabled()
+        && let Some(body) = &plan.body_plan
+    {
+        planner.body(body);
+    }
+    planner.codecs
+}
+
+struct SlotCodecPlanner<'model, 'input, 'plan, 'stem> {
+    model: &'model EmissionModel<'input>,
+    stem: &'stem str,
+    codecs: Vec<SlotCodec<'plan>>,
+    parts: usize,
+    items: usize,
+    events: usize,
+}
+
+impl<'plan> SlotCodecPlanner<'_, '_, 'plan, '_> {
+    fn body(&mut self, plan: &'plan BodyPlan) {
+        match plan {
+            BodyPlan::Multipart { fields, .. } => {
+                for field in fields {
+                    if field.nested.is_some() || mixes_json_and_non_json(field) {
+                        self.part(field);
+                    }
+                }
+            }
+            BodyPlan::PositionalMultipart { parts, .. } => self.positional(parts),
+            BodyPlan::MultipartSequence { part, .. } => self.part(&part.value),
+            BodyPlan::TopLevelStream {
+                items: Some(items),
+                source,
+                ..
+            }
+            | BodyPlan::Sequence { items, source, .. } => {
+                if request_items_encode_int64(self.model, items.kind, &items.schema) {
+                    let (noun, count) = if items.kind == SequenceKind::SseJson {
+                        ("Event", &mut self.events)
+                    } else {
+                        ("Item", &mut self.items)
+                    };
+                    let name = format!("{}Input{noun}{count}", self.stem);
+                    *count += 1;
+                    self.codecs.push(SlotCodec {
+                        slot: CodecSlot::Items(items),
+                        name,
+                        schema: items.schema.clone(),
+                        source,
+                    });
+                }
+            }
+            BodyPlan::ContentTypeDiscriminated { arms, .. } => {
+                for arm in arms {
+                    self.body(&arm.plan);
+                }
+            }
+            BodyPlan::Json { .. }
+            | BodyPlan::TopLevelText { .. }
+            | BodyPlan::TopLevelBinary { .. }
+            | BodyPlan::TopLevelStream { items: None, .. }
+            | BodyPlan::FormUrlencoded { .. } => {}
+        }
+    }
+
+    fn positional(&mut self, parts: &'plan PositionalPartsPlan) {
+        for part in parts.prefix.iter().chain(&parts.rest) {
+            self.part(&part.value);
+        }
+    }
+
+    /// A part the operation encoder does not convert: its own parts where it nests a multipart body, and otherwise its value where it can be sent as JSON.
+    fn part(&mut self, field: &'plan FormFieldPlan) {
+        match &field.nested {
+            Some(NestedPartsPlan::Positional(parts)) => return self.positional(parts),
+            Some(NestedPartsPlan::Named(fields)) => {
+                for field in fields {
+                    self.part(field);
+                }
+                return;
+            }
+            None => {}
+        }
+        let takes_json = match &field.serialization {
+            FieldSerializationPlan::ByValue { .. } => true,
+            FieldSerializationPlan::Content { media, .. } => {
+                media.payloads.contains(&PayloadKind::Json)
+            }
+            FieldSerializationPlan::Style { .. } => false,
+        };
+        let schema = part_codec_schema(self.model, field);
+        if takes_json && slot_encodes_int64(self.model, schema) {
+            self.codecs.push(SlotCodec {
+                slot: CodecSlot::Part(field),
+                name: format!("{}InputPart{}", self.stem, self.parts),
+                schema: schema.clone(),
+                source: &field.source,
+            });
+            self.parts += 1;
+        }
+    }
+}
+
+/// The schema one part of a field carries: an item of a field repeated by name, which the runtime splits into one part per item, and the field's own schema otherwise.
+fn part_codec_schema<'a>(model: &'a EmissionModel<'_>, field: &'a FormFieldPlan) -> &'a SchemaNode {
+    match field.position {
+        PartPosition::ByName => {
+            schema_array_items(model, &field.schema, &mut HashSet::new()).unwrap_or(&field.schema)
+        }
+        PartPosition::ByPosition => &field.schema,
+    }
 }
 
 fn response_transform_bindings(
@@ -2655,6 +2890,7 @@ fn client_declarations(
     operation_type_names: &BTreeSet<String>,
     transforming: bool,
     conversions: &[ResponseConversion],
+    slot_codecs: &[SlotCodec<'_>],
 ) -> BTreeSet<String> {
     let mut declared = BTreeSet::from([
         format!("{stem}Input"),
@@ -2684,6 +2920,10 @@ fn client_declarations(
                 declared.insert(entry.name.clone());
             }
         }
+    }
+    for codec in slot_codecs {
+        declared.insert(format!("{}Wire", codec.name));
+        declared.insert(codec.name.clone());
     }
     declared.extend(operation_type_names.iter().cloned());
     declared
@@ -2879,7 +3119,7 @@ fn collect_body_imports(
                 collect_discriminated_body_imports(renderer, &arm.plan, axis, inline_json, imports);
             }
         }
-        // The items of an OpenAPI 3.2 sequential body render on the wire surface on either axis, because no conversion runs on them.
+        // The items of an OpenAPI 3.2 sequential body render on the same axis on either axis of the input: the application axis where their own codec converts them, and otherwise the wire axis, because no conversion runs on them.
         BodyPlan::TopLevelStream {
             items: Some(items), ..
         }
@@ -2887,7 +3127,7 @@ fn collect_body_imports(
             renderer.collect_operation_imports(
                 &items.schema,
                 TypePosition::Request,
-                TypeAxis::Wire,
+                request_items_axis(renderer.model, items.kind, &items.schema),
                 imports,
             );
         }
@@ -3999,6 +4239,37 @@ struct ResultArm {
 /// Declared here rather than in the types artifact because a discriminated entry's payload is only
 /// ever named by this module's own arms and by the codec that converts between them — the same
 /// reason the request surface's `{Stem}Input` pair lives here.
+/// The pair each part and item codec converts between, on the application axis and the wire axis, rendered from the slot's value as the input renders it.
+fn render_slot_codec_pairs(renderer: &TypesEmitter<'_, '_>, codecs: &[SlotCodec<'_>]) -> String {
+    let mut output = String::new();
+    for codec in codecs {
+        for (declared, axis) in [
+            (codec.name.clone(), TypeAxis::Application),
+            (format!("{}Wire", codec.name), TypeAxis::Wire),
+        ] {
+            write_source_metadata(&mut output, codec.source, 0);
+            output.push_str("export type ");
+            output.push_str(&declared);
+            output.push_str(" = ");
+            output.push_str(&match codec.slot {
+                CodecSlot::Part(field) => field_value_input(
+                    renderer,
+                    PartSender::Client,
+                    field,
+                    Some(&codec.schema),
+                    axis,
+                    0,
+                ),
+                CodecSlot::Items(items) => {
+                    renderer.render_type(&items.schema, TypePosition::Request, axis, 0)
+                }
+            });
+            output.push_str(";\n\n");
+        }
+    }
+    output
+}
+
 fn render_entry_payload_pairs(
     renderer: &TypesEmitter<'_, '_>,
     plan: &OperationPlan,
@@ -4756,15 +5027,27 @@ fn successful_envelope_union(arms: &[ResultArm]) -> String {
     }
 }
 
+/// The generated functions a descriptor hands the runtime: each response stream's per-item check, each response conversion, and each request part or item codec.
+#[derive(Clone, Copy)]
+struct DescriptorHooks<'a, 'plan> {
+    event_checks: &'a [EventCheck],
+    response_transforms: &'a [ResponseTransform],
+    slot_codecs: &'a [SlotCodec<'plan>],
+}
+
 fn write_descriptor(
     output: &mut String,
     model: &EmissionModel<'_>,
     operation: &Operation,
     plan: &OperationPlan,
     allocated_name: &str,
-    event_checks: &[EventCheck],
-    response_transforms: &[ResponseTransform],
+    hooks: DescriptorHooks<'_, '_>,
 ) {
+    let DescriptorHooks {
+        event_checks,
+        response_transforms,
+        slot_codecs,
+    } = hooks;
     output.push_str("const descriptor: OperationDescriptor = {\n  operationId: ");
     output.push_str(&render_ts_string(
         operation.operation_id.as_deref().unwrap_or(allocated_name),
@@ -4845,7 +5128,7 @@ fn write_descriptor(
         if optional {
             output.push_str("optionalBody(");
         }
-        write_body_descriptor(output, model, body, 2);
+        write_body_descriptor(output, model, body, 2, slot_codecs);
         if optional {
             output.push(')');
         }
@@ -5346,6 +5629,7 @@ fn write_body_descriptor(
     model: &EmissionModel<'_>,
     plan: &BodyPlan,
     indent: usize,
+    codecs: &[SlotCodec<'_>],
 ) {
     match plan {
         BodyPlan::Json { media, .. }
@@ -5366,6 +5650,10 @@ fn write_body_descriptor(
             output.push_str(&render_ts_string(media));
             output.push_str(", ");
             output.push_str(sequence_encoder(items.kind).1);
+            if let Some(codec) = codecs.iter().find(|codec| codec.converts_items(items)) {
+                output.push_str(", encode");
+                output.push_str(&codec.name);
+            }
             output.push(')');
         }
         BodyPlan::FormUrlencoded { media, fields, .. } => {
@@ -5380,7 +5668,7 @@ fn write_body_descriptor(
             output.push_str("multipartBody([\n");
             for field in fields {
                 push_indent(output, indent + 2);
-                write_multipart_field(output, model, field);
+                write_multipart_field(output, model, field, codecs);
                 output.push_str(",\n");
             }
             push_indent(output, indent);
@@ -5398,7 +5686,7 @@ fn write_body_descriptor(
             output.push_str("prefix: [\n");
             for part in &parts.prefix {
                 push_indent(output, indent + 4);
-                write_positional_part(output, model, part);
+                write_positional_part(output, model, part, codecs);
                 output.push_str(",\n");
             }
             push_indent(output, indent + 2);
@@ -5406,7 +5694,7 @@ fn write_body_descriptor(
             push_indent(output, indent + 2);
             output.push_str("rest: ");
             match &parts.rest {
-                Some(rest) => write_positional_part(output, model, rest),
+                Some(rest) => write_positional_part(output, model, rest, codecs),
                 None => output.push_str("null"),
             }
             output.push_str(",\n");
@@ -5423,7 +5711,7 @@ fn write_body_descriptor(
             output.push_str("multipartStreamBody(");
             output.push_str(&render_ts_string(media));
             output.push_str(", ");
-            write_positional_part(output, model, part);
+            write_positional_part(output, model, part, codecs);
             output.push_str(", ");
             output.push_str(sequence_encoder(SequenceKind::Multipart).1);
             output.push(')');
@@ -5435,7 +5723,7 @@ fn write_body_descriptor(
                 output.push('[');
                 output.push_str(&render_ts_string(&arm.media));
                 output.push_str(", ");
-                write_body_descriptor(output, model, &arm.plan, indent + 2);
+                write_body_descriptor(output, model, &arm.plan, indent + 2, codecs);
                 output.push_str("],\n");
             }
             push_indent(output, indent);
@@ -5540,7 +5828,12 @@ fn write_simple_body(output: &mut String, encoder: &str, media: &str) {
 }
 
 /// One multipart field descriptor, on one line.
-fn write_multipart_field(output: &mut String, model: &EmissionModel<'_>, field: &FormFieldPlan) {
+fn write_multipart_field(
+    output: &mut String,
+    model: &EmissionModel<'_>,
+    field: &FormFieldPlan,
+    codecs: &[SlotCodec<'_>],
+) {
     output.push_str("{ name: ");
     output.push_str(&render_ts_string(&field.name));
     output.push_str(", required: ");
@@ -5566,12 +5859,26 @@ fn write_multipart_field(output: &mut String, model: &EmissionModel<'_>, field: 
     } else {
         "false"
     });
-    write_nested_parts(output, model, field);
+    write_nested_parts(output, model, field, codecs);
+    write_part_encode(output, field, codecs);
     output.push_str(" }");
 }
 
+/// The `encode` member of a part whose own codec `codecs` plans, after every other member; any other part renders none.
+fn write_part_encode(output: &mut String, field: &FormFieldPlan, codecs: &[SlotCodec<'_>]) {
+    if let Some(codec) = codecs.iter().find(|codec| codec.converts_part(field)) {
+        output.push_str(", encode: encode");
+        output.push_str(&codec.name);
+    }
+}
+
 /// A nested multipart part's `nested` member: the positional plan or the field list its own body is framed from, on one line.
-fn write_nested_parts(output: &mut String, model: &EmissionModel<'_>, field: &FormFieldPlan) {
+fn write_nested_parts(
+    output: &mut String,
+    model: &EmissionModel<'_>,
+    field: &FormFieldPlan,
+    codecs: &[SlotCodec<'_>],
+) {
     match field.nested.as_ref() {
         None => {}
         Some(NestedPartsPlan::Positional(parts)) => {
@@ -5580,11 +5887,11 @@ fn write_nested_parts(output: &mut String, model: &EmissionModel<'_>, field: &Fo
                 if index > 0 {
                     output.push_str(", ");
                 }
-                write_positional_part(output, model, part);
+                write_positional_part(output, model, part, codecs);
             }
             output.push_str("], rest: ");
             match &parts.rest {
-                Some(rest) => write_positional_part(output, model, rest),
+                Some(rest) => write_positional_part(output, model, rest, codecs),
                 None => output.push_str("null"),
             }
             output.push_str(", required: ");
@@ -5597,18 +5904,19 @@ fn write_nested_parts(output: &mut String, model: &EmissionModel<'_>, field: &Fo
                 if index > 0 {
                     output.push_str(", ");
                 }
-                write_multipart_field(output, model, nested);
+                write_multipart_field(output, model, nested, codecs);
             }
             output.push(']');
         }
     }
 }
 
-/// One part descriptor of a body encoded by position, on one line.
+/// One part descriptor of a body encoded by position, on one line, with the `encode` member of each part `codecs` plans a codec for; a response stream's part, which MSW writes, passes none.
 pub(super) fn write_positional_part(
     output: &mut String,
     model: &EmissionModel<'_>,
     part: &PositionalPartPlan,
+    codecs: &[SlotCodec<'_>],
 ) {
     write_part_naming(output, &part.naming);
     output.push_str(", payload: ");
@@ -5625,7 +5933,8 @@ pub(super) fn write_positional_part(
     if part.value.wrapper.filename {
         output.push_str(", filename: true");
     }
-    write_nested_parts(output, model, &part.value);
+    write_nested_parts(output, model, &part.value, codecs);
+    write_part_encode(output, &part.value, codecs);
     output.push_str(" }");
 }
 
@@ -9558,7 +9867,7 @@ mod tests {
             assert!(import_text.is_empty(), "{import_text}");
         }
         let mut descriptor = String::new();
-        write_body_descriptor(&mut descriptor, &model, &body, 2);
+        write_body_descriptor(&mut descriptor, &model, &body, 2, &[]);
         assert!(descriptor.contains("discriminatedBody("));
         assert!(descriptor.contains("urlencodedBody(\"application/x-www-form-urlencoded\", ["));
         // The runtime multipart field plan carries no Content-Transfer-Encoding, so the descriptor
@@ -9732,8 +10041,11 @@ mod tests {
             &analyzed.ir.operations[0],
             &plan,
             "descriptorProbe",
-            &[],
-            &[],
+            DescriptorHooks {
+                event_checks: &[],
+                response_transforms: &[],
+                slot_codecs: &[],
+            },
         );
         assert!(output.contains("allowReserved: true"));
         assert!(output.contains("bodyless: true"));

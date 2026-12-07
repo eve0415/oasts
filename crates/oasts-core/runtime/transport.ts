@@ -1,5 +1,6 @@
 // Relative `.ts` import suffixes are contractual: the Rust embedding engine rewrites them to the configured emit extension.
 import {
+  TransformError,
   unwrap,
   type RequestPhaseFailure,
   type ResponseMeta,
@@ -200,12 +201,21 @@ type MultipartNestedContent = {
 
 export type NestedMultipartPlan = PositionalMultipartPlan | readonly MultipartFieldPlan[];
 
+// A part's or an item's codec, run on its value before `JSON.stringify` writes it. The declaration lives on a method, so its parameter is compared bivariantly: a generated codec names the application type of the slot it converts, while the encoder hands it the caller's value as `unknown`.
+type ValueEncoderHost = {
+  encode(value: unknown): unknown;
+};
+
+export type ValueEncoder = ValueEncoderHost['encode'];
+
 export type MultipartFieldPlan = {
   readonly name: string;
   readonly required: boolean;
   readonly repeated: boolean;
   readonly wrapper: boolean;
   readonly filename: boolean;
+  // Present where the part's value reaches an int64 and the part can be sent as JSON: run on the part body only when the chosen payload is JSON, so a value sent as text keeps its digits as `String` writes them.
+  readonly encode?: ValueEncoder;
 } & (MultipartValueContent | MultipartNestedContent);
 
 export type PositionalPartPlan = {
@@ -216,6 +226,8 @@ export type PositionalPartPlan = {
   readonly headers?: readonly { readonly name: string; readonly required: boolean }[];
   // Whether a named or caller-named binary part sends a filename, as a multipart field does.
   readonly filename?: boolean;
+  // Present where the part's value reaches an int64 and the part can be sent as JSON, as a multipart field's is.
+  readonly encode?: ValueEncoder;
 } & (MultipartValueContent | MultipartNestedContent);
 
 // One part per item of the caller's array, in order: `prefix[i]` for the leading items, then `rest` for every later one, or no later item when it is null.
@@ -1035,7 +1047,11 @@ function hasNonFiniteNumber(value: ParamValue): boolean {
   return (Array.isArray(value) ? value : Object.values(value)).some(isNonFiniteNumber);
 }
 
+// A part or item codec reports a value it cannot convert as the whole-input codec does, so a body it fails while it is still being encoded is a `request-transform` result.
 function encodeFailure(cause: unknown): RequestPhaseFailure {
+  if (cause instanceof TransformError) {
+    return { outcome: 'request-transform', ok: false, error: cause };
+  }
   const message = cause instanceof Error ? cause.message : 'request encoding failed';
   return { outcome: 'request-encode', ok: false, message, cause };
 }
@@ -1707,7 +1723,7 @@ async function multipartPart(plan: MultipartFieldPlan, value: unknown): Promise<
   const content =
     plan.payload === 'multipart'
       ? await nestedMultipartContent(plan, body)
-      : await valueMultipartContent(plan.payloads, multipartMedia(plan, wrapper?.contentType, body), body, `multipart field ${plan.name}`);
+      : await valueMultipartContent(plan.payloads, multipartMedia(plan, wrapper?.contentType, body), body, `multipart field ${plan.name}`, plan.encode);
   const filename = plan.filename ? selectedFilename ?? blobFilename(body) : undefined;
   return {
     name: plan.name,
@@ -1717,14 +1733,17 @@ async function multipartPart(plan: MultipartFieldPlan, value: unknown): Promise<
   };
 }
 
+// The part's codec runs once its media is chosen, and only on a JSON payload: a value its media sends as text keeps the digits `String` writes for a `bigint`.
 async function valueMultipartContent(
   payloads: MultipartValueContent['payloads'],
   media: { readonly contentType: string | undefined; readonly payload: MultipartValueContent['payload'] },
   body: unknown,
   label: string,
+  encode: ValueEncoder | undefined,
 ): Promise<{ readonly payload: Uint8Array; readonly contentType: string | undefined }> {
   refuseUploadUnderMixedJson(payloads, media.payload, body, label);
-  return { payload: await multipartPayload(media.payload, body), contentType: media.contentType };
+  const value = media.payload === 'json' && encode !== undefined ? encode(body) : body;
+  return { payload: await multipartPayload(media.payload, value), contentType: media.contentType };
 }
 
 // The nested body is framed first, so its bytes are the outer part's payload and the outer boundary is chosen over them, its collision check included. A `boundary` the document declares on the nested media type is dropped, and the nested body's own is sent instead.
@@ -1917,7 +1936,7 @@ async function positionalPartOf(
   const content =
     plan.payload === 'multipart'
       ? await nestedMultipartContent(plan, body)
-      : await valueMultipartContent(plan.payloads, positionalMedia(plan, wrapper?.contentType, body, label), body, label);
+      : await valueMultipartContent(plan.payloads, positionalMedia(plan, wrapper?.contentType, body, label), body, label, plan.encode);
   const headers = positionalHeaders(plan, wrapper?.headers, label);
   const filename =
     plan.filename === true
@@ -2086,8 +2105,12 @@ export function streamBody(contentType: string): BodyEncoder {
 }
 
 // The encoder's declaration lives on a method, so its parameter is compared bivariantly: the body arrives here as any iterable, while an encoder such as `encodeSseEvents` names the item type it frames.
+// `item` is the item's codec, which the encoder runs on each item, or on each event's data, before it writes it as JSON.
 type SequenceBodyEncoderHost = {
-  encode(items: AsyncIterable<unknown> | Iterable<unknown>): ReadableStream<Uint8Array>;
+  encode(
+    items: AsyncIterable<unknown> | Iterable<unknown>,
+    item?: ValueEncoder,
+  ): ReadableStream<Uint8Array>;
 };
 
 export type SequenceBodyEncoder = SequenceBodyEncoderHost['encode'];
@@ -2156,12 +2179,16 @@ function closableItems(input: AsyncIterable<unknown> | Iterable<unknown>): Closa
   return { items: { [Symbol.asyncIterator]: () => iterator }, close };
 }
 
-// Each item is taken and framed only as the stream is read, which is normally fetch sending it, so like `streamBody` no per-item validation or transform runs here.
-// A framing failure therefore errors the body fetch is reading, and surfaces as fetch's own rejection, which the result reports as a network failure.
+// Each item is taken and framed only as the stream is read, which is normally fetch sending it, so like `streamBody` no per-item validation runs here, and the only per-item transform is the `item` codec the encoder runs on an item an int64 reaches.
+// A framing or codec failure therefore errors the body fetch is reading, and surfaces as fetch's own rejection, which the result reports as a network failure.
 // A call that ends before fetch resolves closes the caller's source through `release`, so a generator's own cleanup runs.
 // A `ReadableStream` is taken as bytes the caller already framed, which is checked first because a stream is itself async-iterable, and it stays the caller's to cancel.
 /** A sequential request body (JSON Lines, JSON text sequence or event stream) under the declared media type. */
-export function iterableBody(contentType: string, encode: SequenceBodyEncoder): BodyEncoder {
+export function iterableBody(
+  contentType: string,
+  encode: SequenceBodyEncoder,
+  item?: ValueEncoder,
+): BodyEncoder {
   return (input) => {
     assertBodyPresent(input);
     if (input instanceof ReadableStream) {
@@ -2172,7 +2199,7 @@ export function iterableBody(contentType: string, encode: SequenceBodyEncoder): 
     }
     const source = closableItems(input);
     return Promise.resolve({
-      body: encode(source.items),
+      body: encode(source.items, item),
       contentType,
       duplex: 'half',
       release: (): void => {
