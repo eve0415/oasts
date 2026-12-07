@@ -58,6 +58,44 @@ pub fn render_number_value(number: &Number) -> String {
         .map_or_else(|| number.to_string(), render_number)
 }
 
+/// The exact decimal digits of a JSON number that is an integer within int64 magnitude (at most 19
+/// digits), read from its source text so a bound past 2^53 keeps every digit. `None` for a fraction
+/// or a magnitude beyond 19 digits; callers then compare through the binary64 value, which is exact
+/// for the int64 values a comparison can meet.
+#[must_use]
+pub fn int64_bound_digits(number: &Number) -> Option<String> {
+    let raw = number.to_string();
+    let (negative, unsigned) = raw
+        .strip_prefix('-')
+        .map_or((false, raw.as_str()), |rest| (true, rest));
+    let parts = DecimalParts::parse(unsigned);
+    let significant = parts.digits.trim_start_matches('0');
+    if significant.is_empty() {
+        return Some("0".to_owned());
+    }
+    let leading = i64::try_from(parts.digits.len() - significant.len()).ok()?;
+    let integer_length = usize::try_from(i64::from(parts.point) - leading).ok()?;
+    if integer_length == 0 || integer_length > 19 {
+        return None;
+    }
+    let mut digits = if integer_length >= significant.len() {
+        format!(
+            "{significant}{}",
+            "0".repeat(integer_length - significant.len())
+        )
+    } else {
+        let (integer, fraction) = significant.split_at(integer_length);
+        if fraction.bytes().any(|digit| digit != b'0') {
+            return None;
+        }
+        integer.to_owned()
+    };
+    if negative {
+        digits.insert(0, '-');
+    }
+    Some(digits)
+}
+
 struct DecimalParts {
     digits: String,
     point: i32,
@@ -68,8 +106,12 @@ impl DecimalParts {
         let (mantissa, exponent) =
             raw.split_once(['e', 'E'])
                 .map_or((raw, 0), |(mantissa, exponent)| {
-                    let parsed = exponent.parse::<i32>().unwrap_or(0);
-                    (mantissa, parsed)
+                    let saturated = if exponent.starts_with('-') {
+                        i32::MIN
+                    } else {
+                        i32::MAX
+                    };
+                    (mantissa, exponent.parse::<i32>().unwrap_or(saturated))
                 });
         let decimal_index = mantissa.find('.').unwrap_or(mantissa.len());
         let digits = mantissa
@@ -133,7 +175,7 @@ impl DecimalParts {
 mod tests {
     use serde_json::{Value, json};
 
-    use super::{DecimalParts, first_number_outside_binary64, render_number};
+    use super::{DecimalParts, first_number_outside_binary64, int64_bound_digits, render_number};
 
     #[test]
     fn finds_first_number_outside_binary64_in_value_trees() {
@@ -191,5 +233,37 @@ mod tests {
             point: 9,
         };
         assert_eq!(parts.scientific(), "1.2e+8");
+    }
+
+    #[test]
+    fn int64_bound_digits_keeps_every_digit_of_an_integral_literal() {
+        let vectors = [
+            ("9007199254740993", Some("9007199254740993")),
+            ("-9223372036854775808", Some("-9223372036854775808")),
+            ("9007199254740993.0", Some("9007199254740993")),
+            ("90071992547409930e-1", Some("9007199254740993")),
+            ("1e3", Some("1000")),
+            ("5.0", Some("5")),
+            ("0", Some("0")),
+            ("-0.0", Some("0")),
+            ("0e5", Some("0")),
+            ("9999999999999999999", Some("9999999999999999999")),
+            ("10000000000000000000", None),
+            ("1e19", None),
+            ("1e999", None),
+            ("1e99999999999", None),
+            ("1e-99999999999", None),
+            ("1.5", None),
+            ("9007199254740993.5", None),
+            ("0.5", None),
+            ("1e-3", None),
+        ];
+        for (raw, expected) in vectors {
+            let number = serde_json::from_str::<Value>(raw).expect("number literal");
+            let Value::Number(number) = number else {
+                unreachable!("{raw} is a number")
+            };
+            assert_eq!(int64_bound_digits(&number).as_deref(), expected, "{raw}");
+        }
     }
 }
