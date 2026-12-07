@@ -138,6 +138,8 @@ Under a renamed mapping, `tagged` is a compile-time claim with no runtime backin
 Conversion happens at the client boundary, so this one needs the client artifact enabled.
 `bigint` is also refused alongside the TanStack artifact, whose keys must stay JSON-serializable.
 
+A JSON Lines, JSON text sequence or server-sent events JSON request item that reaches an `int64` is typed with `bigint`, converted to its digits before it is framed, and so is the `id` of a server-sent events request event whose `data` is text: an `int64` `id` takes a `bigint`, which the encoder writes as its digits; see [int64 under `bigint`](/guides/streaming#int64-under-bigint).
+
 Where validation is on, an `int64` schema's integer bounds and `multipleOf` are checked as bigints too, so a bound past 2^53 compares exactly; see [Integer bounds under bigint](/artifacts/validation#integer-bounds-under-bigint).
 
 ### Dates

@@ -109,7 +109,7 @@ Nothing was successfully sent, or the failure happened before a response was mat
 | `network` | `cause: TypeError` | `fetch` rejected — DNS, TLS, connection refused |
 | `request-encode` | `message`, `cause?` | The input could not be serialized to the declared wire form |
 | `request-validation` | `issues` | [Validation](/artifacts/validation) rejected the request payload |
-| `request-transform` | `error: TransformError` | A `Date`/`Temporal` value the wire cannot represent — see [Dates](/guides/dates) |
+| `request-transform` | `error: TransformError` | A `Date`/`Temporal` value, or an `int64` in a buffered multipart part, that the wire cannot represent — see [Dates](/guides/dates) |
 | `request-middleware` | `cause` | Your `onRequest` [middleware](/guides/transport#middleware) threw |
 | `cookie-params-unsendable` | `names` | Cookie parameters the platform refuses to set on a request |
 
