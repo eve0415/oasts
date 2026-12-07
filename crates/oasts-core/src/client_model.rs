@@ -5355,14 +5355,21 @@ fn form_properties_diagnostic(media: &MediaType, error: FormPropertiesError) -> 
     match error {
         // A warning, not an error: the document is valid OpenAPI — `schema` is an optional field of
         // the Media Type Object — so refusing would reject a document that is merely underspecified.
-        // It still has to be said, because the encoder that comes out of it carries no fields and
-        // therefore sends an empty body.
+        // It still has to be said: a form encoder that comes out of it carries no fields and
+        // therefore sends an empty body, and another multipart type is not framed at all.
         FormPropertiesError::Unconstrained => source_diagnostic(
             CODE_FORM_SCHEMA_UNCONSTRAINED,
-            format!(
-                "request media '{}' declares no schema properties, so its encoder carries no fields and sends an empty body",
-                media.essence
-            ),
+            if media.essence.starts_with("multipart/") && media.essence != "multipart/form-data" {
+                format!(
+                    "request media '{}' declares no schema, or one that constrains nothing, so oasts frames no parts and sends the caller's bytes as the body",
+                    media.essence
+                )
+            } else {
+                format!(
+                    "request media '{}' declares no schema properties, so its encoder carries no fields and sends an empty body",
+                    media.essence
+                )
+            },
             &media.source,
             Severity::Warning,
         ),
@@ -15646,6 +15653,70 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn an_unconstrained_multipart_body_that_is_not_form_data_says_it_sends_the_callers_bytes() {
+        for version in ["3.0.3", "3.1.0", "3.2.0"] {
+            let mut document = operation_document(&[
+                ("mixed", json!({ "multipart/mixed": {} })),
+                ("range", json!({ "multipart/*": { "schema": {} } })),
+                ("formData", json!({ "multipart/form-data": {} })),
+                (
+                    "urlencoded",
+                    json!({ "application/x-www-form-urlencoded": {} }),
+                ),
+            ]);
+            document["openapi"] = json!(version);
+            let (bodies, diagnostics) = positional_bodies(&document);
+            assert!(
+                matches!(&bodies["mixed"], Some(BodyPlan::TopLevelBinary { .. })),
+                "{version}: {:#?}",
+                bodies["mixed"]
+            );
+            let range_arm = bodies["range"]
+                .as_ref()
+                .and_then(BodyPlan::discriminated_arms)
+                .map(|(arms, _)| arms[0].plan.clone());
+            assert!(
+                matches!(range_arm, Some(BodyPlan::TopLevelBinary { .. })),
+                "{version}: {range_arm:#?}"
+            );
+            assert_eq!(
+                diagnostics
+                    .iter()
+                    .filter(|(code, ..)| code == CODE_FORM_SCHEMA_UNCONSTRAINED)
+                    .map(|(_, severity, pointer, message)| (
+                        *severity,
+                        pointer.as_str(),
+                        message.as_str()
+                    ))
+                    .collect::<Vec<_>>(),
+                vec![
+                    (
+                        Severity::Warning,
+                        "/paths/~1mixed/post/requestBody/content/multipart~1mixed",
+                        "request media 'multipart/mixed' declares no schema, or one that constrains nothing, so oasts frames no parts and sends the caller's bytes as the body"
+                    ),
+                    (
+                        Severity::Warning,
+                        "/paths/~1range/post/requestBody/content/multipart~1*",
+                        "request media 'multipart/*' declares no schema, or one that constrains nothing, so oasts frames no parts and sends the caller's bytes as the body"
+                    ),
+                    (
+                        Severity::Warning,
+                        "/paths/~1formData/post/requestBody/content/multipart~1form-data",
+                        "request media 'multipart/form-data' declares no schema properties, so its encoder carries no fields and sends an empty body"
+                    ),
+                    (
+                        Severity::Warning,
+                        "/paths/~1urlencoded/post/requestBody/content/application~1x-www-form-urlencoded",
+                        "request media 'application/x-www-form-urlencoded' declares no schema properties, so its encoder carries no fields and sends an empty body"
+                    ),
+                ],
+                "{version}"
+            );
+        }
     }
 
     #[test]
