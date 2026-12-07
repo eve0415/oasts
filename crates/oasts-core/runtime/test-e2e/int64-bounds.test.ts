@@ -89,7 +89,7 @@ validation:
 const BOUND = 9_007_199_254_740_993n;
 
 // Each row is one property and the values it must accept (true) or reject (false), against the bound's exact value.
-const CASES: readonly (readonly [string, readonly (readonly [bigint, boolean])[]])[] = [
+const CASES = [
   [
     "min",
     [
@@ -140,7 +140,7 @@ const CASES: readonly (readonly [string, readonly (readonly [bigint, boolean])[]
       [3n, true],
     ],
   ],
-];
+] as const satisfies (readonly [string, readonly (readonly [bigint, boolean])[]])[];
 
 type Validate = (value: unknown) => unknown;
 

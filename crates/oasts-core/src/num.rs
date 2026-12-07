@@ -73,8 +73,8 @@ pub fn int64_bound_digits(number: &Number) -> Option<String> {
     if significant.is_empty() {
         return Some("0".to_owned());
     }
-    let leading = i64::try_from(parts.digits.len() - significant.len()).ok()?;
-    let integer_length = usize::try_from(i64::from(parts.point) - leading).ok()?;
+    let leading = parts.digits.len() - significant.len();
+    let integer_length = usize::try_from(parts.point).ok()?.checked_sub(leading)?;
     if integer_length == 0 || integer_length > 19 {
         return None;
     }
@@ -173,7 +173,7 @@ impl DecimalParts {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::{Value, json};
+    use serde_json::{Number, Value, json};
 
     use super::{DecimalParts, first_number_outside_binary64, int64_bound_digits, render_number};
 
@@ -243,6 +243,9 @@ mod tests {
             ("9007199254740993.0", Some("9007199254740993")),
             ("90071992547409930e-1", Some("9007199254740993")),
             ("1e3", Some("1000")),
+            ("1E+3", Some("1000")),
+            ("100e-2", Some("1")),
+            ("-0", Some("0")),
             ("5.0", Some("5")),
             ("0", Some("0")),
             ("-0.0", Some("0")),
@@ -256,13 +259,11 @@ mod tests {
             ("1.5", None),
             ("9007199254740993.5", None),
             ("0.5", None),
+            ("0.05", None),
             ("1e-3", None),
         ];
         for (raw, expected) in vectors {
-            let number = serde_json::from_str::<Value>(raw).expect("number literal");
-            let Value::Number(number) = number else {
-                unreachable!("{raw} is a number")
-            };
+            let number = serde_json::from_str::<Number>(raw).expect("number literal");
             assert_eq!(int64_bound_digits(&number).as_deref(), expected, "{raw}");
         }
     }
