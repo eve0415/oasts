@@ -2392,7 +2392,7 @@ fn positional_inhabitance(
     }
 }
 
-/// The diagnostics of a streamed item without the warnings about its nested bodies (OASTS5119, OASTS5121, OASTS5209), which a nested body inside a streamed item does not get: its failure ends the stream once it is read, which those warnings do not word.
+/// The diagnostics of a streamed response item without the warnings about its nested bodies (OASTS5119, OASTS5121, OASTS5209), which a nested body inside a streamed item does not get: its failure ends the stream once it is read, which those warnings do not word.
 fn without_nested_inhabitance(item: DiagnosticSink) -> impl Iterator<Item = Diagnostic> {
     item.into_vec().into_iter().filter(|diagnostic| {
         ![
@@ -2532,6 +2532,25 @@ fn diagnose_positional_inhabitance(
         &media.source,
         Severity::Warning,
     ));
+}
+
+/// Whether the parts of a top-level request body are framed one by one, which decides whether the nested bodies of those parts are warned about (OASTS5119, OASTS5121).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NestedScope {
+    /// No part is framed with its nested body as those warnings word it: a `+json` key planned as one JSON value frames no part, and a stream frames each part once it is read, whose failure ends the stream.
+    Unframed,
+    /// Every part is framed when the call encodes the body.
+    Framed,
+}
+
+impl NestedScope {
+    /// The scope of the parts of a body planned as `plan`; the planner decides it, so a body is diagnosed exactly as it is sent.
+    fn of(plan: &BodyPlan) -> Self {
+        match plan {
+            BodyPlan::Json { .. } | BodyPlan::MultipartSequence { .. } => Self::Unframed,
+            _ => Self::Framed,
+        }
+    }
 }
 
 /// Warns on the nested body of request part `label` (§4.15.2), framed under `nested`, that no call sending the part can send (OASTS5119) or whose every body the client can send its schema refuses (OASTS5121); nested parts are never validated, so the warning names what the encoder does, scoped to the calls that send the part.
@@ -5693,20 +5712,28 @@ fn diagnose_form_media(
                 prefix: Vec::new(),
                 rest: Some(slot),
             };
-            let mut item = DiagnosticSink::new();
-            diagnose_array_form_data(media, &slots, true, projector, deep_object, &mut item);
-            sink.extend(without_nested_inhabitance(item));
+            diagnose_array_form_data(
+                media,
+                &slots,
+                true,
+                NestedScope::Unframed,
+                projector,
+                deep_object,
+                sink,
+            );
         }
         return;
     }
+    let plan = body_plan_for_media(media, projector);
+    let nested = NestedScope::of(&plan);
     // A body encoded by position has no properties to name its parts by: array-modelled form data is diagnosed slot by slot, and the parts of any other multipart body by `diagnose_positional_media`.
     if let Some(slots) = positional_slots(media, projector) {
         // The parts are diagnosed as the body is planned: a form-data slot that names no part is refused (OASTS5106), so its body is never planned, and a `+json` key is planned as one JSON value, which frames no part.
-        if let BodyPlan::PositionalMultipart { parts, .. } = body_plan_for_media(media, projector) {
+        if let BodyPlan::PositionalMultipart { parts, .. } = plan {
             diagnose_positional_inhabitance(media, &parts, checks, projector, sink);
         }
         if media.essence == "multipart/form-data" {
-            diagnose_array_form_data(media, &slots, false, projector, deep_object, sink);
+            diagnose_array_form_data(media, &slots, false, nested, projector, deep_object, sink);
         }
         return;
     }
@@ -5738,6 +5765,7 @@ fn diagnose_form_media(
             },
             media,
             multipart,
+            nested,
             projector,
             deep_object,
             sink,
@@ -5759,6 +5787,7 @@ fn diagnose_form_field(
     field: &FormFieldDiagnosis<'_>,
     media: &MediaType,
     multipart: bool,
+    nested: NestedScope,
     projector: &PrimitiveDomainProjector<'_>,
     deep_object: DeepObjectEncoding,
     sink: &mut DiagnosticSink,
@@ -5941,6 +5970,7 @@ fn diagnose_form_field(
             encoding,
             (media.oas_version, framing),
             &format!("'{name}'"),
+            nested,
             projector,
             sink,
         );
@@ -5954,6 +5984,7 @@ fn diagnose_nested_part(
     encoding: Option<&EncodingObject>,
     part: (OasVersion, FieldFraming),
     label: &str,
+    scope: NestedScope,
     projector: &PrimitiveDomainProjector<'_>,
     sink: &mut DiagnosticSink,
 ) {
@@ -6017,10 +6048,19 @@ fn diagnose_nested_part(
                 report_ignored_nesting(source, NotNested::UnnamedItem(index), label, sink);
                 return;
             }
-            // The slots all name a part here, so the parts are always planned.
-            positional_parts_from(&nested, &slots, projector).inspect(|parts| {
-                diagnose_nested_inhabitance(&nested, parts, label, &source.source, projector, sink);
-            });
+            // The slots all name a part here, so the parts are always planned; a part the top-level body never frames is never framed with its nested body either.
+            if scope != NestedScope::Unframed {
+                positional_parts_from(&nested, &slots, projector).inspect(|parts| {
+                    diagnose_nested_inhabitance(
+                        &nested,
+                        parts,
+                        label,
+                        &source.source,
+                        projector,
+                        sink,
+                    );
+                });
+            }
             for (index, slot) in slots.indexed() {
                 if !form_data {
                     for skipped in part_headers(slot.encoding, projector).skipped {
@@ -6043,6 +6083,7 @@ fn diagnose_nested_part(
                         slot.encoding,
                         (version, FieldFraming::PerMedia),
                         &index.to_string(),
+                        scope,
                         projector,
                         sink,
                     );
@@ -6060,6 +6101,7 @@ fn diagnose_nested_part(
                         encoding.as_deref(),
                         (version, FieldFraming::PerMedia),
                         &label,
+                        scope,
                         projector,
                         sink,
                     );
@@ -6068,10 +6110,12 @@ fn diagnose_nested_part(
         }
         Err(reason) => match collect_form_properties(&nested.schema, projector) {
             Ok(properties) if form_data => {
-                if let Some((null, bound)) = required_null_field(
-                    &form_fields(&nested, FieldFraming::PerMedia, projector),
-                    projector,
-                ) {
+                if scope != NestedScope::Unframed
+                    && let Some((null, bound)) = required_null_field(
+                        &form_fields(&nested, FieldFraming::PerMedia, projector),
+                        projector,
+                    )
+                {
                     push_once(
                         sink,
                         source_diagnostic(
@@ -6097,6 +6141,7 @@ fn diagnose_nested_part(
                         encoding,
                         (version, FieldFraming::PerMedia),
                         &format!("'{}'", property.name),
+                        scope,
                         projector,
                         sink,
                     );
@@ -6122,6 +6167,7 @@ fn diagnose_array_form_data(
     media: &MediaType,
     slots: &PositionalSlots<'_>,
     stream: bool,
+    nested: NestedScope,
     projector: &PrimitiveDomainProjector<'_>,
     deep_object: DeepObjectEncoding,
     sink: &mut DiagnosticSink,
@@ -6215,6 +6261,7 @@ fn diagnose_array_form_data(
             },
             media,
             true,
+            nested,
             projector,
             deep_object,
             &mut slot_sink,
@@ -6243,15 +6290,14 @@ fn diagnose_positional_media(
                 prefix: Vec::new(),
                 rest: Some(slot),
             };
-            let mut item = DiagnosticSink::new();
             diagnose_positional_parts(
                 media,
                 &slots,
                 |_| STREAM_PART_LABEL.to_owned(),
+                NestedScope::Unframed,
                 projector,
-                &mut item,
+                sink,
             );
-            sink.extend(without_nested_inhabitance(item));
         }
         return;
     }
@@ -6280,7 +6326,14 @@ fn diagnose_positional_media(
     if media.essence == "multipart/form-data" {
         return;
     }
-    diagnose_positional_parts(media, &slots, |index| index.to_string(), projector, sink);
+    diagnose_positional_parts(
+        media,
+        &slots,
+        |index| index.to_string(),
+        NestedScope::of(&body_plan_for_media(media, projector)),
+        projector,
+        sink,
+    );
 }
 
 /// Diagnoses the parts of a multipart body other than `multipart/form-data` encoded by position or streamed: the part headers they never send (OASTS5115), and their nesting, each part named in a diagnostic by `label` of its index.
@@ -6288,6 +6341,7 @@ fn diagnose_positional_parts(
     media: &MediaType,
     slots: &PositionalSlots<'_>,
     label: impl Fn(usize) -> String,
+    nested: NestedScope,
     projector: &PrimitiveDomainProjector<'_>,
     sink: &mut DiagnosticSink,
 ) {
@@ -6320,6 +6374,7 @@ fn diagnose_positional_parts(
             slot.encoding,
             (media.oas_version, FieldFraming::PerMedia),
             &label(index),
+            nested,
             projector,
             sink,
         );
@@ -18036,6 +18091,90 @@ mod tests {
                     CODE_MULTIPART_BODY_UNSENDABLE,
                     &at("mixedNull", "multipart~1mixed"),
                     "request body media 'multipart/mixed' is encoded by position but part 0 admits only null, which the client never sends as a part, and every body needs part 0 (one per prefixItems entry, each required here), so every call with this body fails with outcome \"request-encode\"",
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_multipart_json_key_planned_as_one_json_value_gets_no_nested_body_warning() {
+        // A `+json` key is sent as one JSON value, so a nested body under one of its parts is never framed either; the same parts under a key that frames them warn.
+        // A by-name `encoding` on a `+json` key is ignored before it is planned (OASTS2126), so its nested bodies are never diagnosed.
+        let text = json!({ "contentType": "text/plain" });
+        let null_slot = json!({ "type": "array", "prefixItems": [{ "type": "null" }] });
+        let count =
+            json!({ "type": "array", "items": { "type": "string" }, "minItems": 4, "maxItems": 2 });
+        let null_form = json!({ "type": "object", "required": ["a"], "properties": { "a": { "type": "null" } } });
+        let positional = |media: &str| {
+            json!({ media: {
+                "schema": { "type": "array", "prefixItems": [null_slot, count, null_form] },
+                "prefixEncoding": [
+                    { "contentType": "multipart/mixed", "prefixEncoding": [text] },
+                    { "contentType": "multipart/mixed", "itemEncoding": text },
+                    { "contentType": "multipart/form-data", "encoding": { "a": {} } }
+                ]
+            } })
+        };
+        let named = |media: &str| {
+            json!({ media: {
+                "schema": {
+                    "type": "object",
+                    "required": ["n", "f"],
+                    "properties": {
+                        "n": null_slot,
+                        "f": null_form
+                    }
+                },
+                "encoding": {
+                    "n": { "contentType": "multipart/mixed", "prefixEncoding": [text] },
+                    "f": { "contentType": "multipart/form-data", "encoding": { "a": {} } }
+                }
+            } })
+        };
+        let operations = [
+            ("jsonPositional", positional("multipart/mixed+json")),
+            ("jsonFormPositional", positional("multipart/form-data+json")),
+            ("jsonNamed", named("multipart/form-data+json")),
+            ("mixedPositional", positional("multipart/mixed")),
+            ("formNamed", named("multipart/form-data")),
+            (
+                "jsonStream",
+                json!({ "multipart/mixed+json": { "itemSchema": { "type": "null" }, "itemEncoding": text } }),
+            ),
+        ];
+        let at = |id: &str, rest: &str| format!("/paths/~1{id}/post/requestBody/content/{rest}");
+        assert_eq!(
+            inhabitance_warnings(&operation_document(&operations)),
+            vec![
+                warning(
+                    CODE_MULTIPART_BODY_UNSENDABLE,
+                    &at("formNamed", "multipart~1form-data/encoding/f"),
+                    "the nested 'multipart/form-data' body of multipart part 'f' requires part 'a', whose value admits only null, which the client never sends as a part, so every call that sends part 'f' fails with outcome \"request-encode\"",
+                ),
+                warning(
+                    CODE_MULTIPART_BODY_UNSENDABLE,
+                    &at("formNamed", "multipart~1form-data/encoding/n"),
+                    "the nested 'multipart/mixed' body of multipart part 'n' is encoded by position but part 0 admits only null, which the client never sends as a part, and every nested body needs part 0 (one per prefixItems entry, each required here), so every call that sends part 'n' fails with outcome \"request-encode\"",
+                ),
+                warning(
+                    CODE_MULTIPART_BODY_UNSENDABLE,
+                    &at("jsonStream", "multipart~1mixed+json"),
+                    "request body media 'multipart/mixed+json' streams its parts by itemSchema but its item schema admits only null, which the client never sends as a part, and a multipart body carries at least one part (RFC 2046 §5.1.1), so every call with this body fails with outcome \"network\" once its stream is read",
+                ),
+                warning(
+                    CODE_MULTIPART_BODY_UNSENDABLE,
+                    &at("mixedPositional", "multipart~1mixed/prefixEncoding/0"),
+                    "the nested 'multipart/mixed' body of multipart part 0 is encoded by position but part 0 admits only null, which the client never sends as a part, and every nested body needs part 0 (one per prefixItems entry, each required here), so every call that sends part 0 fails with outcome \"request-encode\"",
+                ),
+                warning(
+                    CODE_POSITIONAL_BODY_UNSATISFIABLE,
+                    &at("mixedPositional", "multipart~1mixed/prefixEncoding/1"),
+                    "the nested 'multipart/mixed' body of multipart part 1 is encoded by position but no body the client can send satisfies its schema: it needs at least 4 parts (minItems) and takes at most 2 (maxItems), and nested parts are not validated, so every call that sends part 1 sends a nested body its schema refuses",
+                ),
+                warning(
+                    CODE_MULTIPART_BODY_UNSENDABLE,
+                    &at("mixedPositional", "multipart~1mixed/prefixEncoding/2"),
+                    "the nested 'multipart/form-data' body of multipart part 2 requires part 'a', whose value admits only null, which the client never sends as a part, so every call that sends part 2 fails with outcome \"request-encode\"",
                 ),
             ]
         );
