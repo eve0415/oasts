@@ -9432,7 +9432,7 @@ components:
     }
 
     #[test]
-    fn a_typeless_enum_part_keeps_its_text_payload_under_a_declared_media_that_is_not_text() {
+    fn a_typeless_enum_part_keeps_the_plan_its_media_give_it_under_every_declared_media() {
         let document = r#"
 openapi: 3.2.0
 info: { title: Typeless enum parts, version: 1.0.0 }
@@ -9448,12 +9448,16 @@ paths:
               type: object
               properties:
                 choice: { $ref: '#/components/schemas/Choice' }
+                text: { $ref: '#/components/schemas/Choice' }
                 listed: { $ref: '#/components/schemas/Choice' }
-                union: { anyOf: [{ $ref: '#/components/schemas/Obj' }, { type: array, items: { type: integer } }] }
+                union: { $ref: '#/components/schemas/Union' }
+                unionText: { $ref: '#/components/schemas/Union' }
             encoding:
               choice: { contentType: image/png }
+              text: { contentType: text/plain }
               listed: { contentType: "text/plain, image/png" }
               union: { contentType: image/png }
+              unionText: { contentType: text/plain }
       responses: { "204": { description: ok } }
   /upload:
     post:
@@ -9465,6 +9469,16 @@ paths:
             itemSchema: { $ref: '#/components/schemas/Choice' }
             itemEncoding: { contentType: image/png }
       responses: { "204": { description: ok } }
+  /upload-text:
+    post:
+      operationId: uploadText
+      requestBody:
+        required: true
+        content:
+          multipart/mixed:
+            itemSchema: { $ref: '#/components/schemas/Choice' }
+            itemEncoding: { contentType: text/plain }
+      responses: { "204": { description: ok } }
   /stream:
     get:
       operationId: streamParts
@@ -9475,26 +9489,43 @@ paths:
             multipart/mixed:
               itemSchema: { $ref: '#/components/schemas/Choice' }
               itemEncoding: { contentType: image/png }
+  /stream-text:
+    get:
+      operationId: streamText
+      responses:
+        "200":
+          description: ok
+          content:
+            multipart/mixed:
+              itemSchema: { $ref: '#/components/schemas/Choice' }
+              itemEncoding: { contentType: text/plain }
 components:
   schemas:
     Choice: { enum: [{ a: 1 }, { a: 2 }] }
     Obj: { type: object, properties: { a: { type: integer } } }
+    Union: { anyOf: [{ $ref: '#/components/schemas/Obj' }, { type: array, items: { type: integer } }] }
 "#;
         let (files, diagnostics) = generate_with_diagnostics(document, CLIENT_AND_MSW_CONFIG);
+        // Only the union declared as text is reported: a typeless `enum` keeps its `text/plain`.
         assert_eq!(
             diagnostics
                 .iter()
-                .map(|diagnostic| diagnostic.code)
+                .map(|diagnostic| (diagnostic.code, diagnostic.message.as_str()))
                 .collect::<Vec<_>>(),
-            ["OASTS5122"],
+            [(
+                "OASTS5122",
+                "multipart request part 'unionText' declares contentType \"text/plain\", but its schema admits only objects or arrays, which have no text form, so the part is sent as application/json instead"
+            )],
             "{diagnostics:#?}"
         );
-        // A typeless `enum` is left to its node's text payload, as its response part decodes, while a union admitting only objects or arrays is sent as JSON.
+        // A typeless `enum` is sent as text under each media it declares, as its response part decodes, while a union admitting only objects or arrays is sent as JSON.
         let sender = generated(&files, "client/operations/sendparts.ts");
         for expected in [
             "    { name: \"choice\", required: false, repeated: false, wrapper: false, payload: \"text\", contentType: { kind: \"fixed\", value: \"image/png\" }, filename: false },\n",
-            "    { name: \"listed\", required: false, repeated: false, wrapper: false, payload: \"text\", contentType: { kind: \"fixed\", value: \"image/png\" }, filename: false },\n",
+            "    { name: \"text\", required: false, repeated: false, wrapper: false, payload: \"text\", contentType: { kind: \"fixed\", value: \"text/plain\" }, filename: false },\n",
+            "    { name: \"listed\", required: false, repeated: false, wrapper: true, payload: \"text\", contentType: { kind: \"selected\", admitted: [\"text/plain\", \"image/png\"] }, payloads: [\"text\", \"text\"], filename: false },\n",
             "    { name: \"union\", required: false, repeated: false, wrapper: false, payload: \"json\", contentType: { kind: \"fixed\", value: \"image/png\" }, filename: false },\n",
+            "    { name: \"unionText\", required: false, repeated: false, wrapper: false, payload: \"json\", contentType: { kind: \"fixed\", value: \"application/json\" }, filename: false },\n",
         ] {
             assert!(sender.contains(expected), "{expected}\n{sender}");
         }
@@ -9510,28 +9541,46 @@ components:
                 pointer("choice")
             ),
             format!(
-                "{{ name: \"listed\", required: false, {}, repeated: false, payload: \"text\", contentType: {{ kind: \"selected\", admitted: [\"image/png\", \"text/plain\"] }}, payloads: [\"text\", \"json\"], filename: false }},",
+                "{{ name: \"text\", required: false, {}, repeated: false, payload: \"text\", contentType: {{ kind: \"fixed\", value: \"text/plain\" }}, filename: false }},",
+                pointer("text")
+            ),
+            format!(
+                "{{ name: \"listed\", required: false, {}, repeated: false, payload: \"text\", contentType: {{ kind: \"selected\", admitted: [\"text/plain\", \"image/png\"] }}, payloads: [\"text\", \"text\"], filename: false }},",
                 pointer("listed")
             ),
             format!(
                 "{{ name: \"union\", required: false, {}, repeated: false, payload: \"json\", contentType: {{ kind: \"fixed\", value: \"image/png\" }}, filename: false }},",
                 pointer("union")
             ),
+            format!(
+                "{{ name: \"unionText\", required: false, {}, repeated: false, payload: \"json\", contentType: {{ kind: \"selected\", admitted: [\"application/json\", \"text/plain\"] }}, payloads: [\"json\", \"json\"], filename: false }},",
+                pointer("unionText")
+            ),
         ] {
             assert!(decoder.contains(&expected), "{expected}\n{decoder}");
         }
-        let upload = generated(&files, "client/operations/uploadparts.ts");
-        let expected = "body: multipartStreamBody(\"multipart/mixed\", { naming: { kind: \"unnamed\" }, payload: \"text\", contentType: { kind: \"fixed\", value: \"image/png\" }, wrapper: false }, encodeMultipartStream),";
-        assert!(upload.contains(expected), "{expected}\n{upload}");
-        let upload_decoder = generated(&files, "msw/handlers/uploadparts.ts");
-        let expected = "part: { naming: { kind: \"unnamed\" }, payload: \"text\", contentType: { kind: \"fixed\", value: \"image/png\" } }, limit: 67108864 },";
-        assert!(
-            upload_decoder.contains(expected),
-            "{expected}\n{upload_decoder}"
-        );
-        let stream = generated(&files, "msw/handlers/streamparts.ts");
-        let expected = "part: { naming: { kind: \"unnamed\" }, payload: \"text\", contentType: { kind: \"fixed\", value: \"image/png\" }, wrapper: false } } } as const;";
-        assert!(stream.contains(expected), "{expected}\n{stream}");
+        for (operation, media) in [("uploadparts", "image/png"), ("uploadtext", "text/plain")] {
+            let upload = generated(&files, &format!("client/operations/{operation}.ts"));
+            let expected = format!(
+                "body: multipartStreamBody(\"multipart/mixed\", {{ naming: {{ kind: \"unnamed\" }}, payload: \"text\", contentType: {{ kind: \"fixed\", value: \"{media}\" }}, wrapper: false }}, encodeMultipartStream),"
+            );
+            assert!(upload.contains(&expected), "{expected}\n{upload}");
+            let upload_decoder = generated(&files, &format!("msw/handlers/{operation}.ts"));
+            let expected = format!(
+                "part: {{ naming: {{ kind: \"unnamed\" }}, payload: \"text\", contentType: {{ kind: \"fixed\", value: \"{media}\" }} }}, limit: 67108864 }},"
+            );
+            assert!(
+                upload_decoder.contains(&expected),
+                "{expected}\n{upload_decoder}"
+            );
+        }
+        for (operation, media) in [("streamparts", "image/png"), ("streamtext", "text/plain")] {
+            let stream = generated(&files, &format!("msw/handlers/{operation}.ts"));
+            let expected = format!(
+                "part: {{ naming: {{ kind: \"unnamed\" }}, payload: \"text\", contentType: {{ kind: \"fixed\", value: \"{media}\" }}, wrapper: false }} }} }} as const;"
+            );
+            assert!(stream.contains(&expected), "{expected}\n{stream}");
+        }
     }
 
     #[test]

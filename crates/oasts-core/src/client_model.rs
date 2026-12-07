@@ -3413,13 +3413,18 @@ fn part_forms(part: &SchemaNode, projector: &PrimitiveDomainProjector<'_>) -> Pa
     }
 }
 
-/// The forms of a part a request sends, as `part_forms` reads them, with the bytes `content_field_parts` planned for it read first: a part carried as bytes, such as an OpenAPI 3.1 typeless `enum` request part, is the caller's bytes whatever values its schema admits.
+/// The forms of a part a request sends, as `part_forms` reads them, with the bytes `content_field_parts` planned for it read first: a part carried as bytes is the caller's bytes whatever values its schema admits.
+/// A part the OpenAPI 3.1 and later default table reads as schemaless (`schemaless_part`), such as a typeless `enum`, keeps the plan its media give it under every declared media too.
 fn content_part_forms(
     part: &SchemaNode,
     media: &PartMediaPlan,
+    version: OasVersion,
     projector: &PrimitiveDomainProjector<'_>,
 ) -> PartForms {
-    if media.binary_upload || media.payloads.contains(&PayloadKind::Binary) {
+    if media.binary_upload
+        || media.payloads.contains(&PayloadKind::Binary)
+        || schemaless_part(projector.resolve_schema(part).unwrap_or(part), version)
+    {
         PartForms::Other
     } else {
         part_forms(part, projector)
@@ -3488,7 +3493,7 @@ fn text_media_outcome(forms: PartForms, media: &PartMediaPlan) -> TextMediaOutco
 
 /// The media a request sends a content-serialized field under, as `sent_part_media` plans them.
 struct SentPartMedia {
-    /// The media `content_field_parts` planned, with the `text/*` media types the objects and arrays of a part cannot take dropped, or `application/json` admitted beside them (`text_media_outcome`), and a part admitting only objects or arrays carried as JSON under every other media type, except one the default table reads as schemaless (`schemaless_part`).
+    /// The media `content_field_parts` planned, with the `text/*` media types the objects and arrays of a part cannot take dropped, or `application/json` admitted beside them (`text_media_outcome`), and a part admitting only objects or arrays carried as JSON under every other media type.
     media: PartMediaPlan,
     /// The dropped `text/*` media types, which the receiving side still admits as JSON.
     json_aliases: Vec<String>,
@@ -3509,11 +3514,15 @@ fn sent_part_media(
     let (position, framing) = part;
     let (media, encoding_source) =
         content_field_parts(schema, encoding, version, framing, position, projector);
-    let part = part_schema(schema, position, projector);
     let forms = if framing == FieldFraming::Urlencoded {
         PartForms::Other
     } else {
-        content_part_forms(part, &media, projector)
+        content_part_forms(
+            part_schema(schema, position, projector),
+            &media,
+            version,
+            projector,
+        )
     };
     let (mut media, json_aliases) = match text_media_outcome(forms, &media) {
         TextMediaOutcome::ObjectOnly { .. } | TextMediaOutcome::Dropped { .. } => {
@@ -3522,10 +3531,7 @@ fn sent_part_media(
         TextMediaOutcome::MixedListed { .. } => (with_json_media(media), Vec::new()),
         TextMediaOutcome::Unaffected | TextMediaOutcome::MixedByValue { .. } => (media, Vec::new()),
     };
-    // A typeless `enum` or `const` the default table reads as schemaless keeps the payload `content_payload_kind` planned, the one a response part of it decodes by.
-    if forms == PartForms::StructuredOnly
-        && !schemaless_part(projector.resolve_schema(part).unwrap_or(part), version)
-    {
+    if forms == PartForms::StructuredOnly {
         // `content_payload_kind` reads a union such as `anyOf: [object, array]` by its node, not by the values it admits, so under a media type that is not text it would plan text no object or array has.
         for (value, payload) in media.values.iter().zip(media.payloads.iter_mut()) {
             if !is_text_media(value) {
@@ -6790,7 +6796,7 @@ fn report_text_media_without_text_form(
         PartPosition::ByPosition,
         projector,
     );
-    let forms = content_part_forms(schema, &media, projector);
+    let forms = content_part_forms(schema, &media, version, projector);
     let message = match text_media_outcome(forms, &media) {
         TextMediaOutcome::Unaffected => return,
         TextMediaOutcome::ObjectOnly { text } => format!(
