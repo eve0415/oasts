@@ -107,3 +107,96 @@ paths:
       responses:
         '204':
           description: Stored.
+  /covers:
+    post:
+      operationId: submitCover
+      summary: Submit a cover as JSON, as an image of any type, or as a form.
+      # Beside the image range every arm's contentType is a plain string, so only the JSON arm is checked.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - caption
+              properties:
+                caption:
+                  type: string
+                  maxLength: 3
+          image/*:
+            schema:
+              type: string
+              format: binary
+          multipart/form-data:
+            schema:
+              type: object
+              required:
+                - caption
+              properties:
+                caption:
+                  type: string
+                  maxLength: 3
+      responses:
+        '204':
+          description: Stored.
+  /tags:
+    post:
+      operationId: submitTags
+      summary: Submit tags, each part sent as plain text or CSV.
+      # A list contentType lets the caller pick each part's media, so every item is a wrapper.
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required:
+                - tags
+              properties:
+                tags:
+                  type: array
+                  items:
+                    type: string
+                    maxLength: 3
+            encoding:
+              tags:
+                contentType: text/plain, text/csv
+      responses:
+        '204':
+          description: Stored.
+  /tagged:
+    post:
+      operationId: submitTagged
+      summary: Submit tags as JSON or as a form whose parts are plain text or CSV.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - tags
+              properties:
+                tags:
+                  type: array
+                  items:
+                    type: string
+                    maxLength: 3
+          multipart/form-data:
+            schema:
+              type: object
+              required:
+                - tags
+              properties:
+                tags:
+                  type: array
+                  items:
+                    type: string
+                    maxLength: 3
+            encoding:
+              tags:
+                contentType: text/plain, text/csv
+      responses:
+        '204':
+          description: Stored.

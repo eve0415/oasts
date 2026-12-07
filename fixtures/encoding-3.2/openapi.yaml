@@ -531,3 +531,38 @@ paths:
       responses:
         '204':
           description: Stored
+  /blobs:
+    # Beside the `*/*` range every arm's contentType is a plain string, so the positional arm is sent unchecked and only the JSON arm is checked.
+    post:
+      operationId: sendBlob
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - label
+              properties:
+                label:
+                  type: string
+                  maxLength: 3
+          '*/*':
+            schema:
+              type: string
+              format: binary
+          multipart/mixed:
+            schema:
+              type: array
+              prefixItems:
+                - type: string
+                  maxLength: 3
+              items:
+                type: string
+            prefixEncoding:
+              - contentType: text/plain
+            itemEncoding:
+              contentType: text/plain
+      responses:
+        '204':
+          description: Stored

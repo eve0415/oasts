@@ -20,12 +20,12 @@ const FIXTURES = [
   {
     name: "media-validation-3.1",
     clientExtra: "  baseUrl:\n    source: runtime\n",
-    operations: ["submitAvatar", "submitProfile"],
+    operations: ["submitAvatar", "submitCover", "submitProfile", "submitTagged", "submitTags"],
   },
   {
     name: "encoding-3.2",
     clientExtra: "",
-    operations: ["sendLabels", "sendParcel", "sendTriple"],
+    operations: ["sendBlob", "sendLabels", "sendParcel", "sendTriple"],
   },
 ] as const;
 
@@ -177,18 +177,19 @@ async function formEntries(request: Sent): Promise<[string, string][]> {
   return entries;
 }
 
-// The payload of each part of a multipart/mixed body, with the Content-Type it was sent under.
-function mixedParts(request: Sent): [string, string][] {
-  const boundary = /^multipart\/mixed; boundary=(.+)$/u.exec(request.contentType ?? "")?.[1];
-  assert.ok(boundary, String(request.contentType));
+// Each part of a multipart body of the given media: the name its Content-Disposition gives it (empty when it has none), the Content-Type it was sent under, and its payload.
+function multipartParts(request: Sent, media: string): [string, string, string][] {
+  const boundary = /^([^;]+); boundary=(.+)$/u.exec(request.contentType ?? "");
+  assert.equal(boundary?.[1], media, String(request.contentType));
   const text = new TextDecoder().decode(request.body);
-  const segments = text.split(`--${boundary}`);
+  const segments = text.split(`--${boundary?.[2]}`);
   assert.equal(segments.at(-1), "--");
   return segments.slice(1, -1).map((segment) => {
     const split = segment.indexOf("\r\n\r\n");
     const headers = segment.slice(0, split);
+    const name = /\r\ncontent-disposition: form-data; name="([^"]*)"/iu.exec(headers)?.[1] ?? "";
     const contentType = /\r\ncontent-type: ([^\r]+)/iu.exec(headers)?.[1] ?? "";
-    return [contentType, segment.slice(split + 4, -2)];
+    return [name, contentType, segment.slice(split + 4, -2)];
   });
 }
 
@@ -327,6 +328,53 @@ const MISSING: readonly {
   },
 ];
 
+// A required repeated field whose parts each pick their media is a list of wrappers, read item by item; a missing or `null` list, or a `null` item, is reported rather than read through. Each case runs as the body's only media and under the form arm of a discriminated body.
+const REPEATED: readonly {
+  readonly name: string;
+  readonly tags: { readonly tags?: unknown };
+  readonly issue: { readonly message: string; readonly at: readonly (string | number)[] };
+}[] = [
+  {
+    name: "a missing repeated wrapped field",
+    tags: {},
+    issue: { message: "expected type array", at: ["tags"] },
+  },
+  {
+    name: "a null repeated wrapped field",
+    tags: { tags: null },
+    issue: { message: "expected type array", at: ["tags"] },
+  },
+  {
+    name: "a null item of a repeated wrapped field",
+    tags: { tags: [null] },
+    issue: { message: "expected type string", at: ["tags", 0] },
+  },
+];
+
+// The same field as the body's only media and under a discriminated body's form arm: how to wrap its form, and where its issues start.
+const TAGGED: readonly {
+  readonly label: string;
+  readonly operation: string;
+  readonly url: string;
+  readonly wrap: (form: unknown) => unknown;
+  readonly root: readonly string[];
+}[] = [
+  {
+    label: "as the only media",
+    operation: "submitTags",
+    url: `${BASE_URL}/tags`,
+    wrap: (form) => form,
+    root: ["body"],
+  },
+  {
+    label: "under a form arm",
+    operation: "submitTagged",
+    url: `${BASE_URL}/tagged`,
+    wrap: (form) => ({ contentType: "multipart/form-data", body: form }),
+    root: ["body", "body"],
+  },
+];
+
 for (const engine of ["generated", "zod"] as const) {
   for (const refused of REFUSED) {
     test(`${engine}: ${refused.name} resolves with request-validation at its fields`, async () => {
@@ -416,13 +464,87 @@ for (const engine of ["generated", "zod"] as const) {
     assert.equal(result["outcome"], 204, JSON.stringify(result));
     const request = onlySent();
     assert.equal(request.url, `${BASE_URL}/parcels`);
-    assert.deepEqual(mixedParts(request), [
-      ["text/plain", "Ada"],
-      ["text/plain", "Bob"],
-      ["text/plain", "cc"],
-      ["text/plain", "dd"],
+    assert.deepEqual(multipartParts(request, "multipart/mixed"), [
+      ["", "text/plain", "Ada"],
+      ["", "text/plain", "Bob"],
+      ["", "text/plain", "cc"],
+      ["", "text/plain", "dd"],
     ]);
   });
+
+  // Beside a media range every arm's contentType is a plain string, so a form or positional arm is sent as the caller gives it; the JSON arm is still checked.
+  test(`${engine}: a form arm beside an image range is sent unchecked, and its JSON arm is checked`, async () => {
+    const refused = await call(engine, "submitCover", {
+      contentType: "application/json",
+      body: { caption: "abcd" },
+    });
+    assertIssues(engine, refused, [
+      { message: "longer than maxLength 3", path: ["body", "body", "caption"] },
+    ]);
+    assert.deepEqual(sent, []);
+    const result = await call(engine, "submitCover", {
+      contentType: "multipart/form-data",
+      body: { caption: "abcd" },
+    });
+    assert.equal(result["outcome"], 204, JSON.stringify(result));
+    const request = onlySent();
+    assert.equal(request.url, `${BASE_URL}/covers`);
+    assert.deepEqual(await formEntries(request), [["caption", "abcd"]]);
+  });
+
+  test(`${engine}: a positional arm beside a range of every media is sent unchecked, and its JSON arm is checked`, async () => {
+    const refused = await call(engine, "sendBlob", {
+      contentType: "application/json",
+      body: { label: "abcd" },
+    });
+    assertIssues(engine, refused, [
+      { message: "longer than maxLength 3", path: ["body", "body", "label"] },
+    ]);
+    assert.deepEqual(sent, []);
+    const result = await call(engine, "sendBlob", {
+      contentType: "multipart/mixed",
+      body: ["abcd", "x"],
+    });
+    assert.equal(result["outcome"], 204, JSON.stringify(result));
+    const request = onlySent();
+    assert.equal(request.url, `${BASE_URL}/blobs`);
+    assert.deepEqual(multipartParts(request, "multipart/mixed"), [
+      ["", "text/plain", "abcd"],
+      ["", "text/plain", "x"],
+    ]);
+  });
+
+  for (const tagged of TAGGED) {
+    for (const repeated of REPEATED) {
+      test(`${engine}: ${repeated.name} ${tagged.label} resolves with request-validation`, async () => {
+        const result = await call(engine, tagged.operation, tagged.wrap(repeated.tags));
+        assertIssues(engine, result, [
+          { message: repeated.issue.message, path: [...tagged.root, ...repeated.issue.at] },
+        ]);
+        assert.deepEqual(sent, []);
+      });
+    }
+
+    test(`${engine}: a list of wrapped parts ${tagged.label} is sent, each under the media it names`, async () => {
+      const result = await call(
+        engine,
+        tagged.operation,
+        tagged.wrap({
+          tags: [
+            { body: "ab", contentType: "text/plain" },
+            { body: "c,d", contentType: "text/csv" },
+          ],
+        }),
+      );
+      assert.equal(result["outcome"], 204, JSON.stringify(result));
+      const request = onlySent();
+      assert.equal(request.url, tagged.url);
+      assert.deepEqual(multipartParts(request, "multipart/form-data"), [
+        ["tags", "text/plain", "ab"],
+        ["tags", "text/csv", "c,d"],
+      ]);
+    });
+  }
 
   for (const missing of MISSING) {
     test(`${engine}: ${missing.name} resolves with request-encode`, async () => {
