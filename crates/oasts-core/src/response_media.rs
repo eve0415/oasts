@@ -27,7 +27,7 @@ impl FormDataNamer {
 /// `rest` adds what only the items past `prefixItems` may be.
 pub(crate) fn array_form_data_rule(namer: FormDataNamer, rest: bool) -> String {
     format!(
-        "needs each item schema to name its part, as an object with exactly one property, which names the part, or as an object with no properties, an additionalProperties schema and maxProperties: 1, which lets the {} name it{}",
+        "needs each item schema to name its part, as an object with exactly one property, which names the part, or as an object with no properties, an additionalProperties schema (not true) and maxProperties: 1, which lets the {} name it{}",
         namer.noun(),
         if rest {
             ", and the items past prefixItems may instead constrain nothing (items: {})"
@@ -40,7 +40,7 @@ pub(crate) fn array_form_data_rule(namer: FormDataNamer, rest: bool) -> String {
 /// The rule the item schema of `multipart/form-data` streamed by `itemSchema` must meet to name each part.
 pub(crate) fn stream_form_data_rule(namer: FormDataNamer) -> String {
     format!(
-        "needs its item schema to name each part: an object with exactly one property names it, since the property name of each item populates its part's Content-Disposition name (OpenAPI 3.2 §4.14.5.3), and an item schema that constrains nothing ({{}}) or an object with no properties, an additionalProperties schema and maxProperties: 1 lets the {} name it",
+        "needs its item schema to name each part: an object with exactly one property names it, since the property name of each item populates its part's Content-Disposition name (OpenAPI 3.2 §4.14.5.3), and an item schema that constrains nothing ({{}}) or an object with no properties, an additionalProperties schema (not true) and maxProperties: 1 lets the {} name it",
         namer.noun()
     )
 }

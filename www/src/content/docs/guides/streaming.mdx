@@ -408,7 +408,7 @@ A multipart range such as `multipart/*` never streams: its `itemSchema` gets the
 ### Form data
 
 A `multipart/form-data` stream yields one-member objects keyed by each part's Content-Disposition name, so its item schema needs exactly one property, such as `{ note: string }`; a part named otherwise fails the stream.
-An item schema that constrains nothing, or one with no `properties`, an `additionalProperties` schema and `maxProperties: 1`, lets the sender name each part, you on a request and the server on a response, typed `{ [name: string]: V }`.
+An item schema that constrains nothing, or one with no `properties`, an `additionalProperties` schema (not `true`) and `maxProperties: 1`, lets the sender name each part, you on a request and the server on a response, typed `{ [name: string]: V }`.
 Any other item schema names no part, so a request body gets `OASTS5106` and a response `OASTS5202`, both errors.
 A by-name `encoding` map beside `itemSchema` describes no part and is ignored with `OASTS5118`, except on a response whose item names no part, which gets only `OASTS5202`.
 
