@@ -291,7 +291,7 @@ impl<'input> EmissionModel<'input> {
             .collect()
     }
 
-    /// The text-data event request bodies whose item reaches an int64.
+    /// The text-data event request and response bodies whose item reaches an int64: the client frames the request items and an MSW handler the response items, each with the same field rules.
     fn classify_text_event_int64(&self) -> Vec<(SourceRef, TextEventInt64)> {
         if self.analyzed.ir.version < OasVersion::V3_2 || !self.transform_facts.enabled() {
             return Vec::new();
@@ -300,8 +300,18 @@ impl<'input> EmissionModel<'input> {
         let items = self
             .every_operation()
             .into_iter()
-            .flat_map(|operation| operation.request_body.iter())
-            .flat_map(|body| &body.media_types)
+            .flat_map(|operation| {
+                operation
+                    .request_body
+                    .iter()
+                    .flat_map(|body| &body.media_types)
+                    .chain(
+                        operation
+                            .responses
+                            .iter()
+                            .flat_map(|response| &response.media_types),
+                    )
+            })
             .filter(|media| {
                 media.schema_present
                     && matches!(media.sequence, Some(Sequence::EventStream(SseData::Text)))
@@ -336,7 +346,7 @@ impl<'input> EmissionModel<'input> {
             .collect()
     }
 
-    /// Where the frame encoder stands on a text-data event request body's item schema that reaches an int64, or `None` for one that reaches none (`classify_text_event_int64`).
+    /// Where the frame encoder stands on a text-data event body's item schema that reaches an int64, or `None` for one that reaches none (`classify_text_event_int64`).
     pub(crate) fn text_event_int64(&self, item: &SchemaNode) -> Option<TextEventInt64> {
         self.text_event_int64
             .iter()

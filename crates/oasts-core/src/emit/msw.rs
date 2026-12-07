@@ -1,21 +1,13 @@
 //! MSW handler artifact.
 //!
-//! Handlers mock the server side, so this emitter imports the types artifact and its own local
-//! kernel and nothing else — never the client transport, the result model, or a validation engine.
-//! That is also why it must not call [`EmissionModel::reserve_names`]: the types artifact has
-//! already been emitted by the time this runs, so renaming a component here would leave the two
-//! artifacts naming the same schema differently. Identifier clashes go through the same file-local
-//! import aliasing the client uses instead.
+//! Handlers mock the server side, so this emitter imports the types artifact and its own local kernel — never the client transport, the result model, or a validation engine.
+//! The one exception is `client/transform/`, under the bigint integer representation: that representation requires the client artifact (`OASTS0131`), so the client's component codecs and its leaf transform kernel are always present, and a handler converts its int64 values through codecs of its own in `msw/transform/` that compose them.
+//! Those codecs run the handler's way, decoding and reviving a request and encoding a response, which is the opposite of the client's operation codecs.
+//! This emitter must not call [`EmissionModel::reserve_names`]: the types artifact has already been emitted by the time this runs, so renaming a component here would leave the two artifacts naming the same schema differently.
+//! Identifier clashes go through the same file-local import aliasing the client uses instead.
 //!
-//! That containment is what makes this artifact refuse request positions reaching date/time or
-//! int64 transforms and response positions reaching int64 (`OASTS6203`/`OASTS6204`). The refusal
-//! is a deliberate limitation, not an impossibility: the
-//! conversion is perfectly expressible, but the codecs are emitted under the client's output
-//! directory, so importing them would break the one rule above and emit a module that does not
-//! exist for a consumer who enabled msw without the client. Lifting it means teaching the
-//! transform emitter to emit a second, msw-local copy of the codecs — duplicating emitted code
-//! for every consumer who enables both — which is a cost this artifact has chosen not to pay.
-//! Reproducing the transform, not refusing it, is the part that would need that work.
+//! Positions reaching a date/time or Temporal transform stay refused (`OASTS6203`/`OASTS6204`), since no handler codec decodes or encodes their wire grammars.
+//! So does a request value whose decoder would dispatch a union through a converting object branch, which the union codec does not yet type for a decode.
 //!
 //! Every refusal here is scoped to one operation and carries warning severity, because `pipeline`
 //! discards every generated file the moment any error is raised: an error would let one operation
@@ -28,10 +20,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::client::{
     PartSender, collect_positional_part_import, field_payload, parenthesize_slot,
-    render_positional_part_input, repeated_item_type, schema_array_items, write_part_headers,
-    write_positional_part,
+    part_codec_schema, render_positional_part_input, repeated_item_type, schema_array_items,
+    write_part_headers, write_positional_part,
 };
-use super::paths::relative_import;
+use super::model::TextEventInt64;
+use super::paths::{TRANSFORM_SUBDIR, relative_import};
+use super::transform::{
+    HandlerCodec, HandlerCodecDirection, emit_handler_codecs,
+    handler_decode_dispatches_converting_object_union,
+};
 use super::{
     Emission, EmissionModel, Emitter as TypesEmitter, EmitterFactory, GeneratedFile,
     NULL_EXCLUDING_GENERIC, OBJECT_EXCLUDING_GENERIC, ParameterGroup, Registrar, SequenceSide,
@@ -123,6 +120,9 @@ const METHOD_HANDLER_IMPORT: &str = "methodHandler as matchMethod";
 /// The import specifier binding `pathTemplateHandler` as [`PATH_TEMPLATE_HANDLER_BINDING`], spelled out so emitting it allocates nothing.
 const PATH_TEMPLATE_HANDLER_IMPORT: &str = "pathTemplateHandler as matchPathTemplate";
 
+/// The binding a handler module gives the client transform kernel's `losslessInt64Reviver`, which a JSON value an int64 reaches is parsed a second time with; no operation or component name starts with `$`, so none can take it.
+const LOSSLESS_REVIVER_BINDING: &str = "$losslessInt64Reviver";
+
 /// Every name a handler module imports from `msw`, `../runtime` or `../project`, as the module binds it.
 ///
 /// The module declares `<name>Handler`, `<Name>Response`, `<Name>ResolverInput` and `<Name>ResponseBody` for its operation, whose name can be any identifier once an override supplies it, so an imported binding of one of those shapes could be taken by an operation (`operationId: method` declares `methodHandler`).
@@ -178,17 +178,302 @@ struct ProjectedParameter {
     index: usize,
     plan: ParameterPlan,
     shape: String,
+    /// Whether the parameter is JSON content an int64 reaches, which the kernel parses a second time with the lossless reviver.
+    lossless: bool,
 }
 
 struct ProjectedBody {
     plan: BodyPlan,
     required: bool,
     descriptor: String,
+    /// The codecs the descriptor names, in descriptor order.
+    codecs: Vec<PlannedCodec>,
 }
 
 struct ProjectedQuerystring {
     required: bool,
     descriptor: String,
+    /// Whether the descriptor names the lossless reviver, for a JSON querystring an int64 reaches.
+    lossless: bool,
+}
+
+/// One handler-direction codec of an operation, as its codec module renders it once the plan it was found in is gone.
+struct PlannedCodec {
+    name: String,
+    schema: SchemaNode,
+    source: SourceRef,
+}
+
+/// One JSON request value a handler decodes through a codec of its own, because an int64 reaches it under the bigint integer representation.
+struct RequestCodec<'plan> {
+    slot: RequestCodecSlot<'plan>,
+    /// `{Stem}Body{k}`, `{Stem}BodyItem{k}` or `{Stem}BodyPart{k}`: the codec module exports `decode{name}` and `revive{name}`.
+    name: String,
+    /// The schema of the value the kernel parses: one part's, an item of a field repeated by name included.
+    schema: SchemaNode,
+    source: SourceRef,
+}
+
+#[derive(Clone, Copy)]
+enum RequestCodecSlot<'plan> {
+    /// A JSON body, or each item of a JSON Lines or JSON text sequence body.
+    Media(&'plan BodyPlan),
+    /// A part the kernel can decode as JSON, at any depth of nesting.
+    Part(&'plan FormFieldPlan),
+}
+
+impl RequestCodec<'_> {
+    fn planned(self) -> PlannedCodec {
+        PlannedCodec {
+            name: self.name,
+            schema: self.schema,
+            source: self.source,
+        }
+    }
+}
+
+/// The request codecs a body's descriptor names, in plan order with content-type arms in place; `k` counts from 0 per noun, so the names are deterministic.
+fn request_codecs<'plan>(
+    model: &EmissionModel<'_>,
+    plan: &'plan BodyPlan,
+    stem: &str,
+) -> Vec<RequestCodec<'plan>> {
+    let mut planner = RequestCodecPlanner {
+        model,
+        stem,
+        codecs: Vec::new(),
+        bodies: 0,
+        items: 0,
+        parts: 0,
+    };
+    planner.body(plan);
+    planner.codecs
+}
+
+struct RequestCodecPlanner<'model, 'input, 'plan, 'stem> {
+    model: &'model EmissionModel<'input>,
+    stem: &'stem str,
+    codecs: Vec<RequestCodec<'plan>>,
+    bodies: usize,
+    items: usize,
+    parts: usize,
+}
+
+impl<'plan> RequestCodecPlanner<'_, '_, 'plan, '_> {
+    fn reaches_int64(&self, schema: &SchemaNode) -> bool {
+        self.model
+            .transform_facts()
+            .reaches_kind(schema, TransformKind::IntegerBigInt)
+    }
+
+    fn body(&mut self, plan: &'plan BodyPlan) {
+        match plan {
+            BodyPlan::Json {
+                schema: Some(schema),
+                source,
+                ..
+            } => {
+                if self.reaches_int64(schema) {
+                    self.codecs.push(RequestCodec {
+                        slot: RequestCodecSlot::Media(plan),
+                        name: format!("{}Body{}", self.stem, self.bodies),
+                        schema: schema.clone(),
+                        source: source.clone(),
+                    });
+                    self.bodies += 1;
+                }
+            }
+            BodyPlan::Sequence { items, source, .. } => {
+                if self.reaches_int64(&items.schema) {
+                    self.codecs.push(RequestCodec {
+                        slot: RequestCodecSlot::Media(plan),
+                        name: format!("{}BodyItem{}", self.stem, self.items),
+                        schema: items.schema.clone(),
+                        source: source.clone(),
+                    });
+                    self.items += 1;
+                }
+            }
+            BodyPlan::Multipart { fields, .. } => {
+                for field in fields {
+                    self.part(field);
+                }
+            }
+            BodyPlan::PositionalMultipart { parts, .. } => self.positional(parts),
+            BodyPlan::MultipartSequence { part, .. } => self.part(&part.value),
+            BodyPlan::ContentTypeDiscriminated { arms, .. } => {
+                for arm in arms {
+                    self.body(&arm.plan);
+                }
+            }
+            BodyPlan::Json { schema: None, .. }
+            | BodyPlan::TopLevelText { .. }
+            | BodyPlan::TopLevelBinary { .. }
+            | BodyPlan::TopLevelStream { .. }
+            | BodyPlan::FormUrlencoded { .. } => {}
+        }
+    }
+
+    fn positional(&mut self, parts: &'plan PositionalPartsPlan) {
+        for part in parts.prefix.iter().chain(&parts.rest) {
+            self.part(&part.value);
+        }
+    }
+
+    /// A part's own parts where it nests a multipart body, and otherwise its value where the kernel can decode it as JSON; a text payload reads its int64 by its scalar kind instead.
+    fn part(&mut self, field: &'plan FormFieldPlan) {
+        match &field.nested {
+            Some(NestedPartsPlan::Positional(parts)) => return self.positional(parts),
+            Some(NestedPartsPlan::Named(fields)) => {
+                for field in fields {
+                    self.part(field);
+                }
+                return;
+            }
+            None => {}
+        }
+        let schema = part_codec_schema(self.model, field);
+        if part_reads_json(field) && self.reaches_int64(schema) {
+            self.codecs.push(RequestCodec {
+                slot: RequestCodecSlot::Part(field),
+                name: format!("{}BodyPart{}", self.stem, self.parts),
+                schema: schema.clone(),
+                source: field.source.clone(),
+            });
+            self.parts += 1;
+        }
+    }
+}
+
+/// Whether the kernel decodes some body of a part as JSON, by the payloads its descriptor names (`write_part_content_descriptor`).
+fn part_reads_json(field: &FormFieldPlan) -> bool {
+    match &field.serialization {
+        FieldSerializationPlan::ByValue { .. } => true,
+        FieldSerializationPlan::Content {
+            media,
+            json_aliases,
+            ..
+        } => media.payloads.contains(&PayloadKind::Json) || !json_aliases.is_empty(),
+        FieldSerializationPlan::Style { .. } => multipart_field_payload(field) == PayloadKind::Json,
+    }
+}
+
+/// One JSON response value a handler encodes through a codec of its own before the kernel writes it, because an int64 reaches it under the bigint integer representation.
+struct ResponseCodec {
+    /// The declared response key the resolver names as `match`.
+    match_key: String,
+    content_type: String,
+    codec: PlannedCodec,
+}
+
+/// The response codecs of an operation: a JSON body, each item of a JSON Lines or JSON text sequence, each event's JSON data, and each part of a multipart stream the kernel writes as JSON, where an int64 reaches it; `k` counts from 0 per noun in declaration order.
+/// A text event's `data` is a string and its `id` is written by `String`, so a text event stream has none.
+fn response_codecs(
+    model: &EmissionModel<'_>,
+    operation: &Operation,
+    projector: &PrimitiveDomainProjector<'_>,
+    stem: &str,
+) -> Vec<ResponseCodec> {
+    let mut codecs = Vec::new();
+    if !model.transform_facts().enabled() {
+        return codecs;
+    }
+    let mut counts = BTreeMap::<&str, usize>::new();
+    for response in &operation.responses {
+        for media in &response.media_types {
+            let (noun, schema) = match response_payload_kind(media, projector) {
+                "json" => ("Response", media.schema.clone()),
+                "json-lines" | "json-seq" => ("ResponseItem", media.schema.clone()),
+                "sse-json" => ("ResponseEvent", media.schema.clone()),
+                "multipart-stream" => match handler_stream_part_of(media, projector) {
+                    Ok(Some(part)) if part_writes_json(&part.value) => {
+                        ("ResponsePart", part.value.schema)
+                    }
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            if !model
+                .transform_facts()
+                .reaches_kind(&schema, TransformKind::IntegerBigInt)
+            {
+                continue;
+            }
+            let count = counts.entry(noun).or_default();
+            codecs.push(ResponseCodec {
+                match_key: response_status_key(&response.status).to_owned(),
+                content_type: media.full.clone(),
+                codec: PlannedCodec {
+                    name: format!("{stem}{noun}{count}"),
+                    schema,
+                    source: media.source.clone(),
+                },
+            });
+            *count += 1;
+        }
+    }
+    codecs
+}
+
+/// The `responseEncoders` a handler hands `respondWith`, by declared response key and then content type, on one line.
+fn render_response_encoders(codecs: &[ResponseCodec]) -> String {
+    let mut by_key = BTreeMap::<&str, Vec<&ResponseCodec>>::new();
+    for codec in codecs {
+        by_key
+            .entry(codec.match_key.as_str())
+            .or_default()
+            .push(codec);
+    }
+    let entries = by_key
+        .into_iter()
+        .map(|(key, codecs)| {
+            let media = codecs
+                .into_iter()
+                .map(|codec| {
+                    format!(
+                        "[{}]: encode{}",
+                        render_ts_string(&codec.content_type),
+                        codec.codec.name
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("[{}]: {{ {media} }}", render_ts_string(key))
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{{ {entries} }}")
+}
+
+/// A descriptor's `json` member, naming the codec that converts the value the kernel parses, where one does.
+fn write_json_decoder(output: &mut String, codec: Option<&RequestCodec<'_>>) {
+    if let Some(codec) = codec {
+        output.push_str(", json: { lossless: ");
+        output.push_str(LOSSLESS_REVIVER_BINDING);
+        output.push_str(", revive: revive");
+        output.push_str(&codec.name);
+        output.push_str(", decode: decode");
+        output.push_str(&codec.name);
+        output.push_str(" }");
+    }
+}
+
+fn media_codec<'a, 'plan>(
+    codecs: &'a [RequestCodec<'plan>],
+    plan: &BodyPlan,
+) -> Option<&'a RequestCodec<'plan>> {
+    codecs
+        .iter()
+        .find(|codec| matches!(codec.slot, RequestCodecSlot::Media(planned) if std::ptr::eq(planned, plan)))
+}
+
+fn part_codec<'a, 'plan>(
+    codecs: &'a [RequestCodec<'plan>],
+    field: &FormFieldPlan,
+) -> Option<&'a RequestCodec<'plan>> {
+    codecs
+        .iter()
+        .find(|codec| matches!(codec.slot, RequestCodecSlot::Part(planned) if std::ptr::eq(planned, field)))
 }
 
 /// Characters RFC 3986 leaves unreserved, which stay raw in a pattern.
@@ -587,6 +872,7 @@ fn emit_operation(
         }
     };
     let pattern = path_pattern(&operation.path_template);
+    let stem = uppercase_first(allocated_name);
     let projected_parameters = match plan_projected_parameters(model, operation, projector) {
         Ok(parameters) => parameters,
         Err(diagnostics) => {
@@ -601,13 +887,33 @@ fn emit_operation(
             return;
         }
     };
-    let projected_body = match plan_projected_body(model, emission, operation, projector) {
+    let projected_body = match plan_projected_body(model, emission, operation, projector, &stem) {
         Ok(body) => body,
         Err(diagnostics) => {
             emission.diagnostics.extend(diagnostics);
             return;
         }
     };
+    if let Some(body) = &projected_body {
+        let renderer = factory.worker();
+        let untyped = body
+            .codecs
+            .iter()
+            .filter(|codec| {
+                handler_decode_dispatches_converting_object_union(&renderer, &codec.schema)
+            })
+            .map(|codec| {
+                body_projection_diagnostic(
+                    &codec.source,
+                    "the application type applies an int64 transform through a union whose object branch converts as well, and a handler's codec does not type the value such a union passes through unconverted",
+                )
+            })
+            .collect::<Vec<_>>();
+        if !untyped.is_empty() {
+            emission.diagnostics.extend(untyped);
+            return;
+        }
+    }
     let response_transform_diagnostics =
         response_transform_diagnostics(model, operation, projector);
     if !response_transform_diagnostics.is_empty() {
@@ -621,8 +927,20 @@ fn emit_operation(
     emission
         .diagnostics
         .extend(empty_response_stream_diagnostics(operation, projector));
+    let response_codecs = response_codecs(model, operation, projector, &stem);
+    let request_codecs = projected_body
+        .as_ref()
+        .map_or(&[][..], |body| body.codecs.as_slice());
+    let has_codecs = !request_codecs.is_empty() || !response_codecs.is_empty();
+    // A JSON value an int64 reaches is parsed a second time with the reviver: a body, item or part through its codec, and a JSON-content parameter or JSON querystring through its shape.
+    let uses_lossless_reviver = !request_codecs.is_empty()
+        || projected_parameters
+            .iter()
+            .any(|projected| projected.lossless)
+        || projected_querystring
+            .as_ref()
+            .is_some_and(|querystring| querystring.lossless);
 
-    let stem = uppercase_first(allocated_name);
     let response_name = format!("{stem}Response");
     let resolver_input_name = format!("{stem}ResolverInput");
     let handler_name = format!("{allocated_name}Handler");
@@ -652,6 +970,9 @@ fn emit_operation(
         ]);
         let mut reserved = BTreeSet::from(HANDLER_MODULE_IMPORTS);
         reserved.extend(["Record", "requestBody"]);
+        if !response_codecs.is_empty() {
+            reserved.extend(["ResponseEncoders", "responseEncoders"]);
+        }
         if responses_name_sse_event(operation, projector) {
             reserved.insert(SSE_EVENT_BINDING);
         }
@@ -726,7 +1047,11 @@ fn emit_operation(
     output.push_str(", HttpResponse as ");
     output.push_str(HTTP_RESPONSE_BINDING);
     output.push_str(", StrictRequest } from \"msw\";\n\n");
-    output.push_str("import { respondWith, type NoPayloadGuard } from ");
+    output.push_str(if response_codecs.is_empty() {
+        "import { respondWith, type NoPayloadGuard } from "
+    } else {
+        "import { respondWith, type NoPayloadGuard, type ResponseEncoders } from "
+    });
     output.push_str(&render_ts_string(&format!("../runtime{extension}")));
     output.push_str(";\n");
     let has_projected_body = projected_body.is_some();
@@ -762,6 +1087,37 @@ fn emit_operation(
     );
     if responses_name_sse_event(operation, projector) {
         write_sse_event_import(&mut output, &extension, &relative_path, model.dirs.types);
+    }
+    let codec_path = format!("{}/{TRANSFORM_SUBDIR}/{file_base}.ts", model.dirs.msw);
+    if has_codecs {
+        let mut codec_names = BTreeSet::new();
+        for codec in request_codecs {
+            codec_names.insert(format!("decode{}", codec.name));
+            codec_names.insert(format!("revive{}", codec.name));
+        }
+        for codec in &response_codecs {
+            codec_names.insert(format!("encode{}", codec.codec.name));
+        }
+        output.push_str("import { ");
+        output.push_str(&codec_names.into_iter().collect::<Vec<_>>().join(", "));
+        output.push_str(" } from ");
+        output.push_str(&render_ts_string(&relative_import(
+            &relative_path,
+            &[model.dirs.msw, TRANSFORM_SUBDIR, file_base],
+            &extension,
+        )));
+        output.push_str(";\n");
+    }
+    if uses_lossless_reviver {
+        output.push_str("import { losslessInt64Reviver as ");
+        output.push_str(LOSSLESS_REVIVER_BINDING);
+        output.push_str(" } from ");
+        output.push_str(&render_ts_string(&relative_import(
+            &relative_path,
+            &[model.dirs.client, TRANSFORM_SUBDIR, "runtime"],
+            &extension,
+        )));
+        output.push_str(";\n");
     }
     output.push('\n');
 
@@ -859,7 +1215,13 @@ fn emit_operation(
     }
     output.push_str(";\n  const responsePayloads = ");
     output.push_str(&response_payload_map(model, operation, projector));
-    output.push_str(" as const;\n  const pathPattern = ");
+    output.push_str(" as const;\n");
+    if !response_codecs.is_empty() {
+        output.push_str("  const responseEncoders: ResponseEncoders = ");
+        output.push_str(&render_response_encoders(&response_codecs));
+        output.push_str(";\n");
+    }
+    output.push_str("  const pathPattern = ");
     output.push_str(&render_ts_string(&pattern));
     output.push_str(";\n");
     if has_path_parameters {
@@ -936,13 +1298,39 @@ fn emit_operation(
     } else {
         "      cookies: rawCookies,\n"
     });
-    output.push_str("      respond: (response) => {\n        const ownsContentType = Object.hasOwn(response, \"contentType\");\n        const ownsBody = Object.hasOwn(response, \"body\");\n        const contentType =\n          ownsContentType &&\n          \"contentType\" in response &&\n          typeof response.contentType === \"string\"\n            ? response.contentType\n            : null;\n        const body =\n          contentType === null && (ownsContentType || ownsBody)\n            ? response\n            : ownsBody && \"body\" in response\n              ? response.body\n              : null;\n        return respondWith(response.status, contentType, body, responsePayloads);\n      },\n    });\n  });\n}\n");
+    output.push_str("      respond: (response) => {\n        const ownsContentType = Object.hasOwn(response, \"contentType\");\n        const ownsBody = Object.hasOwn(response, \"body\");\n        const contentType =\n          ownsContentType &&\n          \"contentType\" in response &&\n          typeof response.contentType === \"string\"\n            ? response.contentType\n            : null;\n        const body =\n          contentType === null && (ownsContentType || ownsBody)\n            ? response\n            : ownsBody && \"body\" in response\n              ? response.body\n              : null;\n        return respondWith(response.status, contentType, body, responsePayloads");
+    if !response_codecs.is_empty() {
+        output.push_str(", responseEncoders, response.match");
+    }
+    output.push_str(");\n      },\n    });\n  });\n}\n");
 
     emission.register_path(&relative_path, &operation.source);
     emission.files.push(GeneratedFile {
         relative_path,
         content: output,
     });
+    if has_codecs {
+        let codecs = request_codecs
+            .iter()
+            .map(|codec| (codec, HandlerCodecDirection::Decode))
+            .chain(
+                response_codecs
+                    .iter()
+                    .map(|codec| (&codec.codec, HandlerCodecDirection::Encode)),
+            )
+            .map(|(codec, direction)| HandlerCodec {
+                name: codec.name.clone(),
+                schema: &codec.schema,
+                source: &codec.source,
+                direction,
+            })
+            .collect::<Vec<_>>();
+        let (file, diagnostics) =
+            emit_handler_codecs(&factory.worker(), &codecs, &codec_path, &operation.source);
+        emission.diagnostics.extend(diagnostics);
+        emission.register_path(&file.relative_path, &operation.source);
+        emission.files.push(file);
+    }
 }
 
 /// Takes the emission because the unconstrained-body warning is the one diagnostic here that does
@@ -952,6 +1340,7 @@ fn plan_projected_body(
     emission: &mut Emission,
     operation: &Operation,
     projector: &PrimitiveDomainProjector<'_>,
+    stem: &str,
 ) -> Result<Option<ProjectedBody>, Vec<Diagnostic>> {
     let Some(body) = &operation.request_body else {
         return Ok(None);
@@ -1000,17 +1389,20 @@ fn plan_projected_body(
     if !diagnostics.is_empty() {
         return Err(diagnostics);
     }
-    let descriptor = match render_request_body_descriptor(model, &plan, body.required, &body.source)
-    {
-        Ok(descriptor) => descriptor,
-        Err((source, reason)) => {
-            return Err(vec![body_projection_diagnostic(&source, &reason)]);
-        }
-    };
+    let codecs = request_codecs(model, &plan, stem);
+    let descriptor =
+        match render_request_body_descriptor(model, &plan, body.required, &body.source, &codecs) {
+            Ok(descriptor) => descriptor,
+            Err((source, reason)) => {
+                return Err(vec![body_projection_diagnostic(&source, &reason)]);
+            }
+        };
+    let codecs = codecs.into_iter().map(RequestCodec::planned).collect();
     Ok(Some(ProjectedBody {
         plan,
         required: body.required,
         descriptor,
+        codecs,
     }))
 }
 
@@ -1037,6 +1429,11 @@ fn plan_projected_querystring(
     let media = &querystring.media;
     let mut descriptor = String::from("{\n        kind: ");
     let kind = classify_querystring_media(media, projector);
+    // A JSON querystring is parsed whole, so an int64 in it reads its exact token as a JSON-content parameter's does; a form reads each int64 field by its shape.
+    let lossless = kind == QuerystringMediaClass::Json
+        && model
+            .transform_facts()
+            .reaches_kind(&media.schema, TransformKind::IntegerBigInt);
     match kind {
         QuerystringMediaClass::CallerSerialized => {
             return Err(vec![refuse(
@@ -1134,7 +1531,7 @@ fn plan_projected_querystring(
             return Err(vec![refuse(
                 &querystring.source,
                 &format!(
-                    "the application type applies {transform} transform this artifact does not reproduce: MSW handlers import only the types artifact and their own kernel, so the client's codecs are out of reach"
+                    "the application type applies {transform} transform this artifact does not reproduce: a handler converts only int64 values, through codecs of its own"
                 ),
             )]);
         }
@@ -1150,11 +1547,17 @@ fn plan_projected_querystring(
         descriptor.push_str("        shape: ");
         descriptor.push_str(&shape);
         descriptor.push_str(",\n");
+        if lossless {
+            descriptor.push_str("        lossless: ");
+            descriptor.push_str(LOSSLESS_REVIVER_BINDING);
+            descriptor.push_str(",\n");
+        }
     }
     descriptor.push_str("      }");
     Ok(Some(ProjectedQuerystring {
         required: querystring.required,
         descriptor,
+        lossless,
     }))
 }
 
@@ -1190,13 +1593,13 @@ fn inspect_body_projection(
         BodyPlan::TopLevelStream { media, source, .. } => {
             diagnostics.push(streaming_operation_diagnostic(source, media));
         }
-        // A JSON sequence is decoded item by item into JSON values, so like a JSON body it cannot reproduce a conversion.
+        // A JSON sequence is decoded item by item, so like a JSON body it converts an int64 through the handler codec and refuses a date/time transform.
         BodyPlan::Sequence { items, source, .. } => {
             if let Some(transform) = unsupported_transform(model, &items.schema) {
                 diagnostics.push(body_projection_diagnostic(
                     source,
                     &format!(
-                        "each item's application type applies {transform} transform this artifact does not reproduce: MSW handlers import only the types artifact and their own kernel, so the client's codecs are out of reach"
+                        "each item's application type applies {transform} transform this artifact does not reproduce: a handler converts only int64 values, through codecs of its own"
                     ),
                 ));
             }
@@ -1210,7 +1613,7 @@ fn inspect_body_projection(
                 diagnostics.push(body_projection_diagnostic(
                     source,
                     &format!(
-                        "the application type applies {transform} transform this artifact does not reproduce: MSW handlers import only the types artifact and their own kernel, so the client's codecs are out of reach"
+                        "the application type applies {transform} transform this artifact does not reproduce: a handler converts only int64 values, through codecs of its own"
                     ),
                 ));
             }
@@ -1224,7 +1627,7 @@ fn inspect_body_projection(
                     diagnostics.push(body_projection_diagnostic(
                         &field.source,
                         &format!(
-                            "multipart field '{}' applies {transform} transform this artifact does not reproduce: MSW handlers import only the types artifact and their own kernel, so the client's codecs are out of reach",
+                            "multipart field '{}' applies {transform} transform this artifact does not reproduce: a handler converts only int64 values, through codecs of its own",
                             field.name
                         ),
                     ));
@@ -1242,7 +1645,7 @@ fn inspect_body_projection(
                     diagnostics.push(body_projection_diagnostic(
                         &part.value.source,
                         &format!(
-                            "{slot} applies {transform} transform this artifact does not reproduce: MSW handlers import only the types artifact and their own kernel, so the client's codecs are out of reach"
+                            "{slot} applies {transform} transform this artifact does not reproduce: a handler converts only int64 values, through codecs of its own"
                         ),
                     ));
                 }
@@ -1253,7 +1656,7 @@ fn inspect_body_projection(
                 diagnostics.push(body_projection_diagnostic(
                     &part.value.source,
                     &format!(
-                        "every multipart part of the stream applies {transform} transform this artifact does not reproduce: MSW handlers import only the types artifact and their own kernel, so the client's codecs are out of reach"
+                        "every multipart part of the stream applies {transform} transform this artifact does not reproduce: a handler converts only int64 values, through codecs of its own"
                     ),
                 ));
             }
@@ -1297,7 +1700,7 @@ fn inspect_urlencoded_fields(
             diagnostics.push(refuse(
                 &field.source,
                 &format!(
-                    "form field '{}' applies {transform} transform this artifact does not reproduce: MSW handlers import only the types artifact and their own kernel, so the client's codecs are out of reach",
+                    "form field '{}' applies {transform} transform this artifact does not reproduce: a handler converts only int64 values, through codecs of its own",
                     field.name
                 ),
             ));
@@ -1361,17 +1764,9 @@ fn inspect_urlencoded_fields(
     }
 }
 
+/// The transform a request position reaches that a handler does not reproduce: a date/time one, whose wire grammar no handler codec decodes. An int64 alone is decoded by the handler's own codecs or by its projection shape.
 fn unsupported_transform(model: &EmissionModel<'_>, schema: &SchemaNode) -> Option<&'static str> {
-    if model
-        .transform_facts()
-        .reaches_kind(schema, TransformKind::IntegerBigInt)
-    {
-        Some("an int64")
-    } else if model.transform_facts().reaches(schema) {
-        Some("a date/time")
-    } else {
-        None
-    }
+    super::client::reaches_non_integer_transform(model, schema).then_some("a date/time")
 }
 
 fn response_transform_diagnostics(
@@ -1383,8 +1778,7 @@ fn response_transform_diagnostics(
     for response in &operation.responses {
         for media in &response.media_types {
             // A multipart stream's parts are written by their own payload kinds, and a part the kernel cannot frame refuses the operation.
-            let part;
-            let schema = match handler_stream_part_of(media, projector) {
+            match handler_stream_part_of(media, projector) {
                 Err(reason) => {
                     diagnostics.push(response_body_projection_diagnostic(
                         &media.source,
@@ -1407,36 +1801,24 @@ fn response_transform_diagnostics(
                         diagnostics.push(response_body_projection_diagnostic(
                             &media.source,
                             &format!(
-                                "response '{}' media '{}' applies a date/time transform this artifact does not reproduce: the kernel writes each text part from its value as a string, and MSW handlers import only the types artifact and their own kernel, so the client's codecs are out of reach",
+                                "response '{}' media '{}' applies a date/time transform this artifact does not reproduce: the kernel writes each text part from its value as a string",
                                 response_status_key(&response.status),
                                 media.full
                             ),
                         ));
                         continue;
                     }
-                    if !part_writes_json(&stream_part.value) {
-                        continue;
-                    }
-                    part = stream_part;
-                    &part.value.schema
                 }
-                Ok(None) => &media.schema,
-            };
-            // Every payload the kernel writes from a typed value: with `JSON.stringify`, which throws on a `bigint`, or as a text event, whose `retry` must be a number.
-            if !matches!(
-                response_payload_kind(media, projector),
-                "json" | "json-lines" | "json-seq" | "sse-json" | "sse-text" | "multipart-stream"
-            ) {
-                continue;
+                Ok(None) => {}
             }
-            if model
-                .transform_facts()
-                .reaches_kind(schema, TransformKind::IntegerBigInt)
+            // A value written with `JSON.stringify` converts its int64 through the handler's codec (`response_codecs`), but a text event writes its `data` and `event` as strings and its `retry` as a safe integer number, which no bigint is; its `id` is written with `String`, which keeps a bigint's digits.
+            if response_payload_kind(media, projector) == "sse-text"
+                && model.text_event_int64(&media.schema) == Some(TextEventInt64::FramedField)
             {
                 diagnostics.push(response_body_projection_diagnostic(
                     &media.source,
                     &format!(
-                        "response '{}' media '{}' applies an int64 transform this artifact does not reproduce: MSW handlers import only the types artifact and their own kernel, so the client's codecs are out of reach",
+                        "response '{}' media '{}' applies an int64 transform to an event's data, event or retry field, which the kernel writes as a string or a safe integer number rather than a bigint",
                         response_status_key(&response.status),
                         media.full
                     ),
@@ -1526,6 +1908,7 @@ fn render_request_body_descriptor(
     plan: &BodyPlan,
     required: bool,
     source: &SourceRef,
+    codecs: &[RequestCodec<'_>],
 ) -> Result<String, (SourceRef, String)> {
     let mut output = String::from("{ required: ");
     output.push_str(if required { "true" } else { "false" });
@@ -1544,7 +1927,7 @@ fn render_request_body_descriptor(
         BodyPlan::ContentTypeDiscriminated { arms, .. } => {
             for arm in arms {
                 output.push_str("    ");
-                write_request_body_media_descriptor(&mut output, model, &arm.plan)?;
+                write_request_body_media_descriptor(&mut output, model, &arm.plan, codecs)?;
                 output.push_str(",\n");
             }
         }
@@ -1558,7 +1941,7 @@ fn render_request_body_descriptor(
         | BodyPlan::PositionalMultipart { .. }
         | BodyPlan::MultipartSequence { .. } => {
             output.push_str("    ");
-            write_request_body_media_descriptor(&mut output, model, plan)?;
+            write_request_body_media_descriptor(&mut output, model, plan, codecs)?;
             output.push_str(",\n");
         }
     }
@@ -1570,6 +1953,7 @@ fn write_request_body_media_descriptor(
     output: &mut String,
     model: &EmissionModel<'_>,
     plan: &BodyPlan,
+    codecs: &[RequestCodec<'_>],
 ) -> Result<(), (SourceRef, String)> {
     let (media, kind, source) = match plan {
         BodyPlan::Json { media, source, .. } => (media, "json", source),
@@ -1617,21 +2001,22 @@ fn write_request_body_media_descriptor(
         output.push_str(", fields: [\n");
         for field in fields {
             output.push_str("      ");
-            write_multipart_field_descriptor(output, model, field)?;
+            write_multipart_field_descriptor(output, model, field, codecs)?;
             output.push_str(",\n");
         }
         output.push_str("    ]");
     } else if let BodyPlan::PositionalMultipart { parts, .. } = plan {
         output.push_str(", parts: ");
-        write_positional_parts_descriptor(output, model, parts)?;
+        write_positional_parts_descriptor(output, model, parts, codecs)?;
     } else if let BodyPlan::MultipartSequence { part, limit, .. } = plan {
         output.push_str(", part: ");
-        write_positional_part_members(output, model, part)?;
+        write_positional_part_members(output, model, part, codecs)?;
         // A streamed part's declared headers reach the handler, which requires them as the client does.
         write_part_headers(output, &part.headers);
         output.push_str(" }, limit: ");
         output.push_str(&limit.to_string());
     }
+    write_json_decoder(output, media_codec(codecs, plan));
     output.push_str(" }");
     Ok(())
 }
@@ -1641,18 +2026,19 @@ fn write_positional_parts_descriptor(
     output: &mut String,
     model: &EmissionModel<'_>,
     parts: &PositionalPartsPlan,
+    codecs: &[RequestCodec<'_>],
 ) -> Result<(), (SourceRef, String)> {
     output.push_str("{ prefix: [");
     for (index, part) in parts.prefix.iter().enumerate() {
         if index > 0 {
             output.push_str(", ");
         }
-        write_positional_part_descriptor(output, model, part)?;
+        write_positional_part_descriptor(output, model, part, codecs)?;
     }
     output.push_str("], rest: ");
     match &parts.rest {
         Some(rest) => {
-            write_positional_part_descriptor(output, model, rest)?;
+            write_positional_part_descriptor(output, model, rest, codecs)?;
             output.push_str(", closed: false");
         }
         None => output.push_str("null, closed: true"),
@@ -1668,8 +2054,9 @@ fn write_positional_part_descriptor(
     output: &mut String,
     model: &EmissionModel<'_>,
     part: &PositionalPartPlan,
+    codecs: &[RequestCodec<'_>],
 ) -> Result<(), (SourceRef, String)> {
-    write_positional_part_members(output, model, part)?;
+    write_positional_part_members(output, model, part, codecs)?;
     output.push_str(" }");
     Ok(())
 }
@@ -1679,6 +2066,7 @@ fn write_positional_part_members(
     output: &mut String,
     model: &EmissionModel<'_>,
     part: &PositionalPartPlan,
+    codecs: &[RequestCodec<'_>],
 ) -> Result<(), (SourceRef, String)> {
     output.push_str("{ naming: ");
     match &part.naming {
@@ -1690,11 +2078,11 @@ fn write_positional_part_members(
         }
         PartNaming::Caller => output.push_str("{ kind: \"caller\" }"),
     }
-    write_part_content_descriptor(output, &part.value)?;
+    write_part_content_descriptor(output, &part.value, codecs)?;
     if part.value.wrapper.filename {
         output.push_str(", filename: true");
     }
-    write_nested_parts_descriptor(output, model, &part.value)
+    write_nested_parts_descriptor(output, model, &part.value, codecs)
 }
 
 /// A nested part's `nested` member: the positional parts or the fields its own body decodes by.
@@ -1702,12 +2090,13 @@ fn write_nested_parts_descriptor(
     output: &mut String,
     model: &EmissionModel<'_>,
     field: &FormFieldPlan,
+    codecs: &[RequestCodec<'_>],
 ) -> Result<(), (SourceRef, String)> {
     match &field.nested {
         None => {}
         Some(NestedPartsPlan::Positional(parts)) => {
             output.push_str(", nested: ");
-            write_positional_parts_descriptor(output, model, parts)?;
+            write_positional_parts_descriptor(output, model, parts, codecs)?;
         }
         Some(NestedPartsPlan::Named(fields)) => {
             output.push_str(", nested: [");
@@ -1715,7 +2104,7 @@ fn write_nested_parts_descriptor(
                 if index > 0 {
                     output.push_str(", ");
                 }
-                write_multipart_field_descriptor(output, model, nested)?;
+                write_multipart_field_descriptor(output, model, nested, codecs)?;
             }
             output.push(']');
         }
@@ -1832,6 +2221,7 @@ fn write_multipart_field_descriptor(
     output: &mut String,
     model: &EmissionModel<'_>,
     field: &FormFieldPlan,
+    codecs: &[RequestCodec<'_>],
 ) -> Result<(), (SourceRef, String)> {
     output.push_str("{ name: ");
     output.push_str(&render_ts_string(&field.name));
@@ -1845,14 +2235,14 @@ fn write_multipart_field_descriptor(
     } else {
         "false"
     });
-    write_part_content_descriptor(output, field)?;
+    write_part_content_descriptor(output, field, codecs)?;
     output.push_str(", filename: ");
     output.push_str(if field.wrapper.filename {
         "true"
     } else {
         "false"
     });
-    write_nested_parts_descriptor(output, model, field)?;
+    write_nested_parts_descriptor(output, model, field, codecs)?;
     output.push_str(" }");
     Ok(())
 }
@@ -1861,10 +2251,12 @@ fn write_multipart_field_descriptor(
 fn write_part_content_descriptor(
     output: &mut String,
     field: &FormFieldPlan,
+    codecs: &[RequestCodec<'_>],
 ) -> Result<(), (SourceRef, String)> {
     output.push_str(", payload: ");
     output.push_str(&render_ts_string(part_payload_name(field)));
     write_part_scalar(output, field);
+    write_json_decoder(output, part_codec(codecs, field));
     output.push_str(", contentType: ");
     match &field.serialization {
         FieldSerializationPlan::Style { .. } => output.push_str("{ kind: \"none\" }"),
@@ -2414,7 +2806,7 @@ fn plan_projected_parameters(
             ))
         } else if let Some(transform) = unsupported_transform(model, &parameter.schema) {
             Some(format!(
-                "the application type applies {transform} transform this artifact does not reproduce: MSW handlers import only the types artifact and their own kernel, so the client's codecs are out of reach"
+                "the application type applies {transform} transform this artifact does not reproduce: a handler converts only int64 values, through codecs of its own"
             ))
         } else if plan.resolved.style == ParamStyle::Label
             && plan.resolved.explode
@@ -2464,7 +2856,18 @@ fn plan_projected_parameters(
             0,
             &mut limits,
         ) {
-            Ok(shape) => projected.push(ProjectedParameter { index, plan, shape }),
+            Ok(shape) => {
+                let lossless = plan.resolved.helper.is_content_json()
+                    && model
+                        .transform_facts()
+                        .reaches_kind(&parameter.schema, TransformKind::IntegerBigInt);
+                projected.push(ProjectedParameter {
+                    index,
+                    plan,
+                    shape,
+                    lossless,
+                });
+            }
             Err(reason) => {
                 diagnostics.push(parameter_projection_diagnostic(parameter, style, &reason));
             }
@@ -2556,6 +2959,12 @@ fn render_projection_shape(
             );
             limits.visiting.remove(&key);
             nullable_shape(result?, meta.nullable)
+        }
+        // An int64 under the bigint representation decodes to the bigint its digits spell, and an int64 `enum` or `const`, which that representation leaves a number, keeps its `integer` shape.
+        SchemaNode::Primitive { .. }
+            if model.transform_facts().site(schema) == Some(TransformKind::IntegerBigInt) =>
+        {
+            nullable_shape("{ kind: \"int64\" }".to_owned(), schema.is_nullable())
         }
         SchemaNode::Primitive {
             ty,
@@ -2977,6 +3386,10 @@ fn write_projected_groups(
             output.push_str(",\n          allowReserved: false");
             output.push_str(",\n          shape: ");
             output.push_str(&projected.shape);
+            if projected.lossless {
+                output.push_str(",\n          lossless: ");
+                output.push_str(LOSSLESS_REVIVER_BINDING);
+            }
             output.push_str(",\n          sourcePointer: { logicalSourceId: ");
             output.push_str(&render_ts_string(&parameter.source.source_id));
             output.push_str(", jsonPointer: ");
@@ -4459,8 +4872,8 @@ paths:
         assert_eq!(
             messages,
             [
-                "querystring parameter 'filter' cannot be projected into its declared type, so no handler is emitted: form field 'at' applies a date/time transform this artifact does not reproduce: MSW handlers import only the types artifact and their own kernel, so the client's codecs are out of reach",
-                "querystring parameter 'filter' cannot be projected into its declared type, so no handler is emitted: the application type applies a date/time transform this artifact does not reproduce: MSW handlers import only the types artifact and their own kernel, so the client's codecs are out of reach",
+                "querystring parameter 'filter' cannot be projected into its declared type, so no handler is emitted: form field 'at' applies a date/time transform this artifact does not reproduce: a handler converts only int64 values, through codecs of its own",
+                "querystring parameter 'filter' cannot be projected into its declared type, so no handler is emitted: the application type applies a date/time transform this artifact does not reproduce: a handler converts only int64 values, through codecs of its own",
             ]
         );
         assert!(
@@ -5263,7 +5676,7 @@ paths:
             })
             .collect::<Vec<_>>();
         refusals.sort_unstable();
-        let reason = "applies a date/time transform this artifact does not reproduce: MSW handlers import only the types artifact and their own kernel, so the client's codecs are out of reach";
+        let reason = "applies a date/time transform this artifact does not reproduce: a handler converts only int64 values, through codecs of its own";
         assert_eq!(
             refusals,
             [
@@ -5597,7 +6010,7 @@ components:
 
     #[test]
     fn a_streamed_response_part_the_kernel_cannot_frame_refuses_the_handler() {
-        // A part nesting a multipart body of its own, and a JSON part reaching an int64 transform, have no handler.
+        // A part nesting a multipart body of its own has no handler, while a JSON part reaching an int64 transform is encoded through the handler's own codec.
         let document = r#"
 openapi: 3.2.0
 info: { title: Unframed, version: 1.0.0 }
@@ -5647,23 +6060,26 @@ paths:
                     diagnostic.json_pointer.as_deref()
                 ))
                 .collect::<Vec<_>>(),
-            [
-                (
-                    "OASTS6204",
-                    "response body cannot be encoded from its declared type, so no handler is emitted: response '200' media 'multipart/mixed' applies an int64 transform this artifact does not reproduce: MSW handlers import only the types artifact and their own kernel, so the client's codecs are out of reach",
-                    Some("/paths/~1counts/get/responses/200/content/multipart~1mixed"),
-                ),
-                (
-                    "OASTS6204",
-                    "response body cannot be encoded from its declared type, so no handler is emitted: response '200' media 'multipart/mixed' is streamed by its itemSchema, but each part carries a multipart body of its own, which a handler does not frame",
-                    Some("/paths/~1nested/get/responses/200/content/multipart~1mixed"),
-                ),
-            ]
+            [(
+                "OASTS6204",
+                "response body cannot be encoded from its declared type, so no handler is emitted: response '200' media 'multipart/mixed' is streamed by its itemSchema, but each part carries a multipart body of its own, which a handler does not frame",
+                Some("/paths/~1nested/get/responses/200/content/multipart~1mixed"),
+            )]
         );
-        assert!(files.iter().all(|file| {
-            file.relative_path != "msw/handlers/readnested.ts"
-                && file.relative_path != "msw/handlers/readcounts.ts"
-        }));
+        assert!(
+            files
+                .iter()
+                .all(|file| file.relative_path != "msw/handlers/readnested.ts")
+        );
+        let counts = generated(&files, "msw/handlers/readcounts.ts");
+        assert!(
+            counts.contains("  const responseEncoders: ResponseEncoders = { [\"200\"]: { [\"multipart/mixed\"]: encodeReadCountsResponsePart0 } };\n"),
+            "{counts}"
+        );
+        assert!(
+            generated(&files, "msw/transform/readcounts.ts").contains("    ...(value.n === undefined ? {} : { n: encodeInt64(value.n, P0, pushPath(path, \"n\")) }),\n"),
+            "{counts}"
+        );
         // A text part is written as its string form, which a `bigint` has.
         let texts = generated(&files, "msw/handlers/readtexts.ts");
         assert!(
@@ -5724,7 +6140,7 @@ paths:
         });
         let refusal = |media: &str| {
             format!(
-                "response body cannot be encoded from its declared type, so no handler is emitted: response '200' media '{media}' applies a date/time transform this artifact does not reproduce: the kernel writes each text part from its value as a string, and MSW handlers import only the types artifact and their own kernel, so the client's codecs are out of reach"
+                "response body cannot be encoded from its declared type, so no handler is emitted: response '200' media '{media}' applies a date/time transform this artifact does not reproduce: the kernel writes each text part from its value as a string"
             )
         };
         assert_eq!(
@@ -6372,7 +6788,7 @@ paths:
                 .collect::<Vec<_>>(),
             [(
                 "OASTS6204",
-                "request body cannot be projected into its declared type, so no handler is emitted: every multipart part of the stream applies a date/time transform this artifact does not reproduce: MSW handlers import only the types artifact and their own kernel, so the client's codecs are out of reach",
+                "request body cannot be projected into its declared type, so no handler is emitted: every multipart part of the stream applies a date/time transform this artifact does not reproduce: a handler converts only int64 values, through codecs of its own",
             )]
         );
         assert!(
@@ -6844,7 +7260,7 @@ paths:
     }
 
     #[test]
-    fn int64_request_bodies_name_the_int64_transform_in_diagnostics() {
+    fn int64_request_bodies_decode_through_the_handler_codecs_and_projection_shapes() {
         let document = r#"
 openapi: 3.1.0
 info: { title: Int64 bodies, version: 1.0.0 }
@@ -6880,26 +7296,338 @@ paths:
         let (files, diagnostics) = generate_with_config(document, |config| {
             config.types.integer = IntegerRepresentation::Bigint;
         });
-        let projection = diagnostics
-            .iter()
-            .filter(|diagnostic| diagnostic.code == CODE_BODY_PROJECTION)
-            .collect::<Vec<_>>();
-        assert_eq!(projection.len(), 3, "{projection:#?}");
         assert!(
-            projection
+            !diagnostics
                 .iter()
-                .all(|diagnostic| diagnostic.message.contains("int64 transform")),
-            "{projection:#?}"
+                .any(|diagnostic| diagnostic.code == CODE_BODY_PROJECTION)
+        );
+        let json = generated(&files, "msw/handlers/sendjsonint64.ts");
+        assert!(
+            json.contains(", json: { lossless: $losslessInt64Reviver, revive: reviveSendJsonInt64Body0, decode: decodeSendJsonInt64Body0 } },\n"),
+            "{json}"
         );
         assert!(
-            files
-                .iter()
-                .all(|file| { !file.relative_path.starts_with("msw/handlers/send") })
+            json.contains("import { losslessInt64Reviver as $losslessInt64Reviver } from \"../../client/transform/runtime.js\";\n"),
+            "{json}"
+        );
+        assert!(
+            json.contains("import { decodeSendJsonInt64Body0, reviveSendJsonInt64Body0 } from \"../transform/sendjsonint64.js\";\n"),
+            "{json}"
+        );
+        let codecs = generated(&files, "msw/transform/sendjsonint64.ts");
+        assert!(
+            codecs.contains("export function decodeSendJsonInt64Body0(value: number | bigint | { readonly rawJSON: string }, path: ApplicationPath = []): bigint {\n  return guarded(() => (decodeInt64(value, P0, path)), \"response\", P1);\n}\n"),
+            "{codecs}"
+        );
+        assert!(
+            codecs.contains("export function reviveSendJsonInt64Body0(_value: number | bigint | { readonly rawJSON: string }, lossless: unknown, path: ApplicationPath = []): number | bigint | { readonly rawJSON: string } {\n  return guarded(() => (withLosslessJson(lossless, () => (losslessInt64(path)))), \"response\", P2);\n}\n"),
+            "{codecs}"
+        );
+        assert!(
+            generated(&files, "msw/handlers/sendformint64.ts")
+                .contains(", decoder: \"text\", shape: { kind: \"int64\" } },\n")
+        );
+        assert!(
+            generated(&files, "msw/handlers/sendmultipartint64.ts")
+                .contains(", payload: \"text\", scalar: \"int64\", contentType: { kind: \"fixed\", value: \"text/plain\" }, filename: false },\n")
         );
     }
 
     #[test]
-    fn int64_json_responses_are_refused_before_emitting_a_handler() {
+    fn request_items_and_json_parts_decode_through_the_handler_codecs() {
+        // A part whose payload the kernel reads as JSON gets a codec, by an explicit JSON media or an object's default one, and a part read as text keeps its scalar.
+        let document = r#"
+openapi: 3.2.0
+info: { title: Parts, version: 1.0.0 }
+paths:
+  /items:
+    post:
+      operationId: sendItems
+      requestBody:
+        content:
+          application/jsonl:
+            itemSchema:
+              type: object
+              properties: { n: { type: integer, format: int64 } }
+      responses: { "204": { description: ok } }
+  /parts:
+    post:
+      operationId: sendParts
+      requestBody:
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                counter:
+                  type: object
+                  properties: { n: { type: integer, format: int64 } }
+                styled: { type: integer, format: int64 }
+                listed: { type: integer, format: int64 }
+            encoding:
+              styled: { style: form, explode: true }
+              listed: { contentType: "application/json, text/plain" }
+      responses: { "204": { description: ok } }
+"#;
+        let (files, diagnostics) = generate_with_config(document, |config| {
+            config.types.integer = IntegerRepresentation::Bigint;
+        });
+        assert!(
+            !diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == CODE_BODY_PROJECTION)
+        );
+        let items = generated(&files, "msw/handlers/senditems.ts");
+        assert!(
+            items.contains("kind: \"json-lines\", sourcePointer: { logicalSourceId: \"workspace/openapi.yaml\", jsonPointer: \"/paths/~1items/post/requestBody/content/application~1jsonl\" }, json: { lossless: $losslessInt64Reviver, revive: reviveSendItemsBodyItem0, decode: decodeSendItemsBodyItem0 } },\n"),
+            "{items}"
+        );
+        let parts = generated(&files, "msw/handlers/sendparts.ts");
+        let field = |name: &str| {
+            parts
+                .lines()
+                .find(|line| line.contains(&format!("{{ name: \"{name}\"")))
+                .unwrap_or_else(|| panic!("no descriptor for part {name}: {parts}"))
+                .to_owned()
+        };
+        assert!(
+            field("counter").contains(", json: { lossless: $losslessInt64Reviver, revive: reviveSendPartsBodyPart0, decode: decodeSendPartsBodyPart0 }")
+        );
+        assert!(
+            field("listed").contains(", json: { lossless: $losslessInt64Reviver, revive: reviveSendPartsBodyPart1, decode: decodeSendPartsBodyPart1 }")
+        );
+        let styled = field("styled");
+        assert!(styled.contains(", payload: \"text\", scalar: \"int64\", contentType: { kind: \"none\" }, filename: false },"));
+        assert!(!styled.contains("json: {"));
+    }
+
+    #[test]
+    fn a_handler_codec_module_aliases_a_component_codec_named_like_its_own_codec() {
+        // `SendBody0` is the component, and `decodeSendBody0` is also the codec the `send` handler emits for its body; a component named `Int64` takes the name of a kernel codec instead.
+        let document = r#"
+openapi: 3.1.0
+info: { title: Names, version: 1.0.0 }
+paths:
+  /kernel:
+    post:
+      operationId: sendKernel
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Int64' }
+      responses: { "204": { description: ok } }
+  /sibling:
+    post:
+      operationId: send
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SendBody0' }
+      responses: { "204": { description: ok } }
+components:
+  schemas:
+    Int64:
+      type: object
+      properties: { n: { type: integer, format: int64 } }
+    SendBody0:
+      type: object
+      properties: { n: { type: integer, format: int64 } }
+"#;
+        let (files, _) = generate_with_config(document, |config| {
+            config.types.integer = IntegerRepresentation::Bigint;
+        });
+        let send = generated(&files, "msw/transform/send.ts");
+        assert!(
+            send.contains("import { decodeSendBody0 as decodeSendBody0Body, reviveSendBody0 as reviveSendBody0Body } from \"../../client/transform/components/sendbody0.js\";\n"),
+            "{send}"
+        );
+        assert!(
+            send.contains("export function decodeSendBody0(value: SendBody0Wire, path: ApplicationPath = []): SendBody0 {\n  return guarded(() => (decodeSendBody0Body(value, path)), \"response\", P0);\n}\n"),
+            "{send}"
+        );
+        let kernel = generated(&files, "msw/transform/sendkernel.ts");
+        assert!(
+            kernel.contains("import { decodeInt64, reviveInt64 } from \"../../client/transform/components/int64.js\";\n"),
+            "{kernel}"
+        );
+        assert!(
+            kernel.contains(
+                "import { guarded, withLosslessJson } from \"../../client/transform/runtime.js\";\n"
+            ),
+            "{kernel}"
+        );
+    }
+
+    #[test]
+    fn a_request_reaching_a_date_transform_beside_an_int64_is_refused_by_its_date_transform() {
+        let document = r#"
+openapi: 3.1.0
+info: { title: Mixed, version: 1.0.0 }
+paths:
+  /json:
+    post:
+      operationId: sendMixed
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                id: { type: integer, format: int64 }
+                at: { type: string, format: date-time }
+      responses: { "204": { description: ok } }
+"#;
+        let (files, diagnostics) = generate_with_config(document, |config| {
+            config.types.integer = IntegerRepresentation::Bigint;
+            config.types.date_time = DateTimeRepresentation::Date;
+        });
+        assert_eq!(
+            diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.code == CODE_BODY_PROJECTION)
+                .map(|diagnostic| diagnostic.message.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "request body cannot be projected into its declared type, so no handler is emitted: the application type applies a date/time transform this artifact does not reproduce: a handler converts only int64 values, through codecs of its own"
+            ]
+        );
+        assert!(
+            files
+                .iter()
+                .all(|file| !file.relative_path.starts_with("msw/handlers/sendmixed"))
+        );
+    }
+
+    #[test]
+    fn a_request_union_whose_object_branch_converts_is_refused_and_a_scalar_one_decodes() {
+        let document = r#"
+openapi: 3.1.0
+info: { title: Unions, version: 1.0.0 }
+paths:
+  /object:
+    post:
+      operationId: sendObjectUnion
+      requestBody:
+        content:
+          application/json:
+            schema:
+              anyOf:
+                - { type: integer, format: int64 }
+                - $ref: '#/components/schemas/Entry'
+      responses: { "204": { description: ok } }
+  /scalar:
+    post:
+      operationId: sendScalarUnion
+      requestBody:
+        content:
+          application/json:
+            schema:
+              anyOf:
+                - { type: integer, format: int64 }
+                - { type: string }
+      responses: { "204": { description: ok } }
+components:
+  schemas:
+    Entry:
+      type: object
+      properties: { id: { type: integer, format: int64 } }
+"#;
+        let (files, diagnostics) = generate_with_config(document, |config| {
+            config.types.integer = IntegerRepresentation::Bigint;
+        });
+        assert_eq!(
+            diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.code == CODE_BODY_PROJECTION)
+                .map(|diagnostic| (
+                    diagnostic.message.as_str(),
+                    diagnostic.json_pointer.as_deref()
+                ))
+                .collect::<Vec<_>>(),
+            [(
+                "request body cannot be projected into its declared type, so no handler is emitted: the application type applies an int64 transform through a union whose object branch converts as well, and a handler's codec does not type the value such a union passes through unconverted",
+                Some("/paths/~1object/post/requestBody/content/application~1json"),
+            )]
+        );
+        assert!(files.iter().all(
+            |file| file.relative_path != "msw/handlers/sendobjectunion.ts"
+                && file.relative_path != "msw/transform/sendobjectunion.ts"
+        ));
+        assert!(
+            generated(&files, "msw/transform/sendscalarunion.ts").contains("  return guarded(() => (typeof value === \"number\" || typeof value === \"bigint\" || isRawJsonValue(value) ? decodeInt64(value, P0, path) : value), \"response\", P1);\n")
+        );
+    }
+
+    #[test]
+    fn a_text_event_response_writes_an_int64_id_but_refuses_an_int64_data_field() {
+        // The kernel writes a text event's fields itself, with `String` for a typed `id`, so only an int64 in `data`, `event` or `retry` lacks a form it writes as the client reads it back.
+        let document = r#"
+openapi: 3.2.0
+info: { title: Events, version: 1.0.0 }
+paths:
+  /pings:
+    get:
+      operationId: watchPings
+      responses:
+        "200":
+          description: ok
+          content:
+            text/event-stream:
+              itemSchema:
+                type: object
+                required: [data]
+                properties:
+                  data: { type: integer, format: int64 }
+  /ids:
+    get:
+      operationId: watchIds
+      responses:
+        "200":
+          description: ok
+          content:
+            text/event-stream:
+              itemSchema:
+                type: object
+                required: [data]
+                properties:
+                  data: { type: string }
+                  id: { type: integer, format: int64 }
+"#;
+        let (files, diagnostics) = generate_with_config(document, |config| {
+            config.types.integer = IntegerRepresentation::Bigint;
+        });
+        assert_eq!(
+            diagnostics
+                .iter()
+                .map(|diagnostic| (
+                    diagnostic.code,
+                    diagnostic.message.as_str(),
+                    diagnostic.json_pointer.as_deref()
+                ))
+                .collect::<Vec<_>>(),
+            [(
+                "OASTS6204",
+                "response body cannot be encoded from its declared type, so no handler is emitted: response '200' media 'text/event-stream' applies an int64 transform to an event's data, event or retry field, which the kernel writes as a string or a safe integer number rather than a bigint",
+                Some("/paths/~1pings/get/responses/200/content/text~1event-stream"),
+            )]
+        );
+        assert!(
+            files
+                .iter()
+                .all(|file| file.relative_path != "msw/handlers/watchpings.ts")
+        );
+        let ids = generated(&files, "msw/handlers/watchids.ts");
+        assert!(
+            ids.contains(
+                "  const responsePayloads = { [\"text/event-stream\"]: \"sse-text\" } as const;\n"
+            ),
+            "{ids}"
+        );
+        assert!(!ids.contains("responseEncoders"), "{ids}");
+    }
+
+    #[test]
+    fn int64_json_responses_encode_through_the_handler_codecs() {
         let document = r#"
 openapi: 3.1.0
 info: { title: Int64 response, version: 1.0.0 }
@@ -6931,26 +7659,27 @@ paths:
             config.types.integer = IntegerRepresentation::Bigint;
             config.types.date_time = DateTimeRepresentation::Date;
         });
-        let projection = diagnostics
-            .iter()
-            .filter(|diagnostic| diagnostic.code == CODE_BODY_PROJECTION)
-            .collect::<Vec<_>>();
-        assert_eq!(projection.len(), 1, "{projection:#?}");
-        let diagnostic = projection[0];
         assert!(
-            diagnostic.message.contains("response body")
-                && diagnostic.message.contains("int64 transform"),
-            "{diagnostic:#?}"
+            !diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == CODE_BODY_PROJECTION)
         );
+        let value = generated(&files, "msw/handlers/getvalue.ts");
+        assert!(
+            value.contains("  const responseEncoders: ResponseEncoders = { [\"200\"]: { [\"application/json\"]: encodeGetValueResponse0 } };\n"),
+            "{value}"
+        );
+        assert!(
+            value.contains("respondWith(response.status, contentType, body, responsePayloads, responseEncoders, response.match);"),
+            "{value}"
+        );
+        // A response reaching only a date/time transform is written by `JSON.stringify` as before, with no encoder.
+        let date = generated(&files, "msw/handlers/getdate.ts");
+        assert!(!date.contains("responseEncoders"), "{date}");
         assert!(
             files
                 .iter()
-                .all(|file| file.relative_path != "msw/handlers/getvalue.ts")
-        );
-        assert!(
-            files
-                .iter()
-                .any(|file| file.relative_path == "msw/handlers/getdate.ts")
+                .all(|file| file.relative_path != "msw/transform/getdate.ts")
         );
     }
 
@@ -7069,7 +7798,7 @@ paths:
         output.clear();
         assert!(write_urlencoded_field_descriptor(&mut output, &model, &empty_field).is_err());
         output.clear();
-        assert!(write_multipart_field_descriptor(&mut output, &model, &empty_field).is_err());
+        assert!(write_multipart_field_descriptor(&mut output, &model, &empty_field, &[]).is_err());
 
         let nested = BodyPlan::ContentTypeDiscriminated {
             arms: vec![crate::client_model::BodyPlanArm {
@@ -7082,7 +7811,7 @@ paths:
             }],
             all_concrete: false,
         };
-        assert!(render_request_body_descriptor(&model, &nested, true, &source).is_err());
+        assert!(render_request_body_descriptor(&model, &nested, true, &source, &[]).is_err());
 
         let cycle_ref = SchemaNode::Ref {
             target: SchemaRef {
@@ -7818,9 +8547,9 @@ components:
     }
 
     #[test]
-    fn int64_parameters_name_the_int64_transform_in_diagnostics() {
+    fn int64_parameters_project_by_their_digits_and_json_ones_parse_losslessly() {
         let document = r#"
-openapi: 3.1.0
+openapi: 3.2.0
 info: { title: Int64 parameter, version: 1.0.0 }
 paths:
   /value:
@@ -7830,23 +8559,54 @@ paths:
         - name: id
           in: query
           schema: { type: integer, format: int64 }
+        - name: filter
+          in: query
+          content:
+            application/json:
+              schema:
+                type: object
+                properties: { n: { type: integer, format: int64 }, ratio: { type: number } }
+      responses: { "204": { description: ok } }
+  /search:
+    get:
+      operationId: search
+      parameters:
+        - name: q
+          in: querystring
+          content:
+            application/json:
+              schema:
+                type: object
+                properties: { n: { type: integer, format: int64 } }
       responses: { "204": { description: ok } }
 "#;
         let (files, diagnostics) = generate_with_config(document, |config| {
             config.types.integer = IntegerRepresentation::Bigint;
         });
-        let diagnostic = diagnostics
-            .iter()
-            .find(|diagnostic| diagnostic.code == CODE_PARAMETER_PROJECTION)
-            .expect("int64 parameter projection diagnostic");
         assert!(
-            diagnostic.message.contains("int64 transform"),
-            "{diagnostic:#?}"
+            !diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == CODE_PARAMETER_PROJECTION)
+        );
+        let value = generated(&files, "msw/handlers/getvalue.ts");
+        // A text parameter is read from its digits alone; only the JSON one is parsed a second time.
+        assert!(
+            value.contains("          allowReserved: false,\n          shape: { kind: \"int64\" },\n          sourcePointer: "),
+            "{value}"
         );
         assert!(
-            files
-                .iter()
-                .all(|file| file.relative_path != "msw/handlers/getvalue.ts")
+            value.contains("          shape: { kind: \"object\", properties: {[\"n\"]: { required: false, shape: { kind: \"int64\" } },[\"ratio\"]: { required: false, shape: { kind: \"number\" } }, }, additional: true },\n          lossless: $losslessInt64Reviver,\n"),
+            "{value}"
+        );
+        assert_eq!(
+            value.matches("lossless: $losslessInt64Reviver").count(),
+            1,
+            "{value}"
+        );
+        let search = generated(&files, "msw/handlers/search.ts");
+        assert!(
+            search.contains("        shape: { kind: \"object\", properties: {[\"n\"]: { required: false, shape: { kind: \"int64\" } }, }, additional: true },\n        lossless: $losslessInt64Reviver,\n"),
+            "{search}"
         );
     }
 
@@ -8982,7 +9742,7 @@ components:
             }],
             all_concrete: true,
         };
-        let (_source, reason) = render_request_body_descriptor(&model, &nested, true, &source)
+        let (_source, reason) = render_request_body_descriptor(&model, &nested, true, &source, &[])
             .expect_err("a streaming arm has no descriptor");
         assert!(reason.contains("streaming request body"), "{reason}");
 
@@ -10738,44 +11498,6 @@ paths:
                 "const responsePayloads = { [\"multipart/mixed\"]: { kind: \"multipart-stream\", media: \"multipart/mixed\", part: { naming: { kind: \"unnamed\" }, payload: \"text\", contentType: { kind: \"fixed\", value: \"text/plain\" }, wrapper: true, headers: [{ name: \"X-Id\", required: false }] } } } as const;"
             ),
             "{stream}"
-        );
-    }
-
-    #[test]
-    fn scalar_part_kinds_leave_the_int64_refusal_under_the_bigint_representation() {
-        let document = r#"
-openapi: 3.1.0
-info: { title: Scalar parts, version: 1.0.0 }
-paths:
-  /upload:
-    post:
-      operationId: upload
-      requestBody:
-        required: true
-        content:
-          multipart/form-data:
-            schema:
-              type: object
-              properties:
-                id: { type: integer, format: int64 }
-      responses: { "204": { description: ok } }
-"#;
-        let (files, diagnostics) = generate_with_config(document, |config| {
-            config.types.integer = crate::config::IntegerRepresentation::Bigint;
-        });
-        assert_eq!(
-            diagnostics
-                .iter()
-                .map(|diagnostic| diagnostic.code)
-                .collect::<Vec<_>>(),
-            ["OASTS6204"],
-            "{diagnostics:#?}"
-        );
-        assert!(
-            !files
-                .iter()
-                .any(|file| file.relative_path == "msw/handlers/upload.ts"),
-            "{files:#?}"
         );
     }
 

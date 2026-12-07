@@ -1656,7 +1656,10 @@ impl<'plan> SlotCodecPlanner<'_, '_, 'plan, '_> {
 }
 
 /// The schema one part of a field carries: an item of a field repeated by name, which the runtime splits into one part per item, and the field's own schema otherwise.
-fn part_codec_schema<'a>(model: &'a EmissionModel<'_>, field: &'a FormFieldPlan) -> &'a SchemaNode {
+pub(super) fn part_codec_schema<'a>(
+    model: &'a EmissionModel<'_>,
+    field: &'a FormFieldPlan,
+) -> &'a SchemaNode {
     match field.position {
         PartPosition::ByName => {
             schema_array_items(model, &field.schema, &mut HashSet::new()).unwrap_or(&field.schema)
