@@ -749,23 +749,6 @@ fn unconvertible_transform_diagnostics(
                     &entry.source,
                 ));
             }
-            // A converting part stream whose item holds a union reaching an int64 runs a union codec whose result type is the wire union (`holds_int64_union`).
-            else if let Some(MultipartResponsePlan::Stream {
-                converts: true,
-                slot,
-                ..
-            }) = &entry.multipart
-                && holds_int64_union(model, &slot.shape.schema, &mut HashSet::new())
-            {
-                diagnostics.push(source_diagnostic(
-                    CODE_UNCONVERTIBLE_TRANSFORM,
-                    format!(
-                        "response '{}' entry '{}': the multipart item schema applies an int64 transform inside an anyOf or oneOf, and the part codec for such a union cannot type its result as the item's type; set the integer representation back to number",
-                        response.match_key, entry.media,
-                    ),
-                    &entry.source,
-                ));
-            }
             if let Some((transforms, advice)) = multipart_response_transform_terms(model, entry) {
                 let decoded = match entry.multipart {
                     Some(MultipartResponsePlan::Positional(_)) => "array",
@@ -925,35 +908,6 @@ fn decodes_int64_text(shape: &MultipartResponseShape) -> bool {
     shape.nested.is_none()
         && shape.scalar.is_some_and(ScalarPartKind::admits_int64)
         && matches!(shape.payload, MultipartResponsePayload::Text)
-}
-
-/// Whether `node`, the schema of a text part, holds an `anyOf` or `oneOf` that reaches an int64, through `$ref`s and `allOf` branches; a text part carries no object or array, so properties and items are not walked. The codec a converting part stream runs on each part types such a union's result as its wire union rather than its application type, so the emitted module does not compile.
-fn holds_int64_union(
-    model: &EmissionModel<'_>,
-    node: &SchemaNode,
-    seen: &mut HashSet<usize>,
-) -> bool {
-    let facts = model.transform_facts();
-    if !facts.reaches_kind(node, TransformKind::IntegerBigInt) {
-        return false;
-    }
-    match node {
-        SchemaNode::OneOf { .. } | SchemaNode::AnyOf { .. } => true,
-        SchemaNode::Ref { target, .. } => model
-            .schema_target(&target.source_id, &target.json_pointer)
-            .is_some_and(|resolved| {
-                seen.insert(resolved.index)
-                    && holds_int64_union(
-                        model,
-                        &model.analyzed.ir.schemas[resolved.index].schema,
-                        seen,
-                    )
-            }),
-        SchemaNode::AllOf { branches, .. } => branches
-            .iter()
-            .any(|branch| holds_int64_union(model, branch, seen)),
-        _ => false,
-    }
 }
 
 fn body_transform_refusals(
@@ -8116,6 +8070,55 @@ mod operation_pair_tests {
                 r#"slot: { naming: { kind: "unnamed" }, payload: "text", scalar: "int64" }"#,
             ),
             (
+                "3.2 streamed under a union with null",
+                response(
+                    "3.2.0",
+                    "multipart/mixed",
+                    json!({ "itemSchema": { "anyOf": [int64(), { "type": "null" }] } }),
+                ),
+                r#"slot: { naming: { kind: "unnamed" }, payload: "text", scalar: "int64" }"#,
+            ),
+            (
+                "3.2 streamed under a closed string",
+                response(
+                    "3.2.0",
+                    "multipart/mixed",
+                    json!({ "itemSchema": { "anyOf": [int64(), { "type": "string", "enum": ["auto"] }] } }),
+                ),
+                r#"slot: { naming: { kind: "unnamed" }, payload: "text", scalar: "int64|string" }"#,
+            ),
+            (
+                "3.2 streamed under a oneOf with a boolean",
+                response(
+                    "3.2.0",
+                    "multipart/mixed",
+                    json!({ "itemSchema": { "oneOf": [int64(), { "type": "boolean" }] } }),
+                ),
+                r#"slot: { naming: { kind: "unnamed" }, payload: "text", scalar: "int64|boolean" }"#,
+            ),
+            (
+                "3.2 streamed under a $ref to a union",
+                {
+                    let mut document = response(
+                        "3.2.0",
+                        "multipart/mixed",
+                        json!({ "itemSchema": { "$ref": "#/components/schemas/Reading" } }),
+                    );
+                    document["components"] = json!({ "schemas": { "Reading": { "anyOf": [int64(), { "type": "null" }] } } });
+                    document
+                },
+                r#"slot: { naming: { kind: "unnamed" }, payload: "text", scalar: "int64" }"#,
+            ),
+            (
+                "3.2 streamed under an allOf over a union",
+                response(
+                    "3.2.0",
+                    "multipart/mixed",
+                    json!({ "itemSchema": { "allOf": [{ "anyOf": [int64(), { "type": "null" }] }] } }),
+                ),
+                r#"slot: { naming: { kind: "unnamed" }, payload: "text", scalar: "int64" }"#,
+            ),
+            (
                 "3.2 streamed by name",
                 response(
                     "3.2.0",
@@ -8183,52 +8186,6 @@ mod operation_pair_tests {
             assert_eq!(
                 refused(&diagnostics),
                 [refusal],
-                "{label}: {diagnostics:#?}"
-            );
-        }
-        // A converting part stream whose item holds a union reaching an int64, inline, through a `$ref` or an `allOf`, or in a named part, runs a union codec that cannot type its result.
-        let stamp = json!({ "anyOf": [int64(), { "type": "string", "format": "date-time" }] });
-        for (label, media, content) in [
-            (
-                "a union with null",
-                "multipart/mixed",
-                json!({ "itemSchema": { "anyOf": [int64(), { "type": "null" }] } }),
-            ),
-            (
-                "a closed string",
-                "multipart/mixed",
-                json!({ "itemSchema": { "anyOf": [int64(), { "type": "string", "enum": ["auto"] }] } }),
-            ),
-            (
-                "a oneOf with a boolean",
-                "multipart/mixed",
-                json!({ "itemSchema": { "oneOf": [int64(), { "type": "boolean" }] } }),
-            ),
-            (
-                "a $ref",
-                "multipart/mixed",
-                json!({ "itemSchema": { "$ref": "#/components/schemas/Stamp" } }),
-            ),
-            (
-                "an allOf",
-                "multipart/mixed",
-                json!({ "itemSchema": { "allOf": [{ "anyOf": [int64(), { "type": "null" }] }] } }),
-            ),
-            (
-                "a named part",
-                "multipart/form-data",
-                json!({ "itemSchema": { "type": "object", "properties": { "stamp": stamp.clone() } } }),
-            ),
-        ] {
-            let mut document = response("3.2.0", media, content);
-            document["components"] = json!({ "schemas": { "Stamp": stamp.clone() } });
-            let (_files, diagnostics, has_errors) = compile_document(document, bigint_mode);
-            assert!(has_errors, "{label}: {diagnostics:#?}");
-            assert_eq!(
-                refused(&diagnostics),
-                [format!(
-                    "response '200' entry '{media}': the multipart item schema applies an int64 transform inside an anyOf or oneOf, and the part codec for such a union cannot type its result as the item's type; set the integer representation back to number"
-                )],
                 "{label}: {diagnostics:#?}"
             );
         }
