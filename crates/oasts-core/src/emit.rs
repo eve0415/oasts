@@ -6078,8 +6078,8 @@ pub(super) fn request_body_validator_positions<'a>(
         BodyPlan::FormUrlencoded { fields, .. } | BodyPlan::Multipart { fields, .. } => {
             form_field_positions(fields, &base, body.required)
         }
-        BodyPlan::ContentTypeDiscriminated { arms, .. } => {
-            discriminated_arm_positions(body, arms, &base)
+        BodyPlan::ContentTypeDiscriminated { arms, all_concrete } => {
+            discriminated_arm_positions(body, arms, *all_concrete, &base)
         }
     }
 }
@@ -6208,15 +6208,16 @@ pub(super) fn positional_part_positions<'a>(
 
 /// One set of positions per arm, the ones its plan would produce as the body's only media; a text, binary or streamed arm carries none.
 ///
-/// A JSON arm's schema comes from its IR media entry rather than from `BodyPlan::Json::schema`, which
-/// is `None` for a media object that declared no schema — taking it from the plan would delete the
-/// export such a body already has.
+/// A JSON arm's schema comes from its IR media entry rather than from `BodyPlan::Json::schema`, which is `None` for a media object that declared no schema — taking it from the plan would delete the export such a body already has.
 ///
 /// JSON arms are named by `response_media_names`, so a lone JSON arm keeps the bare name and two or more are tagged by media.
 /// Every other arm's positions are named from `{base}{media tag}`, as that media's own body would be from `{base}`; they are bumped past any name already taken, so a JSON arm's name never moves.
+///
+/// A form or positional arm is read member by member, which the client can do only once the arm's `contentType` test narrows the payload to that arm's type; beside a media range every arm's `contentType` is typed `string`, which narrows nothing, so such an arm is checked only when every arm is concrete.
 fn discriminated_arm_positions<'a>(
     body: &'a Body,
     arms: &'a [BodyPlanArm],
+    all_concrete: bool,
     base: &str,
 ) -> Vec<RequestBodyPosition<'a>> {
     let json = arms
@@ -6262,13 +6263,18 @@ fn discriminated_arm_positions<'a>(
                 .map(|(_, position)| position)
                 .into_iter()
                 .collect(),
-            BodyPlan::FormUrlencoded { fields, .. } | BodyPlan::Multipart { fields, .. } => {
+            BodyPlan::FormUrlencoded { fields, .. } | BodyPlan::Multipart { fields, .. }
+                if all_concrete =>
+            {
                 bump_names(form_field_positions(fields, &tagged(), true), &mut used)
             }
-            BodyPlan::PositionalMultipart { parts, .. } => {
+            BodyPlan::PositionalMultipart { parts, .. } if all_concrete => {
                 bump_names(positional_part_positions(parts, &tagged(), true), &mut used)
             }
-            BodyPlan::TopLevelText { .. }
+            BodyPlan::FormUrlencoded { .. }
+            | BodyPlan::Multipart { .. }
+            | BodyPlan::PositionalMultipart { .. }
+            | BodyPlan::TopLevelText { .. }
             | BodyPlan::TopLevelBinary { .. }
             | BodyPlan::TopLevelStream { .. }
             | BodyPlan::Sequence { .. }

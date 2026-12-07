@@ -11252,6 +11252,45 @@ mod tests {
     }
 
     #[test]
+    fn a_form_or_positional_arm_beside_a_media_range_is_not_checked() {
+        // Beside a range every arm's `contentType` is typed `string`, so its test narrows nothing and a member read through the payload would not compile; the JSON arm, passed whole, keeps its check.
+        let document = positional_document(
+            json!({
+                "application/json": { "schema": { "type": "object" } },
+                "image/*": {},
+                "multipart/form-data": { "schema": {
+                    "type": "object",
+                    "required": ["caption"],
+                    "properties": { "caption": { "type": "string", "maxLength": 3 } }
+                } },
+                "multipart/mixed": { "schema": {
+                    "type": "array",
+                    "prefixItems": [{ "type": "string", "maxLength": 3 }]
+                } }
+            }),
+            json!({}),
+        );
+        for (engine, directory) in [("generated", "validators"), ("zod", "zod")] {
+            let (files, diagnostics) = emit_validation_files(&document, true, false, engine);
+            assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+            assert_eq!(
+                request_check_block(&operation_file(&files, "upload")).as_deref(),
+                Some(concat!(
+                    "  if (input.body?.contentType === \"application/json\") {\n",
+                    "    validateUploadRequestBody(input.body.body, [\"body\", \"body\"], requestIssues);\n",
+                    "  }\n",
+                )),
+                "{engine}"
+            );
+            assert_eq!(
+                exported_validators(&files, directory, "upload"),
+                ["validateUploadRequestBody"],
+                "{engine}"
+            );
+        }
+    }
+
+    #[test]
     fn an_arm_name_another_arm_already_took_is_bumped_and_a_json_arm_keeps_its_own() {
         // `multipart/form-data` with a field `json` derives the name the `multipart/form-data+json` arm already has, though it sorts first; the JSON arm keeps its name and the field's is bumped.
         let document = json!({
