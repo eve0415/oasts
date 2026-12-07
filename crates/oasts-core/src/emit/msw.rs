@@ -9432,8 +9432,6 @@ components:
         }
     }
 
-    /// A typeless `enum` listing only objects is planned as a typed part admitting only objects or arrays, under every media it declares: sent and decoded as JSON.
-    /// A `text/plain` it declares alone is reported and sent as `application/json`, and one listed beside another media type is reported and dropped.
     /// The expectations `file` does not contain, so that a failure lists every descriptor that differs and leaves out the ones that agree.
     fn missing_from<'expected>(file: &str, expected: &'expected [String]) -> Vec<&'expected str> {
         expected
@@ -10153,6 +10151,8 @@ paths:
         }
     }
 
+    /// A typeless `enum` listing only objects is planned as a typed part admitting only objects or arrays, under every media it declares: sent and decoded as JSON.
+    /// A `text/plain` it declares alone is reported and sent as `application/json`, and one listed beside another media type is reported and dropped.
     #[test]
     fn a_typeless_enum_part_listing_only_objects_is_planned_as_a_typed_object_part_under_every_declared_media()
      {
