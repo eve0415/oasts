@@ -907,16 +907,12 @@ fn loses_int64(model: &EmissionModel<'_>, shape: &MultipartResponseShape) -> boo
 fn decodes_int64_text(shape: &MultipartResponseShape) -> bool {
     shape.nested.is_none()
         && shape.scalar.is_some_and(ScalarPartKind::admits_int64)
-        && match shape.payload {
-            MultipartResponsePayload::Text => true,
-            MultipartResponsePayload::Selected => shape
-                .selected
-                .iter()
-                .all(|(_, payload)| *payload != PayloadKind::Json),
-            MultipartResponsePayload::Json
-            | MultipartResponsePayload::Binary
-            | MultipartResponsePayload::Wire => false,
-        }
+        && (matches!(shape.payload, MultipartResponsePayload::Text)
+            || matches!(shape.payload, MultipartResponsePayload::Selected)
+                && shape
+                    .selected
+                    .iter()
+                    .all(|(_, payload)| *payload != PayloadKind::Json))
 }
 
 fn body_transform_refusals(
