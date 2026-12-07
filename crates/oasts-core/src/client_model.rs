@@ -1886,12 +1886,12 @@ fn projected_admits(schema: &SchemaNode, projector: &PrimitiveDomainProjector<'_
 
 impl FormFieldPlan {
     /// What this part admits on the side that sends it, the client or an MSW handler.
-    /// A part carried as bytes under some media it admits, an upload or a `multipart/*` media oasts does not frame, takes the caller's bytes whatever its schema says, and a nested part's value is checked at its own nested level, so both admit a value.
+    /// A part carried as bytes under some media it admits, an upload or a `multipart/*` media oasts does not frame, takes the caller's bytes whatever its schema says, so it admits a value; a nested part's value is an array or an object, which it admits too.
     pub(crate) fn sent_admits(&self, projector: &PrimitiveDomainProjector<'_>) -> PartAdmits {
         let bytes = self.serialization.content_media().is_some_and(|media| {
             media.payloads.contains(&PayloadKind::Binary) || media.caller_boundary.contains(&true)
         });
-        if bytes || self.nested.is_some() {
+        if bytes {
             PartAdmits::Value
         } else {
             projected_admits(&self.schema, projector)
@@ -2242,6 +2242,18 @@ fn positional_inhabitance(
         },
         None => refusal.map_or(Inhabitance::Inhabited, Inhabitance::Refused),
     }
+}
+
+/// The diagnostics of a streamed item without the warnings about its nested bodies (OASTS5119, OASTS5121, OASTS5209), which a nested body inside a streamed item does not get: its failure ends the stream once it is read, which those warnings do not word.
+fn without_nested_inhabitance(item: DiagnosticSink) -> impl Iterator<Item = Diagnostic> {
+    item.into_vec().into_iter().filter(|diagnostic| {
+        ![
+            CODE_MULTIPART_BODY_UNSENDABLE,
+            CODE_POSITIONAL_BODY_UNSATISFIABLE,
+            CODE_RESPONSE_BODY_UNSATISFIABLE,
+        ]
+        .contains(&diagnostic.code)
+    })
 }
 
 /// Why the client never carries a null part it sends.
@@ -3956,14 +3968,17 @@ fn stream_response_plan(
     sink: &mut DiagnosticSink,
 ) -> Option<MultipartResponsePlan> {
     let slot = stream_slot(media)?;
+    let mut item = DiagnosticSink::new();
     let part = positional_response_part(
         media,
         &slot,
         STREAM_PART_LABEL,
         projector,
         &mut Vec::new(),
-        sink,
-    )?;
+        &mut item,
+    );
+    sink.extend(without_nested_inhabitance(item));
+    let part = part?;
     // A stream is never checked by count, and a part decoded as JSON or bytes still decodes whatever its schema admits, so only a part no text converts to fails every part.
     let fact = SlotFact {
         admits: if part.shape.never_decodes() {
@@ -5437,7 +5452,9 @@ fn diagnose_form_media(
                 prefix: Vec::new(),
                 rest: Some(slot),
             };
-            diagnose_array_form_data(media, &slots, true, projector, deep_object, sink);
+            let mut item = DiagnosticSink::new();
+            diagnose_array_form_data(media, &slots, true, projector, deep_object, &mut item);
+            sink.extend(without_nested_inhabitance(item));
         }
         return;
     }
@@ -5992,13 +6009,15 @@ fn diagnose_positional_media(
                 prefix: Vec::new(),
                 rest: Some(slot),
             };
+            let mut item = DiagnosticSink::new();
             diagnose_positional_parts(
                 media,
                 &slots,
                 |_| STREAM_PART_LABEL.to_owned(),
                 projector,
-                sink,
+                &mut item,
             );
+            sink.extend(without_nested_inhabitance(item));
         }
         return;
     }
@@ -17867,11 +17886,18 @@ mod tests {
                 "itemSchema": { "type": "object", "properties": { "note": false } }
             } }),
             ),
-            // A JSON item decodes `null`, and a string item decodes its text.
+            // A JSON item decodes `null`, or any value under an item admitting none, and a string item decodes its text.
             (
                 "readStreamJsonNull",
                 json!({ "multipart/mixed": {
                 "itemSchema": { "type": "null" },
+                "itemEncoding": { "contentType": "application/json" }
+            } }),
+            ),
+            (
+                "readStreamJsonFalse",
+                json!({ "multipart/mixed": {
+                "itemSchema": false,
                 "itemEncoding": { "contentType": "application/json" }
             } }),
             ),
@@ -17920,6 +17946,59 @@ mod tests {
                     "its item schema admits only null, which a text part never decodes to"
                 ),
             ]
+        );
+    }
+
+    #[test]
+    fn a_nested_body_inside_a_streamed_item_gets_no_inhabitance_warning() {
+        // Such a body fails only once the stream is read, which the nested warnings do not word.
+        let null_nested = json!({ "type": "array", "prefixItems": [{ "type": "null" }] });
+        let nesting = json!({ "contentType": "multipart/mixed", "prefixEncoding": [{}] });
+        let requests = operation_document(&[
+            (
+                "mixed",
+                json!({ "multipart/mixed": { "itemSchema": null_nested, "itemEncoding": nesting } }),
+            ),
+            (
+                "form",
+                json!({ "multipart/form-data": {
+                "itemSchema": { "type": "object", "properties": { "a": null_nested } },
+                "itemEncoding": nesting
+            } }),
+            ),
+        ]);
+        assert_eq!(inhabitance_warnings(&requests), []);
+        let responses = response_document(
+            "3.2.0",
+            &[(
+                "read",
+                json!({ "multipart/mixed": {
+                    "itemSchema": { "type": "array", "prefixItems": [{ "type": "string" }], "items": false, "minItems": 2 },
+                    "itemEncoding": nesting
+                } }),
+            )],
+        );
+        let (_, diagnostics) = response_plans(&responses);
+        assert!(
+            diagnostics
+                .iter()
+                .all(|(code, ..)| code != CODE_RESPONSE_BODY_UNSATISFIABLE),
+            "{diagnostics:#?}"
+        );
+        // The same nested body in a buffered body is reported.
+        let buffered = operation_document(&[(
+            "mixed",
+            json!({ "multipart/mixed": {
+                "schema": { "type": "array", "items": null_nested },
+                "itemEncoding": nesting
+            } }),
+        )]);
+        assert_eq!(
+            inhabitance_warnings(&buffered)
+                .into_iter()
+                .map(|(code, ..)| code)
+                .collect::<Vec<_>>(),
+            [CODE_MULTIPART_BODY_UNSENDABLE]
         );
     }
 
