@@ -112,3 +112,32 @@ paths:
                   mark:
                     type: integer
                     format: int64
+  /flags:
+    get:
+      operationId: watchFlags
+      responses:
+        '200':
+          description: Each flag as one text part, an int64, a boolean or a mode.
+          content:
+            multipart/mixed:
+              itemSchema:
+                anyOf:
+                  - type: integer
+                    format: int64
+                  - type: boolean
+                  - type: string
+                    enum:
+                      - auto
+  /readings:
+    get:
+      operationId: watchReadings
+      responses:
+        '200':
+          description: Each reading as one text part, an int64 or null.
+          content:
+            multipart/mixed:
+              itemSchema:
+                anyOf:
+                  - type: integer
+                    format: int64
+                  - type: 'null'

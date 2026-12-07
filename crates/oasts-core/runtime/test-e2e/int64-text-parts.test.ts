@@ -137,6 +137,8 @@ before(async () => {
     ["readExtras", "fixture/generated/client/operations/readextras.ts", "readExtras"],
     ["readWindow", "fixture/generated/client/operations/readwindow.ts", "readWindow"],
     ["watchMarks", "fixture/generated/client/operations/watchmarks.ts", "watchMarks"],
+    ["watchFlags", "fixture/generated/client/operations/watchflags.ts", "watchFlags"],
+    ["watchReadings", "fixture/generated/client/operations/watchreadings.ts", "watchReadings"],
     ["validatedTransport", "fixture/generated-validated/runtime/transport.ts", "createTransport"],
     [
       "validatedWatchMarks",
@@ -341,6 +343,33 @@ test("streamed, each int64 part yields its bigint, and a text that is no integer
     items: [{ mark: 9007199254740993n }, { mark: 9223372036854775808n }],
     failure: undefined,
   });
+});
+
+test("streamed under a union, each part yields the bigint, boolean or literal its text spells, and a text part carries no null", async () => {
+  const flags = await call("watchFlags", "transport", "multipart/mixed", [
+    { body: "9007199254740993" },
+    { body: "true" },
+    { body: "auto" },
+    { body: "-0" },
+  ]);
+  assert.equal(flags.outcome, 200);
+  assert.deepEqual(await drain(flags.data), {
+    items: [9007199254740993n, true, "auto", 0n],
+    failure: undefined,
+  });
+
+  const readings = await call("watchReadings", "transport", "multipart/mixed", [
+    { body: "9007199254740993" },
+    { body: "-1" },
+    { body: "null" },
+  ]);
+  assert.equal(readings.outcome, 200);
+  const { items, failure } = await drain(readings.data);
+  assert.deepEqual(items, [9007199254740993n, -1n]);
+  assert.equal(
+    decodeMessage(requiredRecord(failure, "stream failure")),
+    "multipart part 2 is not the int64 text its schema declares",
+  );
 });
 
 test("streamed under generated validation, an int64 part past the int64 range fails its check", async () => {
