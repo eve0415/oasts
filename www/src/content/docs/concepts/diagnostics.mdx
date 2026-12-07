@@ -138,7 +138,7 @@ Each has a remedy in `naming.overrides`, and the run prints a ready-made block o
 
 | Code | Severity | Meaning |
 | --- | --- | --- |
-| `OASTS4102` | error | An operation module declares a name it also imports, and the import's replacement name is taken here too |
+| `OASTS4102` | error | A module declares a name it also imports, or names a TypeScript global such as `Uint8Array` that a component import carries, and the import's replacement name `{Name}Body` is taken there too |
 | `OASTS4103` | error | A request/response variant's replacement name is itself declared, or is another variant's replacement |
 | `OASTS4104` | warning | A `{Name}Wire` twin collides with a declared name, so it is emitted as `{Name}WireValue` instead |
 | `OASTS4105` | error | `{Name}WireValue` is declared too — nothing compiler-invented is left to move |
