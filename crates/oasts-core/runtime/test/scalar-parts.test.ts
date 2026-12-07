@@ -31,6 +31,8 @@ import {
   SCALAR_RECEIVE_REFUSED,
   SCALAR_SEND_ACCEPTED,
   SCALAR_SEND_REFUSED,
+  vectorKind,
+  vectorValue,
 } from "./vectors-scalar-parts.ts";
 
 const ENCODER = new TextEncoder();
@@ -317,9 +319,17 @@ describe("a scalar text part sent", () => {
 
 describe("the scalar part receive vectors", () => {
   for (const vector of SCALAR_RECEIVE_ACCEPTED) {
-    test(`${vector.kind} ${JSON.stringify(vector.text)} decodes to ${Object.is(vector.value, -0) ? "-0" : String(vector.value)}`, () => {
+    test(`${vectorKind(vector)} ${JSON.stringify(vector.text)} decodes to ${vectorValue(vector.value)}`, () => {
       const decoded = decodeNamed(
-        [{ name: "value", payload: "text", scalar: vector.kind, repeated: false }],
+        [
+          {
+            name: "value",
+            payload: "text",
+            scalar: vector.kind,
+            literals: vector.literals,
+            repeated: false,
+          },
+        ],
         wire([named("value", vector.text)]),
       );
       assert.ok(Object.is(decoded.value, vector.value), `decoded ${String(decoded.value)}`);
@@ -327,10 +337,18 @@ describe("the scalar part receive vectors", () => {
   }
 
   for (const vector of SCALAR_RECEIVE_REFUSED) {
-    test(`${vector.kind} ${JSON.stringify(vector.text)} fails to decode`, () => {
+    test(`${vectorKind(vector)} ${JSON.stringify(vector.text)} fails to decode`, () => {
       const message = decodeFailure(() =>
         decodeNamed(
-          [{ name: "value", payload: "text", scalar: vector.kind, repeated: false }],
+          [
+            {
+              name: "value",
+              payload: "text",
+              scalar: vector.kind,
+              literals: vector.literals,
+              repeated: false,
+            },
+          ],
           wire([named("value", vector.text)]),
         ),
       );
@@ -345,7 +363,14 @@ describe("the scalar part receive vectors", () => {
     test(`never ${JSON.stringify(vector.text)} fails to decode`, () => {
       const message = decodeFailure(() =>
         decodeNamed(
-          [{ name: "value", payload: "text", scalar: vector.kind, repeated: false }],
+          [
+            {
+              name: "value",
+              payload: "text",
+              scalar: vector.kind,
+              repeated: false,
+            },
+          ],
           wire([named("value", vector.text)]),
         ),
       );

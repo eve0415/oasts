@@ -23,6 +23,8 @@ import {
   SCALAR_RECEIVE_REFUSED,
   SCALAR_SEND_ACCEPTED,
   SCALAR_SEND_REFUSED,
+  vectorKind,
+  vectorValue,
 } from "./vectors-scalar-parts.ts";
 
 const ENCODER = new TextEncoder();
@@ -166,22 +168,22 @@ function assertMember(decoded: unknown, name: string, expected: unknown): void {
 
 describe("MSW request parts against the shared scalar vectors", () => {
   for (const vector of SCALAR_RECEIVE_ACCEPTED) {
-    test(`a ${vector.kind} part ${JSON.stringify(vector.text)} decodes to ${Object.is(vector.value, -0) ? "-0" : String(vector.value)}`, async () => {
+    test(`a ${vectorKind(vector)} part ${JSON.stringify(vector.text)} decodes to ${vectorValue(vector.value)}`, async () => {
       const decoded = await projectRequestBody(
         request("multipart/form-data", [formPart("count", vector.text)]),
-        formDescriptor([scalarField("count", vector.kind)]),
+        formDescriptor([scalarField("count", vector.kind, { literals: vector.literals })]),
       );
       assertMember(decoded, "count", vector.value);
     });
   }
 
   for (const vector of SCALAR_RECEIVE_REFUSED) {
-    test(`a ${vector.kind} part ${JSON.stringify(vector.text)} is refused`, async () => {
+    test(`a ${vectorKind(vector)} part ${JSON.stringify(vector.text)} is refused`, async () => {
       await refused(
         () =>
           projectRequestBody(
             request("multipart/form-data", [formPart("count", vector.text)]),
-            formDescriptor([scalarField("count", vector.kind)]),
+            formDescriptor([scalarField("count", vector.kind, { literals: vector.literals })]),
           ),
         `multipart part count is not the ${vector.kind} text its schema declares`,
       );
