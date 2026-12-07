@@ -55,6 +55,13 @@ import {
   uniqueItems,
 } from "../zod-runtime.ts";
 
+// A genuine raw JSON value, which only `JSON.rawJSON` makes.
+function rawJson(text: string): unknown {
+  const make = JSON.rawJSON;
+  assert.ok(make !== undefined);
+  return make(text);
+}
+
 function issues<T>(result: z.ZodSafeParseResult<T>): readonly z.core.$ZodIssue[] {
   assert.equal(result.success, false);
   if (result.success) {
@@ -285,14 +292,21 @@ describe("int64WireValue", () => {
   test("normalizes each lossless wire representation", () => {
     assert.equal(int64WireValue(42), 42n);
     assert.equal(int64WireValue(12_345_678_901_234_567_890n), 12_345_678_901_234_567_890n);
-    assert.equal(int64WireValue({ rawJSON: "12345678901234567890" }), 12_345_678_901_234_567_890n);
+    assert.equal(int64WireValue(rawJson("12345678901234567890")), 12_345_678_901_234_567_890n);
   });
 
-  test("rejects rounded numbers and noncanonical raw tokens", () => {
+  test("rejects rounded numbers and raw tokens that are no integer", () => {
     assert.equal(int64WireValue(Number.MAX_SAFE_INTEGER + 1), null);
-    assert.equal(int64WireValue({ rawJSON: "01" }), null);
-    assert.equal(int64WireValue({ rawJSON: "1.5" }), null);
+    assert.equal(int64WireValue(rawJson("1.5")), null);
+    assert.equal(int64WireValue(rawJson("1e3")), null);
+    assert.equal(int64WireValue(rawJson('"42"')), null);
     assert.equal(int64WireValue(null), null);
+  });
+
+  test("rejects a plain record shaped like a raw JSON value", () => {
+    assert.equal(int64WireValue({ rawJSON: "12345678901234567890" }), null);
+    assert.equal(int64WireValue({ rawJSON: "42" }), null);
+    assert.equal(int64WireValue({ rawJSON: "01" }), null);
   });
 });
 
@@ -363,10 +377,14 @@ describe("scalar checks", () => {
     assert.equal(schema.safeParse(-(2n ** 63n) - 1n).success, false);
     assert.equal(schema.safeParse(2n ** 63n).success, false);
     assert.equal(schema.safeParse(9_007_199_254_740_993n).success, true);
-    assert.equal(schema.safeParse({ rawJSON: "9007199254740993" }).success, true);
+    assert.equal(schema.safeParse(rawJson("9007199254740993")).success, true);
     assert.equal(
-      issues(schema.safeParse({ rawJSON: "12345678901234567890" }))[0]?.message,
+      issues(schema.safeParse(rawJson("12345678901234567890")))[0]?.message,
       "out of int64 range",
+    );
+    assert.equal(
+      issues(schema.safeParse({ rawJSON: "9007199254740993" }))[0]?.message,
+      "expected type integer",
     );
     assert.equal(
       issues(schema.safeParse(Number.MAX_SAFE_INTEGER + 1))[0]?.message,
@@ -384,9 +402,9 @@ describe("scalar checks", () => {
       );
 
     assert.equal(schema.safeParse(10n).success, true);
-    assert.equal(schema.safeParse({ rawJSON: "20" }).success, true);
+    assert.equal(schema.safeParse(rawJson("20")).success, true);
     assert.equal(schema.safeParse(9n).success, false);
-    assert.equal(schema.safeParse({ rawJSON: "21" }).success, false);
+    assert.equal(schema.safeParse(rawJson("21")).success, false);
   });
 
   test("int64Wire evaluates multipleOf before binary64 can round the value", () => {

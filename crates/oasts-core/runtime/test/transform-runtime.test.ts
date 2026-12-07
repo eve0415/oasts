@@ -35,6 +35,13 @@ import {
   type WireRejectVector,
 } from "./vectors-transform.ts";
 
+// A genuine raw JSON value, which only `JSON.rawJSON` makes.
+function rawJson(text: string): unknown {
+  const make = JSON.rawJSON;
+  assert.ok(make !== undefined);
+  return make(text);
+}
+
 const POINTER = {
   logicalSourceId: "workspace/openapi.yaml",
   jsonPointer: "/components/schemas/Pet/properties/bornAt",
@@ -162,13 +169,24 @@ describe("integer: bigint", () => {
     }
   });
 
-  test("rejects malformed raw JSON values", () => {
-    for (const value of [null, {}, { rawJSON: "01" }, { rawJSON: "1.5" }, { rawJSON: "1e3" }]) {
+  test("rejects raw JSON values that are no integer", () => {
+    for (const value of [rawJson("1.5"), rawJson("1e3"), rawJson('"42"')]) {
       assertRejects(
         () => Reflect.apply(decodeInt64, undefined, [value, POINTER, PATH]),
         "invalid-wire-value",
         "response",
-        "malformed raw JSON value",
+        "raw JSON value that is no integer",
+      );
+    }
+  });
+
+  test("rejects null and a plain record shaped like a raw JSON value", () => {
+    for (const value of [null, {}, { rawJSON: "42" }, { rawJSON: "01" }]) {
+      assertRejects(
+        () => Reflect.apply(decodeInt64, undefined, [value, POINTER, PATH]),
+        "invalid-wire-value",
+        "response",
+        "plain record",
       );
     }
   });
