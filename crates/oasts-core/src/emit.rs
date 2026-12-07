@@ -6897,8 +6897,9 @@ mod tests {
                     let end = start + name.len();
                     let before = start.checked_sub(1).map(|index| bytes[index]);
                     let after = bytes.get(end).copied();
-                    if !before.is_some_and(|byte| identifier(byte) || byte == b'.')
-                        && !after.is_some_and(identifier)
+                    // A spread such as `...Uint8Array[]` names the global; only a single dot reads a member.
+                    let member = before == Some(b'.') && !line[..start].ends_with("...");
+                    if !before.is_some_and(identifier) && !member && !after.is_some_and(identifier)
                     {
                         found.insert(*name);
                         break;
@@ -6910,7 +6911,7 @@ mod tests {
         found
     }
 
-    /// A document whose components carry the names in `BARE_GLOBALS` (or, with `suffix`, those names followed by it), each reached by the operations whose modules name the globals: a binary body and response, a form upload and a multipart response with a byte part, OpenAPI 3.2 JSON Lines, event and multipart streams, a body by position, and a JSON-only operation whose modules name none of them.
+    /// A document whose components carry the names in `BARE_GLOBALS` (or, with `suffix`, those names followed by it), each reached by the operations whose modules name the globals: a binary body and response, a form upload and a multipart response with a byte part, OpenAPI 3.2 JSON Lines, event and multipart streams, bodies by position with and without a rest slot, and a JSON-only operation whose modules name none of them.
     fn bare_global_document(suffix: &str) -> Value {
         let mut schemas = serde_json::Map::new();
         let mut paths = serde_json::Map::new();
@@ -7002,13 +7003,27 @@ mod tests {
                     "operationId": format!("parts{global}"),
                     "parameters": query,
                     "requestBody": { "required": true, "content": { "multipart/mixed": {
-                        "itemSchema": { "type": "object", "properties": { "body": binary } },
-                        "itemEncoding": { "contentType": "application/octet-stream" }
+                        "itemSchema": {},
+                        "itemEncoding": { "contentType": "image/png" }
                     } } },
                     "responses": { "200": { "description": "ok", "content": { "multipart/mixed": {
                         "itemSchema": binary,
                         "itemEncoding": { "contentType": "application/octet-stream" }
                     } } } }
+                } }),
+            );
+            let rest = json!({ "multipart/mixed": {
+                "schema": { "type": "array", "items": {} },
+                "itemEncoding": { "contentType": "image/png" }
+            } });
+            paths.insert(
+                format!("/rest/{lower}"),
+                json!({ "post": {
+                    "operationId": format!("rest{global}"),
+                    "parameters": query,
+                    "requestBody": { "required": true, "content": rest },
+                    // No response names bytes, so only the request body's rest slot can make a handler name them.
+                    "responses": { "204": { "description": "stored" } }
                 } }),
             );
             paths.insert(
@@ -7038,6 +7053,7 @@ mod tests {
             |config| config.types.date_time = crate::config::DateTimeRepresentation::Date,
         ];
         let mut named = BTreeSet::new();
+        let mut named_by = BTreeSet::new();
         let mut report = Vec::new();
         let mut offenders = 0usize;
         for patch in patches {
@@ -7062,6 +7078,7 @@ mod tests {
                 let names = bare_global_references(twin);
                 let bound = module_bindings(&file.content);
                 named.extend(names.iter().copied());
+                named_by.extend(names.iter().map(|name| (file.relative_path.clone(), *name)));
                 // A module declaring the global's name writes the global qualified, which `a_component_named_date_qualifies_the_global_in_its_own_module` pins.
                 let shadowed = names
                     .iter()
@@ -7089,6 +7106,18 @@ mod tests {
         assert_eq!(offenders, 0, "{}", report.join("\n"));
         // Positive control: every global is named somewhere, so the check above ran for each.
         assert_eq!(named, BARE_GLOBALS.iter().copied().collect());
+        // And each way a module comes to name one is reached, since a predicate branch no operation reaches is checked by nothing.
+        let reached = [
+            ("client/operations/partsblob.ts", "Blob"),
+            ("client/operations/restfile.ts", "File"),
+            ("msw/handlers/restuint8array.ts", "Uint8Array"),
+            ("msw/handlers/partsuint8array.ts", "Uint8Array"),
+        ];
+        let missing = reached
+            .iter()
+            .filter(|(path, name)| !named_by.contains(&((*path).to_owned(), *name)))
+            .collect::<Vec<_>>();
+        assert_eq!(missing, Vec::<&(&str, &str)>::new());
     }
 
     /// A component named `Date` under the date representation declares the name its own `date-time` properties render as, so its module writes the global qualified, which no import can alias.
