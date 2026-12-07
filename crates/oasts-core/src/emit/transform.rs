@@ -156,17 +156,23 @@ pub(crate) fn resolve_dispatch(
         }
     }
     let message = if let Some(index) = open_default {
+        let refused = RefusedTransforms::of(emitter.model, branches);
         format!(
-            "the discriminator's defaultMapping branch {index} does not fix its tag property to a literal, so a tag test cannot narrow the other branches of this union away from it and their conversions cannot be dispatched; give the default branch's tag a const or enum of its own, or set the representation back to string"
-        )
-    } else if facts.branches_differ_only_in_optionality(branches) {
-        format!(
-            "branches {left} and {right} of this union convert the same date/time values but disagree on which of those properties they require, so which conversion is emitted would depend on the order the branches are declared in; make the branches agree on their required properties, or set the representation back to string"
+            "the discriminator's defaultMapping branch {index} does not fix its tag property to a literal, so a tag test cannot narrow the other branches of this union away from it and their conversions cannot be dispatched; give the default branch's tag a const or enum of its own, or {}",
+            refused.advice()
         )
     } else {
-        format!(
-            "branches {left} and {right} of this union convert date/time values differently, and no JSON value kind or discriminator tells them apart; declare a discriminator whose mapping resolves both branches and whose property each branch requires and fixes to a literal, or set the representation back to string"
-        )
+        let refused = RefusedTransforms::of(emitter.model, [&branches[left], &branches[right]]);
+        let (values, advice) = (refused.values(), refused.advice());
+        if facts.branches_differ_only_in_optionality(branches) {
+            format!(
+                "branches {left} and {right} of this union convert the same {values} values but disagree on which of those properties they require, so which conversion is emitted would depend on the order the branches are declared in; make the branches agree on their required properties, or {advice}"
+            )
+        } else {
+            format!(
+                "branches {left} and {right} of this union convert {values} values differently, and no JSON value kind or discriminator tells them apart; declare a discriminator whose mapping resolves both branches and whose property each branch requires and fixes to a literal, or {advice}"
+            )
+        }
     };
     Some(Err(source_diagnostic(
         CODE_TRANSFORM_UNION,
@@ -280,20 +286,32 @@ fn collect_index_signature_refusals(
             // refused whether or not they agree. Across branches they are two passes, which is why
             // `refuse_merged_signature_pair` asks the narrower question.
             if signature.converts && other.converts {
+                let refused =
+                    RefusedTransforms::of(emitter.model, [signature.schema, other.schema]);
                 out.push(source_diagnostic(
                     CODE_UNCONVERTIBLE_TRANSFORM,
                     format!(
-                        "{} and {} both apply a date/time transform to keys they can both match, and one pass over those keys can apply only one; make their patterns disjoint, or set the representation back to string",
-                        signature.label, other.label
+                        "{} and {} both apply {} to keys they can both match, and one pass over those keys can apply only one; make their patterns disjoint, or {}",
+                        signature.label,
+                        other.label,
+                        refused.transform(),
+                        refused.advice()
                     ),
                     &meta.source,
                 ));
             } else if signature.rendered != other.rendered {
+                let refused =
+                    RefusedTransforms::of(emitter.model, [signature.schema, other.schema]);
                 out.push(source_diagnostic(
                     CODE_UNCONVERTIBLE_TRANSFORM,
                     format!(
-                        "{} types the keys it shares with {} as '{}' while that one types them as '{}', and a date/time transform is bound to one of them; give them the same type, or set the representation back to string",
-                        signature.label, other.label, signature.rendered, other.rendered
+                        "{} types the keys it shares with {} as '{}' while that one types them as '{}', and {} is bound to one of them; give them the same type, or {}",
+                        signature.label,
+                        other.label,
+                        signature.rendered,
+                        other.rendered,
+                        refused.transform(),
+                        refused.advice()
                     ),
                     &meta.source,
                 ));
@@ -375,11 +393,15 @@ fn refuse_property_conflicts(
         for (name, schema, _) in properties {
             let rendered = render_application_type(emitter, schema);
             if key_matches(signature.key, name) && rendered != signature.rendered {
+                let refused = RefusedTransforms::of(emitter.model, [signature.schema]);
                 out.push(source_diagnostic(
                     CODE_UNCONVERTIBLE_TRANSFORM,
                     format!(
-                        "property '{name}' is typed '{rendered}' while {} applies a date/time transform typing that same key '{}'; give it that type, drop it from the pattern's keys, or set the representation back to string",
-                        signature.label, signature.rendered
+                        "property '{name}' is typed '{rendered}' while {} applies {} typing that same key '{}'; give it that type, drop it from the pattern's keys, or {}",
+                        signature.label,
+                        refused.transform(),
+                        signature.rendered,
+                        refused.advice()
                     ),
                     source,
                 ));
@@ -440,7 +462,7 @@ fn collect_merged_index_signature_refusals(
             if other_index > index {
                 for signature in signatures {
                     for other in others {
-                        refuse_merged_signature_pair(signature, other, source, out);
+                        refuse_merged_signature_pair(emitter.model, signature, other, source, out);
                     }
                 }
             }
@@ -460,6 +482,7 @@ fn collect_merged_index_signature_refusals(
 /// one branch says a key is a `Date` and another says it is a `string` declares a type nothing
 /// inhabits, and the emitted passes would silently pick one.
 fn refuse_merged_signature_pair(
+    model: &EmissionModel<'_>,
     signature: &IndexSignature<'_>,
     other: &IndexSignature<'_>,
     source: &SourceRef,
@@ -471,11 +494,17 @@ fn refuse_merged_signature_pair(
     {
         return;
     }
+    let refused = RefusedTransforms::of(model, [signature.schema, other.schema]);
     out.push(source_diagnostic(
         CODE_UNCONVERTIBLE_TRANSFORM,
         format!(
-            "{} types the keys it shares with {} in another branch of this allOf as '{}' while that one types them as '{}', and a date/time transform is bound to one of them; give them the same type, or set the representation back to string",
-            signature.label, other.label, signature.rendered, other.rendered
+            "{} types the keys it shares with {} in another branch of this allOf as '{}' while that one types them as '{}', and {} is bound to one of them; give them the same type, or {}",
+            signature.label,
+            other.label,
+            signature.rendered,
+            other.rendered,
+            refused.transform(),
+            refused.advice()
         ),
         source,
     ));
@@ -505,10 +534,11 @@ fn collect_whole_value_base_refusals(
         }
         let mut walked = BTreeSet::new();
         if let Some(name) = optional_converting_property(emitter, facts, branch, &mut walked) {
+            let advice = RefusedTransforms::of(emitter.model, [branch]).advice();
             out.push(source_diagnostic(
                 CODE_UNCONVERTIBLE_TRANSFORM,
                 format!(
-                    "this branch converts as a whole value and declares '{name}' optional, so its converted value is spread beside the unconverted one and the merged property types as both; require '{name}', give the branch a declared object shape, or set the representation back to string"
+                    "this branch converts as a whole value and declares '{name}' optional, so its converted value is spread beside the unconverted one and the merged property types as both; require '{name}', give the branch a declared object shape, or {advice}"
                 ),
                 &branch.meta().source,
             ));
@@ -771,25 +801,93 @@ fn multipart_response_transform_terms(
         .into_iter()
         .filter(|shape| shape.payload != MultipartResponsePayload::Binary)
         .collect::<Vec<_>>();
-    let date_time = shapes
-        .iter()
-        .any(|shape| super::client::reaches_non_integer_transform(model, &shape.schema));
-    let int64 = shapes.iter().any(|shape| {
-        model
-            .transform_facts()
-            .reaches_kind(&shape.schema, TransformKind::IntegerBigInt)
-    });
-    let mut transforms = Vec::new();
-    let mut advice = Vec::new();
-    if date_time {
-        transforms.push("a date/time transform");
-        advice.push("set the representation back to string");
+    let refused = RefusedTransforms::of(model, shapes.iter().map(|shape| &shape.schema));
+    (refused.date_time || refused.int64)
+        .then(|| (refused.transform().to_owned(), refused.advice().to_owned()))
+}
+
+/// Which transforms a refusal names, so its message names the one that applies and the setting
+/// that lifts it rather than a date/time transform an int64 alone set off.
+#[derive(Clone, Copy, Default)]
+struct RefusedTransforms {
+    date_time: bool,
+    int64: bool,
+}
+
+impl RefusedTransforms {
+    fn of<'schema>(
+        model: &EmissionModel<'_>,
+        schemas: impl IntoIterator<Item = &'schema SchemaNode>,
+    ) -> Self {
+        schemas
+            .into_iter()
+            .fold(Self::default(), |refused, schema| Self {
+                date_time: refused.date_time
+                    || super::client::reaches_non_integer_transform(model, schema),
+                int64: refused.int64
+                    || model
+                        .transform_facts()
+                        .reaches_kind(schema, TransformKind::IntegerBigInt),
+            })
     }
-    if int64 {
-        transforms.push("an int64 transform");
-        advice.push("set the integer representation back to number");
+
+    /// Adds what one request body plan converts, by the rule the client converts it by: a form field
+    /// carries an int64 conversion only where its media is JSON, and sends a `bigint` as its digits
+    /// otherwise.
+    fn with_request_body(self, model: &EmissionModel<'_>, plan: &BodyPlan) -> Self {
+        match plan {
+            BodyPlan::Json {
+                schema: Some(schema),
+                ..
+            } => Self::of(model, [schema]).or(self),
+            BodyPlan::FormUrlencoded { fields, .. } | BodyPlan::Multipart { fields, .. } => fields
+                .iter()
+                .filter(|field| super::client::form_field_transforms(model, field))
+                .fold(self, |refused, field| {
+                    let converted = Self::of(model, [&field.schema]);
+                    refused.or(Self {
+                        int64: converted.int64 && super::client::form_field_encodes_int64(field),
+                        ..converted
+                    })
+                }),
+            _ => self,
+        }
     }
-    (!transforms.is_empty()).then(|| (transforms.join(" and "), advice.join(" and ")))
+
+    const fn or(self, other: Self) -> Self {
+        Self {
+            date_time: self.date_time || other.date_time,
+            int64: self.int64 || other.int64,
+        }
+    }
+
+    /// The values the transforms convert, as a message's "date/time values" names them.
+    const fn values(self) -> &'static str {
+        match (self.date_time, self.int64) {
+            (true, true) => "date/time and int64",
+            (false, true) => "int64",
+            (_, false) => "date/time",
+        }
+    }
+
+    const fn transform(self) -> &'static str {
+        match (self.date_time, self.int64) {
+            (true, true) => "a date/time transform and an int64 transform",
+            (false, true) => "an int64 transform",
+            (_, false) => "a date/time transform",
+        }
+    }
+
+    /// The settings that lift the refusal.
+    const fn advice(self) -> &'static str {
+        match (self.date_time, self.int64) {
+            (true, true) => {
+                "set the representation back to string and set the integer representation back to number"
+            }
+            (false, true) => "set the integer representation back to number",
+            (_, false) => "set the representation back to string",
+        }
+    }
 }
 
 fn body_transform_refusals(
@@ -863,9 +961,18 @@ fn body_transform_refusals(
                     .iter()
                     .find(|arm| super::client::request_body_transforms(model, Some(&arm.plan)))
             {
+                let refused = arms
+                    .iter()
+                    .fold(RefusedTransforms::default(), |refused, arm| {
+                        refused.with_request_body(model, &arm.plan)
+                    });
                 diagnostics.push(source_diagnostic(
                     CODE_UNCONVERTIBLE_TRANSFORM,
-                    "a content-type-discriminated request body mixes media ranges with multiple arms, so its string contentType cannot select one date/time conversion; use concrete media types, or set the representation back to string",
+                    format!(
+                        "a content-type-discriminated request body mixes media ranges with multiple arms, so its string contentType cannot select one {} conversion; use concrete media types, or {}",
+                        refused.values(),
+                        refused.advice()
+                    ),
                     &arm.source,
                 ));
             }
@@ -1279,12 +1386,55 @@ fn render_component_pairs(
             rendered.helpers = builder.helpers;
             rendered.pair_imports = builder.pair_imports;
             rendered.bodies.push_str(&format!(
-                "\nexport function revive{}(value: {wire}, path: {path_type} = []): {wire} {{\n  return {expression};\n}}\n",
+                "\nexport function revive{}({}: {wire}, path: {path_type} = []): {wire} {{\n  return {expression};\n}}\n",
                 export_name,
+                revive_parameter(&expression),
             ));
         }
     }
     rendered
+}
+
+/// The name a reviver's wire-value parameter is declared under.
+fn revive_parameter(expression: &str) -> &'static str {
+    if reads(expression, "value") {
+        "value"
+    } else {
+        "_value"
+    }
+}
+
+/// The name a parameter is declared under: itself where `expression` reads it, and underscored
+/// otherwise.
+///
+/// A revive walk reads the wire value everywhere except at a bare int64 site, which reads its exact
+/// token from the lossless parse by path alone; there the parameter is unused, and the underscore is
+/// what keeps `noUnusedParameters` from refusing the emitted module.
+fn parameter(expression: &str, name: &str) -> String {
+    if reads(expression, name) {
+        name.to_owned()
+    } else {
+        format!("_{name}")
+    }
+}
+
+/// Whether `expression` reads the variable `name`, rather than a longer identifier containing it, a
+/// property of that name, or a string spelling it.
+fn reads(expression: &str, name: &str) -> bool {
+    let identifier = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
+    expression.match_indices(name).any(|(start, _)| {
+        let before = &expression[..start];
+        let member = before.ends_with('.') && !before.ends_with("...");
+        !member
+            && !before
+                .chars()
+                .next_back()
+                .is_some_and(|c| identifier(c) || c == '"')
+            && !expression[start + name.len()..]
+                .chars()
+                .next()
+                .is_some_and(|c| identifier(c) || c == '"')
+    })
 }
 
 /// The encode/decode pair module for one transforming component, or `None` when the component
@@ -1603,6 +1753,7 @@ fn render_operation_pairs(
             rendered.helpers = builder.helpers;
             rendered.pair_imports = builder.pair_imports;
             let with_lossless = local_import_name("withLosslessJson", &aliases.kernel);
+            let parameter = revive_parameter(&expression);
             let body = guarded_body(
                 Some(format!("{with_lossless}(lossless, () => ({expression}))")),
                 Direction::Revive,
@@ -1611,7 +1762,7 @@ fn render_operation_pairs(
                 &codec.source,
             );
             rendered.bodies.push_str(&format!(
-                "\nexport function revive{application}(value: {wire}, lossless: unknown, path: {path_type} = []): {wire} {{\n  return {body};\n}}\n"
+                "\nexport function revive{application}({parameter}: {wire}, lossless: unknown, path: {path_type} = []): {wire} {{\n  return {body};\n}}\n"
             ));
         }
     }
@@ -2582,7 +2733,8 @@ impl<'a, 'model, 'input> PairBuilder<'a, 'model, 'input> {
                 )?;
                 self.helpers.insert("pushPath");
                 Some(format!(
-                    "{value}.map(({item}, {index}) => {})",
+                    "{value}.map(({}, {index}) => {})",
+                    parameter(&element, &item),
                     parenthesize_arrow_object(element)
                 ))
             }
@@ -2590,6 +2742,26 @@ impl<'a, 'model, 'input> PairBuilder<'a, 'model, 'input> {
                 prefix_items, rest, ..
             } => self.convert_tuple(prefix_items, rest, direction, value, path, frame),
             SchemaNode::AllOf { branches, .. } => {
+                // A converting branch that admits no object makes the whole value a non-object, so there are no keys to merge and spreading its result would discard it: the value converts as that branch does.
+                let converting = branches
+                    .iter()
+                    .filter(|branch| self.facts().reaches(branch))
+                    .collect::<Vec<_>>();
+                if let Some(branch) = converting
+                    .iter()
+                    .find(|branch| !self.facts().json_kinds(branch).contains(JsonKinds::OBJECT))
+                {
+                    return self.convert(branch, direction, value, path, frame);
+                }
+                // So does a lone converting branch where the branches together still admit a scalar or an array: the value may not be an object at all, and the branch's own codec already keeps every key when it is one.
+                let admitted = branches.iter().fold(JsonKinds::ANY, |kinds, branch| {
+                    kinds.intersect(self.facts().json_kinds(branch))
+                });
+                if let [branch] = converting[..]
+                    && !JsonKinds::OBJECT.union(JsonKinds::NULL).contains(admitted)
+                {
+                    return self.convert(branch, direction, value, path, frame);
+                }
                 let mut object = ObjectParts::default();
                 let declared = self.declared_names_across(branches);
                 let site = ObjectSite {
@@ -2961,8 +3133,13 @@ impl<'a, 'model, 'input> PairBuilder<'a, 'model, 'input> {
         } else {
             format!(".filter(([{key}]) => {})", selections.join(" && "))
         };
+        let binding = if reads(&converted, &entry) {
+            format!("[{key}, {entry}]")
+        } else {
+            format!("[{key}]")
+        };
         let pass = format!(
-            "Object.fromEntries(Object.entries({value}){selection}.map(([{key}, {entry}]) => [{key}, {converted}] as const))"
+            "Object.fromEntries(Object.entries({value}){selection}.map(({binding}) => [{key}, {converted}] as const))"
         );
         // A pass that writes every key *is* the whole value and replaces it. Any other pass spreads
         // over the value instead: the keys it leaves alone keep the type the value already gave
@@ -3016,8 +3193,9 @@ impl<'a, 'model, 'input> PairBuilder<'a, 'model, 'input> {
                 self.helpers.insert("pushPath");
                 converted = true;
                 parts.push(format!(
-                    "...{value}.slice({}).map(({item}, {index}) => {})",
+                    "...{value}.slice({}).map(({}, {index}) => {})",
                     prefix_items.len(),
+                    parameter(&element, &item),
                     parenthesize_arrow_object(element)
                 ));
             } else {
@@ -3061,7 +3239,7 @@ impl<'a, 'model, 'input> PairBuilder<'a, 'model, 'input> {
                     .filter(|branch| branch.converts)
                     .map(|branch| {
                         let test = self.branch_test(
-                            branches.get(branch.index),
+                            &branches[branch.index],
                             branch.kinds,
                             direction,
                             value,
@@ -3124,29 +3302,46 @@ impl<'a, 'model, 'input> PairBuilder<'a, 'model, 'input> {
     /// at its root is tested for that runtime object instead.
     fn branch_test(
         &mut self,
-        branch: Option<&SchemaNode>,
+        branch: &SchemaNode,
         kinds: JsonKinds,
         direction: Direction,
         value: &str,
     ) -> String {
         if direction == Direction::Encode
-            && let Some(branch) = branch
             && let Some(kind) = self.facts().site_through_refs(branch)
         {
-            return match kind {
-                TransformKind::DateTimeDate => format!("{value} instanceof Date"),
-                TransformKind::DateTimeInstant => {
-                    self.helpers.insert("isInstant");
-                    format!("isInstant({value})")
-                }
-                TransformKind::DatePlainDate => {
-                    self.helpers.insert("isPlainDate");
-                    format!("isPlainDate({value})")
-                }
-                TransformKind::IntegerBigInt => format!("typeof {value} === \"bigint\""),
-            };
+            return self.application_test(kind, value);
         }
-        kind_test(kinds, value)
+        let test = kind_test(kinds, value);
+        // A branch that converts at its root through a nested union holds more than its JSON kinds name, and a value the kind test misses falls through unconverted: on the application surface the runtime object or `bigint` itself, and on the wire an int64 is a `bigint` where a lossless parse kept the digits, or a raw JSON value an encoder wrote.
+        let sites = self.facts().root_sites(branch);
+        match direction {
+            Direction::Encode => sites.into_iter().fold(test, |test, kind| {
+                format!("{test} || {}", self.application_test(kind, value))
+            }),
+            Direction::Decode if sites.contains(&TransformKind::IntegerBigInt) => {
+                self.helpers.insert("isRawJsonValue");
+                format!("{test} || typeof {value} === \"bigint\" || isRawJsonValue({value})")
+            }
+            // A revive walk reads a plain parse, whose int64 is always a `number`.
+            Direction::Decode | Direction::Revive => test,
+        }
+    }
+
+    /// The test selecting a value one codec produced, on the application surface.
+    fn application_test(&mut self, kind: TransformKind, value: &str) -> String {
+        match kind {
+            TransformKind::DateTimeDate => format!("{value} instanceof Date"),
+            TransformKind::DateTimeInstant => {
+                self.helpers.insert("isInstant");
+                format!("isInstant({value})")
+            }
+            TransformKind::DatePlainDate => {
+                self.helpers.insert("isPlainDate");
+                format!("isPlainDate({value})")
+            }
+            TransformKind::IntegerBigInt => format!("typeof {value} === \"bigint\""),
+        }
     }
 
     /// Chains one ternary per converting branch, falling through to the value itself — or, with a `fallback` branch that converts, to that branch's conversion. A fallback makes every other arm significant, so a non-converting arm then stays as `test ? value` rather than letting its values reach the fallback. Emitted in declared branch order, so the bytes follow the document.
@@ -9074,5 +9269,526 @@ mod sequence_tests {
                 )
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod scalar_codec_tests {
+    use serde_json::{Value, json};
+
+    use super::tests::{compile_document, notice_document};
+    use crate::config::{DateTimeRepresentation, IntegerRepresentation, ResolvedConfig};
+
+    fn bigint_mode(config: &mut ResolvedConfig) {
+        config.types.integer = IntegerRepresentation::Bigint;
+    }
+
+    fn date_and_bigint_mode(config: &mut ResolvedConfig) {
+        config.types.date_time = DateTimeRepresentation::Date;
+        bigint_mode(config);
+    }
+
+    /// The `Notice` component's codec module, with `notice` declaring `properties`, every one required.
+    fn notice_codecs(properties: Value) -> String {
+        let required = properties
+            .as_object()
+            .expect("properties object")
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+        let (files, diagnostics, has_errors) = compile_document(
+            notice_document(json!({
+                "Id": { "type": "integer", "format": "int64" },
+                "At": { "type": "string", "format": "date-time" },
+                "MaybeId": {
+                    "anyOf": [{ "type": "integer", "format": "int64" }, { "type": "boolean" }]
+                },
+                "MaybeAt": {
+                    "anyOf": [{ "type": "string", "format": "date-time" }, { "type": "integer" }]
+                },
+                "IdOrLabel": {
+                    "oneOf": [
+                        { "type": "integer", "format": "int64" },
+                        {
+                            "type": "object",
+                            "required": ["label"],
+                            "properties": { "label": { "type": "string" } }
+                        }
+                    ]
+                },
+                "Notice": { "type": "object", "required": required, "properties": properties }
+            })),
+            date_and_bigint_mode,
+        );
+        assert!(!has_errors, "{diagnostics:#?}");
+        files
+            .into_iter()
+            .find(|file| file.relative_path == "client/transform/components/notice.ts")
+            .map(|file| file.content)
+            .expect("a converting component emits a codec module")
+    }
+
+    #[test]
+    fn an_all_of_whose_value_may_be_no_object_converts_as_its_converting_branch() {
+        let content = notice_codecs(json!({
+            "id": { "allOf": [{ "$ref": "#/components/schemas/Id" }] },
+            "at": { "allOf": [{ "$ref": "#/components/schemas/At" }] },
+            "ids": {
+                "allOf": [{ "type": "array", "items": { "$ref": "#/components/schemas/Id" } }]
+            },
+            "either": {
+                "allOf": [{
+                    "anyOf": [{ "type": "integer", "format": "int64" }, { "type": "string" }]
+                }]
+            },
+            "twice": {
+                "allOf": [
+                    { "$ref": "#/components/schemas/Id" },
+                    { "$ref": "#/components/schemas/Id" }
+                ]
+            },
+            "mixed": { "allOf": [{ "$ref": "#/components/schemas/IdOrLabel" }] },
+            "labelled": {
+                "allOf": [
+                    { "$ref": "#/components/schemas/IdOrLabel" },
+                    { "type": "object", "properties": { "note": { "type": "string" } } }
+                ]
+            }
+        }));
+
+        for line in [
+            "    id: decodeId(value.id, pushPath(path, \"id\")),",
+            "    at: decodeAt(value.at, pushPath(path, \"at\")),",
+            "    ids: value.ids.map((item0, index0) => decodeId(item0, pushPath(pushPath(path, \"ids\"), index0))),",
+            "    either: typeof value.either === \"number\" || typeof value.either === \"bigint\" || isRawJsonValue(value.either) ? decodeInt64(value.either, P0, pushPath(path, \"either\")) : value.either,",
+            "    twice: decodeId(value.twice, pushPath(path, \"twice\")),",
+            "    id: encodeId(value.id, pushPath(path, \"id\")),",
+            "    at: encodeAt(value.at, pushPath(path, \"at\")),",
+            "    ids: value.ids.map((item0, index0) => encodeId(item0, pushPath(pushPath(path, \"ids\"), index0))),",
+            "    either: typeof value.either === \"bigint\" ? encodeInt64(value.either, P0, pushPath(path, \"either\")) : value.either,",
+            "    twice: encodeId(value.twice, pushPath(path, \"twice\")),",
+            "    id: reviveId(value.id, pushPath(path, \"id\")),",
+            "    twice: reviveId(value.twice, pushPath(path, \"twice\")),",
+            "    mixed: decodeIdOrLabel(value.mixed, pushPath(path, \"mixed\")),",
+            "    mixed: encodeIdOrLabel(value.mixed, pushPath(path, \"mixed\")),",
+            "    mixed: reviveIdOrLabel(value.mixed, pushPath(path, \"mixed\")),",
+            // A sibling that admits only an object makes the value one, so its keys still merge.
+            "      ...decodeIdOrLabel(value.labelled, pushPath(path, \"labelled\")),",
+            "      ...encodeIdOrLabel(value.labelled, pushPath(path, \"labelled\")),",
+        ] {
+            assert!(
+                content.lines().any(|emitted| emitted == line),
+                "{line}\n{content}"
+            );
+        }
+        for name in ["id", "at", "ids", "either", "twice", "mixed"] {
+            assert!(
+                !content.contains(&format!("...value.{name},")),
+                "{name}\n{content}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_kind_dispatched_union_tests_every_value_an_int64_or_nested_branch_holds() {
+        let content = notice_codecs(json!({
+            "text": { "anyOf": [{ "type": "integer", "format": "int64" }, { "type": "string" }] },
+            "entry": {
+                "oneOf": [
+                    { "type": "integer", "format": "int64" },
+                    { "type": "object", "properties": { "a": { "type": "string" } } }
+                ]
+            },
+            "maybeId": {
+                "anyOf": [{ "$ref": "#/components/schemas/MaybeId" }, { "type": "string" }]
+            },
+            "maybeAt": {
+                "anyOf": [{ "$ref": "#/components/schemas/MaybeAt" }, { "type": "boolean" }]
+            }
+        }));
+
+        for line in [
+            "    text: typeof value.text === \"number\" || typeof value.text === \"bigint\" || isRawJsonValue(value.text) ? decodeInt64(value.text, P0, pushPath(path, \"text\")) : value.text,",
+            "    entry: typeof value.entry === \"number\" || typeof value.entry === \"bigint\" || isRawJsonValue(value.entry) ? decodeInt64(value.entry, P1, pushPath(path, \"entry\")) : value.entry,",
+            "    maybeId: typeof value.maybeId === \"boolean\" || typeof value.maybeId === \"number\" || typeof value.maybeId === \"bigint\" || isRawJsonValue(value.maybeId) ? decodeMaybeId(value.maybeId, pushPath(path, \"maybeId\")) : value.maybeId,",
+            "    maybeAt: typeof value.maybeAt === \"number\" || typeof value.maybeAt === \"string\" ? decodeMaybeAt(value.maybeAt, pushPath(path, \"maybeAt\")) : value.maybeAt,",
+            "    text: typeof value.text === \"bigint\" ? encodeInt64(value.text, P0, pushPath(path, \"text\")) : value.text,",
+            "    maybeId: typeof value.maybeId === \"boolean\" || typeof value.maybeId === \"number\" || typeof value.maybeId === \"bigint\" ? encodeMaybeId(value.maybeId, pushPath(path, \"maybeId\")) : value.maybeId,",
+            "    maybeAt: typeof value.maybeAt === \"number\" || typeof value.maybeAt === \"string\" || value.maybeAt instanceof Date ? encodeMaybeAt(value.maybeAt, pushPath(path, \"maybeAt\")) : value.maybeAt,",
+            "    text: typeof value.text === \"number\" ? losslessInt64(pushPath(path, \"text\")) : value.text,",
+            "    maybeId: typeof value.maybeId === \"boolean\" || typeof value.maybeId === \"number\" ? reviveMaybeId(value.maybeId, pushPath(path, \"maybeId\")) : value.maybeId,",
+        ] {
+            assert!(
+                content.lines().any(|emitted| emitted == line),
+                "{line}\n{content}"
+            );
+        }
+        assert!(
+            content.contains(
+                "import { decodeInt64, encodeDateTimeDate, encodeInt64, isRawJsonValue, losslessInt64, pushPath } from \"../runtime.js\";"
+            ),
+            "{content}"
+        );
+    }
+
+    #[test]
+    fn a_reviver_reading_its_int64_by_path_alone_marks_its_value_parameter_unused() {
+        let (files, diagnostics, has_errors) = compile_document(
+            json!({
+                "openapi": "3.1.0",
+                "info": { "title": "t", "version": "1" },
+                "paths": {
+                    "/p": {
+                        "get": {
+                            "operationId": "probe",
+                            "responses": {
+                                "200": {
+                                    "description": "ok",
+                                    "content": {
+                                        "application/json": {
+                                            "schema": { "type": "integer", "format": "int64" }
+                                        }
+                                    }
+                                },
+                                "201": {
+                                    "description": "ok",
+                                    "content": {
+                                        "application/json": {
+                                            "schema": { "$ref": "#/components/schemas/Id" }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                "components": {
+                    "schemas": {
+                        "Id": { "type": "integer", "format": "int64" },
+                        "NullableId": { "type": ["integer", "null"], "format": "int64" }
+                    }
+                }
+            }),
+            bigint_mode,
+        );
+        assert!(!has_errors, "{diagnostics:#?}");
+        let file = |path: &str| {
+            files
+                .iter()
+                .find(|file| file.relative_path == path)
+                .map(|file| file.content.as_str())
+                .expect(path)
+        };
+        for (path, signature) in [
+            (
+                "client/transform/components/id.ts",
+                "export function reviveId(_value: IdWire, path: ApplicationPath = []): IdWire {",
+            ),
+            (
+                "client/transform/operations/probe.ts",
+                "export function reviveProbeResponse200(_value: ProbeResponse200Wire, lossless: unknown, path: ApplicationPath = []): ProbeResponse200Wire {",
+            ),
+            (
+                "client/transform/operations/probe.ts",
+                "export function reviveProbeResponse201(value: ProbeResponse201Wire, lossless: unknown, path: ApplicationPath = []): ProbeResponse201Wire {",
+            ),
+            (
+                "client/transform/components/nullableid.ts",
+                "export function reviveNullableId(value: NullableIdWire, path: ApplicationPath = []): NullableIdWire {",
+            ),
+        ] {
+            let content = file(path);
+            assert!(
+                content.lines().any(|line| line == signature),
+                "{signature}\n{content}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_revive_callback_reading_its_int64_by_path_alone_marks_its_element_unused() {
+        let int64 = json!({ "type": "integer", "format": "int64" });
+        let (files, diagnostics, has_errors) = compile_document(
+            notice_document(json!({
+                "Notice": {
+                    "type": "object",
+                    "required": ["ids", "map", "pairs", "objs"],
+                    "properties": {
+                        "ids": { "type": "array", "items": int64 },
+                        "map": { "type": "object", "additionalProperties": int64 },
+                        "pairs": {
+                            "type": "array",
+                            "prefixItems": [{ "type": "string" }],
+                            "items": int64
+                        },
+                        "objs": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "required": ["n"],
+                                "properties": { "n": int64 }
+                            }
+                        }
+                    }
+                }
+            })),
+            bigint_mode,
+        );
+        assert!(!has_errors, "{diagnostics:#?}");
+        let content = files
+            .into_iter()
+            .find(|file| file.relative_path == "client/transform/components/notice.ts")
+            .map(|file| file.content)
+            .expect("a converting component emits a codec module");
+        for line in [
+            "    ids: value.ids.map((_item0, index0) => losslessInt64(pushPath(pushPath(path, \"ids\"), index0))),",
+            "    map: Object.fromEntries(Object.entries(value.map).map(([key0]) => [key0, losslessInt64(pushPath(pushPath(path, \"map\"), key0))] as const)),",
+            "    pairs: [value.pairs[0], ...value.pairs.slice(1).map((_item0, index0) => losslessInt64(pushPath(pushPath(path, \"pairs\"), index0 + 1)))],",
+            // Callbacks that read their element keep its name.
+            "    objs: value.objs.map((item0, index0) => ({",
+            "    ids: value.ids.map((item0, index0) => decodeInt64(item0, P0, pushPath(pushPath(path, \"ids\"), index0))),",
+            "    map: Object.fromEntries(Object.entries(value.map).map(([key0, entry0]) => [key0, decodeInt64(entry0, P1, pushPath(pushPath(path, \"map\"), key0))] as const)),",
+        ] {
+            assert!(
+                content.lines().any(|emitted| emitted == line),
+                "{line}\n{content}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_parameter_is_read_only_where_its_own_identifier_is() {
+        for (expression, name, read) in [
+            ("f(item0)", "item0", true),
+            ("{ ...item0 }", "item0", true),
+            ("value.n", "value", true),
+            ("item01", "item0", false),
+            ("values", "value", false),
+            ("$value", "value", false),
+            ("item0.value", "value", false),
+            ("pushPath(path, \"value\")", "value", false),
+            ("losslessInt64(path)", "value", false),
+        ] {
+            assert_eq!(super::reads(expression, name), read, "{expression}");
+        }
+    }
+
+    /// The transform refusals one document sets off under `patch`.
+    fn refusals(document: Value, patch: fn(&mut ResolvedConfig)) -> Vec<String> {
+        let (_files, diagnostics, _) = compile_document(document, patch);
+        diagnostics
+            .into_iter()
+            .filter(|diagnostic| matches!(diagnostic.code, "OASTS4301" | "OASTS4302"))
+            .map(|diagnostic| diagnostic.message)
+            .collect()
+    }
+
+    fn response_document(schema: Value) -> Value {
+        json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": {
+                "/p": {
+                    "get": {
+                        "operationId": "probe",
+                        "responses": {
+                            "200": {
+                                "description": "ok",
+                                "content": { "application/json": { "schema": schema } }
+                            }
+                        }
+                    }
+                }
+            },
+            "components": {
+                "schemas": {
+                    "Tagged": {
+                        "type": "object",
+                        "required": ["kind"],
+                        "properties": {
+                            "kind": { "const": "tagged" },
+                            "n": { "type": "integer", "format": "int64" }
+                        }
+                    },
+                    "Open": {
+                        "type": "object",
+                        "properties": {
+                            "kind": { "type": "string" },
+                            "m": { "type": "integer", "format": "int64" }
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn a_refusal_an_int64_alone_sets_off_names_the_int64_transform() {
+        let int64 = json!({ "type": "integer", "format": "int64" });
+        let documents = [
+            // Two converting pattern properties that can match one key.
+            response_document(json!({
+                "type": "object",
+                "patternProperties": { "^a": int64, "^ab": int64 }
+            })),
+            // A converting pattern property and one typing the shared keys otherwise.
+            response_document(json!({
+                "type": "object",
+                "patternProperties": { "^a": int64, "^ab": { "type": "string" } }
+            })),
+            // A declared property under a converting index signature.
+            response_document(json!({
+                "type": "object",
+                "properties": { "a": { "type": "string" } },
+                "additionalProperties": int64
+            })),
+            // Index signatures disagreeing across the branches of an allOf.
+            response_document(json!({
+                "allOf": [
+                    { "type": "object", "additionalProperties": int64 },
+                    { "type": "object", "additionalProperties": { "type": "string" } }
+                ]
+            })),
+            // A whole-value allOf branch leaving a converting property optional.
+            response_document(json!({
+                "allOf": [
+                    {
+                        "oneOf": [
+                            { "$ref": "#/components/schemas/Tagged" },
+                            {
+                                "type": "object",
+                                "required": ["kind"],
+                                "properties": { "kind": { "const": "plain" } }
+                            }
+                        ],
+                        "discriminator": { "propertyName": "kind" }
+                    },
+                    { "type": "object" }
+                ]
+            })),
+            // Two numeric union branches.
+            response_document(json!({ "oneOf": [int64, { "type": "number" }] })),
+            // Two object branches differing only in which int64 property they require.
+            response_document(json!({
+                "oneOf": [
+                    { "type": "object", "required": ["n"], "properties": { "n": int64 } },
+                    { "type": "object", "properties": { "n": int64 } }
+                ]
+            })),
+            // A defaultMapping branch whose tag no literal fixes.
+            response_document(json!({
+                "oneOf": [
+                    { "$ref": "#/components/schemas/Tagged" },
+                    { "$ref": "#/components/schemas/Open" }
+                ],
+                "discriminator": {
+                    "propertyName": "kind",
+                    "mapping": { "tagged": "#/components/schemas/Tagged" },
+                    "defaultMapping": "#/components/schemas/Open"
+                }
+            })),
+            // A content-type-discriminated request body mixing media ranges.
+            json!({
+                "openapi": "3.1.0",
+                "info": { "title": "t", "version": "1" },
+                "paths": {
+                    "/p": {
+                        "post": {
+                            "operationId": "probe",
+                            "requestBody": {
+                                "required": true,
+                                "content": {
+                                    "application/json": {
+                                        "schema": { "type": "object", "properties": { "id": int64 } }
+                                    },
+                                    "application/*": {
+                                        "schema": { "type": "object", "properties": { "id": int64 } }
+                                    }
+                                }
+                            },
+                            "responses": { "204": { "description": "ok" } }
+                        }
+                    }
+                }
+            }),
+        ];
+
+        for document in documents {
+            let messages = refusals(document.clone(), bigint_mode);
+            assert_eq!(messages.len(), 1, "{document:#}\n{messages:#?}");
+            let message = &messages[0];
+            assert!(
+                message.ends_with("set the integer representation back to number")
+                    && !message.contains("date/time")
+                    && !message.contains("back to string"),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_refusal_both_transforms_set_off_names_both_and_both_settings() {
+        let at = json!({ "type": "string", "format": "date-time" });
+        let int64 = json!({ "type": "integer", "format": "int64" });
+        let union = response_document(json!({
+            "oneOf": [
+                { "type": "object", "properties": { "n": int64, "at": at } },
+                { "type": "object", "properties": { "m": int64 } }
+            ]
+        }));
+        assert_eq!(
+            refusals(union, date_and_bigint_mode),
+            [
+                "branches 0 and 1 of this union convert date/time and int64 values differently, and no JSON value kind or discriminator tells them apart; declare a discriminator whose mapping resolves both branches and whose property each branch requires and fixes to a literal, or set the representation back to string and set the integer representation back to number"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_content_type_refusal_names_a_form_field_int64_only_where_its_media_is_json() {
+        let at = json!({ "type": "string", "format": "date-time" });
+        let int64 = json!({ "type": "integer", "format": "int64" });
+        let document = |id_media: &str| {
+            json!({
+                "openapi": "3.1.0",
+                "info": { "title": "t", "version": "1" },
+                "paths": {
+                    "/p": {
+                        "post": {
+                            "operationId": "probe",
+                            "requestBody": {
+                                "required": true,
+                                "content": {
+                                    "multipart/form-data": {
+                                        "schema": {
+                                            "type": "object",
+                                            "properties": {
+                                                "at": at,
+                                                "id": int64
+                                            }
+                                        },
+                                        "encoding": { "id": { "contentType": id_media } }
+                                    },
+                                    "text/*": { "schema": { "type": "string" } }
+                                }
+                            },
+                            "responses": { "204": { "description": "ok" } }
+                        }
+                    }
+                }
+            })
+        };
+        assert_eq!(
+            refusals(document("text/plain"), date_and_bigint_mode),
+            [
+                "a content-type-discriminated request body mixes media ranges with multiple arms, so its string contentType cannot select one date/time conversion; use concrete media types, or set the representation back to string"
+            ]
+        );
+        assert_eq!(
+            refusals(document("application/json"), date_and_bigint_mode),
+            [
+                "a content-type-discriminated request body mixes media ranges with multiple arms, so its string contentType cannot select one date/time and int64 conversion; use concrete media types, or set the representation back to string and set the integer representation back to number"
+            ]
+        );
     }
 }

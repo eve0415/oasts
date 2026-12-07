@@ -45,6 +45,7 @@ let readMixedCounter: ExportedFunction;
 let submitCounterForm: ExportedFunction;
 let submitMixedCounterForm: ExportedFunction;
 let submitCounterMultipart: ExportedFunction;
+let recordReading: ExportedFunction;
 let validatedCreateTransport: ExportedFunction;
 let validatedGetLatestCounter: ExportedFunction;
 let validatedRecordCounter: ExportedFunction;
@@ -90,6 +91,7 @@ before(async () => {
     "submitcountermultipart",
     "submitCounterMultipart",
   );
+  recordReading = await operation(generatedRoot, "recordreading", "recordReading");
   const transportModule: unknown = await import(
     pathToFileURL(path.join(generatedRoot, "runtime/transport.ts")).href
   );
@@ -152,6 +154,44 @@ test('emitted client scopes exact revival to int64 and sends raw bytes equal {"i
   );
   assert.equal(writeResult.outcome, 201);
   assert.equal(requiredRequest(1).body.toString("utf8"), `{"id":${EXACT_DIGITS}}`);
+});
+
+test("emitted client converts unions holding an int64 and an allOf over a reference that may hold one by value", async () => {
+  scriptRoute("POST", "/readings", {
+    status: 200,
+    headers: [["Content-Type", "application/json"]],
+    body: Buffer.from(
+      `{"text":${EXACT_DIGITS},"entry":{"label":"x"},"flag":${EXACT_DIGITS},"at":true,"id":${EXACT_DIGITS},"choice":{"label":"y"}}`,
+    ),
+  });
+
+  const result = requiredRecord(
+    await recordReading(createTransport({ baseUrl }), {
+      body: {
+        text: "abc",
+        entry: EXACT_INT64,
+        flag: 5n,
+        at: new Date("2024-01-02T03:04:05.000Z"),
+        id: EXACT_INT64,
+        choice: EXACT_INT64,
+      },
+    }),
+    "recordReading result",
+  );
+
+  assert.equal(
+    requiredRequest(0).body.toString("utf8"),
+    `{"text":"abc","entry":${EXACT_DIGITS},"flag":5,"at":"2024-01-02T03:04:05.000Z","id":${EXACT_DIGITS},"choice":${EXACT_DIGITS}}`,
+  );
+  assert.equal(result.outcome, 200);
+  assert.deepEqual(result.data, {
+    text: EXACT_INT64,
+    entry: { label: "x" },
+    flag: EXACT_INT64,
+    at: true,
+    id: EXACT_INT64,
+    choice: { label: "y" },
+  });
 });
 
 test("emitted client revives decimal and exponent int64 spellings exactly", async () => {

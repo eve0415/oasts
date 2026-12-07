@@ -163,6 +163,18 @@ function applicationFailure(
 
 const INT64_WIRE_INTEGER = /^-?(?:0|[1-9]\d*)$/;
 
+/**
+ * Whether `value` is a genuine raw JSON value, as `JSON.rawJSON` makes one; `false` on a runtime
+ * without raw JSON, where no such value exists.
+ *
+ * A union dispatching on the JSON kind selects an int64 branch by this as well as by `number` and
+ * `bigint`, so a raw value an encoder wrote decodes rather than falling through, while a plain
+ * object of another branch, `rawJSON` key or not, still does.
+ */
+export function isRawJsonValue(value: unknown): value is RawJson {
+  return isRawJson !== null && isRawJson(value);
+}
+
 /** Decodes an int64 wire number without losing a digit. */
 export function decodeInt64(
   value: number | bigint | RawJson,

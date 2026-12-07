@@ -746,6 +746,61 @@ impl<'ir> TransformFacts<'ir> {
         }
     }
 
+    /// The JSON value kinds this node admits, following `$ref` edges.
+    #[must_use]
+    pub fn json_kinds(&self, node: &SchemaNode) -> JsonKinds {
+        self.kinds(node, &mut Vec::new())
+    }
+
+    /// The codecs this node's value can itself convert with — at its root, rather than inside an
+    /// object or array it holds — through `$ref` edges and composition branches, in the order they
+    /// are first reached.
+    ///
+    /// A union dispatching on the JSON kind reads this for a branch that is not itself a site: such a
+    /// branch can hold a `Date`, a `Temporal` object or a `bigint` where its JSON kind names a string
+    /// or a number, and its int64 wire value is a `bigint` or a raw JSON value as well as a `number`.
+    #[must_use]
+    pub fn root_sites(&self, node: &SchemaNode) -> Vec<TransformKind> {
+        let mut sites = Vec::new();
+        self.collect_root_sites(node, &mut Vec::new(), &mut sites);
+        sites
+    }
+
+    fn collect_root_sites(
+        &self,
+        node: &SchemaNode,
+        visiting: &mut Vec<usize>,
+        sites: &mut Vec<TransformKind>,
+    ) {
+        if let Some(kind) = self.site(node) {
+            if !sites.contains(&kind) {
+                sites.push(kind);
+            }
+            return;
+        }
+        match node {
+            SchemaNode::Ref { target, .. } => {
+                if let Some(&index) = self
+                    .by_pointer
+                    .get(&(target.source_id.as_str(), target.json_pointer.as_str()))
+                    .filter(|index| !visiting.contains(index))
+                {
+                    visiting.push(index);
+                    self.collect_root_sites(&self.ir.schemas[index].schema, visiting, sites);
+                    visiting.pop();
+                }
+            }
+            SchemaNode::OneOf { branches, .. }
+            | SchemaNode::AnyOf { branches, .. }
+            | SchemaNode::AllOf { branches, .. } => {
+                for branch in branches {
+                    self.collect_root_sites(branch, visiting, sites);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// One structural pass: records this node's own sites and its outgoing component refs, never
     /// following a ref. Both the component fixed point and [`Self::reaches`] read the same pass, so
     /// the two can never disagree about what a node contains.
@@ -1636,6 +1691,38 @@ mod tests {
         assert!(!computed.reaches(&dangling));
         assert!(!computed.reaches_kind(&dangling, TransformKind::DateTimeDate));
         assert!(transforms(&fx.ir, &computed, "Pet"));
+    }
+
+    #[test]
+    fn root_sites_lists_each_codec_a_value_converts_with_once_in_first_reached_order() {
+        let fx = fixture(
+            doc(json!({
+                "Id": { "type": "integer", "format": "int64" },
+                "Loop": {
+                    "anyOf": [
+                        { "$ref": "#/components/schemas/Loop" },
+                        { "type": "string", "format": "date-time" },
+                        { "type": "integer", "format": "int64" },
+                        { "$ref": "#/components/schemas/Id" },
+                        {
+                            "type": "object",
+                            "properties": { "at": { "type": "string", "format": "date" } }
+                        }
+                    ]
+                }
+            })),
+            TypesConfig {
+                date_time: DateTimeRepresentation::Date,
+                date: DateRepresentation::Temporal,
+                integer: IntegerRepresentation::Bigint,
+                ..TypesConfig::default()
+            },
+        );
+        let computed = fx.facts();
+        assert_eq!(
+            computed.root_sites(fx.root("Loop")),
+            [TransformKind::DateTimeDate, TransformKind::IntegerBigInt]
+        );
     }
 
     #[test]

@@ -130,6 +130,22 @@ paths:
       responses:
         '204':
           description: Submitted.
+  /readings:
+    post:
+      operationId: recordReading
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Reading'
+      responses:
+        '200':
+          description: The recorded reading.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Reading'
 components:
   schemas:
     Counter:
@@ -155,3 +171,65 @@ components:
         id:
           type: integer
           format: int64
+    CounterId:
+      type: integer
+      format: int64
+    CountOrFlag:
+      anyOf:
+        - type: integer
+          format: int64
+        - type: boolean
+    InstantOrCount:
+      anyOf:
+        - type: string
+          format: date-time
+        - type: integer
+    CountOrLabel:
+      oneOf:
+        - type: integer
+          format: int64
+        - type: object
+          required:
+            - label
+          properties:
+            label:
+              type: string
+    Reading:
+      type: object
+      required:
+        - text
+        - entry
+        - flag
+        - at
+        - id
+        - choice
+      properties:
+        text:
+          anyOf:
+            - type: integer
+              format: int64
+            - type: string
+        entry:
+          oneOf:
+            - type: integer
+              format: int64
+            - type: object
+              required:
+                - label
+              properties:
+                label:
+                  type: string
+        flag:
+          anyOf:
+            - $ref: '#/components/schemas/CountOrFlag'
+            - type: string
+        at:
+          anyOf:
+            - $ref: '#/components/schemas/InstantOrCount'
+            - type: boolean
+        id:
+          allOf:
+            - $ref: '#/components/schemas/CounterId'
+        choice:
+          allOf:
+            - $ref: '#/components/schemas/CountOrLabel'
