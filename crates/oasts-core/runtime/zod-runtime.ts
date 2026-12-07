@@ -645,9 +645,18 @@ export function multipleOf(divisor: number): Check<number> {
   };
 }
 
-export function bigintMinimum(bound: number, exclusive: boolean): Check<bigint> {
+// An integer bound arrives as a bigint literal and compares exactly; any other bound is a number
+// compared by its binary64 value.
+function compareToBound(value: bigint, bound: number | bigint): number {
+  if (typeof bound === "number") {
+    return compareBigIntToNumber(value, bound);
+  }
+  return value < bound ? -1 : value > bound ? 1 : 0;
+}
+
+export function bigintMinimum(bound: number | bigint, exclusive: boolean): Check<bigint> {
   return (payload) => {
-    const comparison = compareBigIntToNumber(payload.value, bound);
+    const comparison = compareToBound(payload.value, bound);
     if (comparison < 0 || (exclusive && comparison === 0)) {
       report(
         payload,
@@ -657,9 +666,9 @@ export function bigintMinimum(bound: number, exclusive: boolean): Check<bigint> 
   };
 }
 
-export function bigintMaximum(bound: number, exclusive: boolean): Check<bigint> {
+export function bigintMaximum(bound: number | bigint, exclusive: boolean): Check<bigint> {
   return (payload) => {
-    const comparison = compareBigIntToNumber(payload.value, bound);
+    const comparison = compareToBound(payload.value, bound);
     if (comparison > 0 || (exclusive && comparison === 0)) {
       report(
         payload,
@@ -669,9 +678,13 @@ export function bigintMaximum(bound: number, exclusive: boolean): Check<bigint> 
   };
 }
 
-export function bigintMultipleOf(divisor: number): Check<bigint> {
+export function bigintMultipleOf(divisor: number | bigint): Check<bigint> {
   return (payload) => {
-    if (!isBigIntMultipleOf(payload.value, divisor)) {
+    const multiple =
+      typeof divisor === "number"
+        ? isBigIntMultipleOf(payload.value, divisor)
+        : payload.value % divisor === 0n;
+    if (!multiple) {
       report(payload, `not a multiple of ${divisor}`);
     }
   };

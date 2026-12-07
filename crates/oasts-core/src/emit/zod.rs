@@ -16,7 +16,7 @@ use crate::ir::{
     AdditionalProperties, ExclusiveBound, Operation, PrimitiveType, PropMeta, ResponseEntry,
     SchemaMeta, SchemaNode, SourceRef, TupleRest, finite_parts,
 };
-use crate::num::render_number_value;
+use crate::num::{int64_bound_digits, render_number_value};
 use crate::response_media::{media_has_validatable_schema, sse_envelope};
 
 use super::descriptor_index::{
@@ -666,7 +666,7 @@ impl<'a, 'input> SchemaRenderer<'a, 'input> {
             self.runtime_values.insert("bigintMultipleOf");
             expression = check(
                 expression,
-                &format!("bigintMultipleOf({})", render_number_value(divisor)),
+                &format!("bigintMultipleOf({})", render_bigint_bound(divisor)),
             );
         }
         expression
@@ -683,7 +683,7 @@ impl<'a, 'input> SchemaRenderer<'a, 'input> {
             self.runtime_values.insert(helper);
             check(
                 expression,
-                &format!("{helper}({}, {exclusive})", render_number_value(value)),
+                &format!("{helper}({}, {exclusive})", render_bigint_bound(value)),
             )
         };
         let inclusive_is_exclusive = match exclusive {
@@ -1543,6 +1543,13 @@ fn apply_bound(
         expression = bound(expression, comparator, value);
     }
     expression
+}
+
+/// An integer bound within int64 magnitude as a bigint literal, so the check compares exactly; any
+/// other bound keeps the number literal the runtime compares by its binary64 value.
+fn render_bigint_bound(value: &serde_json::Number) -> String {
+    int64_bound_digits(value)
+        .map_or_else(|| render_number_value(value), |digits| format!("{digits}n"))
 }
 
 fn apply_lower_bound(expression: String, constraints: &crate::ir::NumericConstraints) -> String {
@@ -3117,12 +3124,63 @@ mod tests {
         );
         assert!(
             content.contains(
-                "z.custom<number | bigint | { readonly rawJSON: string }>().check(int64Wire(z.custom<bigint>().check(bigintMultipleOf(2))))"
+                "z.custom<number | bigint | { readonly rawJSON: string }>().check(int64Wire(z.custom<bigint>().check(bigintMultipleOf(2n))))"
             ),
             "{content}"
         );
-        assert!(content.contains("int64Wire(z.custom<bigint>().check(bigintMinimum(1, true)).check(bigintMinimum(0, false)).check(bigintMaximum(9, true)).check(bigintMaximum(10, false)))"), "{content}");
+        assert!(content.contains("int64Wire(z.custom<bigint>().check(bigintMinimum(1n, true)).check(bigintMinimum(0n, false)).check(bigintMaximum(9n, true)).check(bigintMaximum(10n, false)))"), "{content}");
         assert!(!content.contains(".check(int64())"), "{content}");
+    }
+
+    #[test]
+    fn bigint_int64_bounds_are_bigint_literals_and_fractions_keep_the_number_comparison() {
+        let (files, diagnostics) = compile_with_config(
+            doc(json!({
+                "Thing": {
+                    "type": "object",
+                    "properties": {
+                        "big": {
+                            "type": "integer",
+                            "format": "int64",
+                            "minimum": 9_007_199_254_740_993_i64,
+                            "exclusiveMinimum": -9_223_372_036_854_775_807_i64,
+                            "maximum": 9_223_372_036_854_775_806_i64,
+                            "exclusiveMaximum": 9_007_199_254_740_995_i64,
+                            "multipleOf": 9_007_199_254_740_993_i64
+                        },
+                        "fraction": {
+                            "type": "integer",
+                            "format": "int64",
+                            "minimum": 1.5,
+                            "multipleOf": 0.5
+                        },
+                        "wide": {
+                            "type": "integer",
+                            "format": "int64",
+                            "maximum": 1e30,
+                            "multipleOf": 1e30
+                        }
+                    }
+                }
+            })),
+            json!({
+                "schemaVersion": 1,
+                "input": { "path": "./openapi.json" },
+                "output": "./generated",
+                "artifacts": { "types": true, "client": true, "zod": true },
+                "types": { "integer": "bigint" },
+                "validation": { "engine": "zod", "request": true, "unchecked": "allow" }
+            }),
+        );
+        assert_clean(&diagnostics);
+        let content = component(&files, "thing");
+        for expected in [
+            "int64Wire(z.custom<bigint>().check(bigintMinimum(-9223372036854775807n, true)).check(bigintMinimum(9007199254740993n, false)).check(bigintMaximum(9007199254740995n, true)).check(bigintMaximum(9223372036854775806n, false)).check(bigintMultipleOf(9007199254740993n)))",
+            "int64Wire(z.custom<bigint>().check(bigintMinimum(1.5, false)).check(bigintMultipleOf(0.5)))",
+            "int64Wire(z.custom<bigint>().check(bigintMaximum(1e+30, false)).check(bigintMultipleOf(1e+30)))",
+        ] {
+            assert!(content.contains(expected), "{expected}\n{content}");
+        }
     }
 
     #[test]
@@ -3183,7 +3241,7 @@ mod tests {
             "{content}"
         );
         assert!(
-            content.contains("int64Wire(z.custom<bigint>().check(bigintMinimum(5, true)))"),
+            content.contains("int64Wire(z.custom<bigint>().check(bigintMinimum(5n, true)))"),
             "{content}"
         );
         assert!(

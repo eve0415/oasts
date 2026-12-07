@@ -32,7 +32,7 @@ use crate::ir::{
     FiniteConstraint, Operation, ParamLocation, PatternProperty, PrimitiveType, PropMeta,
     ResponseEntry, SchemaMeta, SchemaNode, SourceRef, TupleRest, finite_parts,
 };
-use crate::num::render_number_value;
+use crate::num::{int64_bound_digits, render_number_value};
 use crate::semantic::{TargetCase, normalize_identifier};
 
 use super::descriptor_index::{
@@ -2222,14 +2222,23 @@ impl<'scope, 'model, 'input> FnBody<'scope, 'model, 'input> {
                 true,
             );
             if let Some(multiple) = &constraints.multiple_of {
-                let literal = render_number_value(multiple);
-                self.scope.runtime_values.insert("isBigIntMultipleOf");
-                self.push_issue(
-                    &format!("!isBigIntMultipleOf({integer}, {literal})"),
-                    path,
-                    iss,
-                    &format!("not a multiple of {literal}"),
-                );
+                if let Some(digits) = int64_bound_digits(multiple) {
+                    self.push_issue(
+                        &format!("{integer} % {digits}n !== 0n"),
+                        path,
+                        iss,
+                        &format!("not a multiple of {digits}"),
+                    );
+                } else {
+                    let literal = render_number_value(multiple);
+                    self.scope.runtime_values.insert("isBigIntMultipleOf");
+                    self.push_issue(
+                        &format!("!isBigIntMultipleOf({integer}, {literal})"),
+                        path,
+                        iss,
+                        &format!("not a multiple of {literal}"),
+                    );
+                }
             }
         }
         self.close_type_gate(meta.nullable, val, path, iss, "integer");
@@ -2414,12 +2423,19 @@ impl<'scope, 'model, 'input> FnBody<'scope, 'model, 'input> {
         exact_bigint: bool,
     ) {
         let (path, iss) = location;
-        let literal = render_number_value(value);
-        let condition = if exact_bigint {
+        let digits = exact_bigint.then(|| int64_bound_digits(value)).flatten();
+        let (condition, literal) = if let Some(digits) = digits {
+            (format!("{val} {comparator} {digits}n"), digits)
+        } else if exact_bigint {
+            let literal = render_number_value(value);
             self.scope.runtime_values.insert("compareBigIntToNumber");
-            format!("compareBigIntToNumber({val}, {literal}) {comparator} 0")
+            (
+                format!("compareBigIntToNumber({val}, {literal}) {comparator} 0"),
+                literal,
+            )
         } else {
-            format!("{val} {comparator} {literal}")
+            let literal = render_number_value(value);
+            (format!("{val} {comparator} {literal}"), literal)
         };
         self.push_issue(&condition, path, iss, &format!("{message} {literal}"));
     }
@@ -5832,28 +5848,73 @@ mod tests {
             "{content}"
         );
         assert!(content.contains("\"out of int64 range\""), "{content}");
-        assert!(
-            content.contains("if (!isBigIntMultipleOf(integer3, 2)) {"),
-            "{content}"
-        );
-        assert!(
-            content.contains("compareBigIntToNumber(integer5, 1) <= 0"),
-            "{content}"
-        );
-        assert!(
-            content.contains("compareBigIntToNumber(integer5, 0) < 0"),
-            "{content}"
-        );
-        assert!(
-            content.contains("compareBigIntToNumber(integer5, 9) >= 0"),
-            "{content}"
-        );
-        assert!(
-            content.contains("compareBigIntToNumber(integer5, 10) > 0"),
-            "{content}"
-        );
+        assert!(content.contains("if (integer3 % 2n !== 0n) {"), "{content}");
+        assert!(content.contains("integer5 <= 1n"), "{content}");
+        assert!(content.contains("integer5 < 0n"), "{content}");
+        assert!(content.contains("integer5 >= 9n"), "{content}");
+        assert!(content.contains("integer5 > 10n"), "{content}");
         assert!(!content.contains(" = Number("), "{content}");
         assert!(!content.contains("isInt64(value0)"), "{content}");
+    }
+
+    #[test]
+    fn bigint_int64_bounds_are_bigint_literals_and_fractions_keep_the_number_comparison() {
+        let (files, diagnostics) = compile_with_config(
+            doc_31(json!({
+                "Thing": {
+                    "type": "object",
+                    "properties": {
+                        "big": {
+                            "type": "integer",
+                            "format": "int64",
+                            "minimum": 9_007_199_254_740_993_i64,
+                            "exclusiveMinimum": -9_223_372_036_854_775_807_i64,
+                            "maximum": 9_223_372_036_854_775_806_i64,
+                            "exclusiveMaximum": 9_007_199_254_740_995_i64,
+                            "multipleOf": 9_007_199_254_740_993_i64
+                        },
+                        "fraction": {
+                            "type": "integer",
+                            "format": "int64",
+                            "minimum": 1.5,
+                            "multipleOf": 0.5
+                        },
+                        "wide": {
+                            "type": "integer",
+                            "format": "int64",
+                            "maximum": 1e30,
+                            "multipleOf": 1e30
+                        }
+                    }
+                }
+            })),
+            json!({
+                "schemaVersion": 1,
+                "input": { "path": "./openapi.json" },
+                "output": "./generated",
+                "artifacts": { "types": true, "client": true, "validators": true },
+                "types": { "integer": "bigint" },
+                "validation": { "engine": "generated", "request": true, "unchecked": "allow" }
+            }),
+        );
+        assert_clean(&diagnostics);
+        let content = component(&files, "thing");
+        for expected in [
+            "if (integer1 < 9007199254740993n) {",
+            "\"less than minimum 9007199254740993\"",
+            "if (integer1 <= -9223372036854775807n) {",
+            "if (integer1 > 9223372036854775806n) {",
+            "if (integer1 >= 9007199254740995n) {",
+            "\"not less than exclusiveMaximum 9007199254740995\"",
+            "if (integer1 % 9007199254740993n !== 0n) {",
+            "\"not a multiple of 9007199254740993\"",
+            "compareBigIntToNumber(integer3, 1.5) < 0",
+            "isBigIntMultipleOf(integer3, 0.5)",
+            "compareBigIntToNumber(integer5, 1e+30) > 0",
+            "isBigIntMultipleOf(integer5, 1e+30)",
+        ] {
+            assert!(content.contains(expected), "{expected}\n{content}");
+        }
     }
 
     #[test]

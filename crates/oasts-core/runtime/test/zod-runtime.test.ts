@@ -146,6 +146,55 @@ describe("exact bigint constraints", () => {
   });
 });
 
+describe("bigint literal bounds", () => {
+  const bound = 9_007_199_254_740_993n;
+
+  test("compare past 2^53 by their exact value and report its digits", () => {
+    const minimum = z.custom<bigint>().check(bigintMinimum(bound, false));
+    const exclusiveMinimum = z.custom<bigint>().check(bigintMinimum(bound, true));
+    const maximum = z.custom<bigint>().check(bigintMaximum(bound, false));
+    const exclusiveMaximum = z.custom<bigint>().check(bigintMaximum(bound, true));
+
+    assert.deepEqual(
+      [bound - 1n, bound, bound + 1n].map((value) => minimum.safeParse(value).success),
+      [false, true, true],
+    );
+    assert.deepEqual(
+      [bound - 1n, bound, bound + 1n].map((value) => exclusiveMinimum.safeParse(value).success),
+      [false, false, true],
+    );
+    assert.deepEqual(
+      [bound - 1n, bound, bound + 1n].map((value) => maximum.safeParse(value).success),
+      [true, true, false],
+    );
+    assert.deepEqual(
+      [bound - 1n, bound, bound + 1n].map((value) => exclusiveMaximum.safeParse(value).success),
+      [true, false, false],
+    );
+    assert.deepEqual(
+      minimum.safeParse(bound - 1n).error?.issues.map((issue) => issue.message),
+      ["less than minimum 9007199254740993"],
+    );
+    assert.deepEqual(
+      exclusiveMaximum.safeParse(bound).error?.issues.map((issue) => issue.message),
+      ["not less than exclusiveMaximum 9007199254740993"],
+    );
+  });
+
+  test("multipleOf divides by the exact divisor", () => {
+    const schema = z.custom<bigint>().check(bigintMultipleOf(bound));
+
+    assert.deepEqual(
+      [0n, bound, 2n * bound, bound + 1n].map((value) => schema.safeParse(value).success),
+      [true, true, true, false],
+    );
+    assert.deepEqual(
+      schema.safeParse(bound + 1n).error?.issues.map((issue) => issue.message),
+      ["not a multiple of 9007199254740993"],
+    );
+  });
+});
+
 describe("codePointLength", () => {
   test("counts Unicode code points instead of UTF-16 code units", () => {
     assert.equal(codePointLength(""), 0);

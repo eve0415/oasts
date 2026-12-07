@@ -138,6 +138,8 @@ Under a renamed mapping, `tagged` is a compile-time claim with no runtime backin
 Conversion happens at the client boundary, so this one needs the client artifact enabled.
 `bigint` is also refused alongside the TanStack artifact, whose keys must stay JSON-serializable.
 
+Where validation is on, an `int64` schema's integer bounds and `multipleOf` are checked as bigints too, so a bound past 2^53 compares exactly; see [Integer bounds under bigint](/artifacts/validation#integer-bounds-under-bigint).
+
 ### Dates
 
 `types.dateTime` turns wire strings into `Date` or `Temporal` values in your code; `types.date` into `Temporal`.

@@ -124,6 +124,16 @@ No other string `format` is asserted — `password`, `byte`, `binary` and the `i
 
 A `format` is asserted only where `string` is among the schema's declared types, and the check sits inside the string branch of the emitted narrowing — so a nullable string is checked when it holds a string and left alone when it holds `null`, while a schema with no declared type is not checked at all.
 
+## Integer bounds under bigint
+
+With [`types.integer: bigint`](/artifacts/types#integer-width), an `int64` schema's `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum` and `multipleOf` are compared as bigints, from the digits of an integer bound.
+A YAML document that spells the bound as a float, such as `9007199254740993.0`, is read as binary64 before the compiler sees it, so write the bound as a plain integer; a JSON document keeps the digits of any spelling.
+A bound of `9007199254740993` therefore accepts `9007199254740993n` and rejects `9007199254740992n` under `minimum`, and the issue message names the bound's digits.
+
+A bound that is not an integer, such as `minimum: 1.5`, or whose magnitude is beyond 19 digits keeps comparing by its binary64 value, so a fractional bound past 2^52 can round onto an integer.
+A bound written beside a `$ref` or inside an `allOf` is not checked as a bigint.
+Under `types.integer: number` nothing changes.
+
 ## Discriminators are annotations
 
 Neither engine consults a `discriminator` to reach a verdict.
