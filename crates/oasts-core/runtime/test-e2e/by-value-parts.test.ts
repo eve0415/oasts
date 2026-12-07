@@ -2,6 +2,7 @@
 // Where no `contentType` is declared, an object or array travels as `application/json` and a string, number or boolean as `text/plain`, on the request and on the response, in every OpenAPI version.
 // A response part is read under its own Content-Type, which a 3.2 Encoding Object restricts to the media it lists plus `application/json`, and a 3.2 multipart stream plans each of its parts the same way.
 // A request part admitting only objects whose Encoding Object declares `text/plain` is sent as `application/json`, and the MSW handler still reads one labelled `text/plain` as JSON.
+// A part admitting a number and an object that lists only text media admits `application/json` beside them, so its caller names JSON for an object.
 // One 3.2 and one 3.0 document carry every operation, generated once per version for the client and once for the MSW handlers.
 //
 // Generated modules cross the dynamic-import boundary as `unknown` and are narrowed with the harness guards, so no generated symbol is imported at type-check time.
@@ -81,16 +82,22 @@ const RECEIVE_EXTRA_PROPERTIES = `
                       - 1
                       - a: 1`;
 
-// A request part admitting only objects, declared as text, which has no form for them.
+// A request part admitting only objects, declared as text, which has no form for them, and one admitting a number or an object, listed under text media only.
 const SEND_META = `
                 meta:
                   type: object
                   properties:
                     a:
                       type: string
+                texts:
+                  anyOf:
+                    - type: integer
+                    - $ref: '#/components/schemas/Obj'
             encoding:
               meta:
-                contentType: text/plain`;
+                contentType: text/plain
+              texts:
+                contentType: text/plain, text/csv`;
 
 const STREAM_PATH = `
   /stream:
@@ -702,3 +709,49 @@ test("3.2: a multipart stream of objects declared text/plain is sent by MSW as a
   assert.match(raw, /content-type: application\/json\r\n\r\n\{"a":1\}\r\n/iu);
   assert.doesNotMatch(raw, /text\/plain/iu);
 });
+
+for (const version of VERSIONS) {
+  test(`${version}: a part listing only text media sends an object the caller names application/json for`, async () => {
+    const { createTransport, sendParts } = operationsFor(version);
+    const transport = createTransport({ baseUrl });
+    scriptRoute("POST", "/send", { status: 204 });
+
+    const object = requiredRecord(
+      await sendParts(transport, {
+        body: { texts: { contentType: "application/json", body: { a: 1 } } },
+      }),
+      "object",
+    );
+    const number = requiredRecord(
+      await sendParts(transport, { body: { texts: { contentType: "text/csv", body: 5 } } }),
+      "number",
+    );
+
+    assert.equal(object.outcome, 204);
+    assert.equal(number.outcome, 204);
+    assert.equal(requests.length, 2);
+    assert.deepEqual(parseParts(harness.requiredRequest(0)), [
+      { name: "texts", contentType: "application/json", body: '{"a":1}' },
+    ]);
+    assert.deepEqual(parseParts(harness.requiredRequest(1)), [
+      { name: "texts", contentType: "text/csv", body: "5" },
+    ]);
+  });
+
+  test(`${version}: the generated MSW handler resolves a listed part to the number or the object it carries`, async () => {
+    const { createTransport, sendParts } = operationsFor(version);
+    const bodies: unknown[] = [];
+    const handler = recordingSendHandler(version, bodies);
+    const transport = createTransport({ baseUrl: MSW_BASE, fetch: serve(handler) });
+
+    for (const texts of [
+      { contentType: "text/csv", body: 5 },
+      { contentType: "application/json", body: { a: 1 } },
+    ]) {
+      const result = requiredRecord(await sendParts(transport, { body: { texts } }), "result");
+      assert.equal(result.outcome, 204);
+    }
+
+    assert.deepEqual(bodies, [{ texts: 5 }, { texts: { a: 1 } }]);
+  });
+}

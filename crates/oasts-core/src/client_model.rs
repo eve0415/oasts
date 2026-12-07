@@ -497,12 +497,23 @@ pub enum FieldSerializationPlan {
         encoding_source: Option<SourceRef>,
         /// The declared `text/*` media types a part admitting only objects or arrays is never sent under, since those have no text form: a sender following the document may still label the part with one, so the receiving side admits each and decodes its JSON, while `media` is all the sending side sends under.
         json_aliases: Vec<String>,
+        /// The values the part carries under a text media type it admits, which type the wrapper member selecting one.
+        text_arms: TextArmValue,
     },
     /// A multipart part whose schema admits both a value with a text form and an object or an array (`PartForms::Mixed`), sent by its value: an object or an array as JSON under its JSON media and any other value as text under its text media, so its sender never selects the media, never sends bytes and never wraps it.
     ByValue {
         media: ByValueMedia,
         encoding_source: Option<SourceRef>,
     },
+}
+
+/// The values a part sent under a media type its sender selects carries under a text media type it admits (`FieldSerializationPlan::Content::text_arms`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TextArmValue {
+    /// Any value its schema admits.
+    Schema,
+    /// Only its values with a text form: its schema also admits objects or arrays, which a text payload cannot carry and which `application/json` takes instead, so a wrapper member selecting a text media type takes its schema's type without objects.
+    TextForm,
 }
 
 /// The two media types a part sent by its value (`FieldSerializationPlan::ByValue`) is written under.
@@ -3184,8 +3195,8 @@ fn field_plan(
     let style_applicable = encoding.is_some_and(|encoding| {
         (!multipart || media.oas_version >= OasVersion::V3_1) && encoding.has_rfc6570_fields()
     });
-    // The scalar a part sent by its value carries in its text, which its whole schema, admitting an object or an array too, does not say.
-    let (serialization, wrapper, text_scalar) = if style_applicable {
+    // The forms a part's value admits, which name the scalar a text payload of a part admitting an object or an array too carries, where its whole schema does not say it.
+    let (serialization, wrapper, forms) = if style_applicable {
         // `style_applicable` can be true only through `Option::is_some_and` above.
         let encoding = encoding.expect("style applicability requires an Encoding Object");
         let style = encoding.style.unwrap_or(ParamStyle::Form);
@@ -3201,7 +3212,7 @@ fn field_plan(
                 content_type_literal: true,
                 filename: false,
             },
-            None,
+            PartForms::Other,
         )
     } else {
         let (part_media, encoding_source) = content_field_parts(
@@ -3225,11 +3236,12 @@ fn field_plan(
             TextMediaOutcome::ObjectOnly { .. } | TextMediaOutcome::Dropped { .. } => {
                 without_text_media(part_media)
             }
+            TextMediaOutcome::MixedListed { .. } => (with_json_media(part_media), Vec::new()),
             TextMediaOutcome::Unaffected | TextMediaOutcome::MixedByValue { .. } => {
                 (part_media, Vec::new())
             }
         };
-        if let Some((text, text_scalar)) = by_value_text_media(forms, &part_media) {
+        if let Some(text) = by_value_text_media(forms, &part_media) {
             // Its sender never selects the media and never sends bytes, so it is never wrapped and carries no filename.
             (
                 FieldSerializationPlan::ByValue {
@@ -3244,7 +3256,7 @@ fn field_plan(
                     content_type_literal: true,
                     filename: false,
                 },
-                text_scalar,
+                forms,
             )
         } else {
             // A part whose caller names the boundary of its bytes is wrapped even under one media type, since the `contentType` carries that boundary.
@@ -3254,18 +3266,27 @@ fn field_plan(
             // A filename travels with an upload, so a part that admits one under some media can carry it.
             let filename = part_media.payloads.contains(&PayloadKind::Binary);
             let all_concrete = part_media.all_concrete;
+            // A caller selecting a text media type for a part that also admits objects or arrays passes a value with a text form.
+            let text_arms = if matches!(forms, PartForms::Mixed { .. })
+                && part_media.values.iter().any(|value| is_text_media(value))
+            {
+                TextArmValue::TextForm
+            } else {
+                TextArmValue::Schema
+            };
             (
                 FieldSerializationPlan::Content {
                     media: part_media,
                     encoding_source,
                     json_aliases,
+                    text_arms,
                 },
                 FieldWrapperPlan {
                     wrapped,
                     content_type_literal: all_concrete,
                     filename,
                 },
-                None,
+                forms,
             )
         }
     };
@@ -3308,14 +3329,20 @@ fn field_plan(
             media.payloads.contains(&PayloadKind::Text)
         }
     };
-    let scalar = match &serialization {
-        FieldSerializationPlan::ByValue { .. } => text_scalar,
-        FieldSerializationPlan::Style { .. } | FieldSerializationPlan::Content { .. } => {
-            (multipart && nested.is_none() && writes_text)
-                .then(|| scalar_part_kind(part_schema(schema, position, projector), projector))
-                .flatten()
-        }
-    };
+    // A part admitting objects or arrays too carries a scalar in its text only where its text media take the values with a text form.
+    let scalar = (multipart && nested.is_none() && writes_text)
+        .then(|| match (forms, &serialization) {
+            (
+                PartForms::Mixed { text_scalar },
+                FieldSerializationPlan::ByValue { .. }
+                | FieldSerializationPlan::Content {
+                    text_arms: TextArmValue::TextForm,
+                    ..
+                },
+            ) => text_scalar,
+            _ => scalar_part_kind(part_schema(schema, position, projector), projector),
+        })
+        .flatten();
     // A part decodes as text only where every media it admits carries text, or where it is styled.
     let decodes_text = match &serialization {
         FieldSerializationPlan::Style { .. } => true,
@@ -3416,17 +3443,12 @@ fn content_part_forms(
 
 /// The text media a part admitting both a text form and an object or an array is sent under by its value, with the scalar its text carries, or `None` where its sender selects the media instead: one concrete `text/*` media type, the default `text/plain` included, takes the value's text, and an object or an array goes out as JSON beside it.
 /// A list of media types and a range leave the media to the sender's choice, and a declared media type that is neither text nor JSON keeps the payload it takes.
-fn by_value_text_media(
-    forms: PartForms,
-    media: &PartMediaPlan,
-) -> Option<(&str, Option<ScalarPartKind>)> {
-    let PartForms::Mixed { text_scalar } = forms else {
+fn by_value_text_media(forms: PartForms, media: &PartMediaPlan) -> Option<&str> {
+    if !matches!(forms, PartForms::Mixed { .. }) {
         return None;
-    };
+    }
     match media.values.as_slice() {
-        [value] if media.all_concrete && is_text_media(value) => {
-            Some((value.as_str(), text_scalar))
-        }
+        [value] if media.all_concrete && is_text_media(value) => Some(value.as_str()),
         _ => None,
     }
 }
@@ -3449,6 +3471,8 @@ enum TextMediaOutcome<'a> {
     Dropped { text: &'a str, left: bool },
     /// A part admitting both a value with a text form and an object or an array declares one concrete `text/*` media type, so it is sent by its value, an object or an array as `application/json`.
     MixedByValue { text: &'a str },
+    /// A part admitting both a value with a text form and an object or an array lists `text/*` media types, or declares a `text/*` range, and no JSON media type, so `application/json` is admitted beside them for an object or an array.
+    MixedListed { text: &'a str },
 }
 
 /// The outcome of a part's declared `text/*` media types (`TextMediaOutcome`), from the forms its value admits (`content_part_forms`) and the media `content_field_parts` planned for it.
@@ -3470,8 +3494,21 @@ fn text_media_outcome(forms: PartForms, media: &PartMediaPlan) -> TextMediaOutco
         PartForms::Mixed { .. } if by_value_text_media(forms, media).is_some() => {
             TextMediaOutcome::MixedByValue { text }
         }
+        PartForms::Mixed { .. } if !media.payloads.contains(&PayloadKind::Json) => {
+            TextMediaOutcome::MixedListed { text }
+        }
         PartForms::Mixed { .. } | PartForms::Other => TextMediaOutcome::Unaffected,
     }
+}
+
+/// A part's media with `application/json` admitted after the media it lists, for the objects and arrays its text media cannot carry.
+fn with_json_media(mut media: PartMediaPlan) -> PartMediaPlan {
+    media.values.push(JSON_PART_MEDIA.to_owned());
+    media.payloads.push(PayloadKind::Json);
+    if !media.caller_boundary.is_empty() {
+        media.caller_boundary.push(false);
+    }
+    media
 }
 
 /// A part's media without its `text/*` media types, which the receiving side still admits as JSON (`FieldSerializationPlan::Content::json_aliases`): the media left, index-aligned as before, or `application/json` alone when none is.
@@ -6652,6 +6689,9 @@ fn report_text_media_without_text_form(
         ),
         TextMediaOutcome::MixedByValue { text } => format!(
             "multipart request part {label} declares contentType {text:?}, but its schema also admits objects or arrays, which have no text form, so such a value is sent as application/json instead"
+        ),
+        TextMediaOutcome::MixedListed { text } => format!(
+            "multipart request part {label} lists {text:?} in its contentType, but its schema also admits objects or arrays, which have no text form, so such a value is sent as application/json instead"
         ),
     };
     push_once(
@@ -22432,9 +22472,10 @@ mod tests {
             FieldSerializationPlan::Content {
                 media,
                 json_aliases,
+                text_arms,
                 ..
             } => format!(
-                "{:?} {:?} wrapped={} upload={} scalar={:?}{}",
+                "{:?} {:?} wrapped={} upload={} scalar={:?}{}{}",
                 media.values,
                 media.payloads,
                 field.wrapper.wrapped,
@@ -22444,6 +22485,11 @@ mod tests {
                     String::new()
                 } else {
                     format!(" json_aliases={json_aliases:?}")
+                },
+                if *text_arms == TextArmValue::TextForm {
+                    " text_arms=TextForm"
+                } else {
+                    ""
                 }
             ),
             FieldSerializationPlan::Style { .. } => format!("styled scalar={:?}", field.scalar),
@@ -22516,10 +22562,11 @@ mod tests {
             let mut expected_sent = vec![
                 "declaredImage: [\"image/png\"] [Text] wrapped=false upload=false scalar=None"
                     .to_owned(),
-                "declaredList: [\"text/plain\", \"application/json\"] [Text, Json] wrapped=true upload=false scalar=None".to_owned(),
-                "declaredRange: [\"text/*\"] [Text] wrapped=true upload=false scalar=None".to_owned(),
+                // A list or a range leaves the media to the caller's wrapper, which takes `application/json` for an object or an array, and a text media takes only a value with a text form, carrying the scalar of that side.
+                "declaredList: [\"text/plain\", \"application/json\"] [Text, Json] wrapped=true upload=false scalar=Some(Number) text_arms=TextForm".to_owned(),
+                "declaredRange: [\"text/*\", \"application/json\"] [Text, Json] wrapped=true upload=false scalar=Some(Number) text_arms=TextForm".to_owned(),
                 format!("declaredText: {}", by_value("text/csv", "Some(Number)")),
-                "declaredTextList: [\"text/plain\", \"text/csv\"] [Text, Text] wrapped=true upload=false scalar=None".to_owned(),
+                "declaredTextList: [\"text/plain\", \"text/csv\", \"application/json\"] [Text, Text, Json] wrapped=true upload=false scalar=Some(Number) text_arms=TextForm".to_owned(),
                 format!("either: {}", by_value("text/plain", "Some(NumberOrBoolean)")),
                 format!("flags: {}", by_value("text/plain", "Some(Boolean)")),
                 format!("mixed: {}", by_value("text/plain", "Some(Number)")),
@@ -22583,14 +22630,28 @@ mod tests {
                 expected_received.insert(11, format!("styled: {}", plain("Some(Number)")));
             }
             assert_eq!(received, expected_received, "{version}");
-            assert_eq!(
-                diagnostics,
-                vec![(
+            let also_json = |name: &str, clause: &str| {
+                (
                     CODE_TEXT_MEDIA_WITHOUT_TEXT_FORM.to_owned(),
                     Severity::Warning,
-                    "/paths/~1parts/post/requestBody/content/multipart~1form-data/encoding/declaredText".to_owned(),
-                    "multipart request part 'declaredText' declares contentType \"text/csv\", but its schema also admits objects or arrays, which have no text form, so such a value is sent as application/json instead".to_owned()
-                )],
+                    format!(
+                        "/paths/~1parts/post/requestBody/content/multipart~1form-data/encoding/{name}"
+                    ),
+                    format!(
+                        "multipart request part '{name}' {clause}, but its schema also admits objects or arrays, which have no text form, so such a value is sent as application/json instead"
+                    ),
+                )
+            };
+            assert_eq!(
+                diagnostics,
+                vec![
+                    also_json("declaredText", "declares contentType \"text/csv\""),
+                    also_json(
+                        "declaredTextList",
+                        "lists \"text/plain\" in its contentType"
+                    ),
+                    also_json("declaredRange", "lists \"text/*\" in its contentType"),
+                ],
                 "{version}"
             );
         }
@@ -22669,9 +22730,8 @@ mod tests {
         let by_value = |text: &str, scalar: &str| {
             format!("by-value {text} | application/json wrapped=false scalar={scalar}")
         };
-        // A list leaves the media to the caller's wrapper.
-        let listed =
-            "[\"text/plain\", \"text/csv\"] [Text, Text] wrapped=true upload=false scalar=None";
+        // A list leaves the media to the caller's wrapper, with `application/json` beside its text media.
+        let listed = "[\"text/plain\", \"text/csv\", \"application/json\"] [Text, Text, Json] wrapped=true upload=false scalar=Some(Number) text_arms=TextForm";
         assert_eq!(
             sent("sendPositional"),
             [
@@ -22688,14 +22748,35 @@ mod tests {
         );
         assert_eq!(sent("sendNested"), [by_value("text/plain", "Some(Number)")]);
         let sent_diagnostics = diagnostics;
-        assert_eq!(
-            sent_diagnostics,
-            vec![(
+        let also_json = |pointer: &str, label: &str, clause: &str| {
+            (
                 CODE_TEXT_MEDIA_WITHOUT_TEXT_FORM.to_owned(),
                 Severity::Warning,
-                "/paths/~1sendPositional/post/requestBody/content/multipart~1mixed/prefixEncoding/0".to_owned(),
-                "multipart request part 0 declares contentType \"text/csv\", but its schema also admits objects or arrays, which have no text form, so such a value is sent as application/json instead".to_owned()
-            )]
+                format!("/paths/~1{pointer}"),
+                format!(
+                    "multipart request part {label} {clause}, but its schema also admits objects or arrays, which have no text form, so such a value is sent as application/json instead"
+                ),
+            )
+        };
+        assert_eq!(
+            sent_diagnostics,
+            vec![
+                also_json(
+                    "sendPositional/post/requestBody/content/multipart~1mixed/prefixEncoding/0",
+                    "0",
+                    "declares contentType \"text/csv\""
+                ),
+                also_json(
+                    "sendPositional/post/requestBody/content/multipart~1mixed/prefixEncoding/1",
+                    "1",
+                    "lists \"text/plain\" in its contentType"
+                ),
+                also_json(
+                    "sendListedStream/post/requestBody/content/multipart~1mixed/itemEncoding",
+                    "streamed by itemSchema",
+                    "lists \"text/plain\" in its contentType"
+                ),
+            ]
         );
         let (plans, diagnostics) = response_plans(&document);
         let received = |id: &str| -> Vec<String> {

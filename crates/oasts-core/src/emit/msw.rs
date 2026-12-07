@@ -34,11 +34,11 @@ use super::client::{
 use super::paths::relative_import;
 use super::{
     Emission, EmissionModel, Emitter as TypesEmitter, EmitterFactory, GeneratedFile,
-    NULL_EXCLUDING_GENERIC, ParameterGroup, Registrar, SequenceSide, TypeAxis, TypePosition,
-    assign_import_aliases, emit_in_parallel, import_clause, import_extension, merge_emission,
-    parameter_group_name, render_property_key, render_ts_string, render_ts_value,
-    runtime_assets::rewrite_relative_ts_imports, uppercase_first, warning_diagnostic,
-    write_source_metadata,
+    NULL_EXCLUDING_GENERIC, OBJECT_EXCLUDING_GENERIC, ParameterGroup, Registrar, SequenceSide,
+    TypeAxis, TypePosition, assign_import_aliases, emit_in_parallel, import_clause,
+    import_extension, merge_emission, parameter_group_name, render_property_key, render_ts_string,
+    render_ts_value, runtime_assets::rewrite_relative_ts_imports, uppercase_first,
+    warning_diagnostic, write_source_metadata,
 };
 use crate::client_model::{
     BodyPlan, FieldFraming, FieldSerializationPlan, FormFieldPlan, FormPropertiesError, HelperId,
@@ -3116,10 +3116,13 @@ fn handler_stream_globals(
             StreamKind::Sequence(_) => ["AsyncIterable", "Iterable", "ReadableStream"].as_slice(),
             StreamKind::Sse | StreamKind::Raw => ["ReadableStream"].as_slice(),
         });
-        if let Ok(Some(part)) = handler_stream_part_of(media, projector)
-            && part.value.value_type == PartValueType::WithoutNull
-        {
-            globals.insert(NULL_EXCLUDING_GENERIC);
+        if let Ok(Some(part)) = handler_stream_part_of(media, projector) {
+            if part.value.value_type == PartValueType::WithoutNull {
+                globals.insert(NULL_EXCLUDING_GENERIC);
+            }
+            if super::client::excludes_objects(&part.value) {
+                globals.insert(OBJECT_EXCLUDING_GENERIC);
+            }
         }
     }
     let sequence_body = operation
@@ -6855,6 +6858,7 @@ paths:
                 },
                 encoding_source: None,
                 json_aliases: Vec::new(),
+                text_arms: crate::client_model::TextArmValue::Schema,
             },
             wrapper,
             position: PartPosition::ByName,
@@ -6879,6 +6883,7 @@ paths:
                 },
                 encoding_source: None,
                 json_aliases: Vec::new(),
+                text_arms: crate::client_model::TextArmValue::Schema,
             },
             wrapper,
             position: PartPosition::ByName,
@@ -9248,6 +9253,61 @@ paths:
         format!(
             "{{ name: \"{name}\", required: false, sourcePointer: {{ logicalSourceId: \"workspace/openapi.yaml\", jsonPointer: \"/paths/~1upload/post/requestBody/content/multipart~1form-data/schema/properties/{name}\" }}, repeated: {repeated}, {content} }},"
         )
+    }
+
+    #[test]
+    fn a_listed_part_admitting_a_scalar_and_an_object_decodes_its_text_as_that_scalar_and_streams_by_media()
+     {
+        let document = r#"
+openapi: 3.2.0
+info: { title: Listed by-value parts, version: 1.0.0 }
+paths:
+  /send:
+    post:
+      operationId: sendParts
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                texts: { anyOf: [{ type: integer }, { $ref: '#/components/schemas/Obj' }] }
+            encoding:
+              texts: { contentType: "text/plain, text/csv" }
+      responses: { "204": { description: ok } }
+  /stream:
+    get:
+      operationId: streamParts
+      responses:
+        "200":
+          description: ok
+          content:
+            multipart/mixed:
+              itemSchema: { anyOf: [{ type: boolean }, { $ref: '#/components/schemas/Exclude' }] }
+              itemEncoding: { contentType: "text/plain, application/json" }
+components:
+  schemas:
+    Obj: { type: object, properties: { a: { type: integer } } }
+    Exclude: { type: object, properties: { b: { type: string } } }
+"#;
+        let files = generate(document, MSW_CONFIG);
+        let send = generated(&files, "msw/handlers/sendparts.ts");
+        for expected in [
+            "{ name: \"texts\", required: false, sourcePointer: { logicalSourceId: \"workspace/openapi.yaml\", jsonPointer: \"/paths/~1send/post/requestBody/content/multipart~1form-data/schema/properties/texts\" }, repeated: false, payload: \"text\", scalar: \"number\", contentType: { kind: \"selected\", admitted: [\"text/plain\", \"text/csv\", \"application/json\"] }, payloads: [\"text\", \"text\", \"json\"], filename: false },",
+            "    texts?: number | Obj;\n",
+        ] {
+            assert!(send.contains(expected), "{expected}\n{send}");
+        }
+        // The handler names the media of each item it streams, a text media taking only a value with a text form.
+        let stream = generated(&files, "msw/handlers/streamparts.ts");
+        for expected in [
+            "import type { Exclude as ExcludeBody } from \"../../types/components/exclude.js\";",
+            "type StreamPartsResponseBody = SendableBody<AsyncIterable<{ body: Exclude<boolean | ExcludeBody, object>; contentType: \"text/plain\" } | { body: boolean | ExcludeBody; contentType: \"application/json\" }> | Iterable<{ body: Exclude<boolean | ExcludeBody, object>; contentType: \"text/plain\" } | { body: boolean | ExcludeBody; contentType: \"application/json\" }>>;",
+            "part: { naming: { kind: \"unnamed\" }, payload: \"text\", contentType: { kind: \"selected\", admitted: [\"text/plain\", \"application/json\"] }, payloads: [\"text\", \"json\"], wrapper: true }",
+        ] {
+            assert!(stream.contains(expected), "{expected}\n{stream}");
+        }
     }
 
     #[test]

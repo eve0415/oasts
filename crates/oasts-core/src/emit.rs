@@ -3364,6 +3364,9 @@ impl<'model, 'input> Emitter<'model, 'input> {
 /// The global generic a module names when it types a querystring (`render_querystring_value`) or an OpenAPI 3.2 multipart part (`FormFieldPlan::non_null`) without `null`.
 pub(super) const NULL_EXCLUDING_GENERIC: &str = "NonNullable";
 
+/// The global generic a module names when it types the value a multipart part admitting objects or arrays too carries under a text media type (`TextArmValue::TextForm`) without objects.
+pub(super) const OBJECT_EXCLUDING_GENERIC: &str = "Exclude";
+
 /// The global generic an operation's module names for its querystring, which a component import of that name must not shadow. Only a null-excluding querystring names one, so every other module keeps its import bindings.
 pub(super) fn querystring_globals(
     model: &EmissionModel<'_>,
@@ -6623,6 +6626,36 @@ mod tests {
                     }
                 }),
             );
+            // A multipart part admitting an integer or an object holding the component, listed under text and JSON media, whose wrapper types its text member with `Exclude`, sent by the client and streamed by an MSW handler.
+            let mixed = json!({ "anyOf": [
+                { "type": "integer" },
+                { "type": "object", "properties": {
+                    "n": { "$ref": format!("#/components/schemas/{name}") }
+                } }
+            ] });
+            let listed = json!({ "contentType": "text/plain, application/json" });
+            paths.insert(
+                format!("/parts/{}", name.to_lowercase()),
+                json!({
+                    "post": {
+                        "operationId": format!("parts{name}"),
+                        "requestBody": {
+                            "required": true,
+                            "content": { "multipart/form-data": {
+                                "schema": { "type": "object", "properties": { "mixed": mixed } },
+                                "encoding": { "mixed": listed }
+                            } }
+                        },
+                        "responses": { "200": {
+                            "description": "ok",
+                            "content": { "multipart/mixed": {
+                                "itemSchema": mixed,
+                                "itemEncoding": listed
+                            } }
+                        } }
+                    }
+                }),
+            );
         }
         json!({
             "openapi": "3.2.0",
@@ -6759,6 +6792,22 @@ mod tests {
         assert!(
             builtin_generic_references(&strip_ts_comments(&client.content)).contains(&"Promise")
         );
+        for path in [
+            "client/operations/partsexclude.ts",
+            "msw/handlers/partsexclude.ts",
+        ] {
+            let parts = find_file(&files, path);
+            assert!(
+                parts
+                    .content
+                    .contains("import type { Exclude as ExcludeBody } from"),
+                "{path}"
+            );
+            assert!(
+                builtin_generic_references(&strip_ts_comments(&parts.content)).contains(&"Exclude"),
+                "{path}"
+            );
+        }
     }
 
     fn compile(document: Value, config_patch: Value) -> (Vec<GeneratedFile>, Vec<Diagnostic>) {
