@@ -404,6 +404,41 @@ describe("multipartStreamBody", () => {
     );
   });
 
+  test("a part sent under a range that matches a multipart type names the boundary of its body", async () => {
+    const ranged = {
+      naming: { kind: "unnamed" },
+      wrapper: true,
+      payload: "text",
+      contentType: { kind: "selected", admitted: ["text/plain", "multipart/*"] },
+      payloads: ["text", "text"],
+    } as const satisfies PositionalPartPlan;
+    const send = async (contentType: string) =>
+      textOf(
+        streamOf(
+          await multipartStreamBody(
+            "multipart/mixed",
+            ranged,
+            fixedBoundary("frame"),
+          )([{ body: "--in--", contentType }]),
+        ),
+      );
+    assert.equal(
+      await send("multipart/related; boundary=in"),
+      "--frame\r\nContent-Type: multipart/related; boundary=in\r\n\r\n--in--\r\n--frame--",
+    );
+    assert.equal(
+      await send("text/plain"),
+      "--frame\r\nContent-Type: text/plain\r\n\r\n--in--\r\n--frame--",
+    );
+    for (const contentType of ["multipart/related", 'multipart/related; boundary="a@b"']) {
+      await assert.rejects(
+        send(contentType),
+        new TypeError("contentType must name a valid boundary of the multipart body it carries"),
+        contentType,
+      );
+    }
+  });
+
   for (const [label, input] of [
     ["a string", "--frame--"],
     ["null", null],

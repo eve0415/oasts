@@ -5,13 +5,13 @@ use std::sync::OnceLock;
 
 use crate::client_model::{
     AuthAlternative, AuthKind, AuthSchemeUse, BaseUrlPlan, BodyPlan, ClientModel, DecoderClass,
-    FieldSerializationPlan, FormFieldPlan, HelperId, MAX_FOLDED_REST_ELEMENTS, MemberChecks,
-    MultipartResponsePayload, MultipartResponsePlan, MultipartResponseShape,
+    FieldFraming, FieldSerializationPlan, FormFieldPlan, HelperId, MAX_FOLDED_REST_ELEMENTS,
+    MemberChecks, MultipartResponsePayload, MultipartResponsePlan, MultipartResponseShape,
     NamedMultipartResponsePlan, NestedPartsPlan, OperationPlan, ParameterPlan, PartDecodedType,
     PartHeaderPlan, PartMediaPlan, PartNaming, PartPosition, PartValueType, PayloadDisposition,
     PayloadKind, PositionalPartPlan, PositionalPartsPlan, PositionalResponsePart,
     PositionalResponsePlan, QuerystringEncoding, QuerystringPlan, ResponseMatchKind,
-    ResponseMediaPlan, ResponsePlan, ScalarPartKind,
+    ResponseMediaPlan, ResponsePlan, ScalarPartKind, binary_only_media,
 };
 use crate::config::{
     AuthEnforcement, CacheMode, CredentialsMode, DocumentationConfig, FetchDefaults, RedirectMode,
@@ -3011,7 +3011,7 @@ fn write_querystring_input(
             output.push_str(&render_form_input(
                 renderer,
                 PartSender::Client,
-                fields,
+                (fields, FieldFraming::Urlencoded),
                 2,
                 axis,
             ));
@@ -3113,9 +3113,20 @@ fn render_body_input(
             axis,
             indent,
         ),
-        BodyPlan::FormUrlencoded { fields, .. } | BodyPlan::Multipart { fields, .. } => {
-            render_form_input(renderer, PartSender::Client, fields, indent, axis)
-        }
+        BodyPlan::FormUrlencoded { fields, .. } => render_form_input(
+            renderer,
+            PartSender::Client,
+            (fields, FieldFraming::Urlencoded),
+            indent,
+            axis,
+        ),
+        BodyPlan::Multipart { fields, .. } => render_form_input(
+            renderer,
+            PartSender::Client,
+            (fields, FieldFraming::ByName),
+            indent,
+            axis,
+        ),
         BodyPlan::ContentTypeDiscriminated { arms, all_concrete } => {
             let inline_json = json_body_count(plan) > 1;
             arms.iter()
@@ -3189,11 +3200,11 @@ impl PartSender {
     }
 }
 
-/// The object a form body or a nested multipart part by name takes.
+/// The object a form body or a nested multipart part by name takes, its fields framed by `framing`.
 fn render_form_input(
     renderer: &TypesEmitter<'_, '_>,
     sender: PartSender,
-    fields: &[FormFieldPlan],
+    (fields, framing): (&[FormFieldPlan], FieldFraming),
     indent: usize,
     axis: TypeAxis,
 ) -> String {
@@ -3208,7 +3219,7 @@ fn render_form_input(
         output.push_str(&render_form_field_input(
             renderer,
             sender,
-            field,
+            (field, framing),
             indent + 2,
             axis,
         ));
@@ -3255,7 +3266,7 @@ pub(super) fn form_field_render_schema<'a>(
 fn render_form_field_input(
     renderer: &TypesEmitter<'_, '_>,
     sender: PartSender,
-    field: &FormFieldPlan,
+    (field, framing): (&FormFieldPlan, FieldFraming),
     indent: usize,
     axis: TypeAxis,
 ) -> String {
@@ -3299,7 +3310,7 @@ fn render_form_field_input(
         return repeat(members.join(" | "));
     }
     let mut output = format!("{{ body: {body}; contentType: ");
-    output.push_str(&wrapper_content_type(field));
+    output.push_str(&wrapper_content_type(field, framing));
     if field.wrapper.filename {
         output.push_str("; filename?: string");
     }
@@ -3358,6 +3369,10 @@ fn mixed_wrapper_members(
                         .map(|(index, value)| caller_content_type(media, *index, value))
                         .collect::<Vec<_>>()
                         .join(" | ")
+                } else if let Some(content_type) =
+                    multipart_range_content_type(media, values.iter().copied())
+                {
+                    content_type
                 } else if let (PayloadKind::Binary, [(_, value)]) = (payload, values.as_slice()) {
                     byte_range_content_type(value)
                 } else {
@@ -3387,6 +3402,40 @@ fn byte_range_content_type(value: &str) -> String {
         .split_once('/')
         .map_or(essence.as_str(), |(ty, _)| ty);
     format!("`{}/${{string}}`", template_text(top_level))
+}
+
+/// The `contentType` a caller names among admitted media of a part when one is the `multipart/*` range, as the union of each media's own type: a concrete one as `caller_content_type` renders it, a byte range such as `image/*` as `byte_range_content_type` does, and the `multipart/*` range as `multipart/${string}; boundary=${string}`, since any multipart body it carries needs a boundary (RFC 2046 §5.1.1).
+/// `None` when no media is that range, or when one is a range a template cannot narrow, such as `*/*` or `text/*`, which leaves the type any string.
+fn multipart_range_content_type<'a>(
+    media: &PartMediaPlan,
+    values: impl Iterator<Item = (usize, &'a str)> + Clone,
+) -> Option<String> {
+    // A media of another type rules the range out without parsing.
+    let names_range = |value: &str| {
+        value
+            .trim_start()
+            .get(.."multipart/*".len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("multipart/*"))
+    };
+    if !values.clone().any(|(_, value)| names_range(value)) {
+        return None;
+    }
+    let mut multipart_range = false;
+    let mut members = Vec::new();
+    for (index, value) in values {
+        let parsed = crate::media::canonical_encoding_content_type(value).ok()?;
+        members.push(if parsed.range_kind == MediaRangeKind::Concrete {
+            caller_content_type(media, index, value)
+        } else if media_essence(&parsed.full) == "multipart/*" {
+            multipart_range = true;
+            "`multipart/${string}; boundary=${string}`".to_owned()
+        } else if binary_only_media(std::slice::from_ref(&parsed.full)) {
+            byte_range_content_type(value)
+        } else {
+            return None;
+        });
+    }
+    multipart_range.then(|| members.join(" | "))
 }
 
 /// The `contentType` a caller names for one concrete admitted media type of a part: the media type as a literal, or, where the caller's bytes are a multipart body oasts does not frame (`PartMediaPlan::caller_boundary`), a template literal of the media type with any declared `boundary` left out, followed by the boundary the caller's bytes use, `multipart/mixed; boundary=${string}`.
@@ -3488,9 +3537,13 @@ fn field_value_input(
         (Some(NestedPartsPlan::Positional(parts)), _) => {
             render_positional_input(renderer, sender, parts, indent, axis)
         }
-        (Some(NestedPartsPlan::Named(fields)), _) => {
-            render_form_input(renderer, sender, fields, indent, axis)
-        }
+        (Some(NestedPartsPlan::Named(fields)), _) => render_form_input(
+            renderer,
+            sender,
+            (fields, FieldFraming::PerMedia),
+            indent,
+            axis,
+        ),
         (None, Some(schema)) => {
             let rendered = || renderer.render_type(schema, sender.position(), axis, indent);
             match field.value_type {
@@ -3503,8 +3556,9 @@ fn field_value_input(
     }
 }
 
-/// The `contentType` a wrapped field's caller selects: the admitted media as literals when every one is concrete, otherwise any string.
-fn wrapper_content_type(field: &FormFieldPlan) -> String {
+/// The `contentType` a wrapped field's caller selects: the admitted media as literals when every one is concrete, a union of each media's type when one is the `multipart/*` range of a multipart part (`multipart_range_content_type`), otherwise any string.
+/// A urlencoded field's media type names how its value is written, and no boundary is sent or checked for it, so `framing` keeps the range there any string.
+fn wrapper_content_type(field: &FormFieldPlan, framing: FieldFraming) -> String {
     if field.wrapper.content_type_literal {
         // Planning enables a wrapped literal content type only for content-based serialization.
         let media = field
@@ -3519,7 +3573,17 @@ fn wrapper_content_type(field: &FormFieldPlan) -> String {
             .collect::<Vec<_>>()
             .join(" | ")
     } else {
-        "string".to_owned()
+        field
+            .serialization
+            .content_media()
+            .filter(|_| framing != FieldFraming::Urlencoded)
+            .and_then(|media| {
+                multipart_range_content_type(
+                    media,
+                    media.values.iter().map(String::as_str).enumerate(),
+                )
+            })
+            .unwrap_or_else(|| "string".to_owned())
     }
 }
 
@@ -3613,7 +3677,13 @@ pub(super) fn render_positional_part_input(
     if let Some(key) = key {
         return format!(
             "{{ {key}: {} }}",
-            render_form_field_input(renderer, sender, field, indent, axis)
+            render_form_field_input(
+                renderer,
+                sender,
+                (field, FieldFraming::PerMedia),
+                indent,
+                axis
+            )
         );
     }
     let field_axis = if axis == TypeAxis::Wire && !form_field_transforms(renderer.model, field) {
@@ -3655,7 +3725,7 @@ pub(super) fn render_positional_part_input(
     let mut output = format!("{{ body: {body}");
     if field.wrapper.wrapped {
         output.push_str("; contentType: ");
-        output.push_str(&wrapper_content_type(field));
+        output.push_str(&wrapper_content_type(field, FieldFraming::PerMedia));
     }
     output.push_str(&headers);
     output.push_str(" }");
@@ -13636,6 +13706,74 @@ mod tests {
             ),
             "{content}"
         );
+    }
+
+    #[test]
+    fn a_multipart_range_a_part_lists_is_typed_with_the_boundary_its_body_needs() {
+        let document = positional_document(
+            json!({ "multipart/mixed": {
+                "schema": {
+                    "type": "array",
+                    "prefixItems": [{}, {}, { "type": "string", "format": "binary" }, {}, {}, { "type": "string", "format": "binary" }, {}]
+                },
+                "prefixEncoding": [
+                    { "contentType": "multipart/*" },
+                    { "contentType": "text/plain, multipart/*" },
+                    { "contentType": "multipart/*" },
+                    { "contentType": "multipart/mixed, */*" },
+                    { "contentType": "image/png, multipart/*" },
+                    { "contentType": "image/*, multipart/*" },
+                    { "contentType": "text/*, multipart/*" }
+                ]
+            } }),
+            json!({}),
+        );
+        let (files, _) = emit_validated_files(&document, true, false);
+        let content = operation_file(&files, "upload");
+        // The range takes `multipart/${string}; boundary=${string}` whatever its payload; `*/*` and `text/*` leave the type any string, which no template can narrow.
+        assert!(
+            content.contains(
+                r#"body: [{ body: string; contentType: `multipart/${string}; boundary=${string}` }, { body: string; contentType: "text/plain" | `multipart/${string}; boundary=${string}` }, { body: Blob | File; contentType: `multipart/${string}; boundary=${string}` }, { body: Blob | File; contentType: `multipart/mixed; boundary=${string}` } | { body: string; contentType: string }, { body: Blob | File; contentType: "image/png" } | { body: string; contentType: `multipart/${string}; boundary=${string}` }, { body: Blob | File; contentType: `image/${string}` | `multipart/${string}; boundary=${string}` }, { body: string; contentType: string }];"#
+            ),
+            "{content}"
+        );
+        // Neither range is marked: the runtime requires the boundary of any multipart type matched by a range.
+        assert!(
+            content.contains(
+                r#"{ naming: { kind: "unnamed" }, payload: "text", contentType: { kind: "selected", admitted: ["text/plain", "multipart/*"] }, payloads: ["text", "text"], wrapper: true },"#
+            ),
+            "{content}"
+        );
+
+        // A urlencoded field's media type names how its value is written, and no boundary is sent for it, so the range stays any string there.
+        let form = json!({
+            "schema": { "type": "object", "properties": { "s": { "type": "string" } } },
+            "encoding": { "s": { "contentType": "text/plain, multipart/*" } }
+        });
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": {
+                "/form": { "post": {
+                    "operationId": "sendForm",
+                    "requestBody": { "required": true, "content": { "application/x-www-form-urlencoded": form } },
+                    "responses": { "204": { "description": "ok" } }
+                } },
+                "/query": { "get": {
+                    "operationId": "query",
+                    "parameters": [{ "name": "q", "in": "querystring", "required": true, "content": { "application/x-www-form-urlencoded": form } }],
+                    "responses": { "204": { "description": "ok" } }
+                } }
+            }
+        });
+        let (files, _) = emit_validated_files(&document, true, false);
+        for id in ["sendform", "query"] {
+            let content = operation_file(&files, id);
+            assert!(
+                content.contains("    s?: { body: string; contentType: string };"),
+                "{content}"
+            );
+        }
     }
 
     #[test]

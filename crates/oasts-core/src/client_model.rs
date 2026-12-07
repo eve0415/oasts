@@ -3756,7 +3756,7 @@ fn unconstrained_part(schema: &SchemaNode, projector: &PrimitiveDomainProjector<
 
 /// Whether every media type in an Encoding Object's `contentType` list carries bytes rather than a string: none is JSON, a JSON text sequence (`application/jsonl`, `application/x-ndjson`, `application/json-seq`, `+json-seq`), `text/*`, XML, YAML (`application/yaml`, `application/x-yaml`, `+yaml`), another textual application type (`application/javascript`, `application/ecmascript`, `application/sql`, `application/graphql`, `application/toml`, `application/xml-dtd`), `application/x-www-form-urlencoded`, `message/*` or `multipart/*`.
 /// A range is judged by what it can match, so `image/*` is binary-only while `application/*` and `*/*` are not; a malformed value says nothing certain and is not binary-only.
-fn binary_only_media(declared: &[String]) -> bool {
+pub(crate) fn binary_only_media(declared: &[String]) -> bool {
     !declared.is_empty()
         && declared.iter().all(|value| {
             crate::media::canonical_encoding_content_type(value).is_ok_and(|parsed| {

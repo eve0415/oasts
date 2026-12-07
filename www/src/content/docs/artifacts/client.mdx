@@ -246,6 +246,9 @@ Such a part is a wrapper whose `contentType` names the boundary your bytes use, 
 The MSW handlers match such a part whatever boundary it names and pass its bytes as a `Uint8Array`.
 Every other concrete `multipart/*` media type a part lists in OpenAPI 3.2, by name, by position, nested or streamed, is a body you frame too, whatever the part's payload: its `contentType` takes the same template literal boundary and the same check, so a `format: binary` part listing `image/png, multipart/mixed` takes `` "image/png" | `multipart/mixed; boundary=${string}` ``, and a `type: string` part listing `text/plain, multipart/mixed` keeps its `string` body under both.
 Before OpenAPI 3.2, a part sent as bytes under a `multipart/*` media type, such as `format: binary`, takes the same wrapper and check, while a part carrying a value is sent under a concrete `multipart/*` media type it declares as written, with no boundary required.
+In every OpenAPI version, a part whose `contentType` names a `multipart/*` type that a `multipart/*` or `*/*` range matches needs a boundary RFC 2046 §5.1.1 allows as well, or the call fails with `outcome: "request-encode"`; the `multipart/*` range is typed `` `multipart/${string}; boundary=${string}` ``, while a `*/*` member stays a `string`, so there only the call checks it.
+This is stricter than a request body's `multipart/*` or `*/*` key described above, where a selected type with no boundary is still sent.
+An MSW handler streaming a response holds each part its resolver frames to the same rules.
 
 ## One module per operation, or one object
 

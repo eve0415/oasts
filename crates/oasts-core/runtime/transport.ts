@@ -1322,6 +1322,7 @@ function selectedMediaType<T>(
   readonly index: number;
   readonly entry: T;
   readonly boundary: string | undefined;
+  readonly multipartUnderRange: boolean;
 } {
   if (typeof input !== 'string') {
     throw new TypeError('a concrete contentType selection is required');
@@ -1353,7 +1354,15 @@ function selectedMediaType<T>(
         (tier === 'any' && any)
       ) {
         const boundary = actual.parameters.find(([name]) => name === 'boundary')?.[1];
-        return { declared, concrete: serializeMediaType(actual), index, entry, boundary };
+        const multipartUnderRange = tier !== 'exact' && actual.type === 'multipart';
+        return {
+          declared,
+          concrete: serializeMediaType(actual),
+          index,
+          entry,
+          boundary,
+          multipartUnderRange,
+        };
       }
     }
   }
@@ -1364,14 +1373,14 @@ function withoutBoundary(parsed: ParsedMediaType): ParsedMediaType {
   return { ...parsed, parameters: parsed.parameters.filter(([name]) => name !== 'boundary') };
 }
 
-// The selected media of a part whose caller selects it, refusing a multipart body oasts does not frame when the caller names no boundary for it, since its parts cannot be read without one, or names one RFC 2046 §5.1.1 does not allow, which no receiver has to read.
+// The selected media of a part whose caller selects it, refusing a multipart body oasts does not frame, under a concrete media marked `callerBoundary` or a `multipart/*` type matched by a range or `*/*`, when the caller names no boundary for it, since its parts cannot be read without one, or names one RFC 2046 §5.1.1 does not allow, which no receiver has to read.
 function selectedPartMedia(
   selected: unknown,
   policy: { readonly admitted: readonly string[]; readonly callerBoundary?: readonly boolean[] },
 ): { readonly concrete: string; readonly index: number } {
   const chosen = selectedMediaType(selected, policy.admitted, mediaItself, policy.callerBoundary);
   if (
-    policy.callerBoundary?.[chosen.index] === true &&
+    (policy.callerBoundary?.[chosen.index] === true || chosen.multipartUnderRange) &&
     !validMultipartBoundary(chosen.boundary ?? '')
   ) {
     throw new TypeError('contentType must name a valid boundary of the multipart body it carries');
