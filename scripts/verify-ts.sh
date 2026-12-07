@@ -434,6 +434,10 @@ generate_and_verify rules-3.2 oasts-transform.yaml "$work/rules-transform" trans
 generate_and_verify int64-transform-3.1 oasts.yaml "$work/int64-transform" transform "int64-transform-3.1"
 generate_and_verify int64-transform-3.1 oasts-validated.yaml "$work/int64-transform-validated" transform "int64-transform-3.1 (validated)"
 generate_and_verify int64-transform-3.1 oasts-zod.yaml "$work/int64-transform-zod" transform "int64-transform-3.1 (zod)" link
+for int64_config in oasts oasts-validated; do
+  generate_and_verify int64-transform-3.2 "$int64_config.yaml" "$work/int64-transform-3.2-$int64_config" transform "int64-transform-3.2 ($int64_config)"
+done
+generate_and_verify int64-transform-3.2 oasts-zod.yaml "$work/int64-transform-3.2-zod" transform "int64-transform-3.2 (zod)" link
 
 # The `allOf` merges whose branches name a converting component. Only tsc over the emitted tree
 # decides these: both surfaces of a merged object have to assign, and a merge that writes one key

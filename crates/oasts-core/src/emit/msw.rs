@@ -254,7 +254,7 @@ pub(crate) fn emit_msw_from_model(
     // constructing it per operation ran it thousands of times per compile for one answer.
     // Validators and zod already hoist it exactly this way.
     let analyzed = model.analyzed;
-    let projector = PrimitiveDomainProjector::new(&analyzed.ir);
+    let projector = PrimitiveDomainProjector::new(&analyzed.ir, model.config.types.integer);
     if !model.config.artifacts.client.enabled {
         for operation in &analyzed.ir.operations {
             diagnose_operation_response_media(operation, &projector, registrar.sink);

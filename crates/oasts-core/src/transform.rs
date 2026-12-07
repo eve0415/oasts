@@ -41,6 +41,21 @@ impl TransformKind {
     }
 }
 
+/// Whether `node` is the schema `types.integer: bigint` converts (`TransformKind::IntegerBigInt`): `type: integer` with `format: int64` and no `enum` or `const`, whose literals stay numbers under every representation.
+#[must_use]
+pub fn is_int64_site(node: &SchemaNode) -> bool {
+    matches!(
+        node,
+        SchemaNode::Primitive {
+            ty: PrimitiveType::Integer,
+            format: Some(format),
+            enum_values: None,
+            const_value: None,
+            ..
+        } if format == "int64"
+    )
+}
+
 /// One structural pass's findings for a node: whether the node itself contains a transform site
 /// without following a `$ref`, and every component index it references.
 #[derive(Default)]
@@ -439,13 +454,7 @@ impl<'ir> TransformFacts<'ir> {
                 },
                 _ => None,
             },
-            SchemaNode::Primitive {
-                ty: PrimitiveType::Integer,
-                format: Some(format),
-                enum_values: None,
-                const_value: None,
-                ..
-            } if format == "int64" && self.integer == IntegerRepresentation::Bigint => {
+            _ if self.integer == IntegerRepresentation::Bigint && is_int64_site(node) => {
                 Some(TransformKind::IntegerBigInt)
             }
             _ => None,
