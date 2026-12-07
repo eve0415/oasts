@@ -6587,31 +6587,40 @@ fn form_properties_diagnostic(media: &MediaType, error: FormPropertiesError) -> 
 }
 
 /// The one diagnostic of a multipart request body other than `multipart/form-data` that oasts sends as the caller's bytes, a range or a body marked `x-oasts-streaming` included.
-/// A warning, since the bytes are sent whatever the schema says, except for a schema that admits an array, which is refused as before (OASTS5106): only an OpenAPI 3.2 concrete media type with an array schema is encoded by position.
+/// A warning, since the bytes are sent whatever the schema says, except for a constrained schema that admits an array, which stays refused (OASTS5106): its items read as parts in order, which oasts frames only for an OpenAPI 3.2 concrete media type with an array schema.
 fn unframed_multipart_diagnostic(
     media: &MediaType,
     projector: &PrimitiveDomainProjector<'_>,
 ) -> Diagnostic {
-    let reason = match collect_form_properties(&media.schema, projector) {
-        Ok(_) => {
-            "declares an object schema, whose properties oasts frames as parts only for multipart/form-data, so oasts sends the caller's bytes as the body"
+    let (code, severity, reason) = match collect_form_properties(&media.schema, projector) {
+        Ok(_) => (
+            CODE_FORM_SCHEMA_UNCONSTRAINED,
+            Severity::Warning,
+            "declares an object schema, whose properties oasts frames as parts only for multipart/form-data, so oasts sends the caller's bytes as the body",
+        ),
+        Err(FormPropertiesError::Unconstrained) => (
+            CODE_FORM_SCHEMA_UNCONSTRAINED,
+            Severity::Warning,
+            "declares no schema, or one that constrains nothing, so oasts frames no parts and sends the caller's bytes as the body",
+        ),
+        Err(FormPropertiesError::NotObject) if matches!(projector.project(&media.schema), Projection::Known(domain) if domain.contains(Domain::ARRAY)) => {
+            (
+                CODE_FORM_SCHEMA_PROPERTIES,
+                Severity::Error,
+                "declares a schema that admits an array, whose items oasts frames as parts only for an OpenAPI 3.2 array schema on a concrete media type not marked x-oasts-streaming, so the body is refused rather than sent as the caller's bytes",
+            )
         }
-        Err(FormPropertiesError::Unconstrained) => {
-            "declares no schema, or one that constrains nothing, so oasts frames no parts and sends the caller's bytes as the body"
-        }
-        Err(error @ FormPropertiesError::NotObject) if matches!(projector.project(&media.schema), Projection::Known(domain) if domain.contains(Domain::ARRAY)) =>
-        {
-            return form_properties_diagnostic(media, error);
-        }
-        Err(FormPropertiesError::NotObject) => {
-            "declares a schema that is neither an object schema nor an array schema, so oasts frames no parts and sends the caller's bytes as the body"
-        }
+        Err(FormPropertiesError::NotObject) => (
+            CODE_FORM_SCHEMA_UNCONSTRAINED,
+            Severity::Warning,
+            "declares a schema that is neither an object schema nor an array schema, so oasts frames no parts and sends the caller's bytes as the body",
+        ),
     };
     source_diagnostic(
-        CODE_FORM_SCHEMA_UNCONSTRAINED,
+        code,
         format!("request media '{}' {reason}", media.essence),
         &media.source,
-        Severity::Warning,
+        severity,
     )
 }
 
@@ -17035,7 +17044,7 @@ mod tests {
     }
 
     #[test]
-    fn a_multipart_body_sent_as_the_callers_bytes_gets_one_warning_whatever_its_schema() {
+    fn a_multipart_body_sent_as_the_callers_bytes_gets_one_diagnostic_naming_its_schema() {
         let object = json!({ "type": "object", "properties": { "a": { "type": "string" } } });
         for version in ["3.0.3", "3.1.0", "3.2.0"] {
             let nullable_object = if version == "3.0.3" {
@@ -17182,14 +17191,14 @@ mod tests {
                     CODE_FORM_SCHEMA_PROPERTIES.to_owned(),
                     Severity::Error,
                     "/paths/~1array/post/requestBody/content/multipart~1mixed".to_owned(),
-                    "request media 'multipart/mixed' schema declares no object properties to correlate with encoded field names".to_owned(),
+                    "request media 'multipart/mixed' declares a schema that admits an array, whose items oasts frames as parts only for an OpenAPI 3.2 array schema on a concrete media type not marked x-oasts-streaming, so the body is refused rather than sent as the caller's bytes".to_owned(),
                 ));
             }
             expected.push((
                 CODE_FORM_SCHEMA_PROPERTIES.to_owned(),
                 Severity::Error,
                 "/paths/~1partialArray/post/requestBody/content/multipart~1mixed".to_owned(),
-                "request media 'multipart/mixed' schema declares no object properties to correlate with encoded field names".to_owned(),
+                "request media 'multipart/mixed' declares a schema that admits an array, whose items oasts frames as parts only for an OpenAPI 3.2 array schema on a concrete media type not marked x-oasts-streaming, so the body is refused rather than sent as the caller's bytes".to_owned(),
             ));
             expected.push(warning(
                 "discriminated",
@@ -17437,7 +17446,7 @@ mod tests {
                 ),
                 (
                     "/paths/~1anyMultipart/post/requestBody/content/multipart~1*",
-                    "request media 'multipart/*' schema declares no object properties to correlate with encoded field names"
+                    "request media 'multipart/*' declares a schema that admits an array, whose items oasts frames as parts only for an OpenAPI 3.2 array schema on a concrete media type not marked x-oasts-streaming, so the body is refused rather than sent as the caller's bytes"
                 ),
             ]
         );
