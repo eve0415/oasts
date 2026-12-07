@@ -4689,6 +4689,8 @@ fn diagnose_form_media(
     }
     let properties = match collect_form_properties(&media.schema, projector) {
         Ok(properties) => properties,
+        // A `+json` multipart key is planned as a JSON body, which says nothing about an absent schema either.
+        Err(FormPropertiesError::Unconstrained) if multipart && is_json(&media.essence) => return,
         Err(error) => {
             sink.push(form_properties_diagnostic(media, error));
             return;
@@ -15660,6 +15662,8 @@ mod tests {
         for version in ["3.0.3", "3.1.0", "3.2.0"] {
             let mut document = operation_document(&[
                 ("mixed", json!({ "multipart/mixed": {} })),
+                ("json", json!({ "application/json": {} })),
+                ("multipartJson", json!({ "multipart/x+json": {} })),
                 ("range", json!({ "multipart/*": { "schema": {} } })),
                 ("formData", json!({ "multipart/form-data": {} })),
                 (
@@ -15674,6 +15678,14 @@ mod tests {
                 "{version}: {:#?}",
                 bodies["mixed"]
             );
+            // A JSON body with no schema raises no OASTS5113, and a `+json` multipart key is planned as one.
+            for id in ["json", "multipartJson"] {
+                assert!(
+                    matches!(&bodies[id], Some(BodyPlan::Json { .. })),
+                    "{version} {id}: {:#?}",
+                    bodies[id]
+                );
+            }
             let range_arm = bodies["range"]
                 .as_ref()
                 .and_then(BodyPlan::discriminated_arms)
