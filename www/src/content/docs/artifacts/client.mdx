@@ -119,6 +119,12 @@ client:
 - **`server`** — take the document's `servers[index]`.
 - **`literal`** — a `value` you write in the config.
 
+## HTTP methods
+
+An OpenAPI 3.2 `query` operation and each `additionalOperations` entry get an operation function like any other.
+The request goes out with the method the document spells: `QUERY` for `query`, and an `additionalOperations` key exactly as written, so `COPY` is sent as `COPY` and `lock` as `lock`.
+How the other artifacts treat these methods is under [TanStack Query](/artifacts/tanstack#query-is-a-read) and [MSW](/artifacts/msw#methods-without-an-http-factory).
+
 ## Parameter serialization
 
 The full OpenAPI matrix is implemented to the letter, not approximated: `style`/`explode` for path, query, header and cookie parameters (`form`, `spaceDelimited`, `pipeDelimited`, `deepObject`, `label`, `matrix`, `simple`, and in OpenAPI 3.2 documents `cookie`), and multipart encoding with per-part content types.
