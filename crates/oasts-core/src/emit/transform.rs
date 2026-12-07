@@ -1396,16 +1396,45 @@ fn render_component_pairs(
 }
 
 /// The name a reviver's wire-value parameter is declared under.
-///
-/// A revive walk reads the wire value everywhere except at a bare int64 site, which reads its exact
-/// token from the lossless parse by path alone; there the parameter is unused, and the underscore is
-/// what keeps `noUnusedParameters` from refusing the emitted module.
 fn revive_parameter(expression: &str) -> &'static str {
-    if expression.contains("value") {
+    if reads(expression, "value") {
         "value"
     } else {
         "_value"
     }
+}
+
+/// The name a parameter is declared under: itself where `expression` reads it, and underscored
+/// otherwise.
+///
+/// A revive walk reads the wire value everywhere except at a bare int64 site, which reads its exact
+/// token from the lossless parse by path alone; there the parameter is unused, and the underscore is
+/// what keeps `noUnusedParameters` from refusing the emitted module.
+fn parameter(expression: &str, name: &str) -> String {
+    if reads(expression, name) {
+        name.to_owned()
+    } else {
+        format!("_{name}")
+    }
+}
+
+/// Whether `expression` reads the variable `name`, rather than a longer identifier containing it, a
+/// property of that name, or a string spelling it.
+fn reads(expression: &str, name: &str) -> bool {
+    let identifier = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
+    expression.match_indices(name).any(|(start, _)| {
+        let before = &expression[..start];
+        let member = before.ends_with('.') && !before.ends_with("...");
+        !member
+            && !before
+                .chars()
+                .next_back()
+                .is_some_and(|c| identifier(c) || c == '"')
+            && !expression[start + name.len()..]
+                .chars()
+                .next()
+                .is_some_and(|c| identifier(c) || c == '"')
+    })
 }
 
 /// The encode/decode pair module for one transforming component, or `None` when the component
@@ -2704,7 +2733,8 @@ impl<'a, 'model, 'input> PairBuilder<'a, 'model, 'input> {
                 )?;
                 self.helpers.insert("pushPath");
                 Some(format!(
-                    "{value}.map(({item}, {index}) => {})",
+                    "{value}.map(({}, {index}) => {})",
+                    parameter(&element, &item),
                     parenthesize_arrow_object(element)
                 ))
             }
@@ -3103,8 +3133,13 @@ impl<'a, 'model, 'input> PairBuilder<'a, 'model, 'input> {
         } else {
             format!(".filter(([{key}]) => {})", selections.join(" && "))
         };
+        let binding = if reads(&converted, &entry) {
+            format!("[{key}, {entry}]")
+        } else {
+            format!("[{key}]")
+        };
         let pass = format!(
-            "Object.fromEntries(Object.entries({value}){selection}.map(([{key}, {entry}]) => [{key}, {converted}] as const))"
+            "Object.fromEntries(Object.entries({value}){selection}.map(({binding}) => [{key}, {converted}] as const))"
         );
         // A pass that writes every key *is* the whole value and replaces it. Any other pass spreads
         // over the value instead: the keys it leaves alone keep the type the value already gave
@@ -3158,8 +3193,9 @@ impl<'a, 'model, 'input> PairBuilder<'a, 'model, 'input> {
                 self.helpers.insert("pushPath");
                 converted = true;
                 parts.push(format!(
-                    "...{value}.slice({}).map(({item}, {index}) => {})",
+                    "...{value}.slice({}).map(({}, {index}) => {})",
                     prefix_items.len(),
+                    parameter(&element, &item),
                     parenthesize_arrow_object(element)
                 ));
             } else {
@@ -9466,6 +9502,74 @@ mod scalar_codec_tests {
                 content.lines().any(|line| line == signature),
                 "{signature}\n{content}"
             );
+        }
+    }
+
+    #[test]
+    fn a_revive_callback_reading_its_int64_by_path_alone_marks_its_element_unused() {
+        let int64 = json!({ "type": "integer", "format": "int64" });
+        let (files, diagnostics, has_errors) = compile_document(
+            notice_document(json!({
+                "Notice": {
+                    "type": "object",
+                    "required": ["ids", "map", "pairs", "objs"],
+                    "properties": {
+                        "ids": { "type": "array", "items": int64 },
+                        "map": { "type": "object", "additionalProperties": int64 },
+                        "pairs": {
+                            "type": "array",
+                            "prefixItems": [{ "type": "string" }],
+                            "items": int64
+                        },
+                        "objs": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "required": ["n"],
+                                "properties": { "n": int64 }
+                            }
+                        }
+                    }
+                }
+            })),
+            bigint_mode,
+        );
+        assert!(!has_errors, "{diagnostics:#?}");
+        let content = files
+            .into_iter()
+            .find(|file| file.relative_path == "client/transform/components/notice.ts")
+            .map(|file| file.content)
+            .expect("a converting component emits a codec module");
+        for line in [
+            "    ids: value.ids.map((_item0, index0) => losslessInt64(pushPath(pushPath(path, \"ids\"), index0))),",
+            "    map: Object.fromEntries(Object.entries(value.map).map(([key0]) => [key0, losslessInt64(pushPath(pushPath(path, \"map\"), key0))] as const)),",
+            "    pairs: [value.pairs[0], ...value.pairs.slice(1).map((_item0, index0) => losslessInt64(pushPath(pushPath(path, \"pairs\"), index0 + 1)))],",
+            // Callbacks that read their element keep its name.
+            "    objs: value.objs.map((item0, index0) => ({",
+            "    ids: value.ids.map((item0, index0) => decodeInt64(item0, P0, pushPath(pushPath(path, \"ids\"), index0))),",
+            "    map: Object.fromEntries(Object.entries(value.map).map(([key0, entry0]) => [key0, decodeInt64(entry0, P1, pushPath(pushPath(path, \"map\"), key0))] as const)),",
+        ] {
+            assert!(
+                content.lines().any(|emitted| emitted == line),
+                "{line}\n{content}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_parameter_is_read_only_where_its_own_identifier_is() {
+        for (expression, name, read) in [
+            ("f(item0)", "item0", true),
+            ("{ ...item0 }", "item0", true),
+            ("value.n", "value", true),
+            ("item01", "item0", false),
+            ("values", "value", false),
+            ("$value", "value", false),
+            ("item0.value", "value", false),
+            ("pushPath(path, \"value\")", "value", false),
+            ("losslessInt64(path)", "value", false),
+        ] {
+            assert_eq!(super::reads(expression, name), read, "{expression}");
         }
     }
 
