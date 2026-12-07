@@ -21,7 +21,7 @@
 //! describe the declared members.
 
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
@@ -638,6 +638,8 @@ pub(super) struct Emitter<'model, 'input> {
     /// Filled for the duration of that one file and empty everywhere else, so a module with no
     /// such component renders byte-identically to before aliasing existed.
     import_aliases: RefCell<HashMap<String, String>>,
+    /// Whether the module being rendered declares a type named `Date`, which shadows the global a `date-time` renders as under `types.dateTime: date`, so the global is written `globalThis.Date` there. Set for the duration of that one component module.
+    declares_date: Cell<bool>,
     /// Diagnostics raised while rendering, which runs behind `&self` and so cannot reach the
     /// sink. Flushed in emission order once rendering is done.
     deferred_diagnostics: RefCell<Vec<Diagnostic>>,
@@ -719,8 +721,12 @@ pub(super) fn stream_payload_globals(kind: StreamKind, request: bool) -> &'stati
     match (kind, request) {
         // A stream of multipart parts takes no pre-framed bytes, since the encoder chooses its boundary.
         (StreamKind::Sequence(SequenceKind::Multipart), true) => &["AsyncIterable", "Iterable"],
-        (StreamKind::Sequence(_), true) => &["AsyncIterable", "Iterable", "ReadableStream"],
-        (StreamKind::Sse | StreamKind::Raw, true) | (StreamKind::Raw, false) => &["ReadableStream"],
+        (StreamKind::Sequence(_), true) => {
+            &["AsyncIterable", "Iterable", "ReadableStream", "Uint8Array"]
+        }
+        (StreamKind::Sse | StreamKind::Raw, true) | (StreamKind::Raw, false) => {
+            &["ReadableStream", "Uint8Array"]
+        }
         (StreamKind::Sse | StreamKind::Sequence(_), false) => &["AsyncIterable"],
     }
 }
@@ -728,17 +734,25 @@ pub(super) fn stream_payload_globals(kind: StreamKind, request: bool) -> &'stati
 /// Every TypeScript global the stream payload types of this operation name in the types and client artifacts, reserved in its modules so a component of the same name is aliased away from the global instead of shadowing it.
 /// Only the globals a module names are reserved, so a component that shadows none keeps its own name.
 pub(super) fn operation_stream_globals(operation: &Operation) -> BTreeSet<&'static str> {
-    let mut globals = BTreeSet::new();
-    let mut collect = |media: &[MediaType], request: bool| {
-        for kind in media.iter().filter_map(media_stream_kind) {
-            globals.extend(stream_payload_globals(kind, request));
-        }
-    };
-    if let Some(body) = &operation.request_body {
-        collect(&body.media_types, true);
-    }
+    let mut globals = request_stream_globals(operation);
     for response in &operation.responses {
-        collect(&response.media_types, false);
+        for kind in response.media_types.iter().filter_map(media_stream_kind) {
+            globals.extend(stream_payload_globals(kind, false));
+        }
+    }
+    globals
+}
+
+/// Every TypeScript global the stream payload type of this operation's request body names, which every module rendering the body's input writes itself.
+pub(super) fn request_stream_globals(operation: &Operation) -> BTreeSet<&'static str> {
+    let mut globals = BTreeSet::new();
+    for kind in operation
+        .request_body
+        .iter()
+        .flat_map(|body| &body.media_types)
+        .filter_map(media_stream_kind)
+    {
+        globals.extend(stream_payload_globals(kind, true));
     }
     globals
 }
@@ -784,6 +798,7 @@ impl<'model, 'input> EmitterFactory<'model, 'input> {
             operation_stems: Arc::clone(&self.operation_stems),
             merge_cache: Arc::clone(&self.merge_cache),
             import_aliases: RefCell::new(HashMap::new()),
+            declares_date: Cell::new(false),
             deferred_diagnostics: RefCell::new(Vec::new()),
         }
     }
@@ -827,6 +842,7 @@ impl<'model, 'input> Emitter<'model, 'input> {
             operation_stems: Arc::new(operation_stems),
             merge_cache: Arc::new(HashMap::new()),
             import_aliases: RefCell::new(HashMap::new()),
+            declares_date: Cell::new(false),
             deferred_diagnostics: RefCell::new(Vec::new()),
         }
     }
@@ -2219,6 +2235,16 @@ impl<'model, 'input> Emitter<'model, 'input> {
         // `Some` is exactly "this position diverges", so it also gates the per-position imports.
         let request_variant = target.request_export();
         let response_variant = target.response_export();
+        // `Temporal` needs no such qualification: `Temporal.Instant` looks its left side up as a namespace, which a declared interface is not.
+        self.declares_date.set(
+            self.model.config.types.date_time == DateTimeRepresentation::Date
+                && [
+                    Some(allocated.name.as_str()),
+                    request_variant.as_deref(),
+                    response_variant.as_deref(),
+                ]
+                .contains(&Some("Date")),
+        );
         if request_variant.is_some() {
             self.collect_component_imports(
                 &schema.schema,
@@ -2333,6 +2359,7 @@ impl<'model, 'input> Emitter<'model, 'input> {
                 );
             }
         }
+        self.declares_date.set(false);
         GeneratedFile {
             relative_path: format!("{}/components/{file_base}.ts", self.model.dirs.types),
             content: insert_temporal_reference(
@@ -2527,6 +2554,10 @@ impl<'model, 'input> Emitter<'model, 'input> {
         // union stays the literal union it is.
         if let Some(kind) = self.model.transform_facts().site(schema) {
             if axis == TypeAxis::Application {
+                if kind == crate::transform::TransformKind::DateTimeDate && self.declares_date.get()
+                {
+                    return add_nullable("globalThis.Date".to_owned(), schema);
+                }
                 return add_nullable(kind.ts_type().to_owned(), schema);
             }
             if kind == crate::transform::TransformKind::IntegerBigInt {
@@ -6826,6 +6857,388 @@ mod tests {
             assert!(
                 builtin_generic_references(&strip_ts_comments(&parts.content)).contains(&"Exclude"),
                 "{path}"
+            );
+        }
+    }
+
+    /// The globals emitted modules name bare, as a type or a value, rather than as a generic. `no_builtin_generics_in_schema_bearing_modules` reads only `Name<`, so it cannot see `body: Uint8Array` or `Blob | File`.
+    const BARE_GLOBALS: &[&str] = &["Blob", "Date", "File", "Uint8Array"];
+
+    /// Every global in `BARE_GLOBALS` that `code` names as a whole identifier outside its comments, string and template literals and import lines; a property access such as `globalThis.Date` names a member, not the global.
+    fn bare_global_references(code: &str) -> BTreeSet<&'static str> {
+        let code = strip_ts_comments(code);
+        let mut stripped = String::with_capacity(code.len());
+        let mut quote = None;
+        let mut escaped = false;
+        for character in code.chars() {
+            match quote {
+                Some(open) => {
+                    if escaped {
+                        escaped = false;
+                    } else if character == '\\' {
+                        escaped = true;
+                    } else if character == open {
+                        quote = None;
+                    }
+                    if character == '\n' {
+                        stripped.push('\n');
+                    }
+                }
+                None if matches!(character, '"' | '\'' | '`') => {
+                    quote = Some(character);
+                    stripped.push(' ');
+                }
+                None => stripped.push(character),
+            }
+        }
+        let identifier = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$';
+        let mut found = BTreeSet::new();
+        for line in stripped
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("import "))
+        {
+            let bytes = line.as_bytes();
+            for name in BARE_GLOBALS {
+                let mut from = 0;
+                while let Some(offset) = line[from..].find(name) {
+                    let start = from + offset;
+                    let end = start + name.len();
+                    let before = start.checked_sub(1).map(|index| bytes[index]);
+                    let after = bytes.get(end).copied();
+                    // A spread such as `...Uint8Array[]` names the global; only a single dot reads a member.
+                    let member = before == Some(b'.') && !line[..start].ends_with("...");
+                    if !before.is_some_and(identifier) && !member && !after.is_some_and(identifier)
+                    {
+                        found.insert(*name);
+                        break;
+                    }
+                    from = end;
+                }
+            }
+        }
+        found
+    }
+
+    /// A document whose components carry the names in `BARE_GLOBALS` (or, with `suffix`, those names followed by it), each reached by the operations whose modules name the globals: a binary body and response, a form upload and a multipart response with a byte part, OpenAPI 3.2 JSON Lines, event and multipart streams, bodies by position with and without a rest slot, byte stream responses with one and two media entries, and a JSON-only operation whose modules name none of them.
+    fn bare_global_document(suffix: &str) -> Value {
+        let mut schemas = serde_json::Map::new();
+        let mut paths = serde_json::Map::new();
+        for global in BARE_GLOBALS {
+            let name = format!("{global}{suffix}");
+            let component = json!({ "$ref": format!("#/components/schemas/{name}") });
+            let binary = json!({ "type": "string", "format": "binary" });
+            let lower = global.to_lowercase();
+            schemas.insert(
+                name.clone(),
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string" },
+                        "at": { "type": "string", "format": "date-time" }
+                    }
+                }),
+            );
+            let query = json!([{ "name": "filter", "in": "query", "style": "deepObject", "explode": true, "schema": component }]);
+            paths.insert(
+                format!("/bin/{lower}"),
+                json!({ "put": {
+                    "operationId": format!("bin{global}"),
+                    "parameters": query,
+                    "requestBody": { "required": true, "content": { "application/octet-stream": { "schema": binary } } },
+                    "responses": { "200": { "description": "ok", "content": {
+                        "application/octet-stream": { "schema": binary },
+                        "application/json": { "schema": component }
+                    } } }
+                } }),
+            );
+            let form = json!({
+                "type": "object",
+                "required": ["file"],
+                "properties": { "file": binary, "meta": component }
+            });
+            paths.insert(
+                format!("/form/{lower}"),
+                json!({ "post": {
+                    "operationId": format!("form{global}"),
+                    "requestBody": { "required": true, "content": { "multipart/form-data": {
+                        "schema": form,
+                        "encoding": { "meta": { "contentType": "application/json" } }
+                    } } },
+                    // An OpenAPI 3.2 response part decodes to bytes when its schema constrains nothing and its media is a byte media; `format: binary` alone decodes as text.
+                    "responses": { "200": { "description": "ok", "content": {
+                        "multipart/form-data": {
+                            "schema": { "type": "object", "properties": { "file": {}, "meta": component } },
+                            "encoding": {
+                                "file": { "contentType": "image/png" },
+                                "meta": { "contentType": "application/json" }
+                            }
+                        }
+                    } } }
+                } }),
+            );
+            let positional = json!({
+                "schema": { "type": "array", "prefixItems": [{}, component], "items": false },
+                "prefixEncoding": [
+                    { "contentType": "image/png" },
+                    { "contentType": "application/json" }
+                ]
+            });
+            paths.insert(
+                format!("/part/{lower}"),
+                json!({ "post": {
+                    "operationId": format!("part{global}"),
+                    "requestBody": { "required": true, "content": { "multipart/mixed": positional } },
+                    "responses": { "200": { "description": "ok", "content": { "multipart/mixed": positional } } }
+                } }),
+            );
+            paths.insert(
+                format!("/stream/{lower}"),
+                json!({ "post": {
+                    "operationId": format!("stream{global}"),
+                    "requestBody": { "required": true, "content": { "application/jsonl": { "itemSchema": component } } },
+                    "responses": { "200": { "description": "ok", "content": {
+                        "application/jsonl": { "itemSchema": component },
+                        "text/event-stream": { "itemSchema": {
+                            "type": "object",
+                            "properties": { "data": component, "event": { "type": "string" } }
+                        } }
+                    } } }
+                } }),
+            );
+            paths.insert(
+                format!("/parts/{lower}"),
+                json!({ "post": {
+                    "operationId": format!("parts{global}"),
+                    "parameters": query,
+                    "requestBody": { "required": true, "content": { "multipart/mixed": {
+                        "itemSchema": {},
+                        "itemEncoding": { "contentType": "image/png" }
+                    } } },
+                    "responses": { "200": { "description": "ok", "content": { "multipart/mixed": {
+                        "itemSchema": binary,
+                        "itemEncoding": { "contentType": "application/octet-stream" }
+                    } } } }
+                } }),
+            );
+            let rest = json!({ "multipart/mixed": {
+                "schema": { "type": "array", "items": {} },
+                "itemEncoding": { "contentType": "image/png" }
+            } });
+            paths.insert(
+                format!("/rest/{lower}"),
+                json!({ "post": {
+                    "operationId": format!("rest{global}"),
+                    "parameters": query,
+                    "requestBody": { "required": true, "content": rest },
+                    // No response names bytes, so only the request body's rest slot can make a handler name them.
+                    "responses": { "204": { "description": "stored" } }
+                } }),
+            );
+            let bytes = json!({ "schema": binary, "x-oasts-streaming": true });
+            paths.insert(
+                format!("/download/{lower}"),
+                json!({ "get": {
+                    "operationId": format!("download{global}"),
+                    "parameters": query,
+                    "responses": { "200": { "description": "ok", "content": { "application/octet-stream": bytes } } }
+                } }),
+            );
+            paths.insert(
+                format!("/downloads/{lower}"),
+                json!({ "get": {
+                    "operationId": format!("downloads{global}"),
+                    "parameters": query,
+                    "responses": { "200": { "description": "ok", "content": {
+                        "application/octet-stream": bytes,
+                        "application/json": { "schema": component }
+                    } } }
+                } }),
+            );
+            paths.insert(
+                format!("/json/{lower}"),
+                json!({ "post": {
+                    "operationId": format!("json{global}"),
+                    "parameters": query,
+                    "requestBody": { "required": true, "content": { "application/json": { "schema": component } } },
+                    "responses": { "200": { "description": "ok", "content": { "application/json": { "schema": component } } } }
+                } }),
+            );
+        }
+        json!({
+            "openapi": "3.2.0",
+            "info": { "title": "bare globals", "version": "1" },
+            "servers": [{ "url": "https://api.example.test" }],
+            "paths": Value::Object(paths),
+            "components": { "schemas": Value::Object(schemas) }
+        })
+    }
+
+    /// A module that names one of `BARE_GLOBALS` binds no component under that name, and a module that aliases a component away from one names it. Judged against a control document whose components carry the same names with an `X` appended, so a bare reference in the control's module can only be the global. The MSW artifact refuses a body whose application type converts, so it is compiled under the string representation, where `Date` names nothing, and the other artifacts under the date representation as well.
+    #[test]
+    fn bare_globals_resolve_to_the_builtin_where_a_module_names_one() {
+        let patches: [fn(&mut ResolvedConfig); 2] = [
+            |config| config.artifacts.msw.enabled = true,
+            |config| config.types.date_time = crate::config::DateTimeRepresentation::Date,
+        ];
+        let mut named = BTreeSet::new();
+        let mut named_by = BTreeSet::new();
+        let mut report = Vec::new();
+        let mut offenders = 0usize;
+        for patch in patches {
+            let (files, diagnostics) = compile_all_artifacts(bare_global_document(""), patch);
+            assert!(
+                diagnostics
+                    .iter()
+                    .all(|diagnostic| diagnostic.code != CODE_IMPORT_ALIAS),
+                "{diagnostics:?}"
+            );
+            let (control, _) = compile_all_artifacts(bare_global_document("X"), patch);
+            let control = control
+                .iter()
+                .map(|file| (file.relative_path.as_str(), file.content.as_str()))
+                .collect::<BTreeMap<_, _>>();
+            for file in &files {
+                // A component's own module is named after it, so its twin carries the suffix too.
+                let twin = control
+                    .get(file.relative_path.as_str())
+                    .or_else(|| control.get(file.relative_path.replace(".ts", "x.ts").as_str()))
+                    .expect("every emitted module has a control twin");
+                let names = bare_global_references(twin);
+                let bound = module_bindings(&file.content);
+                named.extend(names.iter().copied());
+                named_by.extend(names.iter().map(|name| (file.relative_path.clone(), *name)));
+                // A module declaring the global's name writes the global qualified, which `a_component_named_date_qualifies_the_global_in_its_own_module` pins.
+                let shadowed = names
+                    .iter()
+                    .filter(|name| {
+                        bound.contains(*name)
+                            && !file.content.contains(&format!("globalThis.{name}"))
+                    })
+                    .collect::<Vec<_>>();
+                // `Date` is reserved in every module under the date representation (`representation_globals`), whether or not the module renders a `date-time`, so only the globals reserved per use are held to naming what they reserve.
+                let needless = BARE_GLOBALS
+                    .iter()
+                    .filter(|name| {
+                        **name != "Date"
+                            && file.content.contains(&format!("{name} as {name}Body"))
+                            && !names.contains(*name)
+                    })
+                    .collect::<Vec<_>>();
+                offenders += usize::from(!shadowed.is_empty() || !needless.is_empty());
+                report.push(format!(
+                    "{}: names {names:?} / shadows {shadowed:?} / aliases needlessly {needless:?}",
+                    file.relative_path
+                ));
+            }
+        }
+        assert_eq!(offenders, 0, "{}", report.join("\n"));
+        // Positive control: every global is named somewhere, so the check above ran for each.
+        assert_eq!(named, BARE_GLOBALS.iter().copied().collect());
+        // And each way a module comes to name one is reached, since a predicate branch no operation reaches is checked by nothing.
+        let reached = [
+            ("client/operations/partsblob.ts", "Blob"),
+            ("client/operations/restfile.ts", "File"),
+            ("client/operations/downloadsuint8array.ts", "Uint8Array"),
+            ("msw/handlers/restuint8array.ts", "Uint8Array"),
+            ("msw/handlers/partsuint8array.ts", "Uint8Array"),
+            ("types/operations/downloaduint8array.ts", "Uint8Array"),
+        ];
+        let missing = reached
+            .iter()
+            .filter(|(path, name)| !named_by.contains(&((*path).to_owned(), *name)))
+            .collect::<Vec<_>>();
+        assert_eq!(missing, Vec::<&(&str, &str)>::new());
+    }
+
+    /// A component named `Date` under the date representation declares the name its own `date-time` properties render as, so its module writes the global qualified, which no import can alias.
+    #[test]
+    fn a_component_named_date_qualifies_the_global_in_its_own_module() {
+        let date = |document| {
+            let (files, _) = compile_all_artifacts(document, |config| {
+                config.types.date_time = crate::config::DateTimeRepresentation::Date;
+            });
+            files
+        };
+        let own = date(bare_global_document(""));
+        assert!(
+            find_file(&own, "types/components/date.ts")
+                .content
+                .contains("export interface Date {\n  id?: string;\n  at?: globalThis.Date;\n}"),
+            "{}",
+            find_file(&own, "types/components/date.ts").content
+        );
+        // A component of any other name keeps the bare global.
+        let other = date(bare_global_document("X"));
+        assert!(
+            find_file(&other, "types/components/datex.ts")
+                .content
+                .contains("export interface DateX {\n  id?: string;\n  at?: Date;\n}")
+        );
+        // Under the string representation nothing renders as `Date`, so nothing is qualified.
+        let (strings, _) = compile_all_artifacts(bare_global_document(""), |_| {});
+        assert!(
+            find_file(&strings, "types/components/date.ts")
+                .content
+                .contains("export interface Date {\n  id?: string;\n  at?: string;\n}")
+        );
+    }
+
+    /// A module naming a global aliases a component of that name to `<Name>Body`, so a document that also declares `<Name>Body` has no local name left there; one whose modules never name the global keeps both names, and its imports are left alone.
+    #[test]
+    fn a_body_named_twin_collides_only_where_the_module_names_the_global() {
+        let document = |content: Value| {
+            json!({
+                "openapi": "3.0.3",
+                "info": { "title": "twin", "version": "1" },
+                "servers": [{ "url": "https://api.example.test" }],
+                "paths": { "/send": { "put": {
+                    "operationId": "send",
+                    "parameters": [
+                        { "name": "a", "in": "query", "schema": { "$ref": "#/components/schemas/Uint8Array" } },
+                        { "name": "b", "in": "query", "schema": { "$ref": "#/components/schemas/Uint8ArrayBody" } }
+                    ],
+                    "requestBody": { "required": true, "content": content },
+                    "responses": { "204": { "description": "ok" } }
+                } } },
+                "components": { "schemas": {
+                    "Uint8Array": { "type": "string", "enum": ["a"] },
+                    "Uint8ArrayBody": { "type": "string", "enum": ["b"] }
+                } }
+            })
+        };
+        let msw = |config: &mut ResolvedConfig| config.artifacts.msw.enabled = true;
+        let (_, diagnostics) = compile_all_artifacts(
+            document(
+                json!({ "application/octet-stream": { "schema": { "type": "string", "format": "binary" } } }),
+            ),
+            msw,
+        );
+        let collisions = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == CODE_IMPORT_ALIAS)
+            .map(|diagnostic| diagnostic.message.as_str())
+            .collect::<Vec<_>>();
+        // One each for the client operation module, the handler module and `msw/paths.ts`, which all type the body `Uint8Array`; the types operation module renders a byte body `unknown` and names nothing.
+        assert_eq!(
+            collisions,
+            ["component 'Uint8Array' is shadowed by this operation module's own 'Uint8Array' declaration, and the replacement name 'Uint8ArrayBody' is already taken here; rename one with naming.overrides";
+                3]
+        );
+        let (files, diagnostics) = compile_all_artifacts(
+            document(json!({ "application/json": { "schema": { "type": "string" } } })),
+            msw,
+        );
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        for path in [
+            "client/operations/send.ts",
+            "msw/handlers/send.ts",
+            "msw/paths.ts",
+            "types/operations/send.ts",
+        ] {
+            let content = &find_file(&files, path).content;
+            assert!(
+                content.contains("import type { Uint8Array } from"),
+                "{path}: {content}"
             );
         }
     }

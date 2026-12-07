@@ -65,6 +65,11 @@ Names the *compiler* invented are different.
 A request/response variant that collides with a declared component is re-emitted as `{Name}Body`, and a wire twin as `{Name}WireValue`, each with a warning saying so and generation continuing — your document owns its name, so the invented one yields.
 Only when that replacement is also taken is the document refused.
 
+A component named after a TypeScript global, such as `Uint8Array`, `Blob`, `File` or `Promise`, keeps its name too.
+A generated module that types a value with that global imports the component under the file-local alias `{Name}Body`, so the global keeps meaning the built-in there and no exported name changes.
+Only a module that names the global takes the alias, so a document that also declares a `{Name}Body` component is refused with `OASTS4102` only where such a module imports both.
+Under `types.dateTime: date`, every module importing a component named `Date` aliases it, and the module declaring that component writes the global as `globalThis.Date`; validator modules write `globalThis.RegExp` for the same reason.
+
 ## Overrides
 
 `naming.overrides` is the remedy, keyed by the **raw wire name** rather than the derived one:
@@ -99,7 +104,7 @@ A local `source_id` is `workspace/<path>` relative to the workspace root, or `al
 
 | Code | Severity | Collision |
 | --- | --- | --- |
-| `OASTS4102` | error | A component import whose role-derived replacement is taken by another import, or by a declaration in that module |
+| `OASTS4102` | error | A component import that a declaration in its module, or a global the module names, would shadow, and whose replacement `{Name}Body` is taken there by another import or declaration |
 | `OASTS4103` | error | A request/response variant's replacement is a declared component or another variant's replacement |
 | `OASTS4104` | warning | A `{Name}Wire` twin collides with a declared component — the document owns its name, so the twin is emitted as `{Name}WireValue` and generation continues |
 | `OASTS4105` | error | `{Name}WireValue` is also declared, so nothing compiler-invented is left to move |
