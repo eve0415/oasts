@@ -3642,11 +3642,16 @@ mod tests {
         drop(graph);
         let analyzed = analyze(ir, &resolved, &mut sink);
         assert!(!sink.has_errors(), "unexpected diagnostics");
+        let client = resolved
+            .artifacts
+            .client
+            .enabled
+            .then(|| crate::client_model::build_client_model(&analyzed, &resolved, &mut sink));
         let files = emit_artifacts(
             &analyzed,
             &resolved,
             &source_tuples,
-            None,
+            client.as_ref(),
             &mut InputRecorder::off(),
             &mut sink,
         );
@@ -9424,6 +9429,109 @@ components:
         ] {
             assert!(stream.contains(expected), "{expected}\n{stream}");
         }
+    }
+
+    #[test]
+    fn a_typeless_enum_part_keeps_its_text_payload_under_a_declared_media_that_is_not_text() {
+        let document = r#"
+openapi: 3.2.0
+info: { title: Typeless enum parts, version: 1.0.0 }
+paths:
+  /send:
+    post:
+      operationId: sendParts
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                choice: { $ref: '#/components/schemas/Choice' }
+                listed: { $ref: '#/components/schemas/Choice' }
+                union: { anyOf: [{ $ref: '#/components/schemas/Obj' }, { type: array, items: { type: integer } }] }
+            encoding:
+              choice: { contentType: image/png }
+              listed: { contentType: "text/plain, image/png" }
+              union: { contentType: image/png }
+      responses: { "204": { description: ok } }
+  /upload:
+    post:
+      operationId: uploadParts
+      requestBody:
+        required: true
+        content:
+          multipart/mixed:
+            itemSchema: { $ref: '#/components/schemas/Choice' }
+            itemEncoding: { contentType: image/png }
+      responses: { "204": { description: ok } }
+  /stream:
+    get:
+      operationId: streamParts
+      responses:
+        "200":
+          description: ok
+          content:
+            multipart/mixed:
+              itemSchema: { $ref: '#/components/schemas/Choice' }
+              itemEncoding: { contentType: image/png }
+components:
+  schemas:
+    Choice: { enum: [{ a: 1 }, { a: 2 }] }
+    Obj: { type: object, properties: { a: { type: integer } } }
+"#;
+        let (files, diagnostics) = generate_with_diagnostics(document, CLIENT_AND_MSW_CONFIG);
+        assert_eq!(
+            diagnostics
+                .iter()
+                .map(|diagnostic| diagnostic.code)
+                .collect::<Vec<_>>(),
+            ["OASTS5122"],
+            "{diagnostics:#?}"
+        );
+        // A typeless `enum` is left to its node's text payload, as its response part decodes, while a union admitting only objects or arrays is sent as JSON.
+        let sender = generated(&files, "client/operations/sendparts.ts");
+        for expected in [
+            "    { name: \"choice\", required: false, repeated: false, wrapper: false, payload: \"text\", contentType: { kind: \"fixed\", value: \"image/png\" }, filename: false },\n",
+            "    { name: \"listed\", required: false, repeated: false, wrapper: false, payload: \"text\", contentType: { kind: \"fixed\", value: \"image/png\" }, filename: false },\n",
+            "    { name: \"union\", required: false, repeated: false, wrapper: false, payload: \"json\", contentType: { kind: \"fixed\", value: \"image/png\" }, filename: false },\n",
+        ] {
+            assert!(sender.contains(expected), "{expected}\n{sender}");
+        }
+        let decoder = generated(&files, "msw/handlers/sendparts.ts");
+        let pointer = |name: &str| {
+            format!(
+                "sourcePointer: {{ logicalSourceId: \"workspace/openapi.yaml\", jsonPointer: \"/paths/~1send/post/requestBody/content/multipart~1form-data/schema/properties/{name}\" }}"
+            )
+        };
+        for expected in [
+            format!(
+                "{{ name: \"choice\", required: false, {}, repeated: false, payload: \"text\", contentType: {{ kind: \"fixed\", value: \"image/png\" }}, filename: false }},",
+                pointer("choice")
+            ),
+            format!(
+                "{{ name: \"listed\", required: false, {}, repeated: false, payload: \"text\", contentType: {{ kind: \"selected\", admitted: [\"image/png\", \"text/plain\"] }}, payloads: [\"text\", \"json\"], filename: false }},",
+                pointer("listed")
+            ),
+            format!(
+                "{{ name: \"union\", required: false, {}, repeated: false, payload: \"json\", contentType: {{ kind: \"fixed\", value: \"image/png\" }}, filename: false }},",
+                pointer("union")
+            ),
+        ] {
+            assert!(decoder.contains(&expected), "{expected}\n{decoder}");
+        }
+        let upload = generated(&files, "client/operations/uploadparts.ts");
+        let expected = "body: multipartStreamBody(\"multipart/mixed\", { naming: { kind: \"unnamed\" }, payload: \"text\", contentType: { kind: \"fixed\", value: \"image/png\" }, wrapper: false }, encodeMultipartStream),";
+        assert!(upload.contains(expected), "{expected}\n{upload}");
+        let upload_decoder = generated(&files, "msw/handlers/uploadparts.ts");
+        let expected = "part: { naming: { kind: \"unnamed\" }, payload: \"text\", contentType: { kind: \"fixed\", value: \"image/png\" } }, limit: 67108864 },";
+        assert!(
+            upload_decoder.contains(expected),
+            "{expected}\n{upload_decoder}"
+        );
+        let stream = generated(&files, "msw/handlers/streamparts.ts");
+        let expected = "part: { naming: { kind: \"unnamed\" }, payload: \"text\", contentType: { kind: \"fixed\", value: \"image/png\" }, wrapper: false } } } as const;";
+        assert!(stream.contains(expected), "{expected}\n{stream}");
     }
 
     #[test]

@@ -3488,7 +3488,7 @@ fn text_media_outcome(forms: PartForms, media: &PartMediaPlan) -> TextMediaOutco
 
 /// The media a request sends a content-serialized field under, as `sent_part_media` plans them.
 struct SentPartMedia {
-    /// The media `content_field_parts` planned, with the `text/*` media types the objects and arrays of a part cannot take dropped, or `application/json` admitted beside them (`text_media_outcome`), and a part admitting only objects or arrays carried as JSON under every other media type.
+    /// The media `content_field_parts` planned, with the `text/*` media types the objects and arrays of a part cannot take dropped, or `application/json` admitted beside them (`text_media_outcome`), and a part admitting only objects or arrays carried as JSON under every other media type, except one the default table reads as schemaless (`schemaless_part`).
     media: PartMediaPlan,
     /// The dropped `text/*` media types, which the receiving side still admits as JSON.
     json_aliases: Vec<String>,
@@ -3509,10 +3509,11 @@ fn sent_part_media(
     let (position, framing) = part;
     let (media, encoding_source) =
         content_field_parts(schema, encoding, version, framing, position, projector);
+    let part = part_schema(schema, position, projector);
     let forms = if framing == FieldFraming::Urlencoded {
         PartForms::Other
     } else {
-        content_part_forms(part_schema(schema, position, projector), &media, projector)
+        content_part_forms(part, &media, projector)
     };
     let (mut media, json_aliases) = match text_media_outcome(forms, &media) {
         TextMediaOutcome::ObjectOnly { .. } | TextMediaOutcome::Dropped { .. } => {
@@ -3521,7 +3522,10 @@ fn sent_part_media(
         TextMediaOutcome::MixedListed { .. } => (with_json_media(media), Vec::new()),
         TextMediaOutcome::Unaffected | TextMediaOutcome::MixedByValue { .. } => (media, Vec::new()),
     };
-    if forms == PartForms::StructuredOnly {
+    // A typeless `enum` or `const` the default table reads as schemaless keeps the payload `content_payload_kind` planned, the one a response part of it decodes by.
+    if forms == PartForms::StructuredOnly
+        && !schemaless_part(projector.resolve_schema(part).unwrap_or(part), version)
+    {
         // `content_payload_kind` reads a union such as `anyOf: [object, array]` by its node, not by the values it admits, so under a media type that is not text it would plan text no object or array has.
         for (value, payload) in media.values.iter().zip(media.payloads.iter_mut()) {
             if !is_text_media(value) {
@@ -4246,7 +4250,7 @@ fn default_part_media_of<'e>(
             )
         }
         SchemaNode::Array { .. } => ("text/plain", false),
-        SchemaNode::Any { .. } | SchemaNode::Finite { .. } if version >= OasVersion::V3_1 => {
+        resolved if schemaless_part(resolved, version) => {
             // Mirror the `Primitive{String}` arm above: a schemaless 3.1 field carrying
             // `contentEncoding` transmits the already-encoded string on the wire (OAS 3.1.1), so it
             // is not a binary upload. Without the annotation the schemaless default stays binary.
@@ -4281,6 +4285,12 @@ fn default_part_media_of<'e>(
         }
         _ => ("text/plain", false),
     }
+}
+
+/// Whether the OpenAPI 3.1 and later default table reads a resolved part schema as schemaless: one constraining nothing, or an `enum` or `const` with no `type` (`SchemaNode::Finite`), whatever values it lists.
+fn schemaless_part(resolved: &SchemaNode, version: OasVersion) -> bool {
+    version >= OasVersion::V3_1
+        && matches!(resolved, SchemaNode::Any { .. } | SchemaNode::Finite { .. })
 }
 
 /// Whether a projected part value admits an object or an array and nothing with a text form, a string, a number or a boolean, beside perhaps `null`.
