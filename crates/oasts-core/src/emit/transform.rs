@@ -2713,10 +2713,23 @@ impl<'a, 'model, 'input> PairBuilder<'a, 'model, 'input> {
             } => self.convert_tuple(prefix_items, rest, direction, value, path, frame),
             SchemaNode::AllOf { branches, .. } => {
                 // A converting branch that admits no object makes the whole value a non-object, so there are no keys to merge and spreading its result would discard it: the value converts as that branch does.
-                if let Some(branch) = branches.iter().find(|branch| {
-                    self.facts().reaches(branch)
-                        && !self.facts().json_kinds(branch).contains(JsonKinds::OBJECT)
-                }) {
+                let converting = branches
+                    .iter()
+                    .filter(|branch| self.facts().reaches(branch))
+                    .collect::<Vec<_>>();
+                if let Some(branch) = converting
+                    .iter()
+                    .find(|branch| !self.facts().json_kinds(branch).contains(JsonKinds::OBJECT))
+                {
+                    return self.convert(branch, direction, value, path, frame);
+                }
+                // So does a lone converting branch where the branches together still admit a scalar or an array: the value may not be an object at all, and the branch's own codec already keeps every key when it is one.
+                let admitted = branches.iter().fold(JsonKinds::ANY, |kinds, branch| {
+                    kinds.intersect(self.facts().json_kinds(branch))
+                });
+                if let [branch] = converting[..]
+                    && !JsonKinds::OBJECT.union(JsonKinds::NULL).contains(admitted)
+                {
                     return self.convert(branch, direction, value, path, frame);
                 }
                 let mut object = ObjectParts::default();
@@ -9257,6 +9270,16 @@ mod scalar_codec_tests {
                 "MaybeAt": {
                     "anyOf": [{ "type": "string", "format": "date-time" }, { "type": "integer" }]
                 },
+                "IdOrLabel": {
+                    "oneOf": [
+                        { "type": "integer", "format": "int64" },
+                        {
+                            "type": "object",
+                            "required": ["label"],
+                            "properties": { "label": { "type": "string" } }
+                        }
+                    ]
+                },
                 "Notice": { "type": "object", "required": required, "properties": properties }
             })),
             date_and_bigint_mode,
@@ -9270,7 +9293,7 @@ mod scalar_codec_tests {
     }
 
     #[test]
-    fn an_all_of_over_a_branch_admitting_no_object_converts_as_that_branch() {
+    fn an_all_of_whose_value_may_be_no_object_converts_as_its_converting_branch() {
         let content = notice_codecs(json!({
             "id": { "allOf": [{ "$ref": "#/components/schemas/Id" }] },
             "at": { "allOf": [{ "$ref": "#/components/schemas/At" }] },
@@ -9286,6 +9309,13 @@ mod scalar_codec_tests {
                 "allOf": [
                     { "$ref": "#/components/schemas/Id" },
                     { "$ref": "#/components/schemas/Id" }
+                ]
+            },
+            "mixed": { "allOf": [{ "$ref": "#/components/schemas/IdOrLabel" }] },
+            "labelled": {
+                "allOf": [
+                    { "$ref": "#/components/schemas/IdOrLabel" },
+                    { "type": "object", "properties": { "note": { "type": "string" } } }
                 ]
             }
         }));
@@ -9303,13 +9333,24 @@ mod scalar_codec_tests {
             "    twice: encodeId(value.twice, pushPath(path, \"twice\")),",
             "    id: reviveId(value.id, pushPath(path, \"id\")),",
             "    twice: reviveId(value.twice, pushPath(path, \"twice\")),",
+            "    mixed: decodeIdOrLabel(value.mixed, pushPath(path, \"mixed\")),",
+            "    mixed: encodeIdOrLabel(value.mixed, pushPath(path, \"mixed\")),",
+            "    mixed: reviveIdOrLabel(value.mixed, pushPath(path, \"mixed\")),",
+            // A sibling that admits only an object makes the value one, so its keys still merge.
+            "      ...decodeIdOrLabel(value.labelled, pushPath(path, \"labelled\")),",
+            "      ...encodeIdOrLabel(value.labelled, pushPath(path, \"labelled\")),",
         ] {
             assert!(
                 content.lines().any(|emitted| emitted == line),
                 "{line}\n{content}"
             );
         }
-        assert!(!content.contains("...value."), "{content}");
+        for name in ["id", "at", "ids", "either", "twice", "mixed"] {
+            assert!(
+                !content.contains(&format!("...value.{name},")),
+                "{name}\n{content}"
+            );
+        }
     }
 
     #[test]
