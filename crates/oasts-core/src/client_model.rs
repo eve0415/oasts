@@ -2584,11 +2584,12 @@ impl<'a> NestedScope<'a> {
     }
 
     /// The consequences that close a warning on the nested body of part `label`, which no call sending that part can send.
+    /// Beside a range the calls are named by the nested body rather than by `label`, the part's index or name within its own parent, which the top-level media type's payload need not carry at that index or name.
     fn encode_tail(self, label: &str) -> String {
         match self {
             Self::BesideRange { media, shape } => beside_range(
                 &format!(
-                    "every call that selects request body media '{media}' with a payload of its type and sends part {label} fails with outcome \"request-encode\""
+                    "every call that selects request body media '{media}' with a payload of its type and sends this nested body fails with outcome \"request-encode\""
                 ),
                 shape,
             ),
@@ -18342,6 +18343,15 @@ mod tests {
                 "f": { "contentType": "multipart/form-data", "encoding": { "a": {} } }
             }
         } });
+        // The deeper nested body sits at index 0 of a body every part from index 1 on carries, so a call can send top-level part 0 without it.
+        let deep_rest = json!({ "multipart/mixed": {
+            "schema": { "type": "array", "prefixItems": [{ "type": "string" }], "items": { "type": "array", "prefixItems": [null_slot] } },
+            "prefixEncoding": [text],
+            "itemEncoding": {
+                "contentType": "multipart/mixed",
+                "prefixEncoding": [{ "contentType": "multipart/mixed", "prefixEncoding": [text] }]
+            }
+        } });
         let stream = json!({ "multipart/mixed": { "itemSchema": { "type": "null" }, "itemEncoding": text } });
         let never = json!({ "multipart/mixed": { "itemSchema": false } });
         let json_stream = json!({ "multipart/mixed+json": { "itemSchema": { "type": "null" }, "itemEncoding": text } });
@@ -18357,6 +18367,7 @@ mod tests {
             content
         };
         let operations = [
+            ("deepRestRange", beside(&deep_rest, true)),
             ("positionalJson", beside(&positional, false)),
             ("positionalRange", beside(&positional, true)),
             ("namedJson", beside(&named, false)),
@@ -18371,6 +18382,14 @@ mod tests {
         assert_eq!(
             inhabitance_warnings(&operation_document(&operations)),
             vec![
+                warning(
+                    CODE_MULTIPART_BODY_UNSENDABLE,
+                    &at(
+                        "deepRestRange",
+                        "multipart~1mixed/itemEncoding/prefixEncoding/0"
+                    ),
+                    "the nested 'multipart/mixed' body of multipart part 0 is encoded by position but part 0 admits only null, which the client never sends as a part, and every nested body needs part 0 (one per prefixItems entry, each required here); every call that selects request body media 'multipart/mixed' with a payload of its type and sends this nested body fails with outcome \"request-encode\", and since the call's contentType is typed string beside a media range, a payload typed for another of the body's media types fails with outcome \"request-encode\" unless it is an array, in which case it may be sent",
+                ),
                 warning(
                     CODE_MULTIPART_BODY_UNSENDABLE,
                     &at("formStreamRange", "multipart~1form-data"),
@@ -18394,12 +18413,12 @@ mod tests {
                 warning(
                     CODE_MULTIPART_BODY_UNSENDABLE,
                     &at("namedRange", "multipart~1form-data/encoding/f"),
-                    "the nested 'multipart/form-data' body of multipart part 'f' requires part 'a', whose value admits only null, which the client never sends as a part; every call that selects request body media 'multipart/form-data' with a payload of its type and sends part 'f' fails with outcome \"request-encode\", and since the call's contentType is typed string beside a media range, a payload typed for another of the body's media types fails with outcome \"request-encode\" unless it is an object, in which case it may be sent",
+                    "the nested 'multipart/form-data' body of multipart part 'f' requires part 'a', whose value admits only null, which the client never sends as a part; every call that selects request body media 'multipart/form-data' with a payload of its type and sends this nested body fails with outcome \"request-encode\", and since the call's contentType is typed string beside a media range, a payload typed for another of the body's media types fails with outcome \"request-encode\" unless it is an object, in which case it may be sent",
                 ),
                 warning(
                     CODE_MULTIPART_BODY_UNSENDABLE,
                     &at("namedRange", "multipart~1form-data/encoding/n"),
-                    "the nested 'multipart/mixed' body of multipart part 'n' is encoded by position but part 0 admits only null, which the client never sends as a part, and every nested body needs part 0 (one per prefixItems entry, each required here); every call that selects request body media 'multipart/form-data' with a payload of its type and sends part 'n' fails with outcome \"request-encode\", and since the call's contentType is typed string beside a media range, a payload typed for another of the body's media types fails with outcome \"request-encode\" unless it is an object, in which case it may be sent",
+                    "the nested 'multipart/mixed' body of multipart part 'n' is encoded by position but part 0 admits only null, which the client never sends as a part, and every nested body needs part 0 (one per prefixItems entry, each required here); every call that selects request body media 'multipart/form-data' with a payload of its type and sends this nested body fails with outcome \"request-encode\", and since the call's contentType is typed string beside a media range, a payload typed for another of the body's media types fails with outcome \"request-encode\" unless it is an object, in which case it may be sent",
                 ),
                 warning(
                     CODE_MULTIPART_BODY_UNSENDABLE,
@@ -18424,12 +18443,12 @@ mod tests {
                 warning(
                     CODE_MULTIPART_BODY_UNSENDABLE,
                     &at("positionalRange", "multipart~1mixed/prefixEncoding/0"),
-                    "the nested 'multipart/mixed' body of multipart part 0 is encoded by position but part 0 admits only null, which the client never sends as a part, and every nested body needs part 0 (one per prefixItems entry, each required here); every call that selects request body media 'multipart/mixed' with a payload of its type and sends part 0 fails with outcome \"request-encode\", and since the call's contentType is typed string beside a media range, a payload typed for another of the body's media types fails with outcome \"request-encode\" unless it is an array, in which case it may be sent",
+                    "the nested 'multipart/mixed' body of multipart part 0 is encoded by position but part 0 admits only null, which the client never sends as a part, and every nested body needs part 0 (one per prefixItems entry, each required here); every call that selects request body media 'multipart/mixed' with a payload of its type and sends this nested body fails with outcome \"request-encode\", and since the call's contentType is typed string beside a media range, a payload typed for another of the body's media types fails with outcome \"request-encode\" unless it is an array, in which case it may be sent",
                 ),
                 warning(
                     CODE_MULTIPART_BODY_UNSENDABLE,
                     &at("positionalRange", "multipart~1mixed/prefixEncoding/1"),
-                    "the nested 'multipart/form-data' body of multipart part 1 requires part 'a', whose value admits only null, which the client never sends as a part; every call that selects request body media 'multipart/mixed' with a payload of its type and sends part 1 fails with outcome \"request-encode\", and since the call's contentType is typed string beside a media range, a payload typed for another of the body's media types fails with outcome \"request-encode\" unless it is an array, in which case it may be sent",
+                    "the nested 'multipart/form-data' body of multipart part 1 requires part 'a', whose value admits only null, which the client never sends as a part; every call that selects request body media 'multipart/mixed' with a payload of its type and sends this nested body fails with outcome \"request-encode\", and since the call's contentType is typed string beside a media range, a payload typed for another of the body's media types fails with outcome \"request-encode\" unless it is an array, in which case it may be sent",
                 ),
                 warning(
                     CODE_POSITIONAL_BODY_UNSATISFIABLE,
