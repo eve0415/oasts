@@ -10,6 +10,7 @@ import "./msw.test.ts";
 import "./multipart-response.test.ts";
 import "./positional-validation.test.ts";
 import "./querystring-validation.test.ts";
+import "./scalar-or-string-parts.test.ts";
 import "./tanstack.test.ts";
 import "./transform.test.ts";
 import "./transform-temporal.test.ts";

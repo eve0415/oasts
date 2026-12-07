@@ -4084,9 +4084,14 @@ fn push_part_payload_notes(note: &mut String, parts: &[&PositionalResponsePart],
         note.push_str(&format!(" A part whose media mix JSON and text decodes under the declared media its Content-Type matches, a JSON media as JSON and any other as its text, and one matching none of them fails the {failure}."));
     }
     if selected(false, |scalar| {
-        scalar.is_some_and(|kind| kind != ScalarPartKind::Never)
+        scalar.is_some_and(|kind| kind != ScalarPartKind::Never && !kind.admits_string())
     }) {
         note.push_str(&format!(" A number or boolean part whose media mix JSON and text decodes under the declared media its Content-Type matches, a JSON media as JSON and any other as the number or boolean its text spells, and one matching none of them fails the {failure}."));
+    }
+    if selected(false, |scalar| {
+        scalar.is_some_and(ScalarPartKind::admits_string)
+    }) {
+        note.push_str(&format!(" A part admitting a number or boolean and a closed set of strings whose media mix JSON and text decodes under the declared media its Content-Type matches, a JSON media as JSON and any other as the number or boolean its text spells or else as its text, and one matching none of them fails the {failure}."));
     }
     if selected(false, |scalar| scalar == Some(ScalarPartKind::Never)) {
         note.push_str(&format!(" A part admitting only null or nothing whose media mix JSON and text decodes under a JSON media as JSON, and fails the {failure} under any other media or a Content-Type matching none of them, since a text part never decodes to null."));
@@ -5850,9 +5855,9 @@ fn mixes_bytes(shape: &MultipartResponseShape) -> bool {
 }
 
 /// A part's `payload` value, followed by its `nested` plan for a nested multipart part.
-/// A part decoded by the media it arrives under follows its `payload` with the admitted media and the payload each decodes to, and a part carrying a number or a boolean as text ends with its `scalar` kind.
+/// A part decoded by the media it arrives under follows its `payload` with the admitted media and the payload each decodes to, and a part carrying a number or a boolean as text ends with its `scalar` kind and the string literals it keeps as strings.
 fn render_response_content(shape: &MultipartResponseShape) -> String {
-    let content = match &shape.nested {
+    let mut content = match &shape.nested {
         None if shape.payload == MultipartResponsePayload::Selected => format!(
             "{}, admitted: [{}], payloads: [{}]",
             render_ts_string(shape.payload.as_str()),
@@ -5872,10 +5877,8 @@ fn render_response_content(shape: &MultipartResponseShape) -> String {
         None => render_ts_string(shape.payload.as_str()),
         Some(plan) => format!("\"multipart\", nested: {}", render_response_plan(plan)),
     };
-    match shape.scalar {
-        Some(scalar) => format!("{content}, scalar: {}", render_ts_string(scalar.as_str())),
-        None => content,
-    }
+    crate::emit::push_part_scalar(&mut content, shape.scalar, &shape.scalar_literals);
+    content
 }
 
 fn decoder_name(decoder: DecoderClass) -> &'static str {
@@ -8019,6 +8022,7 @@ mod tests {
             nested: None,
             value_type: PartValueType::Schema,
             scalar: None,
+            scalar_literals: Vec::new(),
             decoded: crate::client_model::PartDecodedType::Schema,
             source: SourceRef::default(),
         }
@@ -8044,6 +8048,7 @@ mod tests {
             nested: None,
             value_type: PartValueType::Schema,
             scalar: None,
+            scalar_literals: Vec::new(),
             decoded: crate::client_model::PartDecodedType::Schema,
             source: SourceRef::default(),
         }
@@ -16938,6 +16943,414 @@ mod tests {
         assert!(
             upload.contains(
                 "{ name: \"inner\", payload: \"multipart\", nested: { parts: [{ name: \"count\", payload: \"text\", scalar: \"number\", repeated: false }, { name: \"flag\", payload: \"text\", scalar: \"boolean\", repeated: false }], additional: { payload: \"wire\", repeated: false } }, repeated: false }"
+            ),
+            "{upload}"
+        );
+    }
+
+    /// The `getbundle` module of a `version` document whose `multipart/form-data` response carries the one part `p` of `property`, with `Auto`, a string enum of `auto`, and `schemas` among its components; asserts that `case` compiles without a diagnostic.
+    fn closed_string_response_module(
+        case: &str,
+        version: &str,
+        property: Value,
+        schemas: Value,
+    ) -> String {
+        let mut document = scalar_part_response_document(
+            version,
+            json!({ "schema": { "type": "object", "properties": { "p": property } } }),
+        );
+        document["components"]["schemas"]["Auto"] = json!({ "type": "string", "enum": ["auto"] });
+        if let Value::Object(schemas) = schemas {
+            for (name, schema) in schemas {
+                document["components"]["schemas"][name] = schema;
+            }
+        }
+        let (files, diagnostics) = emit_files_with_types(document, false, json!({}));
+        assert!(diagnostics.is_empty(), "{case}: {diagnostics:#?}");
+        operation_file(&files, "getbundle")
+    }
+
+    /// The plan of `closed_string_response_module`'s response, its part `p` described by `content`, its members from `payload` on.
+    fn closed_string_named_plan(content: &str) -> String {
+        format!(
+            "plan: {{ parts: [{{ name: \"p\", {content} }}], additional: {{ payload: \"wire\", repeated: false }} }}"
+        )
+    }
+
+    /// A named response part admitting a number or a boolean beside only a closed set of strings, `enum`/`const` literals or a closed `format`, carries the kind naming both, and keeps as strings the literals that spell a number beside a number, `true` or `false` beside a boolean, and `null`.
+    #[test]
+    fn closed_string_parts_carry_a_scalar_beside_the_strings_a_named_3_1_response_part_admits() {
+        let number = || json!({ "type": "number" });
+        let auto = || json!({ "type": "string", "enum": ["auto"] });
+        let text =
+            |scalar: &str| format!("payload: \"text\", scalar: \"{scalar}\", repeated: false");
+        let mut cases = vec![
+            (
+                "a number and a literal",
+                json!({ "anyOf": [number(), auto()] }),
+                text("number|string"),
+            ),
+            (
+                "a boolean and a const",
+                json!({ "anyOf": [{ "type": "boolean" }, { "type": "string", "const": "off" }] }),
+                text("boolean|string"),
+            ),
+            (
+                "an integer, a boolean and a literal",
+                json!({ "anyOf": [{ "type": "integer" }, { "type": "boolean" }, auto()] }),
+                text("number|boolean|string"),
+            ),
+            (
+                "a type array with an enum",
+                json!({ "type": ["number", "string"], "enum": [1, "auto", "5"] }),
+                "payload: \"text\", scalar: \"number|string\", literals: [\"5\"], repeated: false"
+                    .to_owned(),
+            ),
+            (
+                "literals spelling a number, null and a boolean the part does not admit",
+                json!({ "anyOf": [number(), { "type": "string", "enum": ["5", "null", "true", "abc"] }] }),
+                "payload: \"text\", scalar: \"number|string\", literals: [\"5\", \"null\"], repeated: false"
+                    .to_owned(),
+            ),
+            (
+                "a typeless enum beside a boolean",
+                json!({ "anyOf": [{ "type": "boolean" }, { "enum": ["true", "7"] }] }),
+                "payload: \"text\", scalar: \"boolean|string\", literals: [\"true\"], repeated: false"
+                    .to_owned(),
+            ),
+            (
+                "a referenced literal",
+                json!({ "anyOf": [number(), { "$ref": "#/components/schemas/Auto" }] }),
+                text("number|string"),
+            ),
+            (
+                "an open string bounded by an enum",
+                json!({ "anyOf": [number(), { "allOf": [{ "type": "string" }, { "enum": ["5", "a"] }] }] }),
+                "payload: \"text\", scalar: \"number|string\", literals: [\"5\"], repeated: false"
+                    .to_owned(),
+            ),
+            (
+                "two enums keeping the literals both admit",
+                json!({ "anyOf": [number(), { "allOf": [{ "enum": ["5", "a"] }, { "enum": ["a", "7"] }] }] }),
+                text("number|string"),
+            ),
+            (
+                "two closed branches",
+                json!({ "anyOf": [number(), { "enum": ["5"] }, { "type": "string", "format": "date" }] }),
+                "payload: \"text\", scalar: \"number|string\", literals: [\"5\"], repeated: false"
+                    .to_owned(),
+            ),
+            (
+                "a number set beside the literal",
+                json!({ "anyOf": [number(), auto(), { "enum": [1, 2] }] }),
+                text("number|string"),
+            ),
+            (
+                "an allOf admitting no string beside the literal",
+                json!({ "anyOf": [number(), auto(), { "allOf": [{ "type": "integer" }, { "minimum": 0 }] }] }),
+                text("number|string"),
+            ),
+            (
+                "a literal bounding the schema that admits everything",
+                json!({ "anyOf": [number(), { "allOf": [true, auto()] }] }),
+                text("number|string"),
+            ),
+            (
+                "a closed format beside an enum",
+                json!({ "anyOf": [number(), { "type": "string", "format": "date-time", "enum": ["5", "2024-01-02T03:04:05Z"] }] }),
+                text("number|string"),
+            ),
+            (
+                "length bounds dropping literals",
+                json!({ "anyOf": [number(), { "type": "string", "enum": ["5", "55", "555", "a"], "minLength": 2, "maxLength": 2 }] }),
+                "payload: \"text\", scalar: \"number|string\", literals: [\"55\"], repeated: false"
+                    .to_owned(),
+            ),
+            (
+                "a repeated part",
+                json!({ "type": "array", "items": { "anyOf": [number(), { "type": "string", "enum": ["5", "auto"] }] } }),
+                "payload: \"text\", scalar: \"number|string\", literals: [\"5\"], repeated: true"
+                    .to_owned(),
+            ),
+        ];
+        for format in [
+            "date-time",
+            "date",
+            "time",
+            "duration",
+            "uuid",
+            "email",
+            "ipv4",
+            "ipv6",
+            "uri",
+        ] {
+            cases.push((
+                format,
+                json!({ "anyOf": [number(), { "type": "string", "format": format }] }),
+                text("number|string"),
+            ));
+        }
+        for (case, property, content) in cases {
+            let module = closed_string_response_module(case, "3.1.0", property, json!({}));
+            let plan = closed_string_named_plan(&content);
+            assert!(module.contains(&plan), "{case}: {plan}\n{module}");
+        }
+    }
+
+    /// A named response part whose strings are left open, by a bare `string`, a `pattern`, a length bound, a format whose grammar admits a scalar's text, an unknown format or a `$ref` cycle, keeps its plain text payload with no scalar.
+    #[test]
+    fn closed_string_parts_stay_text_where_a_named_response_part_admits_an_open_string() {
+        let number = || json!({ "type": "number" });
+        let string = |constraint: Value| {
+            let mut schema = json!({ "type": "string" });
+            if let (Value::Object(schema), Value::Object(constraint)) = (&mut schema, constraint) {
+                schema.extend(constraint);
+            }
+            json!({ "anyOf": [number(), schema] })
+        };
+        let plan = closed_string_named_plan("payload: \"text\", repeated: false");
+        for (case, property, schemas) in [
+            ("a bare string", string(json!({})), json!({})),
+            ("a pattern", string(json!({ "pattern": "^a" })), json!({})),
+            (
+                "a length bound",
+                string(json!({ "maxLength": 3 })),
+                json!({}),
+            ),
+            (
+                "hostname",
+                string(json!({ "format": "hostname" })),
+                json!({}),
+            ),
+            (
+                "uri-reference",
+                string(json!({ "format": "uri-reference" })),
+                json!({}),
+            ),
+            (
+                "int64 on a string",
+                string(json!({ "format": "int64" })),
+                json!({}),
+            ),
+            ("decimal", string(json!({ "format": "decimal" })), json!({})),
+            (
+                "a literal beside an open string",
+                json!({ "anyOf": [number(), { "enum": ["auto"] }, { "type": "string" }] }),
+                json!({}),
+            ),
+            (
+                "a reference cycle",
+                json!({ "$ref": "#/components/schemas/Loop" }),
+                json!({ "Loop": { "anyOf": [
+                    { "type": "number" },
+                    { "type": "string", "enum": ["a"] },
+                    { "$ref": "#/components/schemas/Loop" }
+                ] } }),
+            ),
+            (
+                "a composition reaching a reference cycle",
+                json!({ "$ref": "#/components/schemas/Knot" }),
+                json!({ "Knot": { "allOf": [
+                    { "anyOf": [{ "type": "number" }, { "type": "string", "enum": ["a"] }] },
+                    { "anyOf": [
+                        { "type": "number" },
+                        { "type": "string", "enum": ["a"] },
+                        { "$ref": "#/components/schemas/Knot" }
+                    ] }
+                ] } }),
+            ),
+        ] {
+            let module = closed_string_response_module(case, "3.1.0", property, schemas);
+            assert!(module.contains(&plan), "{case}: {plan}\n{module}");
+        }
+    }
+
+    /// A literal reached through a long chain of schemas that each refer twice to the next is read once per schema, so the part plans in linear time rather than once per route through the chain.
+    #[test]
+    fn closed_string_parts_read_a_shared_reference_once() {
+        let depth = 40;
+        let mut schemas = serde_json::Map::new();
+        for level in 0..depth {
+            let next = json!({ "$ref": format!("#/components/schemas/D{}", level + 1) });
+            schemas.insert(
+                format!("D{level}"),
+                json!({ "anyOf": [next.clone(), next] }),
+            );
+        }
+        schemas.insert(
+            format!("D{depth}"),
+            json!({ "anyOf": [{ "type": "number" }, { "type": "string", "enum": ["5", "auto"] }] }),
+        );
+        let module = closed_string_response_module(
+            "a shared reference chain",
+            "3.1.0",
+            json!({ "$ref": "#/components/schemas/D0" }),
+            Value::Object(schemas),
+        );
+        let plan = closed_string_named_plan(
+            "payload: \"text\", scalar: \"number|string\", literals: [\"5\"], repeated: false",
+        );
+        assert!(module.contains(&plan), "{plan}\n{module}");
+    }
+
+    #[test]
+    fn closed_string_parts_drop_null_from_the_decoded_type_of_a_nullable_response_part() {
+        let module = closed_string_response_module(
+            "a nullable part",
+            "3.1.0",
+            json!({ "anyOf": [{ "type": "number" }, { "type": "string", "enum": ["auto"] }, { "type": "null" }] }),
+            json!({}),
+        );
+        let plan = closed_string_named_plan(
+            "payload: \"text\", scalar: \"number|string\", repeated: false",
+        );
+        assert!(module.contains(&plan), "{plan}\n{module}");
+        // A converted part still has its schema's type, without `null`, which a text part never decodes to.
+        assert!(
+            module.contains("    p?: NonNullable<number | \"auto\" | null>;\n"),
+            "{module}"
+        );
+    }
+
+    #[test]
+    fn closed_string_parts_follow_openapi_3_0_and_its_nullable() {
+        let plan = closed_string_named_plan(
+            "payload: \"text\", scalar: \"number|string\", repeated: false",
+        );
+        for (case, property) in [
+            (
+                "a number and a literal",
+                json!({ "anyOf": [{ "type": "number" }, { "type": "string", "enum": ["auto"] }] }),
+            ),
+            (
+                "a nullable number and a literal",
+                json!({ "anyOf": [{ "type": "number", "nullable": true }, { "type": "string", "enum": ["auto"] }] }),
+            ),
+        ] {
+            let module = closed_string_response_module(case, "3.0.3", property, json!({}));
+            assert!(module.contains(&plan), "{case}: {plan}\n{module}");
+        }
+    }
+
+    #[test]
+    fn closed_string_parts_reach_openapi_3_2_response_parts_by_position_and_streamed() {
+        let part = || json!({ "anyOf": [{ "type": "number" }, { "type": "string", "enum": ["5", "auto"] }] });
+        let mut document = scalar_part_response_document(
+            "3.2.0",
+            json!({
+                "schema": { "type": "array", "prefixItems": [part()], "items": false }
+            }),
+        );
+        document["paths"]["/bundle"]["get"]["responses"]["200"]["content"] = json!({ "multipart/mixed": { "schema": { "type": "array", "prefixItems": [part()], "items": false } } });
+        document["paths"]["/stream"] = json!({ "get": {
+            "operationId": "stream",
+            "responses": { "200": { "description": "ok", "content": { "multipart/mixed": { "itemSchema": part() } } } }
+        } });
+        let (files, diagnostics) = emit_files_with_types(document, false, json!({}));
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let positional = operation_file(&files, "getbundle");
+        assert!(
+            positional.contains(
+                "plan: { prefix: [{ naming: { kind: \"unnamed\" }, payload: \"text\", scalar: \"number|string\", literals: [\"5\"] }], rest: null, required: 1 }"
+            ),
+            "{positional}"
+        );
+        let stream = operation_file(&files, "stream");
+        assert!(
+            stream.contains(
+                "plan: { slot: { naming: { kind: \"unnamed\" }, payload: \"text\", scalar: \"number|string\", literals: [\"5\"] }, limit: 67108864 }"
+            ),
+            "{stream}"
+        );
+    }
+
+    #[test]
+    fn a_3_2_closed_string_parts_listed_as_json_and_text_decode_by_their_media() {
+        let part =
+            || json!({ "anyOf": [{ "type": "number" }, { "type": "string", "enum": ["auto"] }] });
+        let listed = || json!({ "contentType": "application/json, text/plain" });
+        let mut document = scalar_part_response_document(
+            "3.2.0",
+            json!({
+                "schema": { "type": "object", "properties": { "p": part() } },
+                "encoding": { "p": listed() }
+            }),
+        );
+        document["paths"]["/readings"] = json!({ "get": {
+            "operationId": "readreadings",
+            "responses": { "200": { "description": "ok", "content": { "multipart/mixed": {
+                "schema": { "type": "array", "prefixItems": [part()], "items": false },
+                "prefixEncoding": [listed()]
+            } } } }
+        } });
+        let (files, diagnostics) = emit_files_with_types(document, false, json!({}));
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let selected = "payload: \"selected\", admitted: [\"application/json\", \"text/plain\"], payloads: [\"json\", \"text\"], scalar: \"number|string\"";
+        let bundle = operation_file(&files, "getbundle");
+        let plan = closed_string_named_plan(&format!("{selected}, repeated: false"));
+        assert!(bundle.contains(&plan), "{plan}\n{bundle}");
+        let readings = operation_file(&files, "readreadings");
+        assert!(
+            readings.contains(&format!(
+                "plan: {{ prefix: [{{ naming: {{ kind: \"unnamed\" }}, {selected} }}], rest: null, required: 1 }}"
+            )),
+            "{readings}"
+        );
+        assert!(
+            readings.contains(" A part admitting a number or boolean and a closed set of strings whose media mix JSON and text decodes under the declared media its Content-Type matches, a JSON media as JSON and any other as the number or boolean its text spells or else as its text, and one matching none of them fails the decode."),
+            "{readings}"
+        );
+        // The part's text may be one of its strings, so the note for a part admitting only a number or a boolean does not describe it.
+        assert!(
+            !readings.contains(" A number or boolean part whose media mix JSON and text"),
+            "{readings}"
+        );
+    }
+
+    #[test]
+    fn closed_string_parts_reach_the_text_side_of_a_part_admitting_an_object() {
+        let object = || json!({ "type": "object", "properties": { "a": { "type": "integer" } } });
+        let by_value = "payload: \"selected\", admitted: [\"text/plain\", \"application/json\"], payloads: [\"text\", \"json\"]";
+        for (case, strings, scalar) in [
+            (
+                "a literal",
+                json!(["auto"]),
+                "scalar: \"number|string\"".to_owned(),
+            ),
+            (
+                "a literal spelling a number",
+                json!(["5", "auto"]),
+                "scalar: \"number|string\", literals: [\"5\"]".to_owned(),
+            ),
+        ] {
+            let module = closed_string_response_module(
+                case,
+                "3.1.0",
+                json!({ "anyOf": [{ "type": "number" }, { "type": "string", "enum": strings }, object()] }),
+                json!({}),
+            );
+            let plan = closed_string_named_plan(&format!("{by_value}, {scalar}, repeated: false"));
+            assert!(module.contains(&plan), "{case}: {plan}\n{module}");
+        }
+    }
+
+    #[test]
+    fn closed_string_parts_stay_off_the_parts_a_request_sends() {
+        let document = scalar_part_request_document(
+            "3.1.0",
+            "multipart/form-data",
+            json!({ "schema": { "type": "object", "properties": {
+                "p": { "anyOf": [{ "type": "number" }, { "type": "string", "enum": ["auto"] }] },
+                "q": { "anyOf": [{ "type": "number" }, { "type": "string", "enum": ["5", "auto"] }] }
+            } } }),
+        );
+        let (files, diagnostics) = emit_files_with_types(document, false, json!({}));
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let upload = operation_file(&files, "upload");
+        // A request part is written from its value whatever its kind, so its descriptor names neither a scalar nor literals.
+        assert!(
+            upload.contains(
+                "  body: multipartBody([\n    { name: \"p\", required: false, repeated: false, wrapper: false, payload: \"text\", contentType: { kind: \"fixed\", value: \"text/plain\" }, filename: false },\n    { name: \"q\", required: false, repeated: false, wrapper: false, payload: \"text\", contentType: { kind: \"fixed\", value: \"text/plain\" }, filename: false },\n  ]),"
             ),
             "{upload}"
         );

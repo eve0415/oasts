@@ -4532,6 +4532,26 @@ pub(super) fn render_ts_value(value: &Value) -> String {
     }
 }
 
+/// Appends a multipart part descriptor's `scalar` member, and its `literals` member where the part keeps some of its string literals as strings (`FormFieldPlan::scalar_literals`), each led by `, `; nothing for a part whose text carries no scalar.
+pub(crate) fn push_part_scalar(
+    output: &mut String,
+    scalar: Option<crate::client_model::ScalarPartKind>,
+    literals: &[String],
+) {
+    let Some(scalar) = scalar else {
+        return;
+    };
+    output.push_str(", scalar: ");
+    output.push_str(&render_ts_string(scalar.as_str()));
+    for (index, literal) in literals.iter().enumerate() {
+        output.push_str(if index == 0 { ", literals: [" } else { ", " });
+        output.push_str(&render_ts_string(literal));
+    }
+    if !literals.is_empty() {
+        output.push(']');
+    }
+}
+
 /// Encodes an untrusted value for a TypeScript double-quoted string literal.
 #[must_use]
 pub fn render_ts_string(value: &str) -> String {
