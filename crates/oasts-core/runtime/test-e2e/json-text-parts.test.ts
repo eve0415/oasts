@@ -201,7 +201,7 @@ async function load(root: string, file: string): Promise<unknown> {
 }
 
 async function dateClient(): Promise<DateClient> {
-  dateClientPromise ??= generateDateClient();
+  assert.ok(dateClientPromise !== undefined, "the date client is generated before the tests");
   return dateClientPromise;
 }
 
@@ -254,6 +254,10 @@ before(async () => {
     await load(plainRoot, "runtime/transport.ts"),
     "createTransport",
   );
+  // Generated and imported here, while this suite's root is the one the resolve hook holds, and awaited without failing the hook, so a refused generation fails only the tests that stream dates.
+  const date = generateDateClient();
+  await date.catch(() => undefined);
+  dateClientPromise = date;
   baseUrl = await harness.start();
 });
 
