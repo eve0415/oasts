@@ -3678,16 +3678,23 @@ fn without_text_media(media: PartMediaPlan) -> (PartMediaPlan, Vec<String>) {
 }
 
 /// The scalar a multipart part carried as text holds (`ScalarPartKind`): `part` is the schema of one part's value, an item of a repeated property, and its projection must admit a number or a boolean, perhaps `null`, and nothing else, or only null or nothing, which no text converts to.
+/// Under `types.integer: bigint` a part whose every number is an int64 reads it as one (`PrimitiveDomainProjector::number_side_kind`).
 fn scalar_part_kind(
+    part: &SchemaNode,
+    projector: &PrimitiveDomainProjector<'_>,
+) -> Option<ScalarPartKind> {
+    scalar_text_kind(part, projector).map(|kind| projector.number_side_kind(part, kind))
+}
+
+/// `scalar_part_kind` with its number read as a JavaScript number under every representation, as a header text reads it before its safe-range check.
+fn scalar_text_kind(
     part: &SchemaNode,
     projector: &PrimitiveDomainProjector<'_>,
 ) -> Option<ScalarPartKind> {
     let Projection::Known(domain) = projector.project(part) else {
         return None;
     };
-    scalar_kind_of(domain)
-        .or_else(|| closed_string_kind(part, domain, projector))
-        .map(|kind| projector.number_side_kind(part, kind))
+    scalar_kind_of(domain).or_else(|| closed_string_kind(part, domain, projector))
 }
 
 /// The scalar a text part whose value admits `domain`, a string among it, carries when every string `part` admits is closed (`StringSide::Closed`): a number or a boolean beside strings that are an `enum`/`const` literal set or a `format` whose grammar excludes every number and boolean text, so a text spelling a scalar is that scalar (OAS 3.2 §4.24.4.2: a subschema inspected leaves no ambiguity to resolve) and any other text is one of the strings.
@@ -7892,7 +7899,7 @@ impl PrimitiveDomainProjector<'_> {
                 ..HeaderText::default()
             });
         }
-        let kind = scalar_part_kind(schema, self)?;
+        let kind = scalar_text_kind(schema, self)?;
         let (number, boolean) = (kind.admits_number(), kind.admits_boolean());
         if !number && !boolean {
             return None;
