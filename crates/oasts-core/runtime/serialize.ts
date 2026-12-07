@@ -264,12 +264,12 @@ function encodeMultipartFilenameValue(filename: string): string {
 // (RFC 7578 §4.4).
 export type MultipartResponsePayload = "json" | "text" | "binary" | "wire";
 
-// The scalar a multipart part carried as text holds, where its schema admits a number, a boolean or both and no string: it applies to a text payload alone, never to a JSON or byte one or to part headers.
-export type ScalarPartKind = "number" | "boolean" | "number|boolean";
+// The scalar a multipart part carried as text holds, where its schema admits a number, a boolean or both and no string, or `never` where it admits only null or nothing, so no text converts: it applies to a text payload alone, never to a JSON or byte one or to part headers.
+export type ScalarPartKind = "number" | "boolean" | "number|boolean" | "never";
 
 // How one part's body decodes: as a single value by its payload kind, or, for an OpenAPI 3.2 part whose Encoding Object declares nesting (§4.15.2), as a multipart body of its own, split at the boundary its own Content-Type carries and decoded by position or, under `multipart/form-data`, by name.
 // An OpenAPI 3.2 part that constrains nothing, decoded by position or nested, whose Encoding Object admits both text and byte media decodes by the media its own Content-Type matches: `payloads[i]` for `admitted[i]`.
-// So does an OpenAPI 3.2 part carrying a number or a boolean whose Encoding Object admits both JSON and text media, whose `scalar` converts the text one.
+// So does an OpenAPI 3.2 part carrying a number or a boolean, or admitting only null or nothing, whose Encoding Object admits both JSON and text media, whose `scalar` converts or refuses the text one.
 export type MultipartResponseContent =
   | { readonly payload: MultipartResponsePayload; readonly scalar?: ScalarPartKind }
   | {
@@ -1080,15 +1080,18 @@ function wireClassifiedPayload(
 // The JSON number token (RFC 8259 §6) and nothing around it, so `007`, `+1`, `0x10`, `.5` and padded text are not numbers, although `Number` reads each of them as one.
 const SCALAR_PART_NUMBER = /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$/u;
 
-// The scalar a text part carries: a number by the JSON number token, which must convert to a finite number, then, for a part admitting both, exactly `true` or `false`. The text `null` is refused whatever the part's nullability, as a null part is refused on send.
+// The scalar a text part carries: a number by the JSON number token, which must convert to a finite number, then, for a part admitting both, exactly `true` or `false`. A text part never decodes to `null`: the text `null` is refused whatever the part's nullability, as a null part is refused on send, and a `never` part refuses every text.
 function scalarPartValue(kind: ScalarPartKind, text: string, label: string): number | boolean {
-  if (kind !== "boolean" && SCALAR_PART_NUMBER.test(text)) {
+  if (kind === "never") {
+    throw new DecodeError(`multipart part ${label} admits no value a text part decodes to`);
+  }
+  if ((kind === "number" || kind === "number|boolean") && SCALAR_PART_NUMBER.test(text)) {
     const value = Number(text);
     if (Number.isFinite(value)) {
       return value;
     }
   }
-  if (kind !== "number" && (text === "true" || text === "false")) {
+  if ((kind === "boolean" || kind === "number|boolean") && (text === "true" || text === "false")) {
     return text === "true";
   }
   throw new DecodeError(`multipart part ${label} is not the ${kind} text its schema declares`);
@@ -1126,7 +1129,7 @@ function decodePartContent(
 ): unknown {
   if (content.payload === "selected") {
     const payload = selectedPartPayload(content.admitted, content.payloads, contentType);
-    // A part carrying a number or a boolean admits no raw bytes, so a Content-Type matching none of its media fails.
+    // A part whose text carries a scalar, or no value at all (`never`), admits no raw bytes, so a Content-Type matching none of its media fails.
     if (payload === undefined && content.scalar !== undefined) {
       throw new DecodeError(`multipart part ${label} has a Content-Type its Encoding Object does not declare`);
     }

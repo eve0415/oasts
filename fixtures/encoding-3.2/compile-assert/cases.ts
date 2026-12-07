@@ -15,6 +15,7 @@ import type { ReadFormResult } from "../generated/client/operations/readform.js"
 import type { ReadMixedResult } from "../generated/client/operations/readmixed.js";
 import type { ReadPageResult } from "../generated/client/operations/readpage.js";
 import type { ReadTailResult } from "../generated/client/operations/readtail.js";
+import type { ReadTalliesResult } from "../generated/client/operations/readtallies.js";
 import type { SendBundleInput } from "../generated/client/operations/sendbundle.js";
 import type { SendDigestInput } from "../generated/client/operations/senddigest.js";
 import type { SendNotesInput } from "../generated/client/operations/sendnotes.js";
@@ -30,6 +31,8 @@ import type { ClosedPartsResolverInput } from "../generated-msw/msw/handlers/clo
 import type { PublishPageResolverInput } from "../generated-msw/msw/handlers/publishpage.js";
 import type { SendBundleResolverInput } from "../generated-msw/msw/handlers/sendbundle.js";
 import type { SendDigestResolverInput } from "../generated-msw/msw/handlers/senddigest.js";
+import type { SendRemarksResolverInput } from "../generated-msw/msw/handlers/sendremarks.js";
+import type { SendTalliesResolverInput } from "../generated-msw/msw/handlers/sendtallies.js";
 import type { SubmitArchiveResolverInput } from "../generated-msw/msw/handlers/submitarchive.js";
 import type { SubmitAttachmentsResolverInput } from "../generated-msw/msw/handlers/submitattachments.js";
 import type { SubmitFormResolverInput } from "../generated-msw/msw/handlers/submitform.js";
@@ -181,6 +184,10 @@ type AssertReadFormData = Expect<
     [{ meta: Metadata }, { file: Uint8Array }, ...{ note: string }[]]
   >
 >;
+// A part repeated by name decodes each item as a text part, which never decodes to `null`, so an array component admitting `null` beside it and in its items arrives as an array of its items without `null`.
+type ReadTalliesData = Extract<ReadTalliesResult, { ok: true }>["data"];
+type AssertReadTalliesNotes = Expect<Equal<ReadTalliesData["notes"], string[] | undefined>>;
+type AssertReadTalliesCounts = Expect<Equal<ReadTalliesData["counts"], number[] | undefined>>;
 
 // 4. An MSW resolver receives the decoded parts as a tuple, with bytes for an upload.
 type AssertUploadDocumentResolver = Expect<
@@ -217,6 +224,14 @@ type AssertSubmitAttachmentsResolver = Expect<
     SubmitAttachmentsResolverInput["body"],
     [{ meta: MswMetadata }, ...{ [name: string]: Uint8Array }[]]
   >
+>;
+// A text part never decodes to `null`, so a nullable text slot arrives as its schema's type without it.
+type AssertSendRemarksResolver = Expect<Equal<SendRemarksResolverInput["body"], [string]>>;
+type AssertSendTalliesNotes = Expect<
+  Equal<SendTalliesResolverInput["body"]["notes"], string[] | undefined>
+>;
+type AssertSendTalliesCounts = Expect<
+  Equal<SendTalliesResolverInput["body"]["counts"], number[] | undefined>
 >;
 
 // 5. The types artifact represents a multipart payload as `unknown`.

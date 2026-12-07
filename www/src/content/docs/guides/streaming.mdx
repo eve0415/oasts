@@ -397,6 +397,7 @@ if (result.ok) {
 ```
 
 Each part decodes as a part of a [multipart body ordered by position](/artifacts/client#multipart-by-position) does past its fixed slots: an unconstrained part whose `contentType` carries only bytes is its `Uint8Array`, a JSON part its parsed value, a text part its string, or the number or boolean its schema declares, [converted](/artifacts/client#multipart-parts) from the text, and a part whose Encoding Object declares headers is `{ body, headers }`, with every required header required.
+A text part never decodes to `null`: under an item schema that also admits `null` it is typed without `null`, unless `itemEncoding` lists a JSON media type, and under one that admits only `null` or nothing, such as `itemSchema: { type: "null" }`, its first part fails the iteration with a `SequenceStreamFailure`, and generation warns with `OASTS5209`.
 An unconstrained part with no such `contentType` is typed `unknown` and decodes by its own Content-Type.
 `itemEncoding` describes every part, and without it each part takes the default content type of its schema; `prefixEncoding` describes no part of a stream and gets an `OASTS2126` warning.
 
@@ -468,7 +469,7 @@ await uploadFrames(transport, { body: frames() });
 
 A `ReadableStream` of parts is read as a source of parts too, unlike a sequential body, whose `ReadableStream` is bytes you have already framed.
 The client frames the parts under a random boundary, `oxb-` followed by 32 lowercase hexadecimal digits, and sends each part only as the body is read, so no part is taken from the source before `fetch` reads it and a `Blob` is read only when its part is.
-A part that carries the boundary, a part missing a required header, a header value with a control character, a `NaN`, `Infinity` or `-Infinity` in a text part, and a source with no part at all, since a multipart body carries at least one (RFC 2046 §5.1.1), error the body `fetch` is already sending, so the call ends with the `network` outcome, as for [sequential items](#sending-items); an item schema that admits no part, such as `itemSchema: false`, gets an `OASTS5119` warning, since every call fails that way.
+A part that carries the boundary, a part missing a required header, a header value with a control character, a `NaN`, `Infinity` or `-Infinity` in a text part, and a source with no part at all, since a multipart body carries at least one (RFC 2046 §5.1.1), error the body `fetch` is already sending, so the call ends with the `network` outcome, as for [sequential items](#sending-items); an item schema that admits no part, such as `itemSchema: false`, or only `null`, under any media, gets an `OASTS5119` warning, since every call fails that way.
 A `ReadableStream` that another reader has locked fails the call with `request-encode`.
 Parts are sent as you supply them, with no request validation and no conversion beyond the `String(value)` a number or boolean text part is written as, so an item schema that a date/time or `bigint` representation would convert is refused with `OASTS4302`; a text part reaching a `format: int64` under [`types.integer: bigint`](/artifacts/types#integer-width) is the exception, taking a `bigint` sent as its digits.
 

@@ -3462,6 +3462,7 @@ mod tests {
                 nested: None,
                 value_type: crate::client_model::PartValueType::Schema,
                 scalar: None,
+                decoded: crate::client_model::PartDecodedType::Schema,
                 source: source.clone(),
             },
             FormFieldRenderSchema {

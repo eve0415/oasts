@@ -28,7 +28,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::client::{
     PartSender, collect_positional_part_import, field_payload, parenthesize_slot,
-    render_positional_part_input, schema_array_items, write_part_headers, write_positional_part,
+    render_positional_part_input, repeated_item_type, schema_array_items, write_part_headers,
+    write_positional_part,
 };
 use super::paths::relative_import;
 use super::{
@@ -41,11 +42,11 @@ use super::{
 };
 use crate::client_model::{
     BodyPlan, FieldFraming, FieldSerializationPlan, FormFieldPlan, FormPropertiesError, HelperId,
-    NestedPartsPlan, ParameterPlan, PartMediaPlan, PartNaming, PartPosition, PartValueType,
-    PayloadKind, PositionalPartPlan, PositionalPartsPlan, PrimitiveDomainProjector,
+    NestedPartsPlan, ParameterPlan, PartDecodedType, PartMediaPlan, PartNaming, PartPosition,
+    PartValueType, PayloadKind, PositionalPartPlan, PositionalPartsPlan, PrimitiveDomainProjector,
     QuerystringMediaClass, body_plan_for_media, build_body_plan, classify_querystring_media,
-    collect_form_properties, encodes_by_position, form_fields, handler_stream_part, parameter_plan,
-    reachable_api_key_names,
+    collect_form_properties, dead_stream_part, dead_stream_slot, encodes_by_position, form_fields,
+    handler_stream_part, parameter_plan, reachable_api_key_names,
 };
 use crate::composition::{finite_values, json_equal};
 use crate::diag::Diagnostic;
@@ -90,7 +91,7 @@ const CODE_UNCONSTRAINED_FORM_BODY: &str = "OASTS6207";
 /// One response content type is written two different ways across an operation's statuses, and a handler frames each content type one way, so the artifact emits no handler for the operation.
 const CODE_CONFLICTING_RESPONSE_FRAMING: &str = "OASTS6209";
 
-/// An OpenAPI 3.2 multipart response streamed by an `itemSchema` that admits no part, so its handler can return no part and a multipart body carries at least one (RFC 2046 §5.1.1). The handler is still emitted.
+/// An OpenAPI 3.2 multipart response streamed by an `itemSchema` that admits no part, or only null, which the handler never sends as a part, so its handler can return no part and a multipart body carries at least one (RFC 2046 §5.1.1). The handler is still emitted.
 const CODE_EMPTY_RESPONSE_STREAM: &str = "OASTS6210";
 
 const MAX_PARAMETER_SHAPE_DEPTH: usize = 10;
@@ -326,6 +327,7 @@ fn emit_paths(
         })
         .unwrap_or_default();
     let mut component_imports = BTreeMap::<String, BTreeSet<String>>::new();
+    let mut decodes_without_null = false;
     {
         let renderer = factory.worker();
         for operation in &operations {
@@ -346,6 +348,7 @@ fn emit_paths(
                 for media in &body.media_types {
                     let plan = body_plan_for_media(media, projector);
                     collect_request_body_imports(&renderer, &plan, &mut component_imports);
+                    decodes_without_null |= body_decodes_without_null(&plan);
                 }
             }
             for response in &operation.responses {
@@ -371,6 +374,9 @@ fn emit_paths(
     }
     for operation in &operations {
         reserved.extend(handler_stream_globals(operation, projector));
+    }
+    if decodes_without_null {
+        reserved.insert(NULL_EXCLUDING_GENERIC);
     }
     reserved.extend(super::representation_globals(&model.config.types));
     let (aliases, diagnostics) =
@@ -642,6 +648,12 @@ fn emit_operation(
             reserved.insert(SSE_EVENT_BINDING);
         }
         reserved.extend(handler_stream_globals(operation, projector));
+        if projected_body
+            .as_ref()
+            .is_some_and(|body| body_decodes_without_null(&body.plan))
+        {
+            reserved.insert(NULL_EXCLUDING_GENERIC);
+        }
         reserved.extend(super::representation_globals(&model.config.types));
         reserved.extend(super::querystring_globals(model, operation));
         let (aliases, diagnostics) =
@@ -1859,7 +1871,7 @@ fn write_part_content_descriptor(
     Ok(())
 }
 
-/// A part descriptor's `scalar` member, written only for a part whose text carries a scalar (`ScalarPartKind`); the kernel converts that text back to the value it decodes to.
+/// A part descriptor's `scalar` member, written only for a part whose text carries a scalar (`ScalarPartKind`); the kernel converts that text back to the value it decodes to, or refuses every text of a `never` part.
 fn write_part_scalar(output: &mut String, field: &FormFieldPlan) {
     if let Some(scalar) = field.scalar {
         output.push_str(", scalar: ");
@@ -2045,6 +2057,13 @@ fn render_projected_form_type(
             } else {
                 output.push_str(&value);
             }
+        } else if multipart {
+            output.push_str(&render_decoded_part_type(
+                renderer,
+                model,
+                field,
+                indent + 2,
+            ));
         } else {
             output.push_str(&renderer.render_type(
                 &field.schema,
@@ -2058,6 +2077,65 @@ fn render_projected_form_type(
     output.push_str(&" ".repeat(indent));
     output.push('}');
     output
+}
+
+/// The value a multipart part decoded by its schema takes: the schema's type, or for a text part, which never decodes to `null`, that type without it (`PartDecodedType::WithoutNull`), dropped from each item of a part repeated by name.
+fn render_decoded_part_type(
+    renderer: &TypesEmitter<'_, '_>,
+    model: &EmissionModel<'_>,
+    field: &FormFieldPlan,
+    indent: usize,
+) -> String {
+    let render = |schema: &SchemaNode| {
+        renderer.render_type(schema, TypePosition::Request, TypeAxis::Application, indent)
+    };
+    match field.decoded {
+        PartDecodedType::Schema => render(&field.schema),
+        PartDecodedType::WithoutNull if field_repeats(model, field) => {
+            format!(
+                "{NULL_EXCLUDING_GENERIC}<{}>[]",
+                repeated_item_type(&field.schema, render)
+            )
+        }
+        PartDecodedType::WithoutNull => {
+            format!("{NULL_EXCLUDING_GENERIC}<{}>", render(&field.schema))
+        }
+    }
+}
+
+/// Whether some multipart part of a request body decodes to its schema's type without `null` (`PartDecodedType::WithoutNull`), so a module rendering the body names the global `NonNullable`, which a component import of that name must not shadow.
+fn body_decodes_without_null(plan: &BodyPlan) -> bool {
+    fn field_decodes_without_null(field: &FormFieldPlan) -> bool {
+        field.decoded == PartDecodedType::WithoutNull
+            || match &field.nested {
+                Some(NestedPartsPlan::Positional(parts)) => parts_decode_without_null(parts),
+                Some(NestedPartsPlan::Named(fields)) => {
+                    fields.iter().any(field_decodes_without_null)
+                }
+                None => false,
+            }
+    }
+    fn parts_decode_without_null(parts: &PositionalPartsPlan) -> bool {
+        parts
+            .prefix
+            .iter()
+            .chain(&parts.rest)
+            .any(|part| field_decodes_without_null(&part.value))
+    }
+    match plan {
+        BodyPlan::PositionalMultipart { parts, .. } => parts_decode_without_null(parts),
+        BodyPlan::MultipartSequence { part, .. } => field_decodes_without_null(&part.value),
+        BodyPlan::Multipart { fields, .. } => fields.iter().any(field_decodes_without_null),
+        BodyPlan::ContentTypeDiscriminated { arms, .. } => {
+            arms.iter().any(|arm| body_decodes_without_null(&arm.plan))
+        }
+        BodyPlan::Json { .. }
+        | BodyPlan::TopLevelText { .. }
+        | BodyPlan::TopLevelBinary { .. }
+        | BodyPlan::TopLevelStream { .. }
+        | BodyPlan::Sequence { .. }
+        | BodyPlan::FormUrlencoded { .. } => false,
+    }
 }
 
 /// The value one multipart part decodes to: `Uint8Array` for a binary part, the tuple or object a nested part's own parts make up, and otherwise its schema's type.
@@ -2104,12 +2182,7 @@ fn render_part_value_type(
             None if multipart_field_payload(field) == PayloadKind::Binary => {
                 "Uint8Array".to_owned()
             }
-            None => renderer.render_type(
-                &field.schema,
-                TypePosition::Request,
-                TypeAxis::Application,
-                indent,
-            ),
+            None => render_decoded_part_type(renderer, model, field, indent),
         },
     }
 }
@@ -3188,7 +3261,7 @@ fn response_framing_conflict(
     None
 }
 
-/// A warning for each OpenAPI 3.2 multipart response, on a status that carries a body, streamed by an `itemSchema` that admits no part: its handler is typed to return no part, and the kernel refuses a multipart body without one (RFC 2046 §5.1.1), as the client's request side says with OASTS5119.
+/// A warning for each OpenAPI 3.2 multipart response, on a status that carries a body, streamed by an `itemSchema` that admits no part or only null: its handler is typed to return no part, or a part the kernel refuses, and the kernel refuses a multipart body without one (RFC 2046 §5.1.1), as the client's request side says with OASTS5119.
 fn empty_response_stream_diagnostics(
     operation: &Operation,
     projector: &PrimitiveDomainProjector<'_>,
@@ -3203,26 +3276,34 @@ fn empty_response_stream_diagnostics(
                 .iter()
                 .map(move |media| (response, media))
         })
-        .filter(|(_, media)| {
-            media.oas_version >= OasVersion::V3_2
-                && matches!(handler_stream_part_of(media, projector), Ok(Some(_)))
-                && matches!(
-                    projector
-                        .resolve_schema(&media.schema)
-                        .unwrap_or(&media.schema),
-                    SchemaNode::Never { .. }
+        .filter(|(_, media)| media.oas_version >= OasVersion::V3_2)
+        .filter_map(|(response, media)| {
+            let Ok(Some(part)) = handler_stream_part_of(media, projector) else {
+                return None;
+            };
+            let subject = if matches!(
+                projector
+                    .resolve_schema(&media.schema)
+                    .unwrap_or(&media.schema),
+                SchemaNode::Never { .. }
+            ) {
+                "its item schema admits no part".to_owned()
+            } else {
+                dead_stream_part(
+                    &part.naming,
+                    dead_stream_slot(&part, projector)?,
+                    "the handler never sends as a part",
                 )
-        })
-        .map(|(response, media)| {
-            warning_diagnostic(
+            };
+            Some(warning_diagnostic(
                 CODE_EMPTY_RESPONSE_STREAM,
                 format!(
-                    "response '{}' media '{}' streams its parts by itemSchema but its item schema admits no part, and a multipart body carries at least one part (RFC 2046 §5.1.1), so every response the handler returns under this media fails",
+                    "response '{}' media '{}' streams its parts by itemSchema but {subject}, and a multipart body carries at least one part (RFC 2046 §5.1.1), so every response the handler returns under this media fails",
                     response_status_key(&response.status),
                     media.full
                 ),
                 &media.source,
-            )
+            ))
         })
         .collect()
 }
@@ -4664,9 +4745,9 @@ components:
             "{upload}"
         );
         let page = generated(&files, "msw/handlers/publishpage.ts");
-        // The second slot exists only through `prefixEncoding`, so it is optional; a nullable slot is parenthesized before its suffix.
+        // The second slot exists only through `prefixEncoding`, so it is optional; a nullable text slot decodes without `null`, parenthesized before its suffix.
         assert!(
-            page.contains("  body: [string, (string | null)?, ...(string | null)[]];\n"),
+            page.contains("  body: [string, (NonNullable<string | null>)?, ...(NonNullable<string | null>)[]];\n"),
             "{page}"
         );
         assert!(
@@ -5846,6 +5927,8 @@ components:
     fn a_streamed_multipart_response_whose_item_schema_admits_no_part_warns_that_its_handler_always_fails()
      {
         // RFC 2046 §5.1.1: a multipart body carries at least one part, and a handler typed to return no part has none to send; a statically bodyless status frames no body, and a JSON Lines body may carry no item, so neither is reported.
+        // An item admitting only null is refused under every media, JSON included; a typeless `const: null` item is sent as bytes, and a nullable one as its string.
+        // An item admitting no value without being `false`, such as `allOf: [false]`, leaves the handler no part to send either.
         let document = r#"
 openapi: 3.2.0
 info: { title: Parts, version: 1.0.0 }
@@ -5878,6 +5961,70 @@ paths:
           content:
             multipart/mixed:
               itemSchema: { type: string }
+  /nullText:
+    get:
+      operationId: readNullText
+      responses:
+        "200":
+          description: ok
+          content:
+            multipart/mixed:
+              itemSchema: { type: "null" }
+  /nullJson:
+    get:
+      operationId: readNullJson
+      responses:
+        "200":
+          description: ok
+          content:
+            multipart/mixed:
+              itemSchema: { type: "null" }
+              itemEncoding: { contentType: application/json }
+  /constNull:
+    get:
+      operationId: readConstNull
+      responses:
+        "200":
+          description: ok
+          content:
+            multipart/mixed:
+              itemSchema: { const: null }
+  /nullable:
+    get:
+      operationId: readNullable
+      responses:
+        "200":
+          description: ok
+          content:
+            multipart/mixed:
+              itemSchema: { type: [string, "null"] }
+  /namedNull:
+    get:
+      operationId: readNamedNull
+      responses:
+        "200":
+          description: ok
+          content:
+            multipart/form-data:
+              itemSchema: { type: object, properties: { note: { type: "null" } } }
+  /namedNothing:
+    get:
+      operationId: readNamedNothing
+      responses:
+        "200":
+          description: ok
+          content:
+            multipart/form-data:
+              itemSchema: { type: object, properties: { note: { allOf: [false] } } }
+  /nothing:
+    get:
+      operationId: readNothing
+      responses:
+        "200":
+          description: ok
+          content:
+            multipart/mixed:
+              itemSchema: { allOf: [false] }
   /lines:
     get:
       operationId: readLines
@@ -5905,8 +6052,33 @@ components:
             [
                 (
                     Severity::Warning,
+                    "response '200' media 'multipart/form-data' streams its parts by itemSchema but the part 'note' its items carry admits no value, and a multipart body carries at least one part (RFC 2046 §5.1.1), so every response the handler returns under this media fails",
+                    Some("/paths/~1namedNothing/get/responses/200/content/multipart~1form-data"),
+                ),
+                (
+                    Severity::Warning,
+                    "response '200' media 'multipart/form-data' streams its parts by itemSchema but the part 'note' its items carry admits only null, which the handler never sends as a part, and a multipart body carries at least one part (RFC 2046 §5.1.1), so every response the handler returns under this media fails",
+                    Some("/paths/~1namedNull/get/responses/200/content/multipart~1form-data"),
+                ),
+                (
+                    Severity::Warning,
                     "response '200' media 'multipart/mixed' streams its parts by itemSchema but its item schema admits no part, and a multipart body carries at least one part (RFC 2046 §5.1.1), so every response the handler returns under this media fails",
                     Some("/paths/~1parts/get/responses/200/content/multipart~1mixed"),
+                ),
+                (
+                    Severity::Warning,
+                    "response '200' media 'multipart/mixed' streams its parts by itemSchema but its item schema admits no value, and a multipart body carries at least one part (RFC 2046 §5.1.1), so every response the handler returns under this media fails",
+                    Some("/paths/~1nothing/get/responses/200/content/multipart~1mixed"),
+                ),
+                (
+                    Severity::Warning,
+                    "response '200' media 'multipart/mixed' streams its parts by itemSchema but its item schema admits only null, which the handler never sends as a part, and a multipart body carries at least one part (RFC 2046 §5.1.1), so every response the handler returns under this media fails",
+                    Some("/paths/~1nullJson/get/responses/200/content/multipart~1mixed"),
+                ),
+                (
+                    Severity::Warning,
+                    "response '200' media 'multipart/mixed' streams its parts by itemSchema but its item schema admits only null, which the handler never sends as a part, and a multipart body carries at least one part (RFC 2046 §5.1.1), so every response the handler returns under this media fails",
+                    Some("/paths/~1nullText/get/responses/200/content/multipart~1mixed"),
                 ),
                 (
                     Severity::Warning,
@@ -6640,6 +6812,7 @@ paths:
             nested: None,
             value_type: crate::client_model::PartValueType::Schema,
             scalar: None,
+            decoded: crate::client_model::PartDecodedType::Schema,
             source: source.clone(),
         };
         let binary_field = FormFieldPlan {
@@ -6662,6 +6835,7 @@ paths:
             nested: None,
             value_type: crate::client_model::PartValueType::Schema,
             scalar: None,
+            decoded: crate::client_model::PartDecodedType::Schema,
             source: source.clone(),
         };
         let empty_field = FormFieldPlan {
@@ -6684,6 +6858,7 @@ paths:
             nested: None,
             value_type: crate::client_model::PartValueType::Schema,
             scalar: None,
+            decoded: crate::client_model::PartDecodedType::Schema,
             source: source.clone(),
         };
 
@@ -6773,6 +6948,7 @@ paths:
             nested: None,
             value_type: crate::client_model::PartValueType::Schema,
             scalar: None,
+            decoded: crate::client_model::PartDecodedType::Schema,
             source: SourceRef::default(),
         };
         let positional = FormFieldPlan {
@@ -9121,9 +9297,15 @@ components:
             handler.contains("/schema/properties/referenced\" }, repeated: false, payload: \"text\", scalar: \"number\", contentType: { kind: \"fixed\", value: \"text/plain\" }, filename: false },"),
             "{handler}"
         );
-        // The handler's body type is unchanged: a converted part still has its schema's type.
+        // A converted part still has its schema's type, without `null`, which a text part never decodes to.
         assert!(
             handler.contains("    count?: number;\n    ratio?: number;\n    flag?: boolean;\n"),
+            "{handler}"
+        );
+        assert!(
+            handler.contains(
+                "    maybe?: NonNullable<number | null>;\n    either?: number | boolean;\n"
+            ),
             "{handler}"
         );
     }
@@ -9319,5 +9501,272 @@ paths:
             handler.contains("nested: { prefix: [{ naming: { kind: \"unnamed\" }, payload: \"text\", scalar: \"number\", contentType: { kind: \"fixed\", value: \"text/plain\" } }], rest: null, closed: true, required: 1 }"),
             "{handler}"
         );
+    }
+
+    /// An OpenAPI 3.2 document whose request bodies carry text parts admitting `null`, by name, by position, streamed and nested, and a response streaming null-only parts.
+    const NULLABLE_TEXT_PARTS: &str = r#"
+openapi: 3.2.0
+info: { title: Nullable text parts, version: 1.0.0 }
+paths:
+  /named:
+    post:
+      operationId: named
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                label: { type: [string, "null"] }
+                level: { type: [integer, "null"] }
+                gone: { type: "null" }
+                nothing: false
+                tags: { type: array, items: { type: [string, "null"] } }
+                meta: { type: [object, "null"], properties: { a: { type: integer } } }
+                picked: { type: [string, "null"] }
+                either: { type: "null" }
+                styled: { type: [boolean, "null"] }
+            encoding:
+              picked: { contentType: 'application/json, text/plain' }
+              either: { contentType: 'application/json, text/plain' }
+              styled: { style: form }
+      responses: { "204": { description: ok } }
+  /ordered:
+    post:
+      operationId: ordered
+      requestBody:
+        required: true
+        content:
+          multipart/mixed:
+            schema:
+              type: array
+              prefixItems: [{ type: "null" }, { type: [string, "null"] }]
+              items: { type: [integer, "null"] }
+      responses: { "204": { description: ok } }
+  /streamed:
+    post:
+      operationId: streamed
+      requestBody:
+        required: true
+        content:
+          multipart/mixed:
+            itemSchema: { type: [string, "null"] }
+      responses:
+        "200":
+          description: ok
+          content:
+            multipart/mixed:
+              itemSchema: { type: "null" }
+  /nested:
+    post:
+      operationId: nested
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                inner:
+                  type: object
+                  properties:
+                    note: { type: [string, "null"] }
+            encoding:
+              inner:
+                contentType: multipart/form-data
+                encoding:
+                  note: { contentType: text/plain }
+      responses: { "204": { description: ok } }
+"#;
+
+    #[test]
+    fn a_text_request_part_never_reaches_the_handler_as_null_in_any_shape() {
+        let (files, diagnostics) = generate_with_diagnostics(NULLABLE_TEXT_PARTS, MSW_CONFIG);
+        // The handler of `streamed` can send no part of its response, whose item admits only null.
+        assert_eq!(
+            diagnostics
+                .iter()
+                .map(|diagnostic| (diagnostic.code, diagnostic.json_pointer.as_deref()))
+                .collect::<Vec<_>>(),
+            [(
+                CODE_EMPTY_RESPONSE_STREAM,
+                Some("/paths/~1streamed/post/responses/200/content/multipart~1mixed")
+            )]
+        );
+        let named = generated(&files, "msw/handlers/named.ts");
+        // A nullable text part, styled or not, and each item of a repeated one decode without `null`; a part admitting only null or nothing converts no text; a JSON part, and a part listing a JSON media, keep `null`, which JSON parses.
+        let named_body = "    label?: NonNullable<string | null>;\n    level?: NonNullable<number | null>;\n    gone?: NonNullable<null>;\n    nothing?: never;\n    tags?: NonNullable<string | null>[];\n    meta?: {\n      a?: number;\n    } | null;\n    picked?: string | null;\n    either?: null;\n    styled?: NonNullable<boolean | null>;\n";
+        assert!(
+            named.contains(&format!("  body: {{\n{named_body}  }};\n")),
+            "{named}"
+        );
+        let field = |name: &str, content: &str| {
+            format!(
+                "{{ name: \"{name}\", required: false, sourcePointer: {{ logicalSourceId: \"workspace/openapi.yaml\", jsonPointer: \"/paths/~1named/post/requestBody/content/multipart~1form-data/schema/properties/{name}\" }}, repeated: false, {content} }},"
+            )
+        };
+        for (name, content) in [
+            (
+                "label",
+                "payload: \"text\", contentType: { kind: \"fixed\", value: \"text/plain\" }, filename: false",
+            ),
+            (
+                "gone",
+                "payload: \"text\", scalar: \"never\", contentType: { kind: \"fixed\", value: \"text/plain\" }, filename: false",
+            ),
+            (
+                "nothing",
+                "payload: \"text\", scalar: \"never\", contentType: { kind: \"fixed\", value: \"text/plain\" }, filename: false",
+            ),
+            (
+                "either",
+                "payload: \"json\", scalar: \"never\", contentType: { kind: \"selected\", admitted: [\"application/json\", \"text/plain\"] }, payloads: [\"json\", \"text\"], filename: false",
+            ),
+        ] {
+            let descriptor = field(name, content);
+            assert!(named.contains(&descriptor), "{descriptor}\n{named}");
+        }
+        let ordered_body =
+            "[NonNullable<null>, NonNullable<string | null>, ...(NonNullable<number | null>)[]]";
+        let ordered = generated(&files, "msw/handlers/ordered.ts");
+        assert!(
+            ordered.contains(&format!("  body: {ordered_body};\n")),
+            "{ordered}"
+        );
+        assert!(
+            ordered.contains("parts: { prefix: [{ naming: { kind: \"unnamed\" }, payload: \"text\", scalar: \"never\", contentType: { kind: \"fixed\", value: \"text/plain\" } }, { naming: { kind: \"unnamed\" }, payload: \"text\", contentType: { kind: \"fixed\", value: \"text/plain\" } }], rest: { naming: { kind: \"unnamed\" }, payload: \"text\", scalar: \"number\", contentType: { kind: \"fixed\", value: \"text/plain\" } }, closed: false, required: 2 }"),
+            "{ordered}"
+        );
+        let streamed = generated(&files, "msw/handlers/streamed.ts");
+        assert!(
+            streamed.contains("  body: AsyncIterable<NonNullable<string | null>>;\n"),
+            "{streamed}"
+        );
+        // A part the handler streams is written from its value, so its descriptor names no scalar, and what it sends keeps the type the send side gives it.
+        assert!(
+            streamed.contains("part: { naming: { kind: \"unnamed\" }, payload: \"text\", contentType: { kind: \"fixed\", value: \"text/plain\" }, wrapper: false } } } as const;"),
+            "{streamed}"
+        );
+        assert!(
+            streamed.contains(
+                "body: AsyncIterable<NonNullable<null>> | Iterable<NonNullable<null>> };"
+            ),
+            "{streamed}"
+        );
+        let nested = generated(&files, "msw/handlers/nested.ts");
+        assert!(
+            nested.contains("    inner?: {\n      note?: NonNullable<string | null>;\n"),
+            "{nested}"
+        );
+        let paths = generated(&files, "msw/paths.ts");
+        for expected in [
+            format!(
+                "\"multipart/form-data\": {{\n{}",
+                named_body
+                    .replace("\n    ", "\n            ")
+                    .replacen("    ", "            ", 1)
+            ),
+            format!("\"multipart/mixed\": {ordered_body};\n"),
+            "\"multipart/mixed\": AsyncIterable<NonNullable<string | null>>;\n".to_owned(),
+        ] {
+            assert!(paths.contains(&expected), "{expected}\n{paths}");
+        }
+    }
+
+    #[test]
+    fn a_component_named_like_the_null_excluding_generic_is_aliased_where_a_request_part_drops_null()
+     {
+        let document = r#"
+openapi: 3.2.0
+info: { title: Shadowed generic, version: 1.0.0 }
+paths:
+  /pick:
+    post:
+      operationId: pick
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                choice: { $ref: '#/components/schemas/NonNullable' }
+      responses: { "204": { description: ok } }
+components:
+  schemas:
+    NonNullable: { type: [string, "null"], enum: [a, null] }
+"#;
+        let files = generate(document, MSW_CONFIG);
+        let handler = generated(&files, "msw/handlers/pick.ts");
+        let paths = generated(&files, "msw/paths.ts");
+        for (module, import) in [
+            (
+                &handler,
+                "import type { NonNullable as NonNullableBody } from \"../../types/components/nonnullable.js\";\n",
+            ),
+            (
+                &paths,
+                "import type { NonNullable as NonNullableBody } from \"../types/components/nonnullable.js\";\n",
+            ),
+        ] {
+            assert!(module.contains(import), "{module}");
+            assert!(
+                module.contains("choice?: NonNullable<NonNullableBody>;\n"),
+                "{module}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_repeated_text_request_part_whose_array_is_a_component_drops_null_through_the_component() {
+        // The item type is read through the component the module imports, never inlined from inside it.
+        let document = r#"
+openapi: 3.1.0
+info: { title: Repeated components, version: 1.0.0 }
+paths:
+  /upload:
+    post:
+      operationId: upload
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                refs: { $ref: '#/components/schemas/Refs' }
+                tags: { $ref: '#/components/schemas/Tags' }
+                notes: { $ref: '#/components/schemas/Notes' }
+                counts: { $ref: '#/components/schemas/Counts' }
+      responses: { "204": { description: ok } }
+components:
+  schemas:
+    Item: { type: [string, "null"] }
+    Refs: { type: array, items: { $ref: '#/components/schemas/Item' } }
+    Tags: { type: array, items: { type: [string, "null"] } }
+    # `Notes` and `Counts` admit `null` beside their arrays, and `null` has no index signature.
+    Notes: { type: [array, "null"], items: { type: [string, "null"] } }
+    Counts: { type: [array, "null"], items: { type: [integer, "null"] } }
+"#;
+        let files = generate(document, MSW_CONFIG);
+        for (path, components) in [
+            ("msw/handlers/upload.ts", "../../types/components"),
+            ("msw/paths.ts", "../types/components"),
+        ] {
+            let module = generated(&files, path);
+            assert!(
+                module.contains("refs?: NonNullable<NonNullable<Refs>[number]>[];\n")
+                    && module.contains("tags?: NonNullable<NonNullable<Tags>[number]>[];\n")
+                    && module.contains("notes?: NonNullable<NonNullable<Notes>[number]>[];\n")
+                    && module.contains("counts?: NonNullable<NonNullable<Counts>[number]>[];\n"),
+                "{module}"
+            );
+            assert!(
+                module.contains(&format!("import type {{ Counts }} from \"{components}/counts.js\";\nimport type {{ Notes }} from \"{components}/notes.js\";\nimport type {{ Refs }} from \"{components}/refs.js\";\nimport type {{ Tags }} from \"{components}/tags.js\";\n")),
+                "{module}"
+            );
+            assert!(!module.contains("Item"), "{module}");
+        }
     }
 }
