@@ -7829,6 +7829,10 @@ impl PrimitiveDomainProjector<'_> {
         bigint: &dyn Fn(&SchemaNode) -> bool,
     ) -> Option<HeaderText> {
         if let Some(items) = self.header_list_items(schema) {
+            // A list of lists has no `simple` spelling, so its text stays the string it is.
+            if self.header_list_items(items).is_some() {
+                return None;
+            }
             return Some(HeaderText {
                 items: Some(Box::new(
                     self.header_text(items, bigint).unwrap_or_default(),
@@ -7853,13 +7857,19 @@ impl PrimitiveDomainProjector<'_> {
         })
     }
 
-    /// The items schema of an array schema reached through `$ref`s, or `None` for anything else, a tuple included.
+    /// The items schema of an array schema reached through `$ref`s and single-branch compositions, or `None` for anything else, a tuple included.
     fn header_list_items<'a>(&'a self, schema: &'a SchemaNode) -> Option<&'a SchemaNode> {
         let mut current = schema;
         let mut seen = Vec::new();
         loop {
             match current {
                 SchemaNode::Array { items, .. } => return Some(items),
+                SchemaNode::AllOf { branches, .. }
+                | SchemaNode::AnyOf { branches, .. }
+                | SchemaNode::OneOf { branches, .. } => match branches.as_slice() {
+                    [branch] => current = branch,
+                    _ => return None,
+                },
                 SchemaNode::Ref { target, .. } => {
                     let index =
                         schema_index(&self.indices, &target.source_id, &target.json_pointer)?;

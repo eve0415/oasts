@@ -7665,12 +7665,21 @@ mod tests {
             "X-Null": { "schema": { "type": "null" } },
             "X-Tuple": { "schema": { "prefixItems": [{ "type": "number" }] } },
             "X-Listed": { "schema": { "$ref": "#/components/schemas/Listed" } },
-            "X-Loop": { "schema": { "$ref": "#/components/schemas/Loop" } }
+            "X-Loop": { "schema": { "$ref": "#/components/schemas/Loop" } },
+            "X-Nest": { "schema": { "type": "array", "items": { "type": "array", "items": { "type": "number" } } } },
+            "X-Rec": { "schema": { "$ref": "#/components/schemas/Rec" } },
+            "X-Wrapped": { "schema": { "allOf": [{ "$ref": "#/components/schemas/Numbers" }] } },
+            "X-Either": { "schema": { "anyOf": [{ "type": "array", "items": { "type": "number" } }] } },
+            "X-Both": { "schema": { "allOf": [
+                { "$ref": "#/components/schemas/Numbers" },
+                { "maxItems": 3 }
+            ] } }
         }));
         document["components"] = json!({ "schemas": {
             "Listed": { "$ref": "#/components/schemas/Numbers" },
             "Numbers": { "type": "array", "items": { "type": "number" } },
-            "Loop": { "$ref": "#/components/schemas/Loop" }
+            "Loop": { "$ref": "#/components/schemas/Loop" },
+            "Rec": { "type": "array", "items": { "$ref": "#/components/schemas/Rec" } }
         } });
         let (files, _) = compile(document);
         let content = operation(&files, "fetchthing");
@@ -7691,6 +7700,11 @@ mod tests {
             ("X-Tuple", ""),
             ("X-Listed", "{items:{number:true}}"),
             ("X-Loop", ""),
+            ("X-Nest", ""),
+            ("X-Rec", ""),
+            ("X-Wrapped", "{items:{number:true}}"),
+            ("X-Either", "{items:{number:true}}"),
+            ("X-Both", ""),
         ];
         let mut readings = readings;
         readings.sort();
