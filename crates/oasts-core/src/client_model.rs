@@ -2256,14 +2256,15 @@ const ENCODE_TAIL: &str = "every call with this body fails with outcome \"reques
 /// What the encoder does with a payload typed for another media type of the body, which a call can pass beside a media range because every `contentType` is then typed `string`: it refuses one that is not `shape`, the shape it reads parts from, and may send one that is.
 fn other_payload(shape: &str) -> String {
     format!(
-        "a payload typed for another of the body's media types fails with outcome \"request-encode\" unless it is {shape}, which may be sent"
+        "a payload typed for another of the body's media types fails with outcome \"request-encode\" unless it is {shape}, in which case it may be sent"
     )
 }
 
 /// The consequences that close a warning beside a media range: `own`, what every call passing this media type's own payload does, then what a payload typed for another media type does, `shape` the shape the encoder reads parts from.
+/// A semicolon sets them off from the reason before them, whose own clauses may run on with "and" and "since".
 fn beside_range(own: &str, shape: &str) -> String {
     format!(
-        ", so {own}, and since its contentType is typed string beside a media range, {}",
+        "; {own}, and since the call's contentType is typed string beside a media range, {}",
         other_payload(shape)
     )
 }
@@ -2526,7 +2527,7 @@ fn diagnose_positional_inhabitance(
         (Inhabitance::Refused(refusal), MemberChecks::Declared) => (
             CODE_POSITIONAL_BODY_UNSATISFIABLE,
             format!(
-                "{lead} no body the client can send satisfies its schema: {}, and request validation does not check this media type beside a media range, so every call that selects it with a payload of its type sends parts its schema refuses, and since its contentType is typed string there, {}",
+                "{lead} no body the client can send satisfies its schema: {}; request validation does not check this media type beside a media range, so every call that selects it with a payload of its type sends parts its schema refuses, and since the call's contentType is typed string there, {}",
                 refusal.text(),
                 other_payload(ARRAY_PAYLOAD)
             ),
@@ -18233,6 +18234,60 @@ mod tests {
     }
 
     #[test]
+    fn a_range_text_sets_the_outcomes_off_from_the_schema_reason_with_a_semicolon() {
+        // A reason may run on with its own "and" and "since" clauses, so the outcomes beside a range follow a semicolon, whatever the reason says.
+        let text = json!({ "contentType": "text/plain" });
+        let ranged = |content: Value| {
+            let mut content = content;
+            content["*/*"] = json!({ "schema": { "type": "string", "format": "binary" } });
+            content
+        };
+        let operations = [
+            (
+                "unsendable",
+                ranged(json!({ "multipart/mixed": {
+                    "schema": { "type": "array", "prefixItems": [{ "type": "string" }], "minItems": 3 },
+                    "prefixEncoding": [text]
+                } })),
+            ),
+            (
+                "nullSlot",
+                ranged(json!({ "multipart/mixed": {
+                    "schema": { "type": "array", "prefixItems": [{ "type": "null" }, { "type": "string" }] },
+                    "prefixEncoding": [text, text]
+                } })),
+            ),
+            (
+                "named",
+                ranged(json!({ "multipart/form-data": {
+                    "schema": { "type": "object", "required": ["a"], "properties": { "a": { "type": "null" } } }
+                } })),
+            ),
+        ];
+        let at = |id: &str, media: &str| format!("/paths/~1{id}/post/requestBody/content/{media}");
+        assert_eq!(
+            inhabitance_warnings(&operation_document(&operations)),
+            vec![
+                warning(
+                    CODE_MULTIPART_BODY_UNSENDABLE,
+                    &at("named", "multipart~1form-data"),
+                    "request body media 'multipart/form-data' requires part 'a', whose value admits only null, which the client never sends as a part; every call that selects this media type with a payload of its type fails with outcome \"request-encode\", and since the call's contentType is typed string beside a media range, a payload typed for another of the body's media types fails with outcome \"request-encode\" unless it is an object, in which case it may be sent",
+                ),
+                warning(
+                    CODE_MULTIPART_BODY_UNSENDABLE,
+                    &at("nullSlot", "multipart~1mixed"),
+                    "request body media 'multipart/mixed' is encoded by position but part 0 admits only null, which the client never sends as a part, and every body needs part 0 (one per prefixItems entry, each required here); every call that selects this media type with a payload of its type fails with outcome \"request-encode\", and since the call's contentType is typed string beside a media range, a payload typed for another of the body's media types fails with outcome \"request-encode\" unless it is an array, in which case it may be sent",
+                ),
+                warning(
+                    CODE_POSITIONAL_BODY_UNSATISFIABLE,
+                    &at("unsendable", "multipart~1mixed"),
+                    "request body media 'multipart/mixed' is encoded by position but no body the client can send satisfies its schema: it needs at least 3 parts (minItems), and the client sends at most 1, since no itemEncoding describes a later part; request validation does not check this media type beside a media range, so every call that selects it with a payload of its type sends parts its schema refuses, and since the call's contentType is typed string there, a payload typed for another of the body's media types fails with outcome \"request-encode\" unless it is an array, in which case it may be sent",
+                ),
+            ]
+        );
+    }
+
+    #[test]
     fn a_nested_body_or_a_stream_beside_a_media_range_warns_with_what_another_media_types_payload_does()
      {
         // Beside a media range every `contentType` is typed `string`, so a call can pass another media type's payload, which the encoder may send when it has the shape the top-level body's parts are read from: an array by position, an object by name, a `ReadableStream` or an iterable for a stream.
@@ -18293,12 +18348,12 @@ mod tests {
                 warning(
                     CODE_MULTIPART_BODY_UNSENDABLE,
                     &at("formStreamRange", "multipart~1form-data"),
-                    "request body media 'multipart/form-data' streams its parts by itemSchema but the part 'a' its items carry admits only null, which the client never sends as a part, and a multipart body carries at least one part (RFC 2046 §5.1.1), so every call that selects this media type with a payload of its type fails with outcome \"network\" once its stream is read, and since its contentType is typed string beside a media range, a payload typed for another of the body's media types fails with outcome \"request-encode\" unless it is a ReadableStream or an iterable other than a string, which may be sent",
+                    "request body media 'multipart/form-data' streams its parts by itemSchema but the part 'a' its items carry admits only null, which the client never sends as a part, and a multipart body carries at least one part (RFC 2046 §5.1.1); every call that selects this media type with a payload of its type fails with outcome \"network\" once its stream is read, and since the call's contentType is typed string beside a media range, a payload typed for another of the body's media types fails with outcome \"request-encode\" unless it is a ReadableStream or an iterable other than a string, in which case it may be sent",
                 ),
                 warning(
                     CODE_MULTIPART_BODY_UNSENDABLE,
                     &at("jsonStreamRange", "multipart~1mixed+json"),
-                    "request body media 'multipart/mixed+json' streams its parts by itemSchema but its item schema admits only null, which the client never sends as a part, and a multipart body carries at least one part (RFC 2046 §5.1.1), so every call that selects this media type with a payload of its type fails with outcome \"network\" once its stream is read, and since its contentType is typed string beside a media range, a payload typed for another of the body's media types fails with outcome \"request-encode\" unless it is a ReadableStream or an iterable other than a string, which may be sent",
+                    "request body media 'multipart/mixed+json' streams its parts by itemSchema but its item schema admits only null, which the client never sends as a part, and a multipart body carries at least one part (RFC 2046 §5.1.1); every call that selects this media type with a payload of its type fails with outcome \"network\" once its stream is read, and since the call's contentType is typed string beside a media range, a payload typed for another of the body's media types fails with outcome \"request-encode\" unless it is a ReadableStream or an iterable other than a string, in which case it may be sent",
                 ),
                 warning(
                     CODE_MULTIPART_BODY_UNSENDABLE,
@@ -18313,17 +18368,17 @@ mod tests {
                 warning(
                     CODE_MULTIPART_BODY_UNSENDABLE,
                     &at("namedRange", "multipart~1form-data/encoding/f"),
-                    "the nested 'multipart/form-data' body of multipart part 'f' requires part 'a', whose value admits only null, which the client never sends as a part, so every call that selects request body media 'multipart/form-data' with a payload of its type and sends part 'f' fails with outcome \"request-encode\", and since its contentType is typed string beside a media range, a payload typed for another of the body's media types fails with outcome \"request-encode\" unless it is an object, which may be sent",
+                    "the nested 'multipart/form-data' body of multipart part 'f' requires part 'a', whose value admits only null, which the client never sends as a part; every call that selects request body media 'multipart/form-data' with a payload of its type and sends part 'f' fails with outcome \"request-encode\", and since the call's contentType is typed string beside a media range, a payload typed for another of the body's media types fails with outcome \"request-encode\" unless it is an object, in which case it may be sent",
                 ),
                 warning(
                     CODE_MULTIPART_BODY_UNSENDABLE,
                     &at("namedRange", "multipart~1form-data/encoding/n"),
-                    "the nested 'multipart/mixed' body of multipart part 'n' is encoded by position but part 0 admits only null, which the client never sends as a part, and every nested body needs part 0 (one per prefixItems entry, each required here), so every call that selects request body media 'multipart/form-data' with a payload of its type and sends part 'n' fails with outcome \"request-encode\", and since its contentType is typed string beside a media range, a payload typed for another of the body's media types fails with outcome \"request-encode\" unless it is an object, which may be sent",
+                    "the nested 'multipart/mixed' body of multipart part 'n' is encoded by position but part 0 admits only null, which the client never sends as a part, and every nested body needs part 0 (one per prefixItems entry, each required here); every call that selects request body media 'multipart/form-data' with a payload of its type and sends part 'n' fails with outcome \"request-encode\", and since the call's contentType is typed string beside a media range, a payload typed for another of the body's media types fails with outcome \"request-encode\" unless it is an object, in which case it may be sent",
                 ),
                 warning(
                     CODE_MULTIPART_BODY_UNSENDABLE,
                     &at("neverRange", "multipart~1mixed"),
-                    "request body media 'multipart/mixed' streams its parts by itemSchema but its item schema admits no part, and a multipart body carries at least one part (RFC 2046 §5.1.1), so every call that selects this media type with a payload of its type fails with outcome \"network\" once its stream is read, and since its contentType is typed string beside a media range, a payload typed for another of the body's media types fails with outcome \"request-encode\" unless it is a ReadableStream or an iterable other than a string, which may be sent",
+                    "request body media 'multipart/mixed' streams its parts by itemSchema but its item schema admits no part, and a multipart body carries at least one part (RFC 2046 §5.1.1); every call that selects this media type with a payload of its type fails with outcome \"network\" once its stream is read, and since the call's contentType is typed string beside a media range, a payload typed for another of the body's media types fails with outcome \"request-encode\" unless it is a ReadableStream or an iterable other than a string, in which case it may be sent",
                 ),
                 warning(
                     CODE_MULTIPART_BODY_UNSENDABLE,
@@ -18343,12 +18398,12 @@ mod tests {
                 warning(
                     CODE_MULTIPART_BODY_UNSENDABLE,
                     &at("positionalRange", "multipart~1mixed/prefixEncoding/0"),
-                    "the nested 'multipart/mixed' body of multipart part 0 is encoded by position but part 0 admits only null, which the client never sends as a part, and every nested body needs part 0 (one per prefixItems entry, each required here), so every call that selects request body media 'multipart/mixed' with a payload of its type and sends part 0 fails with outcome \"request-encode\", and since its contentType is typed string beside a media range, a payload typed for another of the body's media types fails with outcome \"request-encode\" unless it is an array, which may be sent",
+                    "the nested 'multipart/mixed' body of multipart part 0 is encoded by position but part 0 admits only null, which the client never sends as a part, and every nested body needs part 0 (one per prefixItems entry, each required here); every call that selects request body media 'multipart/mixed' with a payload of its type and sends part 0 fails with outcome \"request-encode\", and since the call's contentType is typed string beside a media range, a payload typed for another of the body's media types fails with outcome \"request-encode\" unless it is an array, in which case it may be sent",
                 ),
                 warning(
                     CODE_MULTIPART_BODY_UNSENDABLE,
                     &at("positionalRange", "multipart~1mixed/prefixEncoding/1"),
-                    "the nested 'multipart/form-data' body of multipart part 1 requires part 'a', whose value admits only null, which the client never sends as a part, so every call that selects request body media 'multipart/mixed' with a payload of its type and sends part 1 fails with outcome \"request-encode\", and since its contentType is typed string beside a media range, a payload typed for another of the body's media types fails with outcome \"request-encode\" unless it is an array, which may be sent",
+                    "the nested 'multipart/form-data' body of multipart part 1 requires part 'a', whose value admits only null, which the client never sends as a part; every call that selects request body media 'multipart/mixed' with a payload of its type and sends part 1 fails with outcome \"request-encode\", and since the call's contentType is typed string beside a media range, a payload typed for another of the body's media types fails with outcome \"request-encode\" unless it is an array, in which case it may be sent",
                 ),
                 warning(
                     CODE_POSITIONAL_BODY_UNSATISFIABLE,
@@ -18363,7 +18418,7 @@ mod tests {
                 warning(
                     CODE_MULTIPART_BODY_UNSENDABLE,
                     &at("streamRange", "multipart~1mixed"),
-                    "request body media 'multipart/mixed' streams its parts by itemSchema but its item schema admits only null, which the client never sends as a part, and a multipart body carries at least one part (RFC 2046 §5.1.1), so every call that selects this media type with a payload of its type fails with outcome \"network\" once its stream is read, and since its contentType is typed string beside a media range, a payload typed for another of the body's media types fails with outcome \"request-encode\" unless it is a ReadableStream or an iterable other than a string, which may be sent",
+                    "request body media 'multipart/mixed' streams its parts by itemSchema but its item schema admits only null, which the client never sends as a part, and a multipart body carries at least one part (RFC 2046 §5.1.1); every call that selects this media type with a payload of its type fails with outcome \"network\" once its stream is read, and since the call's contentType is typed string beside a media range, a payload typed for another of the body's media types fails with outcome \"request-encode\" unless it is a ReadableStream or an iterable other than a string, in which case it may be sent",
                 ),
             ]
         );
@@ -18494,17 +18549,17 @@ mod tests {
         let named_lead = "request body media 'multipart/form-data' requires part 'a',";
         let other = |shape: &str| {
             format!(
-                "a payload typed for another of the body's media types fails with outcome \"request-encode\" unless it is {shape}, which may be sent"
+                "a payload typed for another of the body's media types fails with outcome \"request-encode\" unless it is {shape}, in which case it may be sent"
             )
         };
         let range_encode = |shape: &str| {
             format!(
-                "every call that selects this media type with a payload of its type fails with outcome \"request-encode\", and since its contentType is typed string beside a media range, {}",
+                "; every call that selects this media type with a payload of its type fails with outcome \"request-encode\", and since the call's contentType is typed string beside a media range, {}",
                 other(shape)
             )
         };
         let range_refused = format!(
-            "and request validation does not check this media type beside a media range, so every call that selects it with a payload of its type sends parts its schema refuses, and since its contentType is typed string there, {}",
+            "; request validation does not check this media type beside a media range, so every call that selects it with a payload of its type sends parts its schema refuses, and since the call's contentType is typed string there, {}",
             other("an array")
         );
         // Each shape's code and message beside `application/json`, then beside a range.
@@ -18517,7 +18572,7 @@ mod tests {
                 ),
                 CODE_POSITIONAL_BODY_UNSATISFIABLE,
                 format!(
-                    "{mixed_lead} no body the client can send satisfies its schema: it needs at least 4 parts (minItems) and takes at most 2 (maxItems), {range_refused}"
+                    "{mixed_lead} no body the client can send satisfies its schema: it needs at least 4 parts (minItems) and takes at most 2 (maxItems){range_refused}"
                 ),
             ),
             (
@@ -18528,7 +18583,7 @@ mod tests {
                 ),
                 CODE_MULTIPART_BODY_UNSENDABLE,
                 format!(
-                    "{mixed_lead} part 0 admits only null, which the client never sends as a part, and every body needs part 0 (one per prefixItems entry, each required here), so {}",
+                    "{mixed_lead} part 0 admits only null, which the client never sends as a part, and every body needs part 0 (one per prefixItems entry, each required here){}",
                     range_encode("an array")
                 ),
             ),
@@ -18540,7 +18595,7 @@ mod tests {
                 ),
                 CODE_MULTIPART_BODY_UNSENDABLE,
                 format!(
-                    "{mixed_lead} part 1 admits only null, which the client never sends as a part, and every body needs part 1 (minItems), so {}",
+                    "{mixed_lead} part 1 admits only null, which the client never sends as a part, and every body needs part 1 (minItems){}",
                     range_encode("an array")
                 ),
             ),
@@ -18552,7 +18607,7 @@ mod tests {
                 ),
                 CODE_MULTIPART_BODY_UNSENDABLE,
                 format!(
-                    "{mixed_lead} part 0 admits only null, which the client never sends as a part, and every body needs part 0 (one per prefixItems entry, each required here), so {}",
+                    "{mixed_lead} part 0 admits only null, which the client never sends as a part, and every body needs part 0 (one per prefixItems entry, each required here){}",
                     range_encode("an array")
                 ),
             ),
@@ -18564,7 +18619,7 @@ mod tests {
                 ),
                 CODE_MULTIPART_BODY_UNSENDABLE,
                 format!(
-                    "{mixed_lead} part 0 admits no value other than null, which the client never sends as a part, and every body needs part 0 (one per prefixItems entry, each required here), so {}",
+                    "{mixed_lead} part 0 admits no value other than null, which the client never sends as a part, and every body needs part 0 (one per prefixItems entry, each required here){}",
                     range_encode("an array")
                 ),
             ),
@@ -18576,7 +18631,7 @@ mod tests {
                 ),
                 CODE_MULTIPART_BODY_UNSENDABLE,
                 format!(
-                    "{mixed_lead} its schema admits no part, and a multipart body carries at least one part (RFC 2046 §5.1.1), so {}",
+                    "{mixed_lead} its schema admits no part, and a multipart body carries at least one part (RFC 2046 §5.1.1){}",
                     range_encode("an array")
                 ),
             ),
@@ -18589,7 +18644,7 @@ mod tests {
                 CODE_MULTIPART_BODY_UNSENDABLE,
                 // Unchecked, the slot is typed `never`, so no payload of the media type's own type type-checks.
                 format!(
-                    "{mixed_lead} part 0 admits no value, and every body needs part 0 (one per prefixItems entry, each required here), so {}",
+                    "{mixed_lead} part 0 admits no value, and every body needs part 0 (one per prefixItems entry, each required here){}",
                     range_encode("an array")
                 ),
             ),
@@ -18601,7 +18656,7 @@ mod tests {
                 ),
                 CODE_MULTIPART_BODY_UNSENDABLE,
                 format!(
-                    "{named_lead} whose value admits only null, which the client never sends as a part, so {}",
+                    "{named_lead} whose value admits only null, which the client never sends as a part{}",
                     range_encode("an object")
                 ),
             ),
@@ -18613,7 +18668,7 @@ mod tests {
                 ),
                 CODE_MULTIPART_BODY_UNSENDABLE,
                 format!(
-                    "{named_lead} whose schema admits no value other than null, which the client never sends as a part, so {}",
+                    "{named_lead} whose schema admits no value other than null, which the client never sends as a part{}",
                     range_encode("an object")
                 ),
             ),
