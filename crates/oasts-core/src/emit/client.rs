@@ -16460,6 +16460,80 @@ mod tests {
         );
     }
 
+    /// An OpenAPI 3.2 response part admitting a scalar and an object whose Encoding Object lists a `text/*` media type beside one that is not text decodes each listed media as its request sends it, the text ones by the scalar of the text side and `application/json` admitted beside the list, by name, by position and streamed.
+    #[test]
+    fn a_mixed_response_part_listing_text_and_other_media_is_decoded_per_media() {
+        let mixed = || json!({ "$ref": "#/components/schemas/Mixed" });
+        let listed = |content_type: &str| json!({ "contentType": content_type });
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": {
+                "/named": { "get": {
+                    "operationId": "named",
+                    "responses": { "200": { "description": "ok", "content": { "multipart/form-data": {
+                        "schema": { "type": "object", "properties": {
+                            "textImage": mixed(),
+                            "textJsonImage": mixed(),
+                            "textRangeImage": mixed()
+                        } },
+                        "encoding": {
+                            "textImage": listed("text/plain, image/png"),
+                            "textJsonImage": listed("text/plain, application/json, image/png"),
+                            "textRangeImage": listed("text/*, image/png")
+                        }
+                    } } } }
+                } },
+                "/positional": { "get": {
+                    "operationId": "positional",
+                    "responses": { "200": { "description": "ok", "content": { "multipart/mixed": {
+                        "schema": { "type": "array", "prefixItems": [mixed(), mixed()] },
+                        "prefixEncoding": [listed("text/plain, image/png"), listed("text/*, image/png")]
+                    } } } }
+                } },
+                "/stream": { "get": {
+                    "operationId": "stream",
+                    "responses": { "200": { "description": "ok", "content": { "multipart/mixed": {
+                        "itemSchema": mixed(),
+                        "itemEncoding": listed("text/plain, application/json, image/png")
+                    } } } }
+                } }
+            },
+            "components": { "schemas": {
+                "Mixed": { "anyOf": [
+                    { "type": "integer" },
+                    { "type": "object", "properties": { "a": { "type": "integer" } } }
+                ] }
+            } }
+        });
+        let (files, diagnostics) = emit_validation_files(&document, false, false, "off");
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let text_image = "admitted: [\"text/plain\", \"image/png\", \"application/json\"], payloads: [\"text\", \"text\", \"json\"], scalar: \"number\"";
+        let text_json_image = "admitted: [\"text/plain\", \"application/json\", \"image/png\"], payloads: [\"text\", \"json\", \"text\"], scalar: \"number\"";
+        let text_range_image = "admitted: [\"text/*\", \"image/png\", \"application/json\"], payloads: [\"text\", \"text\", \"json\"], scalar: \"number\"";
+        let named = operation_file(&files, "named");
+        assert!(
+            named.contains(&format!(
+                "plan: {{ parts: [{{ name: \"textImage\", payload: \"selected\", {text_image}, repeated: false }}, {{ name: \"textJsonImage\", payload: \"selected\", {text_json_image}, repeated: false }}, {{ name: \"textRangeImage\", payload: \"selected\", {text_range_image}, repeated: false }}], additional: {{ payload: \"wire\", repeated: false }} }}"
+            )),
+            "{named}"
+        );
+        let positional = operation_file(&files, "positional");
+        assert!(
+            positional.contains(&format!(
+                "plan: {{ prefix: [{{ naming: {{ kind: \"unnamed\" }}, payload: \"selected\", {text_image} }}, {{ naming: {{ kind: \"unnamed\" }}, payload: \"selected\", {text_range_image} }}], rest: {{ naming: {{ kind: \"unnamed\" }}, payload: \"wire\" }}, required: 2 }}"
+            )),
+            "{positional}"
+        );
+        let stream = operation_file(&files, "stream");
+        assert!(
+            stream.contains(&format!(
+                "plan: {{ slot: {{ naming: {{ kind: \"unnamed\" }}, payload: \"selected\", {text_json_image} }}, limit: 67108864 }}"
+            )),
+            "{stream}"
+        );
+    }
+
     #[test]
     fn scalar_part_kinds_follow_openapi_3_0_nullable_and_leave_bytes_alone() {
         let response = scalar_part_response_document(

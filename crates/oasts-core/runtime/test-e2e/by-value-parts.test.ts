@@ -123,7 +123,21 @@ const STREAM_PATH = `
               itemSchema:
                 $ref: '#/components/schemas/Obj'
               itemEncoding:
-                contentType: text/plain`;
+                contentType: text/plain
+  /stream-listed:
+    get:
+      operationId: streamListed
+      responses:
+        '200':
+          description: Streamed numbers and objects listed under text and image media.
+          content:
+            multipart/mixed:
+              itemSchema:
+                anyOf:
+                  - type: integer
+                  - $ref: '#/components/schemas/Obj'
+              itemEncoding:
+                contentType: text/plain, image/png`;
 
 function document(version: Version): string {
   return `openapi: ${OPENAPI_VERSION[version]}
@@ -202,6 +216,8 @@ type StreamOperations = {
   readonly streamPartsHandler: ExportedFunction;
   readonly streamMeta: ExportedFunction;
   readonly streamMetaHandler: ExportedFunction;
+  readonly streamListed: ExportedFunction;
+  readonly streamListedHandler: ExportedFunction;
 };
 
 const harness = createScriptedServer();
@@ -303,6 +319,14 @@ before(async () => {
               streamMetaHandler: requiredFunction(
                 await load(`v${version}/generated-msw/msw/handlers/streammeta.ts`),
                 "streamMetaHandler",
+              ),
+              streamListed: requiredFunction(
+                await load(`${client}/streamlisted.ts`),
+                "streamListed",
+              ),
+              streamListedHandler: requiredFunction(
+                await load(`v${version}/generated-msw/msw/handlers/streamlisted.ts`),
+                "streamListedHandler",
               ),
             }
           : undefined,
@@ -708,6 +732,40 @@ test("3.2: a multipart stream of objects declared text/plain is sent by MSW as a
   assert.deepEqual(items, [{ a: 1 }, { a: 2 }]);
   assert.match(raw, /content-type: application\/json\r\n\r\n\{"a":1\}\r\n/iu);
   assert.doesNotMatch(raw, /text\/plain/iu);
+});
+
+test("3.2: a multipart stream listing text and image media reaches the client as MSW sends each part", async () => {
+  const { createTransport } = operationsFor("3.2");
+  const { streamListed, streamListedHandler } = streamOperations();
+  const handler = streamListedHandler(
+    (input: unknown) =>
+      requiredFunction(
+        input,
+        "respond",
+      )({
+        match: 200,
+        status: 200,
+        contentType: "multipart/mixed",
+        body: [
+          { contentType: "image/png", body: 5 },
+          { contentType: "application/json", body: { a: 1 } },
+        ],
+      }),
+    { baseUrl: MSW_BASE },
+  );
+
+  const served = serve(handler);
+  const result = requiredRecord(
+    await streamListed(createTransport({ baseUrl: MSW_BASE, fetch: served }), {}),
+    "streamListed result",
+  );
+  assert.equal(result.outcome, 200);
+  const items = await streamedItems(result.data);
+  const raw = await (await served(new Request(`${MSW_BASE}/stream-listed`))).text();
+
+  assert.deepEqual(items, [5, { a: 1 }]);
+  assert.match(raw, /content-type: image\/png\r\n\r\n5\r\n/iu);
+  assert.match(raw, /content-type: application\/json\r\n\r\n\{"a":1\}\r\n/iu);
 });
 
 for (const version of VERSIONS) {

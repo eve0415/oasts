@@ -3216,32 +3216,18 @@ fn field_plan(
             PartForms::Other,
         )
     } else {
-        let (part_media, encoding_source) = content_field_parts(
+        let SentPartMedia {
+            media: part_media,
+            json_aliases,
+            forms,
+            encoding_source,
+        } = sent_part_media(
             schema,
             encoding,
             media.oas_version,
-            framing,
-            position,
+            (position, framing),
             projector,
         );
-        let forms = if multipart {
-            content_part_forms(
-                part_schema(schema, position, projector),
-                &part_media,
-                projector,
-            )
-        } else {
-            PartForms::Other
-        };
-        let (part_media, json_aliases) = match text_media_outcome(forms, &part_media) {
-            TextMediaOutcome::ObjectOnly { .. } | TextMediaOutcome::Dropped { .. } => {
-                without_text_media(part_media)
-            }
-            TextMediaOutcome::MixedListed { .. } => (with_json_media(part_media), Vec::new()),
-            TextMediaOutcome::Unaffected | TextMediaOutcome::MixedByValue { .. } => {
-                (part_media, Vec::new())
-            }
-        };
         if let Some(text) = by_value_text_media(forms, &part_media) {
             // Its sender never selects the media and never sends bytes, so it is never wrapped and carries no filename.
             (
@@ -3268,9 +3254,7 @@ fn field_plan(
             let filename = part_media.payloads.contains(&PayloadKind::Binary);
             let all_concrete = part_media.all_concrete;
             // A caller selecting a text media type for a part that also admits objects or arrays passes a value with a text form.
-            let text_arms = if matches!(forms, PartForms::Mixed { .. })
-                && part_media.values.iter().any(|value| is_text_media(value))
-            {
+            let text_arms = if takes_text_form_per_media(forms, &part_media) {
                 TextArmValue::TextForm
             } else {
                 TextArmValue::Schema
@@ -3499,6 +3483,49 @@ fn text_media_outcome(forms: PartForms, media: &PartMediaPlan) -> TextMediaOutco
             TextMediaOutcome::MixedListed { text }
         }
         PartForms::Mixed { .. } | PartForms::Other => TextMediaOutcome::Unaffected,
+    }
+}
+
+/// The media a request sends a content-serialized field under, as `sent_part_media` plans them.
+struct SentPartMedia {
+    /// The media `content_field_parts` planned, with the `text/*` media types the objects and arrays of a part cannot take dropped, or `application/json` admitted beside them (`text_media_outcome`).
+    media: PartMediaPlan,
+    /// The dropped `text/*` media types, which the receiving side still admits as JSON.
+    json_aliases: Vec<String>,
+    /// The forms the part's value admits (`content_part_forms`), `PartForms::Other` for a urlencoded field.
+    forms: PartForms,
+    /// The Encoding Object the media were declared by.
+    encoding_source: Option<SourceRef>,
+}
+
+/// The media a field or part is sent under (`SentPartMedia`), the one plan its request, the MSW handlers reading the same plan, and a response part decoding a mixed part's list (`listed_mixed_response_media`) all take.
+fn sent_part_media(
+    schema: &SchemaNode,
+    encoding: Option<&EncodingObject>,
+    version: OasVersion,
+    part: (PartPosition, FieldFraming),
+    projector: &PrimitiveDomainProjector<'_>,
+) -> SentPartMedia {
+    let (position, framing) = part;
+    let (media, encoding_source) =
+        content_field_parts(schema, encoding, version, framing, position, projector);
+    let forms = if framing == FieldFraming::Urlencoded {
+        PartForms::Other
+    } else {
+        content_part_forms(part_schema(schema, position, projector), &media, projector)
+    };
+    let (media, json_aliases) = match text_media_outcome(forms, &media) {
+        TextMediaOutcome::ObjectOnly { .. } | TextMediaOutcome::Dropped { .. } => {
+            without_text_media(media)
+        }
+        TextMediaOutcome::MixedListed { .. } => (with_json_media(media), Vec::new()),
+        TextMediaOutcome::Unaffected | TextMediaOutcome::MixedByValue { .. } => (media, Vec::new()),
+    };
+    SentPartMedia {
+        media,
+        json_aliases,
+        forms,
+        encoding_source,
     }
 }
 
@@ -4749,7 +4776,16 @@ fn multipart_response_shape(
     let selected = match (by_value_response_media(forms, declared), declared) {
         (Some(selected), _) if !whole_bytes => selected,
         (_, Some(declared)) if !whole_bytes => {
-            per_media_response_payloads(part, declared, (position, framing), &unframed, projector)
+            listed_mixed_response_media(schema, encoding, version, (position, framing), projector)
+                .unwrap_or_else(|| {
+                    per_media_response_payloads(
+                        part,
+                        declared,
+                        (position, framing),
+                        &unframed,
+                        projector,
+                    )
+                })
         }
         _ => Vec::new(),
     };
@@ -4834,6 +4870,27 @@ fn by_value_response_media(
     };
     selected.push((JSON_PART_MEDIA.to_owned(), PayloadKind::Json));
     Some(selected)
+}
+
+/// The media a received part admitting both a text form and an object or an array decodes by where its Encoding Object lists a `text/*` media type beside one that is not text, which `by_value_response_media` declines: exactly the media its request twin is sent under (`sent_part_media`), each text one converting by the part's text-side scalar and each JSON one parsing, `application/json` among them wherever the request side admits it beside the list, so a part the MSW handlers send under any other Content-Type is refused.
+/// `None` for any other part, for one that lists no `text/*` media type, which keeps the payload each media takes (`per_media_response_payloads`), and where the request side sends the part as bytes, which leaves its forms unmixed.
+fn listed_mixed_response_media(
+    schema: &SchemaNode,
+    encoding: Option<&EncodingObject>,
+    version: OasVersion,
+    part: (PartPosition, FieldFraming),
+    projector: &PrimitiveDomainProjector<'_>,
+) -> Option<Vec<(String, PayloadKind)>> {
+    let SentPartMedia { media, forms, .. } =
+        sent_part_media(schema, encoding, version, part, projector);
+    (takes_text_form_per_media(forms, &media) && by_value_text_media(forms, &media).is_none())
+        .then(|| media.values.into_iter().zip(media.payloads).collect())
+}
+
+/// Whether a part admitting both a text form and an object or an array lists a `text/*` media type among the media it is sent under, each of which then takes its own payload: a text media only a value with a text form, carrying the scalar of that side, and JSON an object or an array.
+fn takes_text_form_per_media(forms: PartForms, media: &PartMediaPlan) -> bool {
+    matches!(forms, PartForms::Mixed { .. })
+        && media.values.iter().any(|value| is_text_media(value))
 }
 
 /// The payload each declared media type of a part decodes to, when the part decodes by the media it arrives under, and nothing otherwise.
@@ -22706,6 +22763,94 @@ mod tests {
                 "{version}"
             );
         }
+    }
+
+    /// A 3.2 response part admitting a scalar and an object whose Encoding Object lists a media type that is neither text nor JSON, or declares a range, decodes by exactly the media its request is sent under: each text one by the scalar of its text side, each JSON one as JSON, and `application/json` admitted where the request side admits it beside the list.
+    /// A part admitting only objects keeps decoding as JSON under every listed media.
+    #[test]
+    fn a_mixed_response_part_listing_media_decodes_them_as_its_request_sends_them() {
+        let obj = || json!({ "$ref": "#/components/schemas/Obj" });
+        let mixed = || json!({ "anyOf": [{ "type": "integer" }, obj()] });
+        let document = form_parts_document(
+            "3.2.0",
+            json!({
+                "textImage": mixed(),
+                "textJsonImage": mixed(),
+                "textRangeImage": mixed(),
+                "imageRange": mixed(),
+                "jsonImage": mixed(),
+                "objectTextImage": obj(),
+                "textFramed": mixed()
+            }),
+            json!({
+                "textImage": { "contentType": "text/plain, image/png" },
+                "textJsonImage": { "contentType": "text/plain, application/json, image/png" },
+                "textRangeImage": { "contentType": "text/*, image/png" },
+                "imageRange": { "contentType": "image/*" },
+                "jsonImage": { "contentType": "application/json, image/png" },
+                "objectTextImage": { "contentType": "text/plain, image/png" },
+                "textFramed": { "contentType": "text/plain, multipart/mixed" }
+            }),
+        );
+        let (requests, responses, _) = form_part_plans(&document);
+        let sent = requests
+            .iter()
+            .map(|(name, field)| format!("{name}: {}", sent_summary(field)))
+            .collect::<Vec<_>>();
+        let received = responses
+            .iter()
+            .map(|(name, shape)| format!("{name}: {}", received_summary(shape)))
+            .collect::<Vec<_>>();
+        let per_media = " wrapped=true upload=false scalar=Some(Number)";
+        assert_eq!(
+            sent,
+            [
+                "imageRange: [\"image/*\"] [Text] wrapped=true upload=false scalar=None".to_owned(),
+                "jsonImage: [\"application/json\", \"image/png\"] [Json, Text] wrapped=true upload=false scalar=None".to_owned(),
+                "objectTextImage: [\"image/png\"] [Json] wrapped=false upload=false scalar=None json_aliases=[\"text/plain\"]".to_owned(),
+                format!("textFramed: [\"text/plain\", \"multipart/mixed\", \"application/json\"] [Text, Text, Json]{per_media} caller_boundary=[false, true, false] text_arms=TextForm"),
+                format!("textImage: [\"text/plain\", \"image/png\", \"application/json\"] [Text, Text, Json]{per_media} text_arms=TextForm"),
+                format!("textJsonImage: [\"text/plain\", \"application/json\", \"image/png\"] [Text, Json, Text]{per_media} text_arms=TextForm"),
+                format!("textRangeImage: [\"text/*\", \"image/png\", \"application/json\"] [Text, Text, Json]{per_media} text_arms=TextForm"),
+            ]
+        );
+        let selected = |arms: &str| format!("selected [{arms}] scalar=Some(Number) decoded=Schema");
+        assert_eq!(
+            received,
+            [
+                // A part listing no `text/*` media type keeps the payload each media takes, as its request side does.
+                "imageRange: text [] scalar=None decoded=Schema".to_owned(),
+                format!(
+                    "jsonImage: {}",
+                    selected("(\"application/json\", Json), (\"image/png\", Text)")
+                ),
+                "objectTextImage: json [] scalar=None decoded=Schema".to_owned(),
+                format!(
+                    "textFramed: {}",
+                    selected(
+                        "(\"text/plain\", Text), (\"multipart/mixed\", Text), (\"application/json\", Json)"
+                    )
+                ),
+                format!(
+                    "textImage: {}",
+                    selected(
+                        "(\"text/plain\", Text), (\"image/png\", Text), (\"application/json\", Json)"
+                    )
+                ),
+                format!(
+                    "textJsonImage: {}",
+                    selected(
+                        "(\"text/plain\", Text), (\"application/json\", Json), (\"image/png\", Text)"
+                    )
+                ),
+                format!(
+                    "textRangeImage: {}",
+                    selected(
+                        "(\"text/*\", Text), (\"image/png\", Text), (\"application/json\", Json)"
+                    )
+                ),
+            ]
+        );
     }
 
     #[test]
