@@ -19917,8 +19917,15 @@ mod tests {
             shapes[..4],
             [
                 (MultipartResponsePayload::Selected, mixed_arms.clone()),
-                // A string schema, a list of byte media alone and a list of text media alone each keep one decoding.
-                (MultipartResponsePayload::Text, vec![]),
+                // A string schema listing JSON decodes by its media too, each arm taking the payload the request side sends a string under, so its byte media is text; a list of byte media alone and a list of text media alone each keep one decoding.
+                (
+                    MultipartResponsePayload::Selected,
+                    vec![
+                        ("text/plain".to_owned(), PayloadKind::Text),
+                        ("image/png".to_owned(), PayloadKind::Text),
+                        ("application/json".to_owned(), PayloadKind::Json),
+                    ]
+                ),
                 (MultipartResponsePayload::Binary, vec![]),
                 (MultipartResponsePayload::Wire, vec![]),
             ]

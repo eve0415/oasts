@@ -7545,23 +7545,22 @@ mod operation_pair_tests {
                 } } }
             })
         };
-        for content_type in ["text/plain, image/png"] {
-            let (_files, diagnostics, has_errors) = compile_document(
-                streamed(
-                    json!({ "type": "string", "format": "date-time" }),
-                    content_type,
-                ),
-                date_mode,
-            );
-            assert!(has_errors, "{content_type}: {diagnostics:#?}");
-            assert_eq!(
-                refused(&diagnostics),
-                [
-                    "response '200' entry 'multipart/mixed' applies a date/time transform, but its payload is the stream of items its parts decode to rather than the shape its schema renders, and no emitted codec converts that stream of items; set the representation back to string"
-                ],
-                "{content_type}: {diagnostics:#?}"
-            );
-        }
+        // A string part listing a byte media decodes it as text, which is not how that media writes it.
+        let (_files, diagnostics, has_errors) = compile_document(
+            streamed(
+                json!({ "type": "string", "format": "date-time" }),
+                "text/plain, image/png",
+            ),
+            date_mode,
+        );
+        assert!(has_errors, "{diagnostics:#?}");
+        assert_eq!(
+            refused(&diagnostics),
+            [
+                "response '200' entry 'multipart/mixed' applies a date/time transform, but its payload is the stream of items its parts decode to rather than the shape its schema renders, and no emitted codec converts that stream of items; set the representation back to string"
+            ],
+            "{diagnostics:#?}"
+        );
         // A part listing JSON and text decodes each under its own media (§4.15.4.1), so it is checked and converted as a single media is.
         for content_type in [
             "application/json",
