@@ -786,8 +786,8 @@ pub(crate) fn may_name_security_scheme(
         .is_some_and(|kind| SECURITY_SCHEME_TYPES.contains(&kind))
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-enum WalkContext {
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub(crate) enum WalkContext {
     Schema,
     NonSchema,
     /// An Example Object: walked as any other OpenAPI object, except that its example fields hold data, which may look like a `$ref` without being one.
@@ -3566,7 +3566,7 @@ pub(crate) fn append_pointer_index(pointer: &str, index: usize) -> String {
     append_pointer(pointer, index.format_into(&mut NumBuffer::new()))
 }
 
-fn array_child_context(context: WalkContext) -> WalkContext {
+pub(crate) fn array_child_context(context: WalkContext) -> WalkContext {
     match context {
         WalkContext::Schema | WalkContext::SchemaArray => WalkContext::Schema,
         WalkContext::NonSchema
@@ -3585,7 +3585,7 @@ fn reads_item_schema(entry_version: Option<OasVersion>) -> bool {
     entry_version.is_some_and(|version| version >= OasVersion::V3_2)
 }
 
-fn child_context(
+pub(crate) fn child_context(
     context: WalkContext,
     pointer: &str,
     name: &str,

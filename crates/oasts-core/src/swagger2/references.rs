@@ -9,8 +9,8 @@ use super::parameters::{decoded_tokens, is_method};
 use super::pointer_map::Mode;
 use super::schema::{FileFormat, SchemaMember, schema_member};
 use crate::loader::{
-    evaluate_pointer, percent_decode, push_pointer_index, push_pointer_token,
-    unescape_pointer_token_borrowed,
+    WalkContext, array_child_context, child_context, evaluate_pointer, percent_decode,
+    push_pointer_index, push_pointer_token, unescape_pointer_token_borrowed,
 };
 
 impl<'doc> Converter<'doc> {
@@ -152,7 +152,7 @@ fn descend_from(root: &Map<String, Value>, pointer: &str) -> Option<Descent> {
             ),
         };
         let extension = token.starts_with("x-");
-        let copied = matches!(next, Some(Position::NonSchema | Position::NonSchemaMap));
+        let copied = matches!(next, Some(Position::Written(_)));
         if next.is_none() || (extension && copied) {
             return Some(Descent {
                 position: next,
@@ -279,10 +279,8 @@ pub(super) enum Position {
     CopiedSchema,
     CopiedSchemaMap,
     CopiedSchemaArray,
-    /// An object the converter copies as written, which the loader reads as an OpenAPI object.
-    NonSchema,
-    /// A map of such objects keyed by names the document chooses.
-    NonSchemaMap,
+    /// A node the converter copies as written that is no schema, which the loader reads in this context of its own walk.
+    Written(WalkContext),
     Document,
     Paths,
     PathItem,
@@ -431,7 +429,7 @@ impl<'doc> Scan<'doc> {
     }
 }
 
-/// The position a same-document target is read at, where its reference stands at `referring`: what the converter builds there, or, for a target it keeps in its 2.0 shape, what the loader walks.
+/// The position a same-document target is read at, where its reference stands at `referring`: what the converter builds there, or, for a target it keeps in its 2.0 shape, what the loader walks from the context the converted referrer stands in.
 fn target_position(
     root: &Map<String, Value>,
     referring: Position,
@@ -444,13 +442,40 @@ fn target_position(
             Position::Schema
         }
         Position::Schema | Position::CopiedSchema => Position::CopiedSchema,
-        Position::PathItem if at == Some(Position::PathItem) => Position::PathItem,
         // A response with a schema is inlined where it is referred to, converted.
         Position::Response if at == Some(Position::Response) || response_has_schema(root, node) => {
             Position::Response
         }
-        Position::PathItem | Position::Response => Position::NonSchema,
+        // A parameter the converter does not write in a place of its own is converted where it is referred to.
+        Position::Parameter => Position::Parameter,
+        referring if at == Some(referring) => referring,
+        Position::Paths
+        | Position::Responses
+        | Position::RootResponses
+        | Position::RootParameters
+        | Position::Headers => NON_SCHEMA_MAP,
+        Position::Document
+        | Position::PathItem
+        | Position::Operation
+        | Position::Response
+        | Position::Header => NON_SCHEMA,
         referring => referring,
+    }
+}
+
+/// An OpenAPI object copied as written.
+const NON_SCHEMA: Position = Position::Written(WalkContext::NonSchema);
+/// A map of OpenAPI objects keyed by names the document chooses, copied as written.
+const NON_SCHEMA_MAP: Position = Position::Written(WalkContext::NonSchemaMap);
+
+/// The position of a node copied as written that the loader reads in `context`, or `None` when it reads none of it.
+fn written(context: WalkContext) -> Option<Position> {
+    match context {
+        WalkContext::Schema => Some(Position::CopiedSchema),
+        WalkContext::SchemaMap => Some(Position::CopiedSchemaMap),
+        WalkContext::SchemaArray => Some(Position::CopiedSchemaArray),
+        WalkContext::Skip => None,
+        context => Some(Position::Written(context)),
     }
 }
 
@@ -461,7 +486,8 @@ fn element_position(position: Position) -> Option<Position> {
         Position::CopiedSchema | Position::CopiedSchemaArray => Some(Position::CopiedSchema),
         Position::SchemaMap | Position::CopiedSchemaMap => None,
         Position::ParameterList => Some(Position::Parameter),
-        _ => Some(Position::NonSchema),
+        Position::Written(context) => written(array_child_context(context)),
+        _ => Some(NON_SCHEMA),
     }
 }
 
@@ -472,7 +498,8 @@ fn member_position(position: Position, name: &str, child: &Value) -> Option<Posi
     match position {
         Position::SchemaMap | Position::SchemaArray => Some(Position::Schema),
         Position::CopiedSchemaMap | Position::CopiedSchemaArray => Some(Position::CopiedSchema),
-        Position::NonSchemaMap => Some(Position::NonSchema),
+        // The one pointer `child_context` reads, `/components`, names the section the converter writes, never a node it copies as written.
+        Position::Written(context) => written(child_context(context, "", name, child, false)),
         Position::Schema => match schema_member(name, child) {
             SchemaMember::Schema => Some(Position::Schema),
             SchemaMember::SchemaMap => Some(Position::SchemaMap),
@@ -490,12 +517,14 @@ fn member_position(position: Position, name: &str, child: &Value) -> Option<Posi
             "parameters" if object => Some(Position::RootParameters),
             "responses" if object => Some(Position::RootResponses),
             "paths" if object => Some(Position::Paths),
+            // Converted into `components.securitySchemes`, which the loader reads as a map.
+            "securityDefinitions" if object => Some(NON_SCHEMA_MAP),
             // Replaced by what the converter writes, or read only to build it.
             "components" | "servers" | "consumes" | "produces" | "host" | "basePath"
             | "schemes" => None,
             _ => written_member(name, child, Position::CopiedSchema),
         },
-        Position::Paths | Position::Responses if extension => Some(Position::NonSchema),
+        Position::Paths | Position::Responses if extension => Some(NON_SCHEMA),
         Position::Paths => Some(Position::PathItem),
         Position::Responses | Position::RootResponses => Some(Position::Response),
         Position::RootParameters => Some(
@@ -503,7 +532,7 @@ fn member_position(position: Position, name: &str, child: &Value) -> Option<Posi
             if child.get("in").and_then(Value::as_str) == Some("formData")
                 && child.get("$ref").is_none()
             {
-                Position::NonSchema
+                NON_SCHEMA
             } else {
                 Position::Parameter
             },
@@ -522,7 +551,10 @@ fn member_position(position: Position, name: &str, child: &Value) -> Option<Posi
             _ => written_member(name, child, Position::CopiedSchema),
         },
         Position::Parameter | Position::Header => match name {
-            "default" | "enum" => None,
+            // Data once moved into the 3.0 schema, or fields the converter drops: `content` from both, and `examples` from a parameter and `schema` from a header.
+            "default" | "enum" | "content" => None,
+            "examples" if position == Position::Parameter => None,
+            "schema" if position == Position::Header => None,
             // An Items Object becomes the `items` of a 3.0 schema, and a list of them a tuple the converter replaces.
             "items" => object.then_some(Position::Schema),
             // A body parameter's schema is converted into its request body.
@@ -530,43 +562,19 @@ fn member_position(position: Position, name: &str, child: &Value) -> Option<Posi
         },
         Position::Response => match name {
             "headers" if object => Some(Position::Headers),
-            // Keyed by media, and moved into `content` as each media's example.
-            "examples" => None,
+            // Keyed by media, and moved into `content` as each media's example; `content` is the converter's own.
+            "examples" | "content" => None,
             _ => written_member(name, child, Position::Schema),
         },
-        Position::NonSchema | Position::ParameterList => {
-            written_member(name, child, Position::CopiedSchema)
-        }
+        Position::ParameterList => written_member(name, child, Position::CopiedSchema),
     }
 }
 
-/// A member of an object the converter copies as written, read as the loader's `child_context` reads a non-schema member.
+/// A member of an object the converter copies as written, read as the loader's `child_context` reads a member of an OpenAPI object, with its `schema` at `schema`.
 fn written_member(name: &str, child: &Value, schema: Position) -> Option<Position> {
-    if name.starts_with("x-") {
-        return None;
-    }
-    match name {
-        "example" | "value" => None,
-        "schema" => Some(schema),
-        _ if !child.is_object() => Some(Position::NonSchema),
-        "paths"
-        | "webhooks"
-        | "responses"
-        | "parameters"
-        | "requestBodies"
-        | "headers"
-        | "securitySchemes"
-        | "pathItems"
-        | "mediaTypes"
-        | "content"
-        | "encoding"
-        | "additionalOperations"
-        | "variables"
-        | "examples"
-        | "callbacks"
-        | "links"
-        | "securityDefinitions" => Some(Position::NonSchemaMap),
-        _ => Some(Position::NonSchema),
+    match child_context(WalkContext::NonSchema, "", name, child, false) {
+        WalkContext::Schema if name == "schema" => Some(schema),
+        context => written(context),
     }
 }
 
@@ -940,6 +948,14 @@ mod tests {
                 json!({ "definitions": { "A": { "$ref": "#/definitions/B", "properties": { "b": { "$ref": "s.yaml" } } } } }),
                 "/definitions/A/properties/b/$ref",
             ),
+            (
+                json!({ "paths": { "x-group": { "get": { "callbacks": { "onEvent": { "x-hidden": { "$ref": "other.yaml" } } } } } } }),
+                "/paths/x-group/get/callbacks/onEvent/x-hidden/$ref",
+            ),
+            (
+                json!({ "info": { "examples": { "e": { "x-a": 1, "value": {}, "summary": { "$ref": "e.yaml" } } } } }),
+                "/info/examples/e/summary/$ref",
+            ),
         ];
 
         for (document, pointer) in cases {
@@ -1065,6 +1081,27 @@ mod tests {
                     "x-paths": { "a": { "get": { "responses": { "200": { "description": "d", "examples": { "application/json": reference.clone() } } } } } }
                 }),
                 "/x-paths/a/get/responses/200/examples/application~1json/$ref",
+            ),
+            (
+                json!({
+                    "paths": { "$ref": "#/x-paths" },
+                    "x-paths": { "/a": { "get": { "callbacks": { "c": reference.clone() } } } }
+                }),
+                "/x-paths/~1a/get/callbacks/c/$ref",
+            ),
+            (
+                json!({
+                    "paths": { "/a": { "get": { "responses": { "200": { "description": "d", "headers": { "X": { "$ref": "#/x-h" } } } } } } },
+                    "x-h": { "type": "string", "default": reference.clone() }
+                }),
+                "/x-h/default/$ref",
+            ),
+            (
+                json!({
+                    "paths": { "/a": { "get": { "responses": { "$ref": "#/x-responses" } } } },
+                    "x-responses": { "200": { "description": "d", "examples": { "application/json": reference.clone() } } }
+                }),
+                "/x-responses/200/examples/application~1json/$ref",
             ),
         ];
 
@@ -1206,6 +1243,8 @@ mod tests {
             json!({ "definitions": { "A": { "$ref": "#/definitions/B" }, "B": { "$ref": "#/definitions/A" } } }),
             json!({ "definitions": { "A": { "$ref": "#/x-data" } }, "x-data": { "example": reference.clone() } }),
             json!({ "definitions": { "A": { "$ref": "#/missing" }, "B": { "allOf": [{ "$ref": "#/definitions/A" }] } } }),
+            json!({ "info": { "links": { "l": { "parameters": { "p": reference.clone() }, "requestBody": reference.clone() } } } }),
+            json!({ "info": { "examples": { "e": { "dataValue": reference.clone() } } } }),
             json!({ "paths": { "/a": { "get": { "responses": { "200": { "description": "d", "schema": { "$ref": "#/definitions/A" } } } } } } }),
         ];
 

@@ -394,3 +394,37 @@ paths:
         )]
     );
 }
+
+#[test]
+fn a_reference_to_another_document_inside_a_copied_callback_stops_the_load() {
+    let (graph, diagnostics) = load(&[
+        (
+            "entry.yaml",
+            "swagger: '2.0'
+info: {title: t, version: '1'}
+paths:
+  x-group:
+    get:
+      callbacks:
+        onEvent:
+          x-hidden: {$ref: 'other.yaml'}
+",
+        ),
+        (
+            "other.yaml",
+            "get: {responses: {'200': {description: ok}}}\n",
+        ),
+    ]);
+
+    assert!(graph.is_none());
+    assert_eq!(
+        reported(&diagnostics),
+        [(
+            "OASTS9202",
+            Severity::Error,
+            "a $ref from a Swagger 2.0 document to another document is not supported yet; bundle the description into one document",
+            Some(ENTRY),
+            Some("/paths/x-group/get/callbacks/onEvent/x-hidden/$ref"),
+        )]
+    );
+}
