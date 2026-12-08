@@ -41,14 +41,18 @@ impl SourceRef {
         }
     }
 
+    /// The pointer shown to users: into the document as written.
+    #[must_use]
+    pub fn display_pointer(&self) -> &str {
+        self.origin_pointer
+            .as_deref()
+            .unwrap_or(self.json_pointer.as_str())
+    }
+
     /// The location shown to users: the pointer into the document as written.
     #[must_use]
     pub fn display(&self) -> String {
-        let pointer = self
-            .origin_pointer
-            .as_deref()
-            .unwrap_or(self.json_pointer.as_str());
-        format!("{}#{pointer}", self.source_id)
+        format!("{}#{}", self.source_id, self.display_pointer())
     }
 
     /// The location of the node in the tree the compiler reads, unique per node even where several nodes came from one node of a converted document.

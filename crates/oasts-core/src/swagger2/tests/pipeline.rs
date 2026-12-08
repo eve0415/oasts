@@ -378,3 +378,62 @@ paths:
         helper_names(file(&openapi, "validators/operations/geta.ts"))
     );
 }
+
+/// The lines of a file naming a runtime source pointer.
+fn pointer_lines<'a>(compilation: &'a InMemoryCompilation, path: &str) -> Vec<&'a str> {
+    file(compilation, path)
+        .lines()
+        .filter(|line| line.contains("jsonPointer: "))
+        .map(str::trim)
+        .collect()
+}
+
+#[test]
+fn runtime_source_pointers_name_the_nodes_as_written() {
+    let config = json!({
+        "schemaVersion": 1,
+        "input": { "path": "openapi.yaml" },
+        "output": "generated",
+        "typescript": { "tsconfig": "off" },
+        "artifacts": { "types": true, "client": true, "msw": true },
+        "client": { "authEnforcement": "types", "baseUrl": { "source": "runtime" } },
+        "types": { "dateTime": "date" },
+        "validation": { "engine": "off", "unchecked": "allow" },
+    });
+    // The form field leaves the parameter list, so the path parameter is index 1 as written and index 0 once converted; the date-time property lives under `definitions`.
+    let compilation = compile_in_memory(
+        "swagger: '2.0'
+info: {title: t, version: '1'}
+paths:
+  /a/{id}:
+    post:
+      operationId: postA
+      consumes: [multipart/form-data]
+      parameters:
+        - {name: note, in: formData, type: integer}
+        - {name: id, in: path, required: true, type: integer}
+      responses: {'200': {description: ok, schema: {$ref: '#/definitions/Event'}}}
+definitions:
+  Event: {type: object, properties: {at: {type: string, format: date-time}}}
+"
+        .as_bytes(),
+        &serde_json::to_vec(&config).expect("the config serializes"),
+    )
+    .expect("the document compiles");
+
+    assert_eq!(
+        pointer_lines(&compilation, "client/transform/components/event.ts"),
+        [
+            r#"const P0 = { logicalSourceId: "workspace/openapi.yaml", jsonPointer: "/definitions/Event/properties/at" };"#
+        ]
+    );
+    assert_eq!(
+        pointer_lines(&compilation, "msw/handlers/posta.ts"),
+        [
+            r#"const requestBody: RequestBodyDescriptor & { readonly required: false } = { required: false, discriminated: false, sourcePointer: { logicalSourceId: "workspace/openapi.yaml", jsonPointer: "/paths/~1a~1{id}/post" }, media: ["#,
+            r#"{ media: "multipart/form-data", kind: "multipart", sourcePointer: { logicalSourceId: "workspace/openapi.yaml", jsonPointer: "/paths/~1a~1{id}/post" }, fields: ["#,
+            r#"{ name: "note", required: false, sourcePointer: { logicalSourceId: "workspace/openapi.yaml", jsonPointer: "/paths/~1a~1{id}/post/parameters/0" }, repeated: false, payload: "text", scalar: "number", contentType: { kind: "fixed", value: "text/plain" }, filename: false },"#,
+            r#"sourcePointer: { logicalSourceId: "workspace/openapi.yaml", jsonPointer: "/paths/~1a~1{id}/post/parameters/1" },"#,
+        ]
+    );
+}

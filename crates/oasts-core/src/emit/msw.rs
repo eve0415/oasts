@@ -2337,7 +2337,7 @@ fn write_source_pointer_literal(output: &mut String, source: &SourceRef) {
     output.push_str("{ logicalSourceId: ");
     output.push_str(&render_ts_string(&source.source_id));
     output.push_str(", jsonPointer: ");
-    output.push_str(&render_ts_string(&source.json_pointer));
+    output.push_str(&render_ts_string(source.display_pointer()));
     output.push_str(" }");
 }
 
@@ -3411,7 +3411,7 @@ fn write_projected_groups(
             output.push_str(",\n          sourcePointer: { logicalSourceId: ");
             output.push_str(&render_ts_string(&parameter.source.source_id));
             output.push_str(", jsonPointer: ");
-            output.push_str(&render_ts_string(&parameter.source.json_pointer));
+            output.push_str(&render_ts_string(parameter.source.display_pointer()));
             output.push_str(" },\n          applicationPath: [");
             output.push_str(&render_ts_string(&parameter.name));
             output.push_str("],\n          queryParameterNames: [");
