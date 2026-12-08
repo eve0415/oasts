@@ -5,21 +5,22 @@ use std::collections::BTreeSet;
 use serde_json::{Map, Value};
 
 use super::body::{
-    Direction, MediaPlacement, Placement, first_shared, place_shared_schema, push_content_schema,
+    Direction, MediaPlacement, Placement, canonical_essence, first_shared, media_entries,
+    place_shared_schema, push_content_schema,
 };
 use super::parameters::{
     CollectionFormat, CollectionOwner, is_method, moves_into_schema, reference_object,
 };
 use super::paths::MediaList;
 use super::pointer_map::Mode;
-use super::schema::FileFormat;
+use super::schema::{FileFormat, single_type};
 use super::{CODE_SWAGGER_COLLECTION_FORMAT, Converter};
 use crate::diag::Severity;
 use crate::loader::{append_pointer, push_pointer_token};
-use crate::media::is_json;
+use crate::media::{is_json, is_xml};
 
 const JSON: &str = "application/json";
-/// The media of a file response whose `produces` names no media other than JSON (D5).
+/// The media of a file response whose `produces` names no media but JSON-family and XML ones (D5).
 const OCTET_STREAM: &str = "application/octet-stream";
 
 /// Whether converting a response reports what the media rule omits or retypes.
@@ -288,37 +289,75 @@ impl<'doc> Converter<'doc> {
         content
     }
 
-    /// The media a response schema is written under (M30, M31, M7): one entry per effective `produces` media by the media rule, `application/json` when there are none, and a file response whose list names nothing but JSON media under `application/octet-stream` alone.
+    /// The media a response schema is written under (M30, M31, M7): one entry per effective `produces` media by the media rule, `application/json` when there are none, and a file response under its binary media.
     fn response_media(
         &mut self,
         produces: Option<&MediaList<'doc>>,
         schema: &'doc Value,
         warnings: MediaWarnings,
     ) -> Vec<MediaPlacement<'doc>> {
-        // Only a response schema's root may be a file (`2.0#responseSchema`).
-        let file = schema.get("type").and_then(Value::as_str) == Some("file");
-        let default = if file { OCTET_STREAM } else { JSON };
-        let placements = match warnings {
+        if self.is_file_schema(schema) {
+            return self.file_media(produces, warnings);
+        }
+        match warnings {
             MediaWarnings::Report => {
-                self.shared_schema_media(produces, Direction::Response, default, Some(schema))
+                self.shared_schema_media(produces, Direction::Response, JSON, Some(schema))
             }
             MediaWarnings::Silent => place_shared_schema(
                 produces,
                 Direction::Response,
-                default,
+                JSON,
                 self.string_projecting(schema),
             ),
-        };
-        if file
-            && placements
-                .iter()
-                .all(|placement| is_json(&placement.media.to_ascii_lowercase()))
-        {
+        }
+    }
+
+    /// Whether a response schema, past every same-document `$ref`, is `type: file`; only a response schema's root may be one (`2.0#responseSchema`).
+    fn is_file_schema(&self, schema: &'doc Value) -> bool {
+        self.resolved_schema(schema)
+            .and_then(|schema| schema.get("type"))
+            .and_then(single_type)
+            == Some("file")
+    }
+
+    /// The media of a file response (M31): every effective `produces` media that is neither JSON-family nor XML, since a client decodes JSON and Oasts has no XML codec, or `application/octet-stream` alone when none is left.
+    ///
+    /// An XML media is reported as omitted only beside a media that keeps the file; otherwise the file takes a media the list does not name, and the XML is simply not used.
+    fn file_media(
+        &mut self,
+        produces: Option<&MediaList<'doc>>,
+        warnings: MediaWarnings,
+    ) -> Vec<MediaPlacement<'doc>> {
+        if warnings == MediaWarnings::Report {
+            self.check_media_list(produces, Direction::Response);
+        }
+        let mut placements = Vec::new();
+        let mut binary = false;
+        for (media, pointer) in media_entries(produces) {
+            let essence = canonical_essence(media);
+            let placement = if is_xml(&essence) {
+                Placement::Omitted
+            } else if is_json(&essence) {
+                continue;
+            } else {
+                binary = true;
+                Placement::Shared
+            };
+            placements.push(MediaPlacement {
+                media,
+                pointer,
+                placement,
+            });
+        }
+        if !binary {
             return vec![MediaPlacement {
                 media: OCTET_STREAM,
                 pointer: String::new(),
                 placement: Placement::Shared,
             }];
+        }
+        if warnings == MediaWarnings::Report {
+            self.report_placements(&placements, Direction::Response);
         }
         placements
     }

@@ -112,7 +112,7 @@ fn classify(media: &str, direction: Direction) -> MediaClass {
 /// The string entries of an effective list, each media once at its first index, with the 2.0 pointer of its entry.
 ///
 /// Media are compared as the parser compares `content` keys, so `application/json` and `Application/JSON` are one media and the parser's duplicate-key error cannot fire on a valid list.
-fn media_entries<'doc>(list: Option<&MediaList<'doc>>) -> Vec<(&'doc str, String)> {
+pub(crate) fn media_entries<'doc>(list: Option<&MediaList<'doc>>) -> Vec<(&'doc str, String)> {
     let mut seen = BTreeSet::new();
     let Some(list) = list else {
         return Vec::new();
@@ -334,17 +334,9 @@ impl<'doc> Converter<'doc> {
 
     /// Whether a schema reads as a string once converted, as the 3.0 client requires of a `text/*` media: after following same-document `$ref`s, its `type` is `string` or `file`, or it has no `type` and either an `enum` of strings only or none of the keywords that describe a structure.
     pub(crate) fn string_projecting(&self, schema: &'doc Value) -> bool {
-        let mut schema = schema;
-        let mut seen = BTreeSet::new();
-        while let Some(Value::String(reference)) = schema.get("$ref") {
-            let Some((pointer, target)) = self.local_reference(reference) else {
-                return false;
-            };
-            if !seen.insert(pointer) {
-                return false;
-            }
-            schema = target;
-        }
+        let Some(schema) = self.resolved_schema(schema) else {
+            return false;
+        };
         match schema
             .get("type")
             .map(|declared| (declared, single_type(declared)))
@@ -362,6 +354,20 @@ impl<'doc> Converter<'doc> {
             },
             Some(_) => false,
         }
+    }
+
+    /// The schema a same-document `$ref` chain starting at `schema` ends at, or `None` for a reference to nothing or a reference cycle.
+    pub(crate) fn resolved_schema(&self, schema: &'doc Value) -> Option<&'doc Value> {
+        let mut schema = schema;
+        let mut seen = BTreeSet::new();
+        while let Some(Value::String(reference)) = schema.get("$ref") {
+            let (pointer, target) = self.local_reference(reference)?;
+            if !seen.insert(pointer) {
+                return None;
+            }
+            schema = target;
+        }
+        Some(schema)
     }
 
     /// Reports an effective list that is not a list of strings, or each entry that is not a string; the parser never reads `consumes` or `produces`, so nothing else would.
@@ -408,7 +414,17 @@ impl<'doc> Converter<'doc> {
         self.check_media_list(list, direction);
         let string_projecting = schema.is_none_or(|schema| self.string_projecting(schema));
         let placements = place_shared_schema(list, direction, default, string_projecting);
-        for placement in &placements {
+        self.report_placements(&placements, direction);
+        placements
+    }
+
+    /// Reports each omitted XML media (OASTS2321) and each retyped text media (OASTS2322) at its entry.
+    pub(crate) fn report_placements(
+        &mut self,
+        placements: &[MediaPlacement<'doc>],
+        direction: Direction,
+    ) {
+        for placement in placements {
             let (code, message) = match placement.placement {
                 Placement::Shared => continue,
                 Placement::Omitted => (
@@ -430,7 +446,6 @@ impl<'doc> Converter<'doc> {
             };
             self.push_swagger_diagnostic(code, Severity::Warning, message, &placement.pointer);
         }
-        placements
     }
 
     /// Builds a `content` map at the 3.0 pointer `content_to` holding one Media Type Object per placed media, each carrying the 2.0 schema read at `schema_from` as its placement says.

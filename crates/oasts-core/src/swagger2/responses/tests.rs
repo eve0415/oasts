@@ -208,13 +208,16 @@ fn a_file_response_without_binary_produces_is_application_octet_stream() {
     let empty = get(Some(json!([])), file.clone());
     let json_only = get(
         Some(json!(["application/json", "Application/Problem+JSON"])),
-        file,
+        file.clone(),
     );
+    let xml_and_json = get(Some(json!(["application/xml", "application/json"])), file);
 
     let octet_stream = r#"{"200":{"description":"a file","content":{"application/octet-stream":{"schema":{"type":"string","format":"binary"}}}}}"#;
     assert_eq!(responses(&absent), octet_stream);
     assert_eq!(responses(&empty), octet_stream);
     assert_eq!(responses(&json_only), octet_stream);
+    assert_eq!(responses(&xml_and_json), octet_stream);
+    assert!(xml_and_json.diagnostics.is_empty());
     assert_eq!(
         absent
             .reverse
@@ -225,7 +228,7 @@ fn a_file_response_without_binary_produces_is_application_octet_stream() {
 }
 
 #[test]
-fn a_file_response_with_other_produces_gives_each_media_the_binary_schema() {
+fn a_file_response_gives_each_media_but_json_and_xml_the_binary_schema() {
     let conversion = get(
         Some(json!([
             "image/png",
@@ -241,7 +244,6 @@ fn a_file_response_with_other_produces_gives_each_media_the_binary_schema() {
         concat!(
             r#"{"200":{"description":"a file","content":{"#,
             r#""image/png":{"schema":{"type":"string","format":"binary"}},"#,
-            r#""application/json":{"schema":{"type":"string","format":"binary"}},"#,
             r#""text/plain":{"schema":{"type":"string","format":"binary"}}}}}"#
         )
     );
@@ -257,23 +259,27 @@ fn a_file_response_with_other_produces_gives_each_media_the_binary_schema() {
 }
 
 #[test]
-fn a_file_schema_behind_a_reference_takes_the_ordinary_media() {
+fn a_file_schema_behind_a_reference_chain_is_a_file_response() {
     let conversion = converted(json!({
         "swagger": "2.0",
-        "paths": { "/p": { "get": { "responses": {
-            "200": { "description": "a file", "schema": { "$ref": "#/definitions/File" } }
-        } } } },
-        "definitions": { "File": { "type": "file" } }
+        "paths": { "/p": { "get": {
+            "produces": ["application/xml", "application/json"],
+            "responses": {
+                "200": { "description": "a file", "schema": { "$ref": "#/definitions/Alias" } }
+            }
+        } } },
+        "definitions": { "Alias": { "$ref": "#/definitions/File" }, "File": { "type": "file" } }
     }));
 
     assert_eq!(
         text(&conversion.value),
         concat!(
             r#"{"openapi":"3.0.4","paths":{"/p":{"get":{"responses":{"200":{"description":"a file","content":{"#,
-            r##""application/json":{"schema":{"$ref":"#/components/schemas/File"}}}}}}}},"##,
-            r#""components":{"schemas":{"File":{"type":"string","format":"binary"}}}}"#
+            r##""application/octet-stream":{"schema":{"$ref":"#/components/schemas/Alias"}}}}}}}},"##,
+            r##""components":{"schemas":{"Alias":{"$ref":"#/components/schemas/File"},"File":{"type":"string","format":"binary"}}}}"##
         )
     );
+    assert!(conversion.diagnostics.is_empty());
 }
 
 #[test]
@@ -796,7 +802,7 @@ fn references_into_a_response_schema_follow_it_to_the_first_media_that_keeps_it(
         text(&conversion.value["components"]["schemas"]),
         concat!(
             r##"{"FromRoot":{"$ref":"#/components/responses/Pet/content/application~1json/schema/properties/a"},"##,
-            r##""FromFile":{"$ref":"#/components/responses/File/content/application~1json/schema"},"##,
+            r##""FromFile":{"$ref":"#/components/responses/File/content/application~1octet-stream/schema"},"##,
             r##""FromJsonFile":{"$ref":"#/paths/~1f/get/responses/200/content/application~1octet-stream/schema"},"##,
             r##""FromOperation":{"$ref":"#/paths/~1p/get/responses/200/content/application~1json/schema"},"##,
             r##""ThroughReference":{"$ref":"#/paths/~1p/get/responses/201/schema"},"##,
