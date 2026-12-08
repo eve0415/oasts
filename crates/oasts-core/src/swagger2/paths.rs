@@ -5,7 +5,10 @@ use serde_json::{Map, Value};
 use super::Converter;
 use super::parameters::{RequestBodyParameter, is_method};
 use super::pointer_map::Mode;
+use super::references::names_converted_path_item;
+use crate::diag::Severity;
 use crate::loader::{append_pointer, push_pointer_token};
+use crate::parse::CODE_SHAPE;
 
 /// The parameters of one converted operation.
 #[derive(Debug)]
@@ -73,6 +76,23 @@ impl<'doc> Converter<'doc> {
                 }
                 // OpenAPI 3.0 Path Item fields that 2.0 does not define (`2.0#path-item-object`), which the parser would read as an operation and as servers.
                 "trace" | "servers" => {}
+                // A path item elsewhere stays in its 2.0 shape, which every later stage would read as 3.0.
+                "$ref"
+                    if value
+                        .as_str()
+                        .and_then(|reference| names_converted_path_item(self.root, reference))
+                        == Some(false) =>
+                {
+                    self.push_swagger_diagnostic(
+                        CODE_SHAPE,
+                        Severity::Error,
+                        format!(
+                            "path item $ref '{}' names a path item outside 'paths', which cannot be converted; move it under 'paths'",
+                            value.as_str().unwrap_or_default()
+                        ),
+                        &append_pointer(pointer, "$ref"),
+                    );
+                }
                 // A same-document `$ref` (M53), `x-` keys (M57), and keys 2.0 does not define, for the parser to read as written.
                 _ => {
                     converted.insert(key.clone(), value.clone());
@@ -243,6 +263,59 @@ mod tests {
             r#"{"get":{"operationId":"listPets","responses":{"200":{"description":"ok"}}},"x-trace":true}"#
         );
         assert!(conversion.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn a_path_item_reference_outside_paths_is_refused_and_dropped() {
+        let conversion = converted(json!({
+            "swagger": "2.0",
+            "x-paths": { "shared": { "get": { "responses": { "200": { "description": "ok" } } } } },
+            "paths": {
+                "/a": { "summary": "s", "$ref": "#/x-paths/shared" },
+                "/b": { "$ref": "#/paths/~1c" },
+                "/c": { "get": { "responses": { "200": { "description": "ok" } } } },
+                "/d": { "$ref": "#/paths/x-group" },
+                "/e": { "$ref": "#/x-missing" },
+                "x-group": {}
+            }
+        }));
+
+        assert_eq!(
+            text(&conversion.value["paths"]),
+            concat!(
+                r#"{"/a":{"summary":"s"},"#,
+                r##""/b":{"$ref":"#/paths/~1c"},"/c":{"get":{"responses":{"200":{"description":"ok"}}}},"##,
+                r##""/d":{},"/e":{"$ref":"#/x-missing"},"x-group":{}}"##
+            )
+        );
+        let refused = |reference: &str, pointer: &str| {
+            (
+                "OASTS2102".to_owned(),
+                Severity::Error,
+                format!(
+                    "path item $ref '{reference}' names a path item outside 'paths', which cannot be converted; move it under 'paths'"
+                ),
+                Some(SOURCE.to_owned()),
+                Some(pointer.to_owned()),
+            )
+        };
+        assert_eq!(
+            conversion
+                .diagnostics
+                .iter()
+                .map(|diagnostic| (
+                    diagnostic.code.to_owned(),
+                    diagnostic.severity,
+                    diagnostic.message.clone(),
+                    diagnostic.source_id.as_deref().map(str::to_owned),
+                    diagnostic.json_pointer.as_deref().map(str::to_owned),
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                refused("#/x-paths/shared", "/paths/~1a/$ref"),
+                refused("#/paths/x-group", "/paths/~1d/$ref"),
+            ]
+        );
     }
 
     #[test]

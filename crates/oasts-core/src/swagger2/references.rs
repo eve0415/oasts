@@ -395,16 +395,15 @@ impl<'doc> Scan<'doc> {
             }
             if position != Position::SchemaMap
                 && let Some((target, node)) = local_node(self.root, reference)
+                && let Some(position) = target_position(self.root, position, &target, node)
+                && self.seen.insert((target.clone(), position))
             {
-                let position = target_position(self.root, position, &target, node);
-                if self.seen.insert((target.clone(), position)) {
-                    self.targets.push(Target {
-                        pointer: target,
-                        node,
-                        position,
-                        reference,
-                    });
-                }
+                self.targets.push(Target {
+                    pointer: target,
+                    node,
+                    position,
+                    reference,
+                });
             }
             // A Reference Object stands for its target alone: the converter drops what it holds beside `$ref`.
             if matches!(position, Position::Parameter | Position::Response) {
@@ -429,15 +428,15 @@ impl<'doc> Scan<'doc> {
     }
 }
 
-/// The position a same-document target is read at, where its reference stands at `referring`: what the converter builds there, or, for a target it keeps in its 2.0 shape, what the loader walks from the context the converted referrer stands in.
+/// The position a same-document target is read at, where its reference stands at `referring`: what the converter builds there, or, for a target it keeps in its 2.0 shape, what the loader walks from the context the converted referrer stands in; `None` for a reference the converter drops.
 fn target_position(
     root: &Map<String, Value>,
     referring: Position,
     pointer: &str,
     node: &Value,
-) -> Position {
+) -> Option<Position> {
     let at = descend(root, pointer).position;
-    match referring {
+    let position = match referring {
         Position::Schema | Position::CopiedSchema if at == Some(Position::Schema) => {
             Position::Schema
         }
@@ -449,18 +448,28 @@ fn target_position(
         // A parameter the converter does not write in a place of its own is converted where it is referred to.
         Position::Parameter => Position::Parameter,
         referring if at == Some(referring) => referring,
+        // A path item outside `paths` is refused at its reference, which is dropped.
+        Position::PathItem => return None,
         Position::Paths
         | Position::Responses
         | Position::RootResponses
         | Position::RootParameters
         | Position::Headers => NON_SCHEMA_MAP,
-        Position::Document
-        | Position::PathItem
-        | Position::Operation
-        | Position::Response
-        | Position::Header => NON_SCHEMA,
+        Position::Document | Position::Operation | Position::Response | Position::Header => {
+            NON_SCHEMA
+        }
         referring => referring,
-    }
+    };
+    Some(position)
+}
+
+/// Whether a same-document `$ref` from a path item names a path item the converter converts where it stands, one under `paths`; a reference to nothing is `None`, kept for the loader to report.
+pub(super) fn names_converted_path_item(
+    root: &Map<String, Value>,
+    reference: &str,
+) -> Option<bool> {
+    let (pointer, _) = local_node(root, reference)?;
+    Some(descend(root, &pointer).position == Some(Position::PathItem))
 }
 
 /// An OpenAPI object copied as written.
@@ -694,7 +703,7 @@ mod tests {
             "x-shared": { "B": { "type": "object", "example": { "x-nullable": true }, "allOf": [{ "default": { "x-nullable": true } }] } },
             "x-p": { "get": { "responses": {} }, "x-nullable": true },
             "paths": {
-                "/p": { "$ref": "#/x-p" },
+                "/p": { "get": { "responses": { "200": { "$ref": "#/x-p" } } } },
                 "/a": {
                     "parameters": [{ "name": "g", "in": "formData", "type": "string", "x-s": { "x-nullable": true } }],
                     "post": { "parameters": [
@@ -1077,13 +1086,6 @@ mod tests {
             ),
             (
                 json!({
-                    "paths": { "/a": { "$ref": "#/x-paths/a" } },
-                    "x-paths": { "a": { "get": { "responses": { "200": { "description": "d", "examples": { "application/json": reference.clone() } } } } } }
-                }),
-                "/x-paths/a/get/responses/200/examples/application~1json/$ref",
-            ),
-            (
-                json!({
                     "paths": { "$ref": "#/x-paths" },
                     "x-paths": { "/a": { "get": { "callbacks": { "c": reference.clone() } } } }
                 }),
@@ -1156,6 +1158,26 @@ mod tests {
     }
 
     #[test]
+    fn a_path_item_outside_paths_is_not_scanned_since_its_reference_is_dropped() {
+        let reference = json!({ "$ref": "other.yaml#/A" });
+        let cases = [
+            json!({
+                "paths": { "/a": { "$ref": "#/x-paths/a" } },
+                "x-paths": { "a": { "get": { "responses": { "200": { "description": "d", "examples": { "application/json": reference.clone() } } } } } }
+            }),
+            json!({
+                "paths": { "/a": { "$ref": "#/info/x-item" } },
+                "info": { "x-item": { "get": { "parameters": [reference.clone()] } } }
+            }),
+        ];
+
+        for document in cases {
+            let root = root(document);
+            assert_eq!(first_cross_document_reference(&root), None, "{root:?}");
+        }
+    }
+
+    #[test]
     fn the_first_reference_in_document_order_is_the_one_reported() {
         let root = root(json!({
             "definitions": { "A": { "properties": { "z": { "$ref": "late.yaml" }, "a": { "$ref": "early.yaml" } } } },
@@ -1177,13 +1199,6 @@ mod tests {
                     "x-shared": { "B": { "properties": { "d": { "$ref": "other.yaml#/D" } } } }
                 }),
                 "/x-shared/B/properties/d/$ref",
-            ),
-            (
-                json!({
-                    "paths": { "/a": { "$ref": "#/x-paths/a" } },
-                    "x-paths": { "a": { "get": { "parameters": [{ "$ref": "parameters.yaml#/q" }] } } }
-                }),
-                "/x-paths/a/get/parameters/0/$ref",
             ),
             (
                 json!({
