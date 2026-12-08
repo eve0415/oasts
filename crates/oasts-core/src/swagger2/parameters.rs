@@ -702,8 +702,9 @@ impl<'doc> Converter<'doc> {
                         Mode::Ancestor,
                     );
                 }
-                // Not Swagger 2.0 Parameter fields, and the converter writes its own.
-                "schema" | "content" | "style" | "explode" | "example" => {}
+                // Not Swagger 2.0 Parameter fields: the converter writes its own `schema`, `content`, `style`, `explode` and `example`, and the 3.0-only `allowReserved` would change how the value is encoded.
+                "schema" | "content" | "style" | "explode" | "example" | "allowReserved"
+                | "deprecated" | "examples" => {}
                 _ => {
                     converted.insert(key.to_owned(), value.clone());
                 }
@@ -1078,6 +1079,20 @@ mod tests {
                 .origin("/paths/~1p/get/parameters/0/example"),
             "/paths/~1p/get/parameters/0/x-example"
         );
+    }
+
+    #[test]
+    fn fields_only_openapi_3_0_defines_are_dropped_from_a_parameter() {
+        let conversion = operation(json!([{
+            "name": "q", "in": "query", "type": "string", "allowReserved": true,
+            "deprecated": true, "examples": { "a": { "value": "b" } }, "x-kept": 1
+        }]));
+
+        assert_eq!(
+            listed(&conversion),
+            r#"[{"name":"q","in":"query","schema":{"type":"string"},"x-kept":1}]"#
+        );
+        assert!(conversion.diagnostics.is_empty());
     }
 
     #[test]
