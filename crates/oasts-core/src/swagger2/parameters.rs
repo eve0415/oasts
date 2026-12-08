@@ -342,9 +342,16 @@ impl<'doc> Converter<'doc> {
             let from = append_pointer_index(pointer, index);
             let to = append_pointer_index(pointer, kept.len());
             match self.parameter_element(element, &from, &to) {
-                Outcome::Keep(converted) => kept.push(converted),
-                Outcome::RequestBody(parameter) => request_body.push(parameter),
-                Outcome::Drop => {}
+                Outcome::Keep(converted) => {
+                    self.forward.insert(from, Some(to));
+                    kept.push(converted);
+                }
+                // Its image is the request body of the operation that keeps it, if one does.
+                Outcome::RequestBody(parameter) => {
+                    self.request_body_elements.push(from);
+                    request_body.push(parameter);
+                }
+                Outcome::Drop => self.forward.insert(from, None),
             }
         }
         // A list emptied by removals is omitted; one written empty stays as written.
@@ -373,13 +380,24 @@ impl<'doc> Converter<'doc> {
             match self.parameter_element(entry, &from, &to) {
                 Outcome::Keep(parameter) => {
                     converted.insert(name.clone(), parameter);
+                    self.forward.insert(from.clone(), Some(to.clone()));
                 }
                 Outcome::RequestBody(parameter)
                     if parameter.location == BodyLocation::FormData && parameter.origin == from =>
                 {
                     converted.insert(name.clone(), entry.clone());
+                    self.forward.insert(from.clone(), Some(to.clone()));
                 }
-                Outcome::RequestBody(_) | Outcome::Drop => {}
+                // Written into `components.requestBodies` by the root request bodies.
+                Outcome::RequestBody(parameter) if parameter.origin == from => {
+                    let body = append_pointer("/components/requestBodies", name);
+                    self.forward.insert(from.clone(), Some(body));
+                }
+                Outcome::RequestBody(parameter) => {
+                    self.root_parameter_aliases
+                        .push((from.clone(), parameter.origin));
+                }
+                Outcome::Drop => self.forward.insert(from.clone(), None),
             }
             from.truncate(from_length);
             to.truncate(to_length);

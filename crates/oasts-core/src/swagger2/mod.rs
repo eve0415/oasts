@@ -4,6 +4,7 @@
 //! Its diagnostics carry 2.0 pointers into the user's document already.
 
 mod body;
+pub(crate) mod forward_map;
 mod parameters;
 mod paths;
 pub(crate) mod pointer_map;
@@ -22,6 +23,7 @@ use serde_json::{Map, Value};
 use crate::diag::{Diagnostic, Severity, keep_first_of_each};
 use crate::loader::append_pointer;
 use crate::parse::{CODE_VERSION, written_version};
+use forward_map::ForwardMap;
 use pointer_map::{Mode, PointerMap};
 use schema::FileFormat;
 
@@ -91,12 +93,13 @@ pub(crate) fn translate(diagnostic: &mut Diagnostic, reverse: &PointerMap) {
     diagnostic.json_pointer = Some(translated);
 }
 
-/// A converted document: the 3.0 tree, the converter's diagnostics at 2.0 pointers, and the map from 3.0 pointers back to 2.0 ones.
+/// A converted document: the 3.0 tree, the converter's diagnostics at 2.0 pointers, the map from 3.0 pointers back to 2.0 ones, and the map from 2.0 pointers to 3.0 ones.
 #[derive(Debug)]
 pub(crate) struct Conversion {
     pub(crate) value: Value,
     pub(crate) diagnostics: Vec<Diagnostic>,
     pub(crate) reverse: PointerMap,
+    pub(crate) forward: ForwardMap,
 }
 
 /// Converts the root object of a Swagger 2.0 document.
@@ -120,6 +123,7 @@ pub(crate) fn convert(
     let mut value = converter.document();
     converter.convert_targets(&targets, &mut value);
     converter.revert_unresolved(&mut value);
+    converter.complete_forward_map();
     let mut diagnostics = converter.diagnostics;
     // One 2.0 node converted at several 3.0 positions, such as a schema shared by several media or a path-level body pushed into several operations, reports the same problem once.
     keep_first_of_each(&mut diagnostics, 0);
@@ -127,6 +131,7 @@ pub(crate) fn convert(
         value,
         diagnostics,
         reverse: converter.reverse,
+        forward: converter.forward,
     })
 }
 
@@ -144,6 +149,12 @@ pub(crate) struct Converter<'doc> {
     pub(crate) orphan_body_schemas: BTreeSet<String>,
     /// Every `$ref` the dialect walk rewrote: the escaped 3.0 pointer of its schema, the reference as written, and as rewritten.
     rewritten: Vec<(String, String, String)>,
+    /// Rows from 2.0 pointer prefixes to where the 3.0 tree holds the same nodes.
+    pub(crate) forward: ForwardMap,
+    /// The 2.0 pointers of the body and formData elements of `parameters` lists, which have no image unless an operation keeps them.
+    request_body_elements: Vec<String>,
+    /// Root parameters written as a `$ref` to a body or formData parameter, which the converter writes no component for, with the 2.0 pointer their chain ends at.
+    root_parameter_aliases: Vec<(String, String)>,
 }
 
 impl<'doc> Converter<'doc> {
@@ -159,6 +170,9 @@ impl<'doc> Converter<'doc> {
             )]),
             orphan_body_schemas: BTreeSet::new(),
             rewritten: Vec::new(),
+            forward: ForwardMap::default(),
+            request_body_elements: Vec::new(),
+            root_parameter_aliases: Vec::new(),
         };
         converter.register_parameter_references();
         converter.register_request_body_references();
@@ -201,6 +215,12 @@ impl<'doc> Converter<'doc> {
                     );
                 }
                 "definitions" => {
+                    if value.is_object() {
+                        self.forward.insert(
+                            "/definitions".to_owned(),
+                            Some("/components/schemas".to_owned()),
+                        );
+                    }
                     let position = document.len();
                     let (_, section) = components.get_or_insert_with(|| (position, Map::new()));
                     section.insert("schemas".to_owned(), self.definitions(value));
@@ -285,6 +305,21 @@ impl<'doc> Converter<'doc> {
                 .insert("/components".to_owned(), String::new(), Mode::Ancestor);
         }
         Value::Object(document)
+    }
+
+    /// Gives every `parameters` list element and root parameter the converter wrote no image for an entry once the whole tree is converted.
+    ///
+    /// A body or formData element no operation keeps has no image, and a root parameter that is a `$ref` to a body or formData parameter names the image of the parameter its chain ends at.
+    fn complete_forward_map(&mut self) {
+        for element in std::mem::take(&mut self.request_body_elements) {
+            if !self.forward.contains(&element) {
+                self.forward.insert(element, None);
+            }
+        }
+        for (alias, end) in std::mem::take(&mut self.root_parameter_aliases) {
+            let image = self.forward.image(&end).map(Cow::into_owned);
+            self.forward.insert(alias, image);
+        }
     }
 
     /// Converts `definitions` into `components.schemas`, keeping every name as written.

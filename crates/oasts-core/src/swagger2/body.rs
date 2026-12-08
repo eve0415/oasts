@@ -401,6 +401,8 @@ impl<'doc> Converter<'doc> {
 
     /// Records that references under the escaped 2.0 prefix `from` move to the escaped 3.0 prefix `to`, keeping the first image registered.
     pub(super) fn register_reference(&mut self, from: String, to: String) {
+        // A reference from another document is resolved to a pointer, already percent-decoded.
+        self.forward.insert_first(from.clone(), to.clone());
         // The 3.0 prefix is written into a URI fragment, which the loader percent-decodes.
         self.reference_prefixes
             .entry(from)
@@ -642,6 +644,8 @@ impl<'doc> Converter<'doc> {
                 JSON,
                 body.parameter.get("schema"),
             );
+            // A path-level body names the request body of the first operation that keeps it.
+            self.forward.insert_first(body.pointer.clone(), to.clone());
             return Some(self.body_request_body(body, &placements, &to));
         }
         if fields.is_empty() {
@@ -727,6 +731,19 @@ impl<'doc> Converter<'doc> {
             .map(|parameter| self.form_field(parameter))
             .collect::<Vec<_>>();
         let content_to = append_pointer(to, "content");
+        for field in &fields {
+            // The first form media whose property keeps the field's keywords, as its references move there, else the first form media; the list always names one.
+            let (name, _) = media
+                .iter()
+                .find(|(_, form)| !read_as_string(field.parameter.parameter, *form))
+                .unwrap_or(&media[0]);
+            let mut property = append_pointer(&content_to, name);
+            push_pointer_token(&mut property, "schema");
+            push_pointer_token(&mut property, "properties");
+            push_pointer_token(&mut property, field.name);
+            self.forward
+                .insert_first(field.parameter.pointer.clone(), property);
+        }
         let mut content = Map::with_capacity(media.len());
         for (name, form) in media {
             let mut media_to = append_pointer(&content_to, name);

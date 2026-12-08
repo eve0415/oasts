@@ -151,9 +151,12 @@ impl<'doc> Converter<'doc> {
             }
             let from = append_pointer("/responses", name);
             let to = append_pointer("/components/responses", name);
-            if let Some(response) =
-                self.response_entry(entry, &from, &to, produces.as_ref(), MediaWarnings::Silent)
-            {
+            let response =
+                self.response_entry(entry, &from, &to, produces.as_ref(), MediaWarnings::Silent);
+            // A response the converter drops, a reference to nothing, has no image.
+            self.forward
+                .insert(from, response.is_some().then(|| to.clone()));
+            if let Some(response) = response {
                 converted.insert(name.clone(), response);
             }
         }
