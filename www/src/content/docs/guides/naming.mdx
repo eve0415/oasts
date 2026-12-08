@@ -93,6 +93,7 @@ naming:
 
 `schemasBySource` is keyed by `<source_id>#<json_pointer>` and exists for the case two documents contribute a schema with the same name — the plain `schemas` key cannot tell them apart.
 A local `source_id` is `workspace/<path>` relative to the workspace root, or `allow/<n>/<path>` for a `local.allowPaths` root.
+In a Swagger 2.0 document the pointer is the one in the document you wrote, such as `#/definitions/Pet`.
 
 <Aside type="caution">
   An override that matches nothing is an error too — for `schemas`, `schemasBySource`, `operations`, `webhooks` and `callbacks`, the same rule that makes filters fail loudly applies, and for the same reason: a stale override is a rename you think is happening and is not.
