@@ -1318,3 +1318,122 @@ responses:
         .map_err(|diagnostic| diagnostic.code);
     assert_eq!(items, Ok(r#"{"type":"string"}"#.to_owned()));
 }
+
+#[test]
+fn a_problem_the_parser_finds_inside_a_copied_response_or_parameter_names_the_element_as_written() {
+    let entry = "swagger: '2.0'
+info: {title: t, version: '1'}
+paths:
+  /a:
+    get:
+      operationId: getA
+      produces: [application/json]
+      parameters: [{$ref: 'parameters.yaml#/type'}, {$ref: 'other.yaml#/parameters/auth'}]
+      responses:
+        '200': {$ref: 'parameters.yaml#/ok'}
+        '201': {description: same, headers: {Content-Type: {type: string}}, schema: {type: string}}
+";
+    let parameters = "type: {name: Content-Type, in: header, type: string}
+ok: {description: ok, headers: {Content-Type: {type: string}}, schema: {type: string}}
+";
+    let other = "swagger: '2.0'
+info: {title: o, version: '1'}
+paths: {}
+parameters:
+  auth: {name: Authorization, in: header, type: string}
+";
+
+    let (files, diagnostics) = compiled(
+        &[
+            ("entry.yaml", entry),
+            ("parameters.yaml", parameters),
+            ("other.yaml", other),
+        ],
+        "{ types: true }",
+    );
+
+    assert!(files.is_some());
+    // The response written in place keeps the pointer of its header, and one copied from another document names the element.
+    assert_eq!(
+        reported(&diagnostics),
+        [
+            (
+                "OASTS2113",
+                Severity::Warning,
+                "header parameter 'Content-Type' is ignored because OpenAPI reserves Accept, Content-Type, and Authorization",
+                Some(ENTRY),
+                Some("/paths/~1a/get/parameters/0"),
+            ),
+            (
+                "OASTS2113",
+                Severity::Warning,
+                "header parameter 'Authorization' is ignored because OpenAPI reserves Accept, Content-Type, and Authorization",
+                Some(ENTRY),
+                Some("/paths/~1a/get/parameters/1"),
+            ),
+            (
+                "OASTS2114",
+                Severity::Warning,
+                "response header 'Content-Type' is defined by the media type and is ignored",
+                Some(ENTRY),
+                Some("/paths/~1a/get/responses/200"),
+            ),
+            (
+                "OASTS2114",
+                Severity::Warning,
+                "response header 'Content-Type' is defined by the media type and is ignored",
+                Some(ENTRY),
+                Some("/paths/~1a/get/responses/201/headers/Content-Type"),
+            ),
+        ]
+    );
+}
+
+#[test]
+fn every_pointer_inside_a_path_level_copy_names_the_element_as_written_in_each_operation() {
+    let entry = "swagger: '2.0'
+info: {title: t, version: '1'}
+paths:
+  /a:
+    parameters: [{$ref: 'parameters.yaml#/pet'}]
+    post:
+      responses: {'200': {$ref: 'parameters.yaml#/ok'}}
+    put:
+      responses: {'200': {description: ok}}
+  /b:
+    parameters: [{$ref: 'parameters.yaml#/field'}]
+    post:
+      responses: {'200': {description: ok}}
+    put:
+      responses: {'200': {description: ok}}
+";
+    let parameters = "pet: {name: pet, in: body, schema: {type: object}}\nok: {description: ok, headers: {X-Id: {type: string}}}\nfield: {name: field, in: formData, type: integer}\n";
+
+    let (graph, diagnostics) = load(&[("entry.yaml", entry), ("parameters.yaml", parameters)]);
+
+    assert_eq!(reported(&diagnostics), []);
+    let graph = graph.expect("the graph loads");
+    assert_eq!(
+        [
+            "/paths/~1a/post/requestBody/content/application~1json/schema",
+            "/paths/~1a/put/requestBody/content/application~1json/schema",
+            "/paths/~1a/post/responses/200/headers/X-Id/schema",
+            "/paths/~1a/post/responses/200/headers/X-Id",
+            "/paths/~1a/post/responses/200/description",
+            "/paths/~1a/put/responses/200/description",
+            "/paths/~1b/post/requestBody/content/application~1x-www-form-urlencoded/schema/properties/field/type",
+            "/paths/~1b/put/requestBody/content/application~1x-www-form-urlencoded/schema/properties/field/type",
+        ]
+        .map(|pointer| graph.origin_pointers()[ENTRY].origin(pointer).into_owned()),
+        [
+            "/paths/~1a/parameters/0",
+            "/paths/~1a/parameters/0",
+            "/paths/~1a/post/responses/200",
+            "/paths/~1a/post/responses/200",
+            "/paths/~1a/post/responses/200",
+            "/paths/~1a/put/responses/200/description",
+            "/paths/~1b/parameters/0",
+            "/paths/~1b/parameters/0",
+        ]
+    );
+}

@@ -11,6 +11,7 @@ use serde_json::{Map, Value};
 use url::Url;
 
 use super::parameters::{is_method, reference_object};
+use super::pointer_map::Mode;
 use super::references::{Position, local_node, names_this_document, node_in, rebase_references};
 use super::{CODE_SWAGGER_BODY_AND_FORM, CODE_SWAGGER_SECOND_BODY, Conversion, convert};
 use crate::diag::{Diagnostic, keep_first_of_each};
@@ -437,6 +438,13 @@ fn reconverted(
             let source_id = resolver.documents.get(&document)?.source_id.as_str();
             let mut conversion = convert(resolved.tree.as_object()?, source_id, Some(external));
             for copy in &resolved.copies {
+                // A response is copied key for key, so no row names it yet: one from the copy's image names the element for every pointer inside it, and the rows the conversion recorded inside the copy name it too.
+                if let Some(image) = conversion.forward.image(&copy.at) {
+                    let image = image.into_owned();
+                    conversion
+                        .reverse
+                        .insert(image, copy.at.clone(), Mode::Ancestor);
+                }
                 conversion.reverse.clamp(&copy.at);
             }
             Some((
