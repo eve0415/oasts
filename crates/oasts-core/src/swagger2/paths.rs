@@ -76,6 +76,11 @@ impl<'doc> Converter<'doc> {
                 }
                 // OpenAPI 3.0 Path Item fields that 2.0 does not define (`2.0#path-item-object`), which the parser would read as an operation and as servers.
                 "trace" | "servers" => {}
+                // A reference to nothing could resolve against the converted tree to another node.
+                "$ref"
+                    if value
+                        .as_str()
+                        .is_some_and(|reference| self.report_missing_target(reference)) => {}
                 // A path item elsewhere stays in its 2.0 shape, which every later stage would read as 3.0.
                 "$ref"
                     if value
@@ -266,7 +271,8 @@ mod tests {
     }
 
     #[test]
-    fn a_path_item_reference_to_anything_but_a_path_item_under_paths_is_refused_and_dropped() {
+    fn a_path_item_reference_to_anything_but_a_path_item_under_paths_is_refused_or_reported_and_dropped()
+     {
         let conversion = converted(json!({
             "swagger": "2.0",
             "x-paths": { "shared": { "get": { "responses": { "200": { "description": "ok" } } } } },
@@ -287,7 +293,7 @@ mod tests {
             concat!(
                 r#"{"/a":{"summary":"s"},"#,
                 r##""/b":{"$ref":"#/paths/~1c"},"/c":{"get":{"responses":{"200":{"description":"ok"}}}},"##,
-                r##""/d":{},"/e":{"$ref":"#/x-missing"},"/f":{},"/g":{},"x-group":{}}"##
+                r##""/d":{},"/e":{},"/f":{},"/g":{},"x-group":{}}"##
             )
         );
         let refused = |reference: &str, pointer: &str| {
@@ -316,6 +322,13 @@ mod tests {
             vec![
                 refused("#/x-paths/shared", "/paths/~1a/$ref"),
                 refused("#/paths/x-group", "/paths/~1d/$ref"),
+                (
+                    "OASTS2005".to_owned(),
+                    Severity::Error,
+                    "JSON Pointer '/x-missing' does not resolve".to_owned(),
+                    Some(SOURCE.to_owned()),
+                    Some("/x-missing".to_owned()),
+                ),
                 refused("#/paths/~1c/get", "/paths/~1f/$ref"),
                 refused("#/paths/~1c/get/responses", "/paths/~1g/$ref"),
             ]

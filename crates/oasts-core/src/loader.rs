@@ -38,7 +38,7 @@ const CODE_REF_ESCAPE: &str = "OASTS2001";
 const CODE_NON_UNICODE_PATH: &str = "OASTS2002";
 const CODE_DOCUMENT_PARSE: &str = "OASTS2003";
 const CODE_INVALID_REFERENCE: &str = "OASTS2004";
-const CODE_POINTER: &str = "OASTS2005";
+pub(crate) const CODE_POINTER: &str = "OASTS2005";
 const CODE_NON_SCHEMA_CYCLE: &str = "OASTS2006";
 const CODE_EXTENSION_FALLBACK: &str = "OASTS2007";
 /// An OpenAPI 3.2 `$self` that is not a string URI reference, or that carries a fragment.
@@ -237,7 +237,7 @@ pub struct Swagger2Origin {
 impl DocumentOrigin {
     /// Rewrites the pointer of a diagnostic raised inside this document to the node the user wrote.
     ///
-    /// A pointer that does not resolve is left as it is: the converter rewrites only references whose target exists, so that pointer is the one the user wrote in a `$ref`, already in the document's own terms, and no node of the converted tree stands at it.
+    /// A pointer that does not resolve is left as it is: the converter reports and drops every schema, parameter, response and path item reference whose target the 2.0 document lacks, so one the loader cannot resolve was written by the user inside a node copied in its 2.0 shape, and is already in the document's own terms.
     fn translate(&self, diagnostic: &mut Diagnostic) {
         if let Self::Swagger2(origin) = self
             && diagnostic.code != CODE_POINTER
@@ -3502,7 +3502,7 @@ fn evaluate_pointer_trusted<'a>(value: &'a Value, pointer: &str) -> Result<&'a V
     Ok(current)
 }
 
-fn validate_pointer(pointer: &str) -> Result<(), String> {
+pub(crate) fn validate_pointer(pointer: &str) -> Result<(), String> {
     if pointer.is_empty() {
         return Ok(());
     }

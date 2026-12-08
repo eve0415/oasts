@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use serde_json::{Map, Value};
 
 use super::pointer_map::Mode;
+use super::references::missing_target;
 use super::schema::FileFormat;
 use super::{CODE_SWAGGER_COLLECTION_FORMAT, Converter};
 use crate::diag::Severity;
@@ -390,15 +391,14 @@ impl<'doc> Converter<'doc> {
     ///
     /// A `$ref` to a parameter the converter writes elsewhere keeps naming it; a `$ref` to any other parameter is replaced by a converted copy, since its target stays in 2.0 shape.
     fn parameter_element(&mut self, element: &'doc Value, from: &str, to: &str) -> Outcome<'doc> {
-        let Some((target, parameter)) = self.resolve_parameter(element) else {
-            // A chain that fails past its first hop keeps that hop, naming where its target now stands, so the target reports its own failure and a cycle stays a cycle; a reference to nothing keeps the pointer the user wrote, for the loader to report.
-            self.reverse
-                .insert(to.to_owned(), from.to_owned(), Mode::Prefix);
-            let first_hop = element
-                .get("$ref")
-                .and_then(Value::as_str)
-                .and_then(|reference| self.first_hop(reference));
-            return Outcome::Keep(first_hop.unwrap_or_else(|| element.clone()));
+        let (target, parameter) = match self.resolve_parameter(element) {
+            Ok(resolved) => resolved,
+            // A chain through a reference to nothing names no parameter, and the reference, left in place, could resolve against the converted list to another one.
+            Err(Unresolved::Missing(reference)) => {
+                self.report_missing_target(reference);
+                return Outcome::Drop;
+            }
+            Err(Unresolved::Other) => return self.unresolved_element(element, from, to),
         };
         // A parameter the converter writes elsewhere is reported there; any other is reported once, where it is written.
         let reported = match &target {
@@ -461,23 +461,42 @@ impl<'doc> Converter<'doc> {
         Outcome::Keep(converted)
     }
 
-    /// The parameter an element describes, past every same-document `$ref`, with the last reference and the escaped 2.0 pointer it names when there was one; `None` for a reference to nothing or a reference cycle.
+    /// Keeps an element whose chain the loader fails on in its own terms, as a cycle or a fragment that is no JSON Pointer.
+    ///
+    /// A chain that fails past its first hop keeps that hop, naming where its target now stands, so the target reports its own failure and a cycle stays a cycle; otherwise the element keeps the reference the user wrote, for the loader to report.
+    fn unresolved_element(&mut self, element: &'doc Value, from: &str, to: &str) -> Outcome<'doc> {
+        self.reverse
+            .insert(to.to_owned(), from.to_owned(), Mode::Prefix);
+        let first_hop = element
+            .get("$ref")
+            .and_then(Value::as_str)
+            .and_then(|reference| self.first_hop(reference));
+        Outcome::Keep(first_hop.unwrap_or_else(|| element.clone()))
+    }
+
+    /// The parameter an element describes, past every same-document `$ref`, with the last reference and the escaped 2.0 pointer it names when there was one.
     fn resolve_parameter(
         &self,
         element: &'doc Value,
-    ) -> Option<(Option<ParameterTarget<'doc>>, &'doc Value)> {
+    ) -> Result<(Option<ParameterTarget<'doc>>, &'doc Value), Unresolved<'doc>> {
         let mut parameter = element;
         let mut target = None;
         let mut seen = BTreeSet::new();
         while let Some(Value::String(reference)) = parameter.get("$ref") {
-            let (pointer, next) = self.local_reference(reference)?;
+            let Some((pointer, next)) = self.local_reference(reference) else {
+                return Err(if missing_target(self.root, reference).is_some() {
+                    Unresolved::Missing(reference)
+                } else {
+                    Unresolved::Other
+                });
+            };
             if !seen.insert(pointer.clone()) {
-                return None;
+                return Err(Unresolved::Other);
             }
             parameter = next;
             target = Some(ParameterTarget { pointer, reference });
         }
-        Some((target, parameter))
+        Ok((target, parameter))
     }
 
     /// A Reference Object naming the target of an element's own `$ref` where the 3.0 tree holds it, or `None` when it names nothing in this document.
@@ -521,7 +540,7 @@ impl<'doc> Converter<'doc> {
             .flatten()
             .enumerate()
             .filter_map(|(index, element)| {
-                let (target, parameter) = self.resolve_parameter(element)?;
+                let (target, parameter) = self.resolve_parameter(element).ok()?;
                 let Kind::RequestBody(location, parameter) = kind(parameter) else {
                     return None;
                 };
@@ -538,10 +557,11 @@ impl<'doc> Converter<'doc> {
 
     /// Whether an element stays in its converted list, which decides the 3.0 index of every element after it.
     fn stays_in_list(&self, element: &'doc Value) -> bool {
-        self.resolve_parameter(element)
-            .is_none_or(|(_, parameter)| {
-                matches!(kind(parameter), Kind::Converted(..) | Kind::Unknown)
-            })
+        match self.resolve_parameter(element) {
+            Ok((_, parameter)) => matches!(kind(parameter), Kind::Converted(..) | Kind::Unknown),
+            Err(Unresolved::Missing(_)) => false,
+            Err(Unresolved::Other) => true,
+        }
     }
 
     /// A Reference Object naming the parameter its chain of `$ref`s ends at, where the 3.0 tree holds it: a chain through other nodes is shortened to its last reference, which the converted tree still resolves, and nothing beside `$ref` is kept, since a 2.0 reference has no other field.
@@ -607,7 +627,7 @@ impl<'doc> Converter<'doc> {
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
-            .filter_map(|element| self.resolve_parameter(element))
+            .filter_map(|element| self.resolve_parameter(element).ok())
             .filter_map(|(_, parameter)| parameter.as_object().and_then(identity))
             .collect::<BTreeSet<_>>();
         let mut merged = path_request_body
@@ -897,6 +917,15 @@ pub(super) fn schema_keywords(object: &Map<String, Value>) -> impl Iterator<Item
     object
         .keys()
         .filter(|key| moves_into_schema(key) && key.as_str() != "x-nullable")
+}
+
+/// Why a parameter list element's `$ref` chain names no parameter.
+#[derive(Debug)]
+enum Unresolved<'doc> {
+    /// A reference, as written, whose target the 2.0 document lacks.
+    Missing(&'doc str),
+    /// A reference cycle, or a reference that is not a JSON Pointer into this document.
+    Other,
 }
 
 /// The node a parameter list element's `$ref` chain ends at.
@@ -1822,7 +1851,6 @@ mod tests {
                 r#""schemas":{"A":{"type":"string"}}},"#,
                 r#""paths":{"/p":{"get":{"parameters":["#,
                 r##"{"$ref":"#/components/parameters/limit"},"##,
-                r##"{"$ref":"#/parameters/Missing"},"##,
                 r##"{"$ref":"#/components/parameters/a%20b~1c"},"##,
                 r##"{"$ref":"#/components/parameters/limit"}],"##,
                 r#""requestBody":{"content":{"application/json":{"schema":{"type":"object"}}}}}}}}"#
@@ -1837,6 +1865,13 @@ mod tests {
                     "parameter.type 'file' is allowed only on formData parameters; the parameter is ignored",
                     SOURCE,
                     "/parameters/bad/type"
+                ),
+                (
+                    "OASTS2005",
+                    Severity::Error,
+                    "JSON Pointer '/parameters/Missing' does not resolve",
+                    SOURCE,
+                    "/parameters/Missing"
                 ),
                 (
                     "OASTS2301",
@@ -1861,8 +1896,12 @@ mod tests {
             "/parameters/a b~1c"
         );
         assert_eq!(
-            origin("/paths/~1p/get/parameters/2/$ref"),
+            origin("/paths/~1p/get/parameters/1/$ref"),
             "/paths/~1p/get/parameters/5/$ref"
+        );
+        assert_eq!(
+            origin("/paths/~1p/get/parameters/2/$ref"),
+            "/paths/~1p/get/parameters/6/$ref"
         );
     }
 
@@ -2082,7 +2121,7 @@ mod tests {
                 r##""Extension":{"$ref":"#/components/parameters/ids/x-doc"},"##,
                 r##""Whole":{"$ref":"#/parameters/ids"},"##,
                 r##""Format":{"$ref":"#/parameters/ids/collectionFormat"},"##,
-                r##""Missing":{"$ref":"#/parameters/ids/maximum"},"##,
+                r##""Missing":{},"##,
                 r##""Tabbed":{"$ref":"#/components/parameters/tabbed/content/text~1plain/schema/items"},"##,
                 r##""Listed":{"$ref":"#/paths/~1a/get/parameters/0/schema/items"}}"##
             )
@@ -2169,7 +2208,8 @@ mod tests {
     }
 
     #[test]
-    fn a_chain_that_fails_past_its_first_hop_keeps_that_hop_for_its_target_to_report() {
+    fn an_element_whose_chain_reaches_a_reference_to_nothing_is_dropped_and_reported_where_it_fails()
+     {
         let conversion = converted(json!({
             "swagger": "2.0",
             "parameters": { "Alias": { "$ref": "#/parameters/Missing" } },
@@ -2178,26 +2218,40 @@ mod tests {
                 { "name": "b", "in": "body", "schema": {} },
                 { "$ref": "#/parameters/Alias", "description": "beside" },
                 { "$ref": "#/x-alias" },
-                { "$ref": "#/x-gone", "description": "beside" }
+                { "$ref": "#/x-gone", "description": "beside" },
+                { "name": "q", "in": "query", "type": "string" },
+                { "$ref": "#/paths/~1p/get/parameters/4" }
             ] } } }
         }));
 
         assert_eq!(
-            listed(&conversion),
+            text(&conversion.value),
             concat!(
-                r##"[{"$ref":"#/components/parameters/Alias"},{"$ref":"#/x-alias"},"##,
-                r##"{"$ref":"#/x-gone","description":"beside"}]"##
+                r##"{"openapi":"3.0.4","x-alias":{"$ref":"#/x-missing"},"paths":{"/p":{"get":{"parameters":["##,
+                r##"{"name":"q","in":"query","schema":{"type":"string"}},{"$ref":"#/paths/~1p/get/parameters/0"}],"##,
+                r##""requestBody":{"content":{"application/json":{"schema":{}}}}}}}}"##
             )
         );
         assert_eq!(
-            text(&conversion.value["components"]["parameters"]),
-            r##"{"Alias":{"$ref":"#/parameters/Missing"}}"##
+            conversion.reverse.origin(&format!("{LIST}/0")),
+            format!("{LIST}/4")
         );
         assert_eq!(
-            conversion.reverse.origin(&format!("{LIST}/0")),
-            format!("{LIST}/1")
+            conversion.reverse.origin(&format!("{LIST}/1")),
+            format!("{LIST}/5")
         );
-        assert!(conversion.diagnostics.is_empty());
+        let missing = |message, pointer| ("OASTS2005", Severity::Error, message, SOURCE, pointer);
+        assert_eq!(
+            diagnostics(&conversion),
+            vec![
+                missing(
+                    "JSON Pointer '/parameters/Missing' does not resolve",
+                    "/parameters/Missing"
+                ),
+                missing("JSON Pointer '/x-missing' does not resolve", "/x-missing"),
+                missing("JSON Pointer '/x-gone' does not resolve", "/x-gone"),
+            ]
+        );
     }
 
     #[test]

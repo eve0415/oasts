@@ -380,11 +380,6 @@ fn a_string_projecting_schema_is_kept_beside_structured_media() {
             r##"{"$ref":"#/components/schemas/A"}"##,
             false,
         ),
-        (
-            json!({ "$ref": "#/definitions/Missing" }),
-            r##"{"$ref":"#/definitions/Missing"}"##,
-            false,
-        ),
         (json!({ "type": "integer" }), r#"{"type":"integer"}"#, false),
     ];
 
@@ -1179,7 +1174,7 @@ fn references_into_a_body_schema_follow_it_to_the_first_media_that_keeps_it() {
             r##""FromOperation":{"$ref":"#/paths/~1p/post/requestBody/content/application~1json/schema"},"##,
             r##""FromPath":{"$ref":"#/paths/~1q/get/requestBody/content/application~1json/schema/properties/b"},"##,
             r##""Encoded":{"$ref":"#/paths/~1w%25/post/requestBody/content/application~1json/schema"},"##,
-            r##""MissingTail":{"$ref":"#/parameters/Body/schema/properties/zz"},"##,
+            r##""MissingTail":{},"##,
             r##""Ignored":{}}"##
         )
     );

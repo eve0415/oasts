@@ -595,12 +595,14 @@ fn a_root_response_without_schema_becomes_a_component_its_references_name() {
         "swagger": "2.0",
         "responses": {
             "NotFound": { "description": "missing", "headers": { "X-Trace": { "type": "string" } } },
-            "Alias": { "$ref": "#/responses/NotFound" }
+            "Alias": { "$ref": "#/responses/NotFound" },
+            "Gone": { "$ref": "#/responses/Missing" }
         },
         "paths": { "/p": { "get": { "responses": {
             "404": { "$ref": "#/responses/NotFound" },
             "410": { "$ref": "#/responses/Alias" },
-            "500": { "$ref": "#/responses/Missing" }
+            "500": { "$ref": "#/responses/Missing" },
+            "503": { "$ref": "#/responses/Gone" }
         } } } }
     }));
 
@@ -611,8 +613,18 @@ fn a_root_response_without_schema_becomes_a_component_its_references_name() {
             r#""NotFound":{"description":"missing","headers":{"X-Trace":{"schema":{"type":"string"}}}},"#,
             r##""Alias":{"$ref":"#/components/responses/NotFound"}}},"##,
             r##""paths":{"/p":{"get":{"responses":{"404":{"$ref":"#/components/responses/NotFound"},"##,
-            r##""410":{"$ref":"#/components/responses/NotFound"},"500":{"$ref":"#/responses/Missing"}}}}}}"##
+            r##""410":{"$ref":"#/components/responses/NotFound"}}}}}}"##
         )
+    );
+    // A reference to nothing names no response, so every entry whose chain reaches it is dropped, and it is reported once.
+    assert_eq!(
+        diagnostics(&conversion),
+        vec![(
+            "OASTS2005",
+            Severity::Error,
+            "JSON Pointer '/responses/Missing' does not resolve".to_owned(),
+            "/responses/Missing"
+        )]
     );
     let origin = |pointer: &str| conversion.reverse.origin(pointer).into_owned();
     assert_eq!(origin("/components/responses"), "/responses");
@@ -806,9 +818,9 @@ fn references_into_a_response_schema_follow_it_to_the_first_media_that_keeps_it(
             r##""FromFile":{"$ref":"#/components/responses/File/content/application~1octet-stream/schema"},"##,
             r##""FromJsonFile":{"$ref":"#/paths/~1f/get/responses/200/content/application~1octet-stream/schema"},"##,
             r##""FromOperation":{"$ref":"#/paths/~1p/get/responses/200/content/application~1json/schema"},"##,
-            r##""ThroughReference":{"$ref":"#/paths/~1p/get/responses/201/schema"},"##,
+            r##""ThroughReference":{},"##,
             r##""Extension":{"$ref":"#/paths/~1p/get/responses/x-ext/schema"},"##,
-            r##""Alias":{"$ref":"#/responses/Alias/schema"}}"##
+            r##""Alias":{}}"##
         )
     );
 }
@@ -858,10 +870,16 @@ fn a_kept_response_reference_holds_only_its_ref() {
 
     assert_eq!(
         responses(&conversion),
-        concat!(
-            r##"{"200":{"$ref":"#/components/responses/E"},"201":{"$ref":"#/components/responses/E"},"##,
-            r##""202":{"$ref":"#/missing"}}"##
-        )
+        r##"{"200":{"$ref":"#/components/responses/E"},"201":{"$ref":"#/components/responses/E"}}"##
+    );
+    assert_eq!(
+        diagnostics(&conversion),
+        vec![(
+            "OASTS2005",
+            Severity::Error,
+            "JSON Pointer '/missing' does not resolve".to_owned(),
+            "/missing"
+        )]
     );
 }
 

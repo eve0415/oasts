@@ -14,6 +14,7 @@ use super::parameters::{
 };
 use super::paths::MediaList;
 use super::pointer_map::Mode;
+use super::references::missing_target;
 use super::schema::{FileFormat, single_type};
 use super::{CODE_SWAGGER_COLLECTION_FORMAT, Converter};
 use crate::diag::Severity;
@@ -23,6 +24,9 @@ use crate::media::{is_json, is_xml};
 const JSON: &str = "application/json";
 /// The media of a file response whose `produces` names no media but JSON-family and XML ones (D5).
 const OCTET_STREAM: &str = "application/octet-stream";
+
+/// The response a reference chain ends at: the last reference, as written, the escaped 2.0 pointer it names, and the Response Object there.
+type ResolvedResponse<'doc> = (&'doc str, String, &'doc Map<String, Value>);
 
 /// Whether converting a response reports what the media rule omits or retypes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -147,9 +151,11 @@ impl<'doc> Converter<'doc> {
             }
             let from = append_pointer("/responses", name);
             let to = append_pointer("/components/responses", name);
-            let response =
-                self.response_entry(entry, &from, &to, produces.as_ref(), MediaWarnings::Silent);
-            converted.insert(name.clone(), response);
+            if let Some(response) =
+                self.response_entry(entry, &from, &to, produces.as_ref(), MediaWarnings::Silent)
+            {
+                converted.insert(name.clone(), response);
+            }
         }
         Value::Object(converted)
     }
@@ -169,7 +175,7 @@ impl<'doc> Converter<'doc> {
         let mut converted = Map::with_capacity(responses.len());
         for (code, entry) in responses {
             let response = if code.starts_with("x-") {
-                entry.clone()
+                Some(entry.clone())
             } else {
                 let length = at.len();
                 push_pointer_token(&mut at, code);
@@ -178,14 +184,17 @@ impl<'doc> Converter<'doc> {
                 at.truncate(length);
                 response
             };
-            converted.insert(code.clone(), response);
+            if let Some(response) = response {
+                converted.insert(code.clone(), response);
+            }
         }
         Value::Object(converted)
     }
 
-    /// Converts one entry of a responses map, read at the 2.0 pointer `from` and written at `to`: a Response Object, or a reference to one.
+    /// Converts one entry of a responses map, read at the 2.0 pointer `from` and written at `to`: a Response Object, or a reference to one; `None` drops the entry.
     ///
     /// A reference to a response with a `schema` is inlined with the media of the referring site (M29), since its `content` depends on them, and maps back to the response it names; any other reference is kept, `#/responses/X` naming its component.
+    /// A chain through a reference to nothing names no response, and the reference, left in place, could resolve against the converted tree to another node, so it is reported and the entry dropped.
     fn response_entry(
         &mut self,
         entry: &'doc Value,
@@ -193,48 +202,69 @@ impl<'doc> Converter<'doc> {
         to: &str,
         produces: Option<&MediaList<'doc>>,
         warnings: MediaWarnings,
-    ) -> Value {
+    ) -> Option<Value> {
         let Value::Object(object) = entry else {
-            return entry.clone();
+            return Some(entry.clone());
         };
         let Some(Value::String(reference)) = object.get("$ref") else {
-            return self.response(object, from, to, produces, warnings);
+            return Some(self.response(object, from, to, produces, warnings));
         };
         // A 2.0 reference has no field beside `$ref`, so nothing else is kept.
-        match self.resolve_response(reference) {
-            Some((_, target, response)) if response.contains_key("schema") => {
+        Some(match self.resolve_response(reference) {
+            Ok((_, target, response)) if response.contains_key("schema") => {
                 self.reverse
                     .insert(to.to_owned(), target.clone(), Mode::Prefix);
                 self.response(response, &target, to, produces, warnings)
             }
             // A chain through other nodes is shortened to its last reference, which the converted tree still resolves.
-            Some((last, _, _)) => reference_object(
+            Ok((last, _, _)) => reference_object(
                 self.response_reference(last)
                     .unwrap_or_else(|| last.to_owned()),
             ),
-            None => reference_object(
+            Err(Some(missing)) => {
+                self.report_missing_target(missing);
+                return None;
+            }
+            Err(None) => reference_object(
                 self.response_reference(reference)
                     .unwrap_or_else(|| reference.clone()),
             ),
-        }
+        })
     }
 
-    /// The response a same-document reference names past every further `$ref`, with the last reference and the escaped 2.0 pointer it names; `None` for a reference to nothing, to a value that is not an object, or a reference cycle.
+    /// The response a same-document reference names past every further `$ref`, with the last reference and the escaped 2.0 pointer it names.
+    ///
+    /// It fails with the reference, as written, whose target the 2.0 document lacks, or with `None` for a value that is not an object, a reference cycle, or a reference that is not a JSON Pointer into this document.
     fn resolve_response(
         &self,
         reference: &'doc str,
-    ) -> Option<(&'doc str, String, &'doc Map<String, Value>)> {
+    ) -> Result<ResolvedResponse<'doc>, Option<&'doc str>> {
         let mut seen = BTreeSet::new();
         let mut last = reference;
-        let (mut pointer, mut node) = self.local_reference(reference)?;
+        let (mut pointer, mut node) = self.response_hop(reference)?;
         while seen.insert(pointer.clone()) {
             let Some(Value::String(next)) = node.get("$ref") else {
-                return node.as_object().map(|response| (last, pointer, response));
+                return node
+                    .as_object()
+                    .map(|response| (last, pointer, response))
+                    .ok_or(None);
             };
             last = next;
-            (pointer, node) = self.local_reference(next)?;
+            (pointer, node) = self.response_hop(next)?;
         }
-        None
+        Err(None)
+    }
+
+    /// One hop of a response chain, as [`Converter::resolve_response`] fails it.
+    fn response_hop(
+        &self,
+        reference: &'doc str,
+    ) -> Result<(String, &'doc Value), Option<&'doc str>> {
+        self.local_reference(reference).ok_or_else(|| {
+            missing_target(self.root, reference)
+                .is_some()
+                .then_some(reference)
+        })
     }
 
     /// `#/responses/X` rewritten to the component it became, or `None` for any other reference, whose target keeps its pointer.

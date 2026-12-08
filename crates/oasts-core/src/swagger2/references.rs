@@ -8,9 +8,11 @@ use super::Converter;
 use super::parameters::{decoded_tokens, is_method};
 use super::pointer_map::Mode;
 use super::schema::{FileFormat, SchemaMember, schema_member};
+use crate::diag::Severity;
 use crate::loader::{
-    WalkContext, array_child_context, child_context, evaluate_pointer, percent_decode,
-    push_pointer_index, push_pointer_token, unescape_pointer_token_borrowed,
+    CODE_POINTER, WalkContext, array_child_context, child_context, evaluate_pointer,
+    percent_decode, push_pointer_index, push_pointer_token, unescape_pointer_token_borrowed,
+    validate_pointer,
 };
 
 impl<'doc> Converter<'doc> {
@@ -22,6 +24,20 @@ impl<'doc> Converter<'doc> {
     /// The node a same-document `$ref` names, as [`Converter::local_target`] resolves it, with its percent-decoded, still escaped pointer.
     pub(crate) fn local_reference(&self, reference: &str) -> Option<(String, &'doc Value)> {
         local_node(self.root, reference)
+    }
+
+    /// Reports a same-document `$ref` whose target the 2.0 document lacks as the loader reports it, at the pointer it names, and says whether it did, so the caller drops the reference: left in place, it would resolve against the converted tree, possibly to another node.
+    pub(crate) fn report_missing_target(&mut self, reference: &str) -> bool {
+        let Some(pointer) = missing_target(self.root, reference) else {
+            return false;
+        };
+        self.push_swagger_diagnostic(
+            CODE_POINTER,
+            Severity::Error,
+            format!("JSON Pointer '{pointer}' does not resolve"),
+            &pointer,
+        );
+        true
     }
 
     /// The rewritten form of a same-document `$ref` whose target moved, or `None` to keep it as written.
@@ -246,6 +262,13 @@ fn response_has_schema(root: &Map<String, Value>, response: &Value) -> bool {
         node = next;
     }
     node.get("schema").is_some()
+}
+
+/// The percent-decoded, still escaped pointer of a same-document reference that names nothing in the 2.0 document, or `None` when it names a node, or is not a JSON Pointer fragment, which the loader reports in its own terms.
+pub(super) fn missing_target(root: &Map<String, Value>, reference: &str) -> Option<String> {
+    let pointer = percent_decode(reference.strip_prefix('#')?).ok()?;
+    validate_pointer(&pointer).ok()?;
+    (!pointer.is_empty() && local_node(root, reference).is_none()).then_some(pointer)
 }
 
 /// A same-document reference's decoded pointer and the node it names in the 2.0 document.
@@ -591,7 +614,7 @@ fn written_member(name: &str, child: &Value, schema: Position) -> Option<Positio
 mod tests {
     use serde_json::{Map, Value, json};
 
-    use super::scan_references;
+    use super::{missing_target, scan_references};
     use crate::swagger2::Converter;
     use crate::swagger2::tests::converted;
 
@@ -1279,5 +1302,33 @@ mod tests {
             let root = root(document);
             assert_eq!(first_cross_document_reference(&root), None, "{root:?}");
         }
+    }
+
+    #[test]
+    fn a_target_is_missing_only_when_a_well_formed_pointer_into_this_document_names_nothing() {
+        let root = root(json!({
+            "swagger": "2.0",
+            "definitions": { "A": { "items": { "type": "string" } }, "L": { "enum": [1, 2] }, "a b": {} }
+        }));
+        let cases = [
+            ("#/definitions/A/items", None),
+            ("#/definitions/a%20b", None),
+            ("#", None),
+            ("", None),
+            ("#anchor", None),
+            ("#/definitions/~2", None),
+            ("#/definitions/%zz", None),
+            ("other.yaml#/definitions/Missing", None),
+            ("#/definitions/Missing", Some("/definitions/Missing")),
+            ("#/definitions/a%20b/x", Some("/definitions/a b/x")),
+            ("#/definitions/L/enum/01", Some("/definitions/L/enum/01")),
+            ("#/definitions/L/enum/2", Some("/definitions/L/enum/2")),
+            ("#/components/schemas/A", Some("/components/schemas/A")),
+        ];
+
+        assert_eq!(
+            cases.map(|(reference, _)| missing_target(&root, reference)),
+            cases.map(|(_, missing)| missing.map(str::to_owned))
+        );
     }
 }

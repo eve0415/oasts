@@ -91,7 +91,11 @@ impl Converter<'_> {
         let Value::Object(object) = schema else {
             return schema.clone();
         };
-        if let Some(Value::String(reference)) = object.get("$ref")
+        let reference = object.get("$ref").and_then(Value::as_str);
+        if reference.is_some_and(|reference| self.report_missing_target(reference)) {
+            return Value::Object(Map::new());
+        }
+        if let Some(reference) = reference
             && self.names_orphan_body_schema(reference)
         {
             // The 3.0 parameter list shifts once the body leaves it, so the pointer as written could name another parameter's schema; valid 2.0 can hold such a body, on a path item without operations or overridden by every operation, so this is a warning.
@@ -370,6 +374,38 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn a_reference_to_nothing_in_the_2_0_document_is_reported_and_accepts_any_value() {
+        let (text, conversion) = schemas(json!({
+            "A": { "$ref": "#/components/schemas/B", "x-nullable": true },
+            "B": { "properties": { "p": { "$ref": "#/definitions/Nope" }, "q": { "$ref": "#/definitions/B" } } }
+        }));
+
+        assert_eq!(
+            text,
+            r##"{"A":{},"B":{"properties":{"p":{},"q":{"$ref":"#/components/schemas/B"}}}}"##
+        );
+        assert_eq!(
+            warnings(&conversion),
+            vec![
+                (
+                    "OASTS2005",
+                    Severity::Error,
+                    "JSON Pointer '/components/schemas/B' does not resolve",
+                    "workspace/openapi.yaml",
+                    "/components/schemas/B"
+                ),
+                (
+                    "OASTS2005",
+                    Severity::Error,
+                    "JSON Pointer '/definitions/Nope' does not resolve",
+                    "workspace/openapi.yaml",
+                    "/definitions/Nope"
+                ),
+            ]
+        );
     }
 
     #[test]

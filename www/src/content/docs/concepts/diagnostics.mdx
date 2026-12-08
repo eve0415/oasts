@@ -162,7 +162,7 @@ What a document has to survive before any of it is read as OpenAPI: where its `$
 | `OASTS2002` | error | A referenced document whose path is not valid Unicode, so it has no source name |
 | `OASTS2003` | error | A document that is neither valid JSON nor valid YAML, or a YAML document that is not UTF-8. The message carries both parse errors and the position of the one for the format its extension names |
 | `OASTS2004` | error | A `$ref`, `$id`, `$anchor` or `$dynamicAnchor` that cannot be followed: a non-string `$ref` or `$id`, an invalid URI reference or percent-encoding, a fragment that is neither a JSON Pointer nor a known `$anchor`, a duplicate anchor in one resource, a `$recursiveAnchor` that is not a boolean, an `$anchor` or `$dynamicAnchor` that is not a valid plain name, a scheme that names no readable document, or a `file:` URI that is not a local path |
-| `OASTS2005` | error | A `$ref` whose JSON Pointer resolves to nothing in the target document |
+| `OASTS2005` | error | A `$ref` whose JSON Pointer resolves to nothing in the target document. In a Swagger 2.0 document the conversion reports it and goes on without the reference: a schema then accepts any value, and a parameter, a response or a path item `$ref` is dropped |
 | `OASTS2006` | error | A `$ref` cycle that passes through a position that is not a schema, such as a path item or a response, where a cycle cannot be expressed |
 | `OASTS2007` | warning | A document whose extension says JSON or YAML but which parses only as the other. It is compiled as the format it parses as |
 | `OASTS2011` | error | A document larger than `limits.maxDocumentBytes`, checked before it is read |

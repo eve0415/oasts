@@ -329,7 +329,7 @@ parameters:
 ",
     )]);
 
-    assert!(graph.is_none());
+    assert!(graph.is_some());
     assert_eq!(
         reported(&diagnostics),
         [(
@@ -372,7 +372,8 @@ paths:
 }
 
 #[test]
-fn a_reference_to_nothing_is_reported_at_the_pointer_it_wrote() {
+fn a_reference_to_nothing_is_reported_at_the_pointer_it_wrote_and_never_resolves_in_the_converted_tree()
+ {
     let (graph, diagnostics) = load(&[(
         "entry.yaml",
         "swagger: '2.0'
@@ -381,23 +382,49 @@ paths:
   /p:
     post:
       parameters:
-        - {name: b, in: body, schema: {$ref: '#/paths/~1p/post/parameters/1/nope'}}
+        - {name: b, in: body, schema: {$ref: '#/paths/~1p/post/parameters/1/x-k'}}
         - {name: q, in: query, type: string}
-        - {name: h, in: header, type: string}
-      responses: {'200': {description: ok}}
+        - {name: h, in: header, type: string, x-k: {type: integer}}
+      responses: {'200': {description: ok, schema: {$ref: '#/components/schemas/B'}}}
+  /e: {$ref: '#/components/schemas/B'}
+definitions:
+  B: {type: object, properties: {get: {type: string}}}
 ",
     )]);
 
-    assert!(graph.is_none());
+    // In the converted tree the first pointer names the header, which moved to index 1, and the second names `definitions.B`.
+    let graph = graph.expect("the converted entry loads");
+    let paths = &graph.entry().value["paths"];
+    assert_eq!(
+        serde_json::to_string(&paths["/p"]["post"]["requestBody"]).expect("serializes"),
+        r#"{"content":{"application/json":{"schema":{}}}}"#
+    );
+    assert_eq!(
+        serde_json::to_string(&paths["/p"]["post"]["responses"]).expect("serializes"),
+        r#"{"200":{"description":"ok","content":{"application/json":{"schema":{}}}}}"#
+    );
+    assert_eq!(
+        serde_json::to_string(&paths["/e"]).expect("serializes"),
+        "{}"
+    );
     assert_eq!(
         reported(&diagnostics),
-        [(
-            "OASTS2005",
-            Severity::Error,
-            "JSON Pointer '/paths/~1p/post/parameters/1/nope' does not resolve",
-            Some(ENTRY),
-            Some("/paths/~1p/post/parameters/1/nope"),
-        )]
+        [
+            (
+                "OASTS2005",
+                Severity::Error,
+                "JSON Pointer '/paths/~1p/post/parameters/1/x-k' does not resolve",
+                Some(ENTRY),
+                Some("/paths/~1p/post/parameters/1/x-k"),
+            ),
+            (
+                "OASTS2005",
+                Severity::Error,
+                "JSON Pointer '/components/schemas/B' does not resolve",
+                Some(ENTRY),
+                Some("/components/schemas/B"),
+            ),
+        ]
     );
 }
 
