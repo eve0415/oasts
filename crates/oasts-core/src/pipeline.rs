@@ -12,7 +12,7 @@ use crate::config::{ResolvedConfig, TsconfigSource};
 use crate::diag::{Diagnostic, DiagnosticSink};
 use crate::emit::{GeneratedFile, emit_artifacts};
 use crate::inputs::InputRecorder;
-use crate::loader::load_graph_with_host;
+use crate::loader::{DocumentGraph, load_graph_with_host};
 use crate::parse::parse;
 use crate::semantic::analyze;
 use crate::source::{FetcherHandle, MemorySource, SourceHandle};
@@ -50,6 +50,21 @@ pub fn compile_from(
     // The loader records each document as it opens it, so a load that fails part way still reports
     // what it had reached and the path it choked on.
     let graph = load_graph_with_host(config, source, fetcher, inputs, sink)?;
+    // Every later stage reads a converted Swagger 2.0 document as its OpenAPI 3.0 tree, so what they report is moved back to the node the user wrote. The load's own diagnostics are already there.
+    let loaded = sink.len();
+    let origins = graph.origin_pointers();
+    let files = compile_graph(graph, config, should_emit, inputs, sink);
+    sink.translate_since(loaded, &origins);
+    files
+}
+
+fn compile_graph(
+    graph: DocumentGraph,
+    config: &ResolvedConfig,
+    should_emit: bool,
+    inputs: &mut InputRecorder,
+    sink: &mut DiagnosticSink,
+) -> Option<Vec<GeneratedFile>> {
     let ir = parse(&graph, sink)?;
     // Filtering and pruning run before analysis so name allocation, collision detection and path
     // registration see only survivors, and a filter diagnostic short-circuits here rather than

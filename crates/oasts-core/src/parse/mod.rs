@@ -21,13 +21,13 @@ use crate::ir::{
     is_root_component_pointer,
 };
 use crate::loader::{
-    DocId, DocumentGraph, DynamicResolution, SECURITY_SCHEME_TYPES, append_pointer,
+    DocId, DocumentGraph, DocumentOrigin, DynamicResolution, SECURITY_SCHEME_TYPES, append_pointer,
     append_pointer_index, may_name_security_scheme,
 };
 use crate::media::{admits_form_data, canonical_content_key};
 use crate::semantic::CODE_ENUM_RULE_14;
 
-const CODE_VERSION: &str = "OASTS2101";
+pub(crate) const CODE_VERSION: &str = "OASTS2101";
 pub(crate) const CODE_SHAPE: &str = "OASTS2102";
 const CODE_RESPONSE_STATUS: &str = "OASTS2103";
 const CODE_OPERATION_REF: &str = "OASTS2104";
@@ -256,15 +256,20 @@ pub fn detect_version(version: &str) -> Option<OasVersion> {
 
 /// The error for an `openapi` field [`detect_version`] does not accept.
 pub(crate) fn unsupported_version(version: &Value, source_id: &str) -> Diagnostic {
-    let written = version
-        .as_str()
-        .map_or_else(|| version.to_string(), |text| format!("'{text}'"));
+    let written = written_version(version);
     Diagnostic::input(
         CODE_VERSION,
         format!("unsupported OpenAPI version {written}; expected 3.0.x, 3.1.x or 3.2.x"),
     )
     .with_source(source_id)
     .with_json_pointer("/openapi")
+}
+
+/// A version field's value as a message quotes it: a string in single quotes, any other value as JSON, so the YAML number `2.0` reads `2.0`.
+pub(crate) fn written_version(version: &Value) -> String {
+    version
+        .as_str()
+        .map_or_else(|| version.to_string(), |text| format!("'{text}'"))
 }
 
 /// The warning for a `$self` in a document whose own `openapi` names a line before 3.2, which keeps its retrieval URI.
@@ -5746,7 +5751,16 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
     }
 
     fn source(&self, doc_id: DocId, pointer: &str) -> SourceRef {
-        SourceRef::new(self.source_id(doc_id), pointer)
+        // Every parser node carries a `DocId` allocated by this immutable document graph.
+        let document = self
+            .graph
+            .document(doc_id)
+            .expect("parser node IDs originate from the document graph");
+        let mut source = SourceRef::new(document.source_id.as_str(), pointer);
+        if let DocumentOrigin::Swagger2(origin) = &document.origin {
+            source.origin_pointer = Some(origin.reverse.origin(pointer).into());
+        }
+        source
     }
 
     fn source_id(&self, doc_id: DocId) -> &str {

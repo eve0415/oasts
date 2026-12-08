@@ -13,12 +13,14 @@ mod schema;
 mod security;
 mod servers;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value};
 
-use crate::diag::{Diagnostic, Severity};
+use crate::diag::{Diagnostic, Severity, keep_first_of_each};
 use crate::loader::append_pointer;
+use crate::parse::{CODE_VERSION, written_version};
 use pointer_map::{Mode, PointerMap};
 use schema::FileFormat;
 
@@ -43,6 +45,50 @@ pub(crate) const CODE_SWAGGER_TUPLE_ITEMS: &str = "OASTS2332";
 
 /// The patch version carries no meaning (`3.0.4#versions`); 3.0.4 is the current 3.0 patch.
 const CONVERTED_VERSION: &str = "3.0.4";
+
+/// The reverse maps of every converted document in a graph, keyed by the document's source id.
+pub(crate) type OriginPointers = BTreeMap<Box<str>, PointerMap>;
+
+/// Reads whether a root declares Swagger 2.0, returning its root object when it does.
+///
+/// Only a string or a number names a Swagger version (`2.0#swaggerObject`); any other `swagger` member, such as an object in a map of schemas with an entry of that name, declares nothing and the document is read as OpenAPI, as an `openapi` member of that kind is.
+/// The test is one map lookup, so a document without `swagger` costs nothing.
+pub(crate) fn detect<'doc>(
+    value: &'doc Value,
+    source_id: &str,
+) -> Result<Option<&'doc Map<String, Value>>, Diagnostic> {
+    let Value::Object(root) = value else {
+        return Ok(None);
+    };
+    let Some(declared @ (Value::String(_) | Value::Number(_))) = root.get("swagger") else {
+        return Ok(None);
+    };
+    let message = if root.contains_key("openapi") {
+        "document declares both 'swagger' and 'openapi'; remove the one that does not name its version".to_owned()
+    } else if declared.as_str() == Some("2.0") {
+        return Ok(Some(root));
+    } else {
+        format!(
+            "unsupported Swagger version {}; expected the string '2.0'",
+            written_version(declared)
+        )
+    };
+    Err(Diagnostic::input(CODE_VERSION, message)
+        .with_source(source_id)
+        .with_json_pointer("/swagger"))
+}
+
+/// Rewrites the pointer of a diagnostic raised inside a converted document to the 2.0 node it names.
+pub(crate) fn translate(diagnostic: &mut Diagnostic, reverse: &PointerMap) {
+    let Some(pointer) = diagnostic.json_pointer.as_deref() else {
+        return;
+    };
+    let translated = match reverse.origin(pointer) {
+        Cow::Borrowed(origin) if origin == pointer => return,
+        origin => origin.into_owned().into_boxed_str(),
+    };
+    diagnostic.json_pointer = Some(translated);
+}
 
 /// A converted document: the 3.0 tree, the converter's diagnostics at 2.0 pointers, and the map from 3.0 pointers back to 2.0 ones.
 #[derive(Debug)]
@@ -74,25 +120,13 @@ pub(crate) fn convert(
     converter.convert_targets(&targets, &mut value);
     converter.revert_unresolved(&mut value);
     let mut diagnostics = converter.diagnostics;
-    first_of_each(&mut diagnostics);
+    // One 2.0 node converted at several 3.0 positions, such as a schema shared by several media or a path-level body pushed into several operations, reports the same problem once.
+    keep_first_of_each(&mut diagnostics, 0);
     Ok(Conversion {
         value,
         diagnostics,
         reverse: converter.reverse,
     })
-}
-
-/// Keeps the first of each set of identical diagnostics, in order: one 2.0 node converted at several 3.0 positions, such as a schema shared by several media or a path-level body pushed into several operations, reports the same problem once.
-fn first_of_each(diagnostics: &mut Vec<Diagnostic>) {
-    let first = {
-        let mut seen = BTreeSet::new();
-        diagnostics
-            .iter()
-            .map(|diagnostic| seen.insert(diagnostic.identity()))
-            .collect::<Vec<_>>()
-    };
-    let mut first = first.into_iter();
-    diagnostics.retain(|_| first.next().unwrap_or(true));
 }
 
 /// The state one conversion builds while it reads the 2.0 tree.
@@ -277,7 +311,9 @@ impl<'doc> Converter<'doc> {
 #[cfg(test)]
 mod tests {
     mod every_construct;
+    mod loading;
     mod petstore;
+    mod pipeline;
 
     use serde_json::{Value, json};
 

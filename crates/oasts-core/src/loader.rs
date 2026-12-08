@@ -28,6 +28,8 @@ use crate::parse::{
 use crate::source::{
     DocumentSource, FetchPolicy, FetchStep, FetcherHandle, RemoteFetcher, SourceHandle, is_rooted,
 };
+use crate::swagger2::pointer_map::PointerMap;
+use crate::swagger2::{self, OriginPointers};
 use crate::yaml::parse_yaml_document_value;
 
 const CODE_DOCUMENT_IO: &str = "OASTS1003";
@@ -207,10 +209,37 @@ pub struct Document {
     /// Digest of the source bytes, taken at load; the bytes themselves are not
     /// retained — everything downstream needs only the parsed value and this hash.
     pub sha256: [u8; 32],
-    /// The OpenAPI line the root declares. `None` when the root is not an OpenAPI Object, and for an entry document whose `openapi` field is missing, not a string or unsupported, which the parser reports.
+    /// The OpenAPI line the root declares. `None` when the root is not an OpenAPI Object, and for an entry document whose `openapi` field is missing, not a string or unsupported, which the parser reports. A converted Swagger 2.0 document declares `3.0.4`, so it reads as 3.0.
     pub oas_version: Option<OasVersion>,
     /// The URI an OpenAPI 3.2 root's `$self` assigns the document, resolved against its retrieval URI. It replaces the retrieval URI as the base for every relative reference in the document, and names the document as a resource.
     pub self_uri: Option<Url>,
+    /// What the document's bytes declared, which decides whether `value` is the tree they hold or one converted from it.
+    pub origin: DocumentOrigin,
+}
+
+/// What a document's bytes declared.
+#[derive(Clone, Debug)]
+pub enum DocumentOrigin {
+    /// An OpenAPI document or a document of schemas, read as written.
+    OpenApi,
+    /// A Swagger 2.0 document, read as the OpenAPI 3.0 tree it converts to.
+    Swagger2(Box<Swagger2Origin>),
+}
+
+/// How a converted Swagger 2.0 document relates to the bytes it came from.
+#[derive(Clone, Debug)]
+pub struct Swagger2Origin {
+    /// Maps every pointer into the converted tree to the 2.0 node it came from.
+    pub(crate) reverse: PointerMap,
+}
+
+impl DocumentOrigin {
+    /// Rewrites the pointer of a diagnostic raised inside this document to the node the user wrote.
+    fn translate(&self, diagnostic: &mut Diagnostic) {
+        if let Self::Swagger2(origin) = self {
+            swagger2::translate(diagnostic, &origin.reverse);
+        }
+    }
 }
 
 impl Document {
@@ -336,6 +365,19 @@ pub struct DocumentGraph {
 }
 
 impl DocumentGraph {
+    /// The reverse map of every converted document, by source id; empty when nothing was converted.
+    pub(crate) fn origin_pointers(&self) -> OriginPointers {
+        self.documents
+            .iter()
+            .filter_map(|document| match &document.origin {
+                DocumentOrigin::Swagger2(origin) => {
+                    Some((document.source_id.as_str().into(), origin.reverse.clone()))
+                }
+                DocumentOrigin::OpenApi => None,
+            })
+            .collect()
+    }
+
     /// Returns the entry document.
     #[must_use]
     pub fn entry(&self) -> &Document {
@@ -856,6 +898,8 @@ struct GraphBuilder<'a> {
     total_bytes: u64,
     visited: HashSet<VisitKey>,
     warnings: Vec<Diagnostic>,
+    /// What converting a Swagger 2.0 document reported, already at 2.0 pointers.
+    conversion_diagnostics: Vec<Diagnostic>,
     /// URI-shaped security requirement keys that named no document when they were read, which a document read later may name by its `$self`.
     pending_security_keys: Vec<PendingSecurityKey>,
 }
@@ -918,33 +962,25 @@ impl<'a> GraphBuilder<'a> {
             total_bytes: 0,
             visited: HashSet::new(),
             warnings: Vec::new(),
+            conversion_diagnostics: Vec::new(),
             pending_security_keys: Vec::new(),
         })
     }
 
+    /// Loads the graph, reporting every diagnostic inside a converted document at the 2.0 node it came from.
+    ///
+    /// The conversion's own diagnostics carry 2.0 pointers already, so they are appended untranslated.
     fn build(mut self) -> Result<(DocumentGraph, Vec<Diagnostic>), Diagnostic> {
-        let entry_id = match configured_entry_location(&self.config.input)? {
-            Retrieval::File(path) => self.load_document(&path)?,
-            Retrieval::Remote(url) => self.load_remote_document(&url)?,
-        };
-        // Every loaded document stores either a canonical absolute path or the URI it was
-        // retrieved from, and both are representable as a retrieval URI.
-        let entry_base = self.documents[entry_id.0]
-            .base_uri()
-            .expect("a loaded document's location is representable as a retrieval URI");
-        let mut state = TraversalState::default();
-        self.walk_node(
-            NodeLocation {
-                doc_id: entry_id,
-                json_pointer: String::new(),
-            },
-            WalkContext::NonSchema,
-            Rc::new(entry_base),
-            0,
-            &mut state,
-        )?;
-        self.follow_pending_security_keys()?;
+        let entry_id = self.load_and_walk().map_err(|mut diagnostic| {
+            self.translate_to_origin(&mut diagnostic);
+            diagnostic
+        })?;
         self.report_unused_pins();
+        let mut warnings = std::mem::take(&mut self.warnings);
+        for warning in &mut warnings {
+            self.translate_to_origin(warning);
+        }
+        warnings.append(&mut self.conversion_diagnostics);
         let documents = self
             .documents
             .into_iter()
@@ -967,8 +1003,48 @@ impl<'a> GraphBuilder<'a> {
                 allow_roots: self.allow_roots,
                 max_ref_depth: self.config.limits.max_ref_depth,
             },
-            self.warnings,
+            warnings,
         ))
+    }
+
+    /// Loads the entry and walks every reference reachable from it.
+    fn load_and_walk(&mut self) -> Result<DocId, Diagnostic> {
+        let entry_id = match configured_entry_location(&self.config.input)? {
+            Retrieval::File(path) => self.load_document(&path)?,
+            Retrieval::Remote(url) => self.load_remote_document(&url)?,
+        };
+        // Every loaded document stores either a canonical absolute path or the URI it was
+        // retrieved from, and both are representable as a retrieval URI.
+        let entry_base = self.documents[entry_id.0]
+            .base_uri()
+            .expect("a loaded document's location is representable as a retrieval URI");
+        let mut state = TraversalState::default();
+        self.walk_node(
+            NodeLocation {
+                doc_id: entry_id,
+                json_pointer: String::new(),
+            },
+            WalkContext::NonSchema,
+            Rc::new(entry_base),
+            0,
+            &mut state,
+        )?;
+        self.follow_pending_security_keys()?;
+        Ok(entry_id)
+    }
+
+    /// Rewrites the pointer of a diagnostic about a converted document to the node the user wrote; any other is left as it is.
+    fn translate_to_origin(&self, diagnostic: &mut Diagnostic) {
+        let Some(source_id) = diagnostic.source_id.as_deref() else {
+            return;
+        };
+        if let Some(document) = self
+            .documents
+            .iter()
+            .find(|document| document.source_id == source_id)
+        {
+            document.origin.translate(diagnostic);
+        }
     }
 
     /// Warns about a pin no document in the graph was retrieved from.
@@ -1278,14 +1354,67 @@ impl<'a> GraphBuilder<'a> {
         next_total: u64,
     ) -> Result<DocId, Diagnostic> {
         let contains_anchor = declares_identifier(raw);
-        let (value, warning) = parse_document(&location, raw, &source_id)?;
+        let (mut value, warning) = parse_document(&location, raw, &source_id)?;
         if let Some(warning) = warning {
             self.warnings.push(warning);
         }
-        let oas_version = self.declared_version(&value, &source_id)?;
+        // Only the entry is converted: a referenced document with a `swagger` member is read as it is written, so a reference into its `definitions` keeps resolving.
+        let origin = if self.documents.is_empty() {
+            self.convert_swagger2(&mut value, &source_id)?
+        } else {
+            DocumentOrigin::OpenApi
+        };
+        // The digest is of the bytes as written, whatever tree they were read as.
         let sha256 = Sha256::digest(raw).into();
+        let (oas_version, self_uri) = self
+            .seat(&value, &location, &source_id, contains_anchor)
+            .map_err(|mut diagnostic| {
+                origin.translate(&mut diagnostic);
+                diagnostic
+            })?;
         let id = DocId(self.documents.len());
-        let self_uri = self.declared_self(&value, oas_version, &location, &source_id)?;
+        self.documents.push(Rc::new(Document {
+            id,
+            location,
+            source_id,
+            value,
+            sha256,
+            oas_version,
+            self_uri,
+            origin,
+        }));
+        self.total_bytes = next_total;
+        Ok(id)
+    }
+
+    /// Replaces the entry's tree with the OpenAPI 3.0 tree it converts to when its root declares Swagger 2.0.
+    fn convert_swagger2(
+        &mut self,
+        value: &mut Value,
+        source_id: &str,
+    ) -> Result<DocumentOrigin, Diagnostic> {
+        let Some(root) = swagger2::detect(value, source_id)? else {
+            return Ok(DocumentOrigin::OpenApi);
+        };
+        let conversion = swagger2::convert(root, source_id)?;
+        *value = conversion.value;
+        self.conversion_diagnostics.extend(conversion.diagnostics);
+        Ok(DocumentOrigin::Swagger2(Box::new(Swagger2Origin {
+            reverse: conversion.reverse,
+        })))
+    }
+
+    /// Reads the line and `$self` of a document about to join the graph, and claims the identifiers it declares.
+    fn seat(
+        &mut self,
+        value: &Value,
+        location: &DocumentLocation,
+        source_id: &str,
+        contains_anchor: bool,
+    ) -> Result<(Option<OasVersion>, Option<Url>), Diagnostic> {
+        let oas_version = self.declared_version(value, source_id)?;
+        let id = DocId(self.documents.len());
+        let self_uri = self.declared_self(value, oas_version, location, source_id)?;
         let claims = ResourceClaims {
             pinned: &self.config.remote.integrity,
             own_uri: location.retrieved_from(),
@@ -1308,7 +1437,7 @@ impl<'a> GraphBuilder<'a> {
                     },
                     ResourceClaim {
                         keyword: "$self",
-                        source_id: &source_id,
+                        source_id,
                         pointer: "/$self",
                         claims,
                     },
@@ -1322,7 +1451,7 @@ impl<'a> GraphBuilder<'a> {
                 });
                 let scan = AnchorScan {
                     doc_id: id,
-                    source_id: &source_id,
+                    source_id,
                     claims,
                     // The entry is admitted first, so a document admitted into an empty graph is the entry.
                     item_schema: reads_item_schema(
@@ -1331,7 +1460,7 @@ impl<'a> GraphBuilder<'a> {
                             .map_or(oas_version, |entry| entry.oas_version),
                     ),
                 };
-                collect_anchors(&value, base, scan, identifiers)?;
+                collect_anchors(value, base, scan, identifiers)?;
             }
             Ok(())
         })();
@@ -1340,17 +1469,7 @@ impl<'a> GraphBuilder<'a> {
             .record_all(self.identifiers.named_files.iter().map(PathBuf::as_path));
         self.identifiers.named_files.clear();
         claimed?;
-        self.documents.push(Rc::new(Document {
-            id,
-            location,
-            source_id,
-            value,
-            sha256,
-            oas_version,
-            self_uri,
-        }));
-        self.total_bytes = next_total;
-        Ok(id)
+        Ok((oas_version, self_uri))
     }
 
     /// Reads the `$self` of a document about to be admitted, resolved against the URI it was retrieved from.
@@ -6495,6 +6614,7 @@ mod tests {
             sha256: [0; 32],
             oas_version: None,
             self_uri: None,
+            origin: DocumentOrigin::OpenApi,
         };
         let graph = DocumentGraph {
             source: SourceHandle::Fs,
