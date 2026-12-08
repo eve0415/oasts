@@ -128,7 +128,7 @@ export type UploadPhotoInput = {
 ```
 
 The root must say `swagger: "2.0"`, with the quotes in YAML: an unquoted `swagger: 2.0` is a number, which the Swagger 2.0 specification does not allow, and is refused with `OASTS2101`.
-So are any other `swagger` value and a document declaring both `swagger` and `openapi`.
+So are any other string or number `swagger` value and a document declaring one beside `openapi`.
 
 ## What converts
 
@@ -139,18 +139,18 @@ Each Swagger 2.0 construct becomes the OpenAPI 3.0 construct that means the same
 | `host`, `basePath`, `schemes` | Root `servers`: one `scheme://host/basePath` URL per scheme, `//host/basePath` without `schemes`, and the bare `basePath` without `host`. With none of the three, no `servers`. An operation's own `schemes` becomes its `servers` when the root has a `host` and the URLs differ | The URL the client calls under [`client.baseUrl.source: server`](/artifacts/client#base-url) |
 | `consumes`, `produces` | The media types of the request body and of each response's `content`, the operation's list replacing the root's, an empty one included. Where no media type is listed, a body or a response is `application/json` | One result branch per media type, as [below](#one-schema-several-media-types) |
 | An `in: body` parameter | `requestBody`, with its `description` and `required`, and its `schema` under each media type | The `body` input |
-| `in: formData` parameters | A `requestBody` whose schema is an object with one property per parameter, under the form media types `consumes` lists. Without one, `multipart/form-data` when a parameter is `type: file`, and `application/x-www-form-urlencoded` otherwise | A `body` object with one member per field: see [Multipart parts](/artifacts/client#multipart-parts) |
-| `type: file` | `type: string`, `format: binary`, or `format: byte` in an urlencoded form. A `type: file` response under JSON media types only, or none, is `application/octet-stream` | A `Blob \| File` multipart field, a string urlencoded field, and binary data in a body or a response |
+| `in: formData` parameters | A `requestBody` whose schema is an object with one property per parameter, under the form media types `consumes` lists. Without one, `multipart/form-data` when a parameter is `type: file`, and `application/x-www-form-urlencoded` otherwise, with an `OASTS2303` warning when `consumes` lists other media types | A `body` object with one member per field: see [Multipart parts](/artifacts/client#multipart-parts) |
+| `type: file` | `type: string`, `format: binary`, or `format: byte` in an urlencoded form. A `type: file` response goes to every listed media type except JSON ones, and to `application/octet-stream` when only JSON media types are listed, or none | A `Blob \| File` multipart field, a string urlencoded field, and binary data in a body or a response |
 | `collectionFormat` | `style` and `explode`, or a string the caller serializes: see [`collectionFormat`](#collectionformat) | The serializer the client uses |
 | `securityDefinitions` | `components.securitySchemes`. `basic` is the `http` scheme `basic`, `apiKey` is unchanged, and an `oauth2` scheme's `flow` becomes its one flow: `implicit` and `password` keep their names, `application` is `clientCredentials` and `accessCode` is `authorizationCode` | The providers in [Auth](/artifacts/client#auth) |
 | `definitions`, root `parameters` and `responses` | `components.schemas`, `components.parameters` and `components.responses`, with their names kept as written. A root body parameter, and a root response with a `schema`, are written in place at each use, since their media types come from the operation | The same type names as in an OpenAPI 3.0 document |
 | `x-nullable: true`, or a `type` list of one type and `"null"` | `nullable: true`, beside a `$ref` too | `T \| null` |
-| `x-example` on a parameter, a form field or a header | `example` | The [doc comment](/artifacts/types#constraints-the-type-cannot-hold-go-in-the-doc-comment) |
+| `x-example` on a parameter, a form field or a header | `example` | Nothing, as a parameter's or header's own `example` in an OpenAPI 3.0 document |
 | `discriminator: kind` | A Discriminator Object whose `propertyName` is `kind`, left on the schema that declares it | No union of its own: see [Limitations](#limitations) |
 
 Path-level `in: body` and `in: formData` parameters are pushed into each operation of the path, where an operation parameter with the same `name` and `in` replaces them.
-Swagger 2.0 allows one body parameter per operation, and never beside form parameters, so a second body parameter is ignored with `OASTS2302` and form parameters beside a body with `OASTS2301`.
-Any other `type` list, `["null"]` included, is dropped with `OASTS2331`, an `items` list with `OASTS2332`, and an array with no `items` takes `items: {}`, the draft-04 default.
+Swagger 2.0 allows one body parameter per operation, and never beside form parameters, so a second body parameter is an `OASTS2302` error and form parameters beside a body an `OASTS2301` error, and either stops the compile.
+A `type` list of one type is that type, any other list, `["null"]` included, is dropped with `OASTS2331`, an `items` list with `OASTS2332`, and an array with no `items` takes `items: {}`, the draft-04 default.
 The rest of the Swagger 2.0 schema keywords, `info`, `tags`, `externalDocs`, the operation fields and `x-` extensions are copied as written.
 
 ## One schema, several media types
@@ -159,8 +159,9 @@ Swagger 2.0 gives a body parameter, and a response, one `schema` for every media
 The schema is copied to every media type, except where a media type could not carry it:
 
 - An XML media type (`application/xml`, `text/xml` or a `+xml` type) listed beside one that is not XML is omitted with `OASTS2321`, since oasts has no XML codec: the operation keeps its other media types, and the client neither sends the XML one nor lists it in `Accept`.
-- A text media type (`text/*` other than `text/event-stream`, and `application/x-www-form-urlencoded` in `produces`) listed beside JSON or a binary type, when the schema is not a string, is typed as a string with `OASTS2322`.
-- An XML or text media type listed alone keeps the schema, and when the client is generated it refuses it as it would in an OpenAPI 3.0 document, with `OASTS5201` or `OASTS5203`.
+- A text media type (`text/*` other than `text/event-stream`, and `application/x-www-form-urlencoded` in `produces`) listed beside one that is neither text nor XML, such as JSON, a binary type or a form type, gets a string schema with `OASTS2322` when the shared schema is not a string.
+- An XML or text media type listed alone keeps the schema, and so does a text media type whose only neighbours were XML, and when the client is generated it refuses one the schema does not suit as it would in an OpenAPI 3.0 document, with `OASTS5201` or `OASTS5203`.
+- A response whose schema is `type: file` is the exception: its binary schema goes to every listed media type except JSON ones, XML included, with no warning, as the table [above](#what-converts) says.
 
 ```yaml title="openapi.yaml"
 /pets:
@@ -193,8 +194,8 @@ export type ListPetsResult =
   | RequestPhaseFailure;
 ```
 
-Omitting the XML media type departs from OpenAPI 3.x documents, where an XML media type whose schema is not a string is an error.
-An OpenAPI 3.x document can give XML a schema of its own, or leave it out, while a Swagger 2.0 document cannot, so refusing it would refuse an operation whose author had no way to say anything else.
+Omitting the XML media type departs from OpenAPI 3.x documents, which keep an XML media type listed beside others and refuse it there when its schema is not a string.
+An OpenAPI 3.x document can give XML a schema of its own, or leave it out, while a Swagger 2.0 document cannot, so oasts leaves it out rather than refuse an operation whose other media types can carry the schema.
 
 ## `collectionFormat`
 
