@@ -9,7 +9,8 @@ use super::body::{
     place_shared_schema, push_content_schema,
 };
 use super::parameters::{
-    CollectionFormat, CollectionOwner, is_method, moves_into_schema, reference_object,
+    CollectionFormat, CollectionOwner, is_method, moves_into_schema, nests_collection_format,
+    reference_object, schema_keywords, written_collection_format,
 };
 use super::paths::MediaList;
 use super::pointer_map::Mode;
@@ -41,6 +42,13 @@ impl<'doc> Converter<'doc> {
         let produces = root_produces(root);
         if let Some(Value::Object(responses)) = root.get("responses") {
             for (name, entry) in responses {
+                if entry.get("$ref").is_none() {
+                    self.register_header_references(
+                        entry,
+                        &append_pointer("/responses", name),
+                        &append_pointer("/components/responses", name),
+                    );
+                }
                 if let Some(schema) = direct_schema(entry)
                     && let Some(media) = first_shared(&self.response_media(
                         produces.as_ref(),
@@ -77,20 +85,49 @@ impl<'doc> Converter<'doc> {
                 let produces = self.effective_media(operation, &pointer, "produces");
                 let responses_pointer = append_pointer(&pointer, "responses");
                 for (code, entry) in responses {
-                    if !code.starts_with("x-")
-                        && let Some(schema) = direct_schema(entry)
+                    if code.starts_with("x-") || entry.get("$ref").is_some() {
+                        continue;
+                    }
+                    let at = append_pointer(&responses_pointer, code);
+                    self.register_header_references(entry, &at, &at);
+                    if let Some(schema) = direct_schema(entry)
                         && let Some(media) = first_shared(&self.response_media(
                             produces.as_ref(),
                             schema,
                             MediaWarnings::Silent,
                         ))
                     {
-                        let mut to = append_pointer(&responses_pointer, code);
-                        let from = append_pointer(&to, "schema");
+                        let from = append_pointer(&at, "schema");
+                        let mut to = at;
                         push_content_schema(&mut to, media);
                         self.register_reference(from, to);
                     }
                 }
+            }
+        }
+    }
+
+    /// Registers the references into the type keywords of a response's headers, read at the 2.0 pointer `from` and written at `to`, which move into each header's `schema` (M32), or under `content/text~1plain/schema` for a header read as a string.
+    fn register_header_references(&mut self, response: &Value, from: &str, to: &str) {
+        let Some(Value::Object(headers)) = response.get("headers") else {
+            return;
+        };
+        for (name, header) in headers {
+            let Value::Object(header) = header else {
+                continue;
+            };
+            let header_from = append_pointer(&append_pointer(from, "headers"), name);
+            let mut schema_to = append_pointer(&append_pointer(to, "headers"), name);
+            if header_read_as_string(header) {
+                push_pointer_token(&mut schema_to, "content");
+                push_pointer_token(&mut schema_to, "text/plain");
+            }
+            push_pointer_token(&mut schema_to, "schema");
+            for key in schema_keywords(header) {
+                self.register_reference(
+                    append_pointer(&header_from, key),
+                    append_pointer(&schema_to, key),
+                );
             }
         }
     }
@@ -486,6 +523,14 @@ impl<'doc> Converter<'doc> {
         }
         own || nested.is_some()
     }
+}
+
+/// Whether an array header is read as a string, decided without reporting anything, as [`Converter::header_serialized_by_caller`] decides it: its own `collectionFormat`, an invalid one read as `csv`, or one nested in its items, is not `csv`.
+fn header_read_as_string(header: &Map<String, Value>) -> bool {
+    header.get("type").and_then(Value::as_str) == Some("array")
+        && (written_collection_format(header, CollectionOwner::ResponseHeader)
+            .is_some_and(|format| format != CollectionFormat::Csv)
+            || nests_collection_format(header))
 }
 
 /// The root `produces`, which root response components are keyed by.

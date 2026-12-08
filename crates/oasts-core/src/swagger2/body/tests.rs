@@ -1470,3 +1470,51 @@ fn a_reference_restored_as_written_stays_with_the_form_field_that_wrote_it() {
         )
     );
 }
+
+#[test]
+fn references_into_form_fields_follow_them_to_the_first_property_that_keeps_their_keywords() {
+    let conversion = converted(json!({
+        "swagger": "2.0",
+        "parameters": {
+            "Tags": { "name": "tags", "in": "formData", "type": "array", "items": { "type": "string" }, "collectionFormat": "multi" }
+        },
+        "paths": {
+            "/p": { "post": {
+                "consumes": ["multipart/form-data", "application/x-www-form-urlencoded"],
+                "parameters": [
+                    { "name": "f", "in": "formData", "type": "array", "items": { "type": "integer" } },
+                    { "$ref": "#/parameters/Tags" },
+                    { "name": "s", "in": "formData", "type": "array", "items": { "type": "string" }, "collectionFormat": "ssv" },
+                    {
+                        "name": "n", "in": "formData", "type": "array",
+                        "items": { "type": "array", "collectionFormat": "csv", "items": { "type": "string" } }
+                    }
+                ],
+                "responses": {}
+            } },
+            "/q": { "post": { "parameters": [{ "$ref": "#/parameters/Tags" }], "responses": {} } }
+        },
+        "definitions": {
+            "Field": { "$ref": "#/paths/~1p/post/parameters/0/items" },
+            "Root": { "$ref": "#/parameters/Tags/items" },
+            "Spaced": { "$ref": "#/paths/~1p/post/parameters/2/items" },
+            "Nested": { "$ref": "#/paths/~1p/post/parameters/3/items" }
+        }
+    }));
+
+    let urlencoded =
+        "#/paths/~1p/post/requestBody/content/application~1x-www-form-urlencoded/schema/properties";
+    let multipart = "#/paths/~1p/post/requestBody/content/multipart~1form-data/schema/properties";
+    assert_eq!(
+        text(&conversion.value["components"]["schemas"]),
+        format!(
+            concat!(
+                r#"{{"Field":{{"$ref":"{urlencoded}/f/items"}},"Root":{{"$ref":"{multipart}/tags/items"}},"#,
+                r#""Spaced":{{"$ref":"{urlencoded}/s/items"}},"#,
+                r##""Nested":{{"$ref":"#/paths/~1p/post/parameters/3/items"}}}}"##
+            ),
+            urlencoded = urlencoded,
+            multipart = multipart
+        )
+    );
+}

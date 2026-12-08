@@ -6,7 +6,8 @@ use serde_json::{Map, Value};
 
 use super::parameters::{
     BodyLocation, CollectionFormat, CollectionOwner, RequestBodyParameter, moves_into_schema,
-    without_collection_formats,
+    nests_collection_format, schema_keywords, without_collection_formats,
+    written_collection_format,
 };
 use super::paths::MediaList;
 use super::pointer_map::Mode;
@@ -204,6 +205,43 @@ fn form_media(media: &str) -> Option<FormMedia> {
     }
 }
 
+/// The form media a form body is sent as (M11): those an effective `consumes` lists, or, when it lists none, `multipart/form-data` if a field is a file and `application/x-www-form-urlencoded` otherwise, with whether that default was taken.
+fn form_media_list<'doc>(
+    entries: &[(&'doc str, String)],
+    fields: &[&RequestBodyParameter<'_>],
+) -> (Vec<(&'doc str, FormMedia)>, bool) {
+    let media = entries
+        .iter()
+        .filter_map(|(media, _)| form_media(media).map(|form| (*media, form)))
+        .collect::<Vec<_>>();
+    if !media.is_empty() {
+        return (media, false);
+    }
+    let file = fields
+        .iter()
+        .any(|field| field.parameter.get("type").and_then(Value::as_str) == Some("file"));
+    let default = if file {
+        (MULTIPART, FormMedia::Multipart)
+    } else {
+        (URLENCODED, FormMedia::Urlencoded)
+    };
+    (vec![default], true)
+}
+
+/// Whether a form field is a string the caller serializes in one form media (M16-M18), decided without reporting anything, as the conversion decides it: an invalid `collectionFormat` reads as `csv`.
+fn read_as_string(field: &Map<String, Value>, form: FormMedia) -> bool {
+    if field.get("type").and_then(Value::as_str) != Some("array") {
+        return false;
+    }
+    let format = written_collection_format(field, CollectionOwner::FormData)
+        .unwrap_or(CollectionFormat::Csv);
+    let expressible = match form {
+        FormMedia::Multipart => format == CollectionFormat::Multi,
+        FormMedia::Urlencoded => format.query_style().is_some(),
+    };
+    !expressible || nests_collection_format(field)
+}
+
 /// A formData parameter's `collectionFormat`, read and checked once whatever the number of form media.
 struct FormField<'body, 'doc> {
     parameter: &'body RequestBodyParameter<'doc>,
@@ -280,6 +318,7 @@ impl<'doc> Converter<'doc> {
                     .iter()
                     .find(|parameter| parameter.location == BodyLocation::Body)
                 else {
+                    self.register_form_references(operation, &pointer, &merged);
                     continue;
                 };
                 // A body reached through a `$ref` to a root parameter is covered by the root family.
@@ -305,6 +344,42 @@ impl<'doc> Converter<'doc> {
         for schema in candidates {
             if !self.reference_prefixes.contains_key(&schema) {
                 self.orphan_body_schemas.insert(schema);
+            }
+        }
+    }
+
+    /// Registers the references into the type keywords of an operation's form fields, which move into a property of the form schema (M10): the first form media whose property keeps them, in the first operation in document order that sends the field.
+    fn register_form_references(
+        &mut self,
+        operation: &'doc Map<String, Value>,
+        pointer: &str,
+        parameters: &[RequestBodyParameter<'doc>],
+    ) {
+        let fields = parameters
+            .iter()
+            .filter(|parameter| parameter.location == BodyLocation::FormData)
+            .collect::<Vec<_>>();
+        if fields.is_empty() {
+            return;
+        }
+        let consumes = self.effective_media(operation, pointer, "consumes");
+        let (media, _) = form_media_list(&media_entries(consumes.as_ref()), &fields);
+        for field in fields {
+            let Some((name, _)) = media
+                .iter()
+                .find(|(_, form)| !read_as_string(field.parameter, *form))
+            else {
+                continue;
+            };
+            let mut property = append_pointer(pointer, "requestBody");
+            push_content_schema(&mut property, name);
+            push_pointer_token(&mut property, "properties");
+            push_pointer_token(&mut property, parameter_name(field.parameter));
+            for key in schema_keywords(field.parameter) {
+                self.register_reference(
+                    append_pointer(&field.origin, key),
+                    append_pointer(&property, key),
+                );
             }
         }
     }
@@ -634,31 +709,18 @@ impl<'doc> Converter<'doc> {
             .insert(to.to_owned(), operation_pointer.to_owned(), Mode::Ancestor);
         self.check_media_list(consumes, Direction::Request);
         let entries = media_entries(consumes);
-        let mut media = entries
-            .iter()
-            .filter_map(|(media, _)| form_media(media).map(|form| (*media, form)))
-            .collect::<Vec<_>>();
-        if media.is_empty() {
-            let file = parameters.iter().any(|parameter| {
-                parameter.parameter.get("type").and_then(Value::as_str) == Some("file")
-            });
-            let default = if file {
-                (MULTIPART, FormMedia::Multipart)
-            } else {
-                (URLENCODED, FormMedia::Urlencoded)
-            };
-            if let (false, Some(list)) = (entries.is_empty(), consumes) {
-                self.push_swagger_diagnostic(
-                    CODE_SWAGGER_FORM_MEDIA,
-                    Severity::Warning,
-                    format!(
-                        "formData parameters need 'consumes' to list multipart/form-data or application/x-www-form-urlencoded; the body is sent as {}",
-                        default.0
-                    ),
-                    &list.pointer,
-                );
-            }
-            media.push(default);
+        let (media, defaulted) = form_media_list(&entries, parameters);
+        if let (true, false, Some(list), Some((default, _))) =
+            (defaulted, entries.is_empty(), consumes, media.first())
+        {
+            self.push_swagger_diagnostic(
+                CODE_SWAGGER_FORM_MEDIA,
+                Severity::Warning,
+                format!(
+                    "formData parameters need 'consumes' to list multipart/form-data or application/x-www-form-urlencoded; the body is sent as {default}"
+                ),
+                &list.pointer,
+            );
         }
         let fields = parameters
             .iter()

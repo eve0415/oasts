@@ -864,3 +864,33 @@ fn a_kept_response_reference_holds_only_its_ref() {
         )
     );
 }
+
+#[test]
+fn references_into_response_headers_follow_their_keywords_into_schema() {
+    let conversion = converted(json!({
+        "swagger": "2.0",
+        "responses": {
+            "R": { "description": "r", "headers": {
+                "X-Rate": { "type": "array", "items": { "type": "integer" }, "description": "d" },
+                "X-Ssv": { "type": "array", "items": { "type": "string" }, "collectionFormat": "ssv" }
+            } }
+        },
+        "paths": { "/p": { "get": { "responses": {
+            "200": { "description": "ok", "headers": { "X-Inline": { "type": "array", "items": { "type": "string" } } } }
+        } } } },
+        "definitions": {
+            "Root": { "$ref": "#/responses/R/headers/X-Rate/items" },
+            "Spaced": { "$ref": "#/responses/R/headers/X-Ssv/items" },
+            "Inline": { "$ref": "#/paths/~1p/get/responses/200/headers/X-Inline/items" }
+        }
+    }));
+
+    assert_eq!(
+        text(&conversion.value["components"]["schemas"]),
+        concat!(
+            r##"{"Root":{"$ref":"#/components/responses/R/headers/X-Rate/schema/items"},"##,
+            r##""Spaced":{"$ref":"#/components/responses/R/headers/X-Ssv/content/text~1plain/schema/items"},"##,
+            r##""Inline":{"$ref":"#/paths/~1p/get/responses/200/headers/X-Inline/schema/items"}}"##
+        )
+    );
+}

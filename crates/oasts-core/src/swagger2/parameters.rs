@@ -846,7 +846,7 @@ impl<'doc> Converter<'doc> {
 }
 
 /// The `collectionFormat` an object declares, `csv` when it declares none, or `None` for a value its owner may not take (M19).
-fn written_collection_format(
+pub(super) fn written_collection_format(
     owner_object: &Map<String, Value>,
     owner: CollectionOwner,
 ) -> Option<CollectionFormat> {
@@ -869,17 +869,33 @@ fn written_collection_format(
 fn array_serialization(parameter: &Map<String, Value>, location: Location) -> Serialization {
     let format =
         written_collection_format(parameter, location.owner()).unwrap_or(CollectionFormat::Csv);
-    let mut level = parameter.get("items");
-    let mut nested = false;
-    while let Some(Value::Object(items)) = level {
-        nested |= items.contains_key("collectionFormat")
-            && items.get("type").and_then(Value::as_str) == Some("array");
-        level = items.get("items");
-    }
     match location.style(format) {
-        Some((style, explode)) if !nested => Serialization::Style(style, explode),
+        Some((style, explode)) if !nests_collection_format(parameter) => {
+            Serialization::Style(style, explode)
+        }
         _ => Serialization::Content,
     }
+}
+
+/// Whether an array Items Object nested in `object` declares a `collectionFormat` (M18), which makes the value a string the caller serializes.
+pub(super) fn nests_collection_format(object: &Map<String, Value>) -> bool {
+    let mut level = object.get("items");
+    while let Some(Value::Object(items)) = level {
+        if items.contains_key("collectionFormat")
+            && items.get("type").and_then(Value::as_str) == Some("array")
+        {
+            return true;
+        }
+        level = items.get("items");
+    }
+    false
+}
+
+/// The keys of a parameter or header whose image moves into its 3.0 `schema`, for references into them: `x-nullable` becomes `nullable`, so nothing stands at its own name.
+pub(super) fn schema_keywords(object: &Map<String, Value>) -> impl Iterator<Item = &String> {
+    object
+        .keys()
+        .filter(|key| moves_into_schema(key) && key.as_str() != "x-nullable")
 }
 
 /// The node a parameter list element's `$ref` chain ends at.
