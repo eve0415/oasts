@@ -8,6 +8,7 @@ mod parameters;
 mod paths;
 pub(crate) mod pointer_map;
 mod references;
+mod responses;
 mod schema;
 
 use std::collections::BTreeMap;
@@ -98,6 +99,7 @@ impl<'doc> Converter<'doc> {
             )]),
         };
         converter.register_request_body_references();
+        converter.register_response_references();
         converter
     }
 
@@ -171,8 +173,19 @@ impl<'doc> Converter<'doc> {
                         );
                     }
                 }
-                // Read by each operation that has a request body (M5); not a 3.0 field.
-                "consumes" => {}
+                "responses" => {
+                    let position = document.len();
+                    let responses = self.root_responses(value);
+                    let (_, section) = components.get_or_insert_with(|| (position, Map::new()));
+                    section.insert("responses".to_owned(), responses);
+                    self.reverse.insert(
+                        "/components/responses".to_owned(),
+                        "/responses".to_owned(),
+                        Mode::Prefix,
+                    );
+                }
+                // Read by each operation that has a request body or a response schema (M5); not 3.0 fields.
+                "consumes" | "produces" => {}
                 "paths" => {
                     let paths = self.paths(value);
                     document.insert(key.clone(), paths);
@@ -214,6 +227,8 @@ impl<'doc> Converter<'doc> {
 
 #[cfg(test)]
 mod tests {
+    mod petstore;
+
     use serde_json::{Value, json};
 
     use super::{Conversion, convert};

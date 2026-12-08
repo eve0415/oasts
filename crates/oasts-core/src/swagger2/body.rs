@@ -278,7 +278,7 @@ impl<'doc> Converter<'doc> {
     }
 
     /// Records that references under the escaped 2.0 prefix `from` move to the escaped 3.0 prefix `to`, keeping the first image registered.
-    fn register_reference(&mut self, from: String, to: String) {
+    pub(super) fn register_reference(&mut self, from: String, to: String) {
         // The 3.0 prefix is written into a URI fragment, which the loader percent-decodes.
         self.reference_prefixes
             .entry(from)
@@ -601,7 +601,9 @@ impl<'doc> Converter<'doc> {
         let (format, nested) = if array {
             let format =
                 self.collection_format(object, &parameter.origin, CollectionOwner::FormData);
-            let nested = self.nested_collection_format(object, &parameter.origin);
+            let nested = self
+                .nested_collection_format(object, &parameter.origin)
+                .map(|(pointer, _)| pointer);
             if let Some(pointer) = &nested {
                 self.push_swagger_diagnostic(
                     CODE_SWAGGER_COLLECTION_FORMAT,
@@ -795,7 +797,7 @@ fn is_direct_body(entry: &Value) -> bool {
     entry.get("in").and_then(Value::as_str) == Some("body") && entry.get("$ref").is_none()
 }
 
-fn push_content_schema(pointer: &mut String, media: &str) {
+pub(super) fn push_content_schema(pointer: &mut String, media: &str) {
     push_pointer_token(pointer, "content");
     push_pointer_token(pointer, media);
     push_pointer_token(pointer, "schema");

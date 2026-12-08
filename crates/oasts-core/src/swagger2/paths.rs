@@ -106,6 +106,10 @@ impl<'doc> Converter<'doc> {
                         converted.insert("requestBody".to_owned(), request_body);
                     }
                 }
+                "responses" => {
+                    let responses = self.responses(operation, pointer, value);
+                    converted.insert(key.clone(), responses);
+                }
                 // Not 3.0 Operation fields: the media lists become request body and response `content` keys, and `schemes` become `servers`.
                 // A written `requestBody` is not a 2.0 field either, and the converter writes its own.
                 "consumes" | "produces" | "schemes" | "requestBody" => {}

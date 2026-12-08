@@ -598,7 +598,9 @@ impl<'doc> Converter<'doc> {
             Location::Header => CollectionOwner::Header,
         };
         let format = self.collection_format(parameter, from, owner);
-        let nested = self.nested_collection_format(parameter, from);
+        let nested = self
+            .nested_collection_format(parameter, from)
+            .map(|(pointer, _)| pointer);
         let style = match (location, format) {
             (Location::Query, format) => format.query_style(),
             // 3.0 defines the delimited styles for query parameters only.
@@ -670,12 +672,12 @@ impl<'doc> Converter<'doc> {
         })
     }
 
-    /// The 2.0 pointer of the first `collectionFormat` an array Items Object nested in `parameter` declares (M18), after checking each such value; one on an Items Object that is not an array means nothing and is dropped silently, as on a parameter (M20).
+    /// The 2.0 pointer and value of the first `collectionFormat` an array Items Object nested in `parameter` declares (M18), after checking each such value; one on an Items Object that is not an array means nothing and is dropped silently, as on a parameter (M20).
     pub(crate) fn nested_collection_format(
         &mut self,
         parameter: &Map<String, Value>,
         from: &str,
-    ) -> Option<String> {
+    ) -> Option<(String, CollectionFormat)> {
         let mut first = None;
         let mut pointer = append_pointer(from, "items");
         let mut level = parameter.get("items");
@@ -683,8 +685,8 @@ impl<'doc> Converter<'doc> {
             if items.contains_key("collectionFormat")
                 && items.get("type").and_then(Value::as_str) == Some("array")
             {
-                self.collection_format(items, &pointer, CollectionOwner::Items);
-                first.get_or_insert_with(|| append_pointer(&pointer, "collectionFormat"));
+                let format = self.collection_format(items, &pointer, CollectionOwner::Items);
+                first.get_or_insert_with(|| (append_pointer(&pointer, "collectionFormat"), format));
             }
             push_pointer_token(&mut pointer, "items");
             level = items.get("items");
