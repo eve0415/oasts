@@ -7326,6 +7326,7 @@ mod tests {
             json_pointer: pointer.to_owned(),
             line: Some(3),
             col: Some(5),
+            origin_pointer: None,
         }
     }
 

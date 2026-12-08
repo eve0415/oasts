@@ -593,6 +593,7 @@ mod tests {
             json_pointer: String::new(),
             line: Some(1),
             col: Some(1),
+            origin_pointer: None,
         }
     }
 

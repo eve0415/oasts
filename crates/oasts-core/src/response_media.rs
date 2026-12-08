@@ -550,6 +550,7 @@ mod tests {
             json_pointer: "/paths/~1items/get/responses/200".to_owned(),
             line: Some(7),
             col: Some(9),
+            origin_pointer: None,
         };
         let diagnostic = source_diagnostic(
             "OASTS5201",
