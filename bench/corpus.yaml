@@ -48,6 +48,12 @@ specs:
     file: openapi.json
     sha256: "8c1d0707ccdf8e380a86dfba04058820a66435c1b69d5ed82e04dd8c0520dd73"
 
+  - name: docker-engine-swagger2
+    title: Docker Engine API (Swagger 2.0)
+    url: "https://raw.githubusercontent.com/moby/moby/docker-v29.10.1/api/swagger.yaml"
+    file: openapi.yaml
+    sha256: "2287d976b270d44517fdfca79e4f9ec18a2cd33917b0415ba4e65885348d9811"
+
   - name: grafana
     title: Grafana HTTP API
     url: "https://raw.githubusercontent.com/grafana/grafana/6436dc5959e4a8c93d90e5b4b4f17630158703e4/public/openapi3.json"
@@ -66,6 +72,12 @@ specs:
     file: openapi.json
     sha256: "85867d23ebba2e0fd420b67ee9b279ba83d7fd03a18fec88afa0ea0d7f116408"
 
+  - name: kubernetes-swagger2
+    title: Kubernetes API (Swagger 2.0)
+    url: "https://raw.githubusercontent.com/kubernetes/kubernetes/v1.36.2/api/openapi-spec/swagger.json"
+    file: openapi.json
+    sha256: "dcede2063da1d7ad62ecb5af8adb6d7fabd0b52385a7fa0048afb491dac90450"
+
   - name: neon
     title: Neon API
     url: "https://cdn.jsdelivr.net/npm/@neondatabase/api-client@2.7.3/public-v2-for-users.gen.yaml"
@@ -83,6 +95,12 @@ specs:
     url: "https://raw.githubusercontent.com/openai/openai-openapi/ef05a7d18e8361205342aa6c5bb9d77404c2c3ce/openapi.yaml"
     file: openapi.yaml
     sha256: "f41d8cd016e873f9c8e39d55347a7b2587726779012784e5e65e74d7859c51ca"
+
+  - name: openapi-generator-petstore-swagger2
+    title: openapi-generator petstore with fake endpoints (Swagger 2.0)
+    url: "https://raw.githubusercontent.com/OpenAPITools/openapi-generator/v7.28.0/modules/openapi-generator/src/test/resources/2_0/petstore-with-fake-endpoints-models-for-testing.yaml"
+    file: openapi.yaml
+    sha256: "b254ed23c0a19bfd4821319d6c18db5af991a390e84f9d97fdd3acca33615823"
 
   - name: ory-kratos
     title: Ory Kratos API
@@ -119,6 +137,12 @@ specs:
     url: "https://raw.githubusercontent.com/getsentry/sentry-api-schema/02ed99c976bc153254ce8774d18264c25efda79c/openapi-derefed.json"
     file: openapi.json
     sha256: "a4684559b3dca8e26de40150d2b848b60e6b876038bc958194bcacb4168be52a"
+
+  - name: slack-web-swagger2
+    title: Slack Web API (Swagger 2.0)
+    url: "https://raw.githubusercontent.com/slackapi/slack-api-specs/bc08db49625630e3585bf2f1322128ea04f2a7f3/web-api/slack_web_openapi_v2.json"
+    file: openapi.json
+    sha256: "742a5c977180a829df8767cf57bc417d99b3713583aee83741efb9c08ca731e7"
 
   - name: supabase
     title: Supabase Management API
