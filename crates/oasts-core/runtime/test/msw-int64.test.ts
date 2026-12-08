@@ -8,6 +8,7 @@ import {
   projectRequestBody,
   type JsonValueDecoder,
   type MultipartFieldDescriptor,
+  type ParameterShape,
   type ProjectionContext,
   type RequestBodyDescriptor,
   type UrlencodedFieldDescriptor,
@@ -290,6 +291,49 @@ function context(url: string): ProjectionContext {
   return { request: new Request(url) };
 }
 
+const HAS_ID = {
+  kind: "object",
+  properties: { id: { required: true, shape: { kind: "int64" } } },
+  additional: true,
+} as const;
+const HAS_NAME = {
+  kind: "object",
+  properties: { name: { required: true, shape: { kind: "string" } } },
+  additional: true,
+} as const;
+const HAS_IDS = {
+  kind: "object",
+  properties: { ids: { required: true, shape: { kind: "array", items: { kind: "int64" } } } },
+  additional: true,
+} as const;
+
+// A reviver whose reading disagrees with the plain parse, which no real token's does, so the bigint a branch reads is not the value its sibling passes through.
+function skewed(_key: string, value: unknown): unknown {
+  if (typeof value === "number") {
+    return BigInt(value) + 1n;
+  }
+  return typeof value === "string" && /^[0-9]+$/u.test(value) ? BigInt(value) : value;
+}
+
+function projectJson(
+  shape: ParameterShape,
+  text: string,
+  lossless: JsonValueDecoder["lossless"] = losslessInt64Reviver,
+): unknown {
+  return projectParameter(context(`https://api.test/c?j=${encodeURIComponent(text)}`), {
+    location: "query",
+    name: "j",
+    helper: "content-json-query",
+    required: true,
+    allowReserved: false,
+    shape,
+    lossless,
+    sourcePointer: SOURCE,
+    applicationPath: ["j"],
+    queryParameterNames: ["j"],
+  });
+}
+
 describe("MSW int64 parameters under the bigint integer representation", () => {
   test("a text parameter decodes the bigint its digits spell and refuses any other integer text", () => {
     const descriptor = {
@@ -365,6 +409,48 @@ describe("MSW int64 parameters under the bigint integer representation", () => {
       assert.throws(
         () =>
           projectParameter(context(`https://api.test/c?n=${encodeURIComponent(text)}`), descriptor),
+        (error) => error instanceof OastsHandlerError && error.code === "parameter-decode",
+        text,
+      );
+    }
+  });
+
+  test("an intersection keeps the bigint a branch declares where another branch passes the member through", () => {
+    for (const variants of [
+      [HAS_ID, HAS_NAME],
+      [HAS_NAME, HAS_ID],
+    ]) {
+      const shape = { kind: "intersection", variants } as const;
+      assert.deepEqual(projectJson(shape, '{"name":"a","id":9007199254740993}'), {
+        name: "a",
+        id: 9007199254740993n,
+      });
+      assert.deepEqual(projectJson(shape, '{"name":"a","id":5}'), { name: "a", id: 5n });
+    }
+    assert.deepEqual(
+      projectJson(
+        { kind: "intersection", variants: [HAS_NAME, HAS_IDS] },
+        '{"name":"a","ids":[5,-9223372036854775808]}',
+      ),
+      { name: "a", ids: [5n, -9223372036854775808n] },
+    );
+  });
+
+  test("a union of an int64 and a number decodes an integer as the bigint and a fraction as the number", () => {
+    const shape = { kind: "union", variants: [{ kind: "number" }, { kind: "int64" }] } as const;
+    assert.equal(projectJson(shape, "9007199254740993"), 9007199254740993n);
+    assert.equal(projectJson(shape, "1.5"), 1.5);
+  });
+
+  test("branches whose bigint and number describe different values stay distinct", () => {
+    for (const [shape, text] of [
+      [{ kind: "intersection", variants: [HAS_ID, HAS_NAME] }, '{"name":"a","id":5}'],
+      [{ kind: "intersection", variants: [HAS_NAME, HAS_IDS] }, '{"name":"a","ids":[5]}'],
+      [{ kind: "union", variants: [{ kind: "number" }, { kind: "int64" }] }, "5"],
+      [{ kind: "union", variants: [{ kind: "int64" }, { kind: "unknown" }] }, '"5"'],
+    ] as const) {
+      assert.throws(
+        () => projectJson(shape, text, skewed),
         (error) => error instanceof OastsHandlerError && error.code === "parameter-decode",
         text,
       );

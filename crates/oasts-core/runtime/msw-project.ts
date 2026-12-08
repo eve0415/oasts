@@ -3136,12 +3136,15 @@ function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function decodeSingleCandidate<T, R>(candidates: readonly T[], decode: (candidate: T) => R): R {
-  // Held in a wrapper rather than as a bare R, because R may itself admit undefined and "no branch
-  // accepted this" has to stay distinguishable from "a branch decoded it to undefined".
-  let accepted: { readonly value: R } | undefined;
+function decodeSingleCandidate<T>(
+  candidates: readonly T[],
+  decode: (candidate: T) => unknown,
+): unknown {
+  // Held in a wrapper rather than as a bare value, because a branch may decode to undefined and "no
+  // branch accepted this" has to stay distinguishable from "a branch decoded it to undefined".
+  let accepted: { readonly value: unknown } | undefined;
   for (const candidate of candidates) {
-    let value: R;
+    let value: unknown;
     try {
       value = decode(candidate);
     } catch {
@@ -3149,9 +3152,13 @@ function decodeSingleCandidate<T, R>(candidates: readonly T[], decode: (candidat
     }
     if (accepted === undefined) {
       accepted = { value };
-    } else if (!jsonEqual(value, accepted.value)) {
+      continue;
+    }
+    const agreed = agreedDecoding(value, accepted.value);
+    if (agreed === DISTINCT) {
       throw new TypeError("parameter has more than one distinct declared decoding");
     }
+    accepted = { value: agreed };
   }
   if (accepted === undefined) {
     throw new TypeError("parameter matches no declared schema branch");
@@ -3163,15 +3170,51 @@ function decodeIntersection(
   candidates: readonly ParameterShape[],
   decode: (candidate: ParameterShape) => unknown,
 ): unknown {
-  if (candidates.length === 0) {
+  const [first, ...rest] = candidates;
+  if (first === undefined) {
     throw new TypeError("an empty intersection has no projection plan");
   }
-  const decoded = candidates.map(decode);
-  const first = decoded[0];
-  if (decoded.some((candidate) => !jsonEqual(candidate, first))) {
-    throw new TypeError("intersection branches produced distinct values");
+  let agreed: unknown = decode(first);
+  for (const candidate of rest) {
+    agreed = agreedDecoding(decode(candidate), agreed);
+    if (agreed === DISTINCT) {
+      throw new TypeError("intersection branches produced distinct values");
+    }
   }
-  return first;
+  return agreed;
+}
+
+const DISTINCT: unique symbol = Symbol("distinct decodings");
+
+/**
+ * The value two branch decodings of one parameter both describe, or `DISTINCT`.
+ * Under the bigint integer representation a branch that declares an int64 reads its exact token, while a branch that leaves the member undeclared keeps the plain parse, which is the number that token rounds to; the two describe one value, and the bigint is kept.
+ */
+function agreedDecoding(left: unknown, right: unknown): unknown {
+  if (Object.is(left, right)) {
+    return left;
+  }
+  if (typeof left === "bigint" || typeof right === "bigint") {
+    const [exact, plain] = typeof left === "bigint" ? [left, right] : [right, left];
+    return typeof plain === "number" && Number(exact) === plain ? exact : DISTINCT;
+  }
+  if (Array.isArray(left) && Array.isArray(right) && left.length === right.length) {
+    const merged = left.map((item, index) => agreedDecoding(item, right[index]));
+    return merged.includes(DISTINCT) ? DISTINCT : merged;
+  }
+  if (
+    isRecord(left) &&
+    isRecord(right) &&
+    Object.keys(left).length === Object.keys(right).length &&
+    Object.keys(left).every((key) => Object.hasOwn(right, key))
+  ) {
+    const merged: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(left)) {
+      define(merged, key, agreedDecoding(item, right[key]));
+    }
+    return Object.values(merged).includes(DISTINCT) ? DISTINCT : merged;
+  }
+  return DISTINCT;
 }
 
 function jsonEqual(left: unknown, right: unknown): boolean {
