@@ -1519,6 +1519,49 @@ fn a_load_that_stops_reports_a_referenced_document_only_where_the_walk_read_it_b
 }
 
 #[test]
+fn a_load_that_stops_in_the_entry_reports_a_referenced_document_only_where_the_walk_read_it() {
+    let entry = entry_naming_parameters("X: {$ref: 'missing.yaml'}, Y: {type: [string, integer]}");
+
+    let (workspace, graph, diagnostics) = load_in_workspace(&[
+        ("entry.yaml", &entry),
+        ("other.yaml", REFERENCED_PARAMETERS),
+        ("frag.yaml", FRAGMENT_PARAMETER),
+    ]);
+
+    assert!(graph.is_none());
+    let missing = format!(
+        "failed to canonicalize document '{}': No such file or directory (os error 2)",
+        workspace.path().join("workspace/missing.yaml").display()
+    );
+    assert_eq!(
+        reported(&diagnostics),
+        [
+            (
+                "OASTS2331",
+                Severity::Warning,
+                "schema type lists ['string', 'integer'], which OpenAPI 3.0 cannot express; the type is dropped",
+                Some(ENTRY),
+                Some("/definitions/Y/type"),
+            ),
+            (
+                "OASTS2311",
+                Severity::Warning,
+                "parameter 'bad' uses collectionFormat 'tsv', which OpenAPI 3.0 cannot express on a query parameter; it becomes a string the caller serializes",
+                Some(OTHER),
+                Some("/parameters/bad/collectionFormat"),
+            ),
+            (
+                "OASTS1003",
+                Severity::Error,
+                missing.as_str(),
+                Some(ENTRY),
+                Some("/definitions/X/$ref"),
+            ),
+        ]
+    );
+}
+
+#[test]
 fn a_load_that_succeeds_reports_a_referenced_document_only_where_the_graph_reads_it() {
     let entry = entry_naming_parameters("Y: {type: [string, integer]}");
 
