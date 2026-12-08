@@ -865,6 +865,12 @@ pub(crate) enum WalkContext {
     Link,
     SchemaMap,
     SchemaArray,
+    /// A Swagger 2.0 Parameter or Response Object that a Swagger 2.0 document reads from a document declaring neither `swagger` nor `openapi`: its `$ref` is followed, its `schema` and an object `items` are schemas, its `headers` is a map of Header Objects, and every other member is data, as the Swagger 2.0 conversion reads it.
+    Swagger2Object,
+    /// The `headers` of such a Swagger 2.0 response: each member is a Header Object, whatever its name.
+    Swagger2Headers,
+    /// A Swagger 2.0 Header Object, which is never a reference and whose object `items` is a schema.
+    Swagger2Header,
     Skip,
 }
 
@@ -881,13 +887,23 @@ impl WalkContext {
             | Self::Link
             | Self::SchemaMap
             | Self::SchemaArray
+            | Self::Swagger2Object
+            | Self::Swagger2Headers
+            | Self::Swagger2Header
             | Self::Skip => PositionKind::NonSchema,
         }
     }
 
     /// Whether an object walked in this context may be a Reference Object, so its `$ref` is followed and its `$ref` and `$id` members are not walked as children.
     pub(crate) const fn reads_references(self) -> bool {
-        !matches!(self, Self::SchemaMap | Self::SchemaArray | Self::Skip)
+        !matches!(
+            self,
+            Self::SchemaMap
+                | Self::SchemaArray
+                | Self::Swagger2Headers
+                | Self::Swagger2Header
+                | Self::Skip
+        )
     }
 }
 
@@ -1907,6 +1923,7 @@ impl<'a> GraphBuilder<'a> {
             target_document.forwarded(reference, &target_url, target)?
         };
         let target_document = Rc::clone(&self.documents[target.doc_id.0]);
+        let context = self.target_context(from.doc_id, context, &target_document);
         let target_source = target_document.source_id.clone();
         let target_value =
             evaluate_pointer(&target_document.value, &target.json_pointer).map_err(|message| {
@@ -1984,6 +2001,39 @@ impl<'a> GraphBuilder<'a> {
         );
         state.active_references.pop();
         result
+    }
+
+    /// The context the target of a `$ref` written in `context` in the document `referring` is walked in.
+    ///
+    /// A Swagger 2.0 document reads a parameter or a response from a document that declares neither `swagger` nor `openapi` by Swagger 2.0 rules, and so does a chain of references through such documents; a chain into any other document reads that document by its own rules.
+    fn target_context(
+        &self,
+        referring: DocId,
+        context: WalkContext,
+        target: &Document,
+    ) -> WalkContext {
+        let swagger2 = match context {
+            WalkContext::NonSchema => {
+                matches!(
+                    self.documents[referring.0].origin,
+                    DocumentOrigin::Swagger2(_)
+                )
+            }
+            WalkContext::Swagger2Object => true,
+            context => return context,
+        };
+        if swagger2
+            && target.oas_version.is_none()
+            && matches!(target.origin, DocumentOrigin::OpenApi)
+            && self
+                .documents
+                .first()
+                .is_some_and(|entry| entry.id != target.id)
+        {
+            WalkContext::Swagger2Object
+        } else {
+            WalkContext::NonSchema
+        }
     }
 
     /// Whether the object at `json_pointer` holds security requirements whose keys OpenAPI 3.2 may write as URI references: the entry document's root, or an operation.
@@ -3680,7 +3730,11 @@ pub(crate) fn array_child_context(context: WalkContext) -> WalkContext {
         | WalkContext::CallbackMap
         | WalkContext::LinkMap
         | WalkContext::Link => WalkContext::NonSchema,
-        WalkContext::SchemaMap | WalkContext::Skip => WalkContext::Skip,
+        WalkContext::SchemaMap
+        | WalkContext::Swagger2Object
+        | WalkContext::Swagger2Headers
+        | WalkContext::Swagger2Header
+        | WalkContext::Skip => WalkContext::Skip,
     }
 }
 
@@ -3704,6 +3758,18 @@ pub(crate) fn child_context(
         WalkContext::ExampleMap => WalkContext::Example,
         WalkContext::CallbackMap => WalkContext::NonSchemaMap,
         WalkContext::LinkMap => WalkContext::Link,
+        WalkContext::Swagger2Headers => WalkContext::Swagger2Header,
+        WalkContext::Swagger2Object if name == "schema" => WalkContext::Schema,
+        WalkContext::Swagger2Object if name == "headers" && value.is_object() => {
+            WalkContext::Swagger2Headers
+        }
+        WalkContext::Swagger2Object | WalkContext::Swagger2Header => {
+            if name == "items" && value.is_object() {
+                WalkContext::Schema
+            } else {
+                WalkContext::Skip
+            }
+        }
         // `serializedValue` is data too, but a string, which the walk never descends into.
         WalkContext::Example if name == "dataValue" => WalkContext::Skip,
         WalkContext::Link if matches!(name, "parameters" | "requestBody") => WalkContext::Skip,

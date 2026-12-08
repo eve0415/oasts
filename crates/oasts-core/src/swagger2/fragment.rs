@@ -249,9 +249,11 @@ fn regions(documents: &[Document], edges: &[ReferenceEdge], entry: DocId) -> Reg
                 ))
             });
         for (edge, target, value) in targets {
-            let context = match edge.position {
-                PositionKind::Schema => WalkContext::Schema,
-                PositionKind::NonSchema => WalkContext::NonSchema,
+            // A Swagger 2.0 document reads a parameter or a response there, as the loader does.
+            let context = match (edge.position, kind) {
+                (PositionKind::Schema, _) => WalkContext::Schema,
+                (PositionKind::NonSchema, Reader::Swagger2) => WalkContext::Swagger2Object,
+                (PositionKind::NonSchema, Reader::OpenApi) => WalkContext::NonSchema,
             };
             let mut pointer = edge.to.json_pointer.clone();
             region.visit(

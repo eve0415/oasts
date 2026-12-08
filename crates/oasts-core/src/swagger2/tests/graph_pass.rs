@@ -1155,3 +1155,166 @@ responses:
         ]
     );
 }
+
+#[test]
+fn what_swagger_2_0_reads_as_data_in_a_parameter_or_response_another_document_defines_is_never_followed()
+ {
+    let entry = "swagger: '2.0'
+info: {title: t, version: '1'}
+paths:
+  /a:
+    get:
+      produces: [application/json]
+      parameters: [{$ref: 'parameters.yaml#/q'}, {$ref: 'parameters.yaml#/list'}]
+      responses: {'200': {$ref: 'parameters.yaml#/ok'}}
+";
+    let parameters = "q: {name: q, in: query, type: string, default: {$ref: 'default.yaml'}, enum: [{$ref: 'enum.yaml'}]}
+list: {name: list, in: query, type: array, items: {type: string, default: {$ref: 'items-default.yaml'}}}
+ok: {description: ok, schema: {type: object}, examples: {application/json: {$ref: 'example.yaml'}}}
+";
+
+    let (graph, diagnostics) = load(&[("entry.yaml", entry), ("parameters.yaml", parameters)]);
+
+    assert_eq!(reported(&diagnostics), []);
+    let graph = graph.expect("the graph loads");
+    assert_eq!(
+        entry_node(&graph, "/paths/~1a/get"),
+        concat!(
+            r#"{"parameters":[{"name":"q","in":"query","schema":{"type":"string","default":{"$ref":"default.yaml"},"enum":[{"$ref":"enum.yaml"}]}},"#,
+            r#"{"name":"list","in":"query","schema":{"type":"array","items":{"type":"string","default":{"$ref":"items-default.yaml"}}},"style":"form","explode":false}],"#,
+            r#""responses":{"200":{"description":"ok","content":{"application/json":{"schema":{"$ref":"parameters.yaml#/ok/schema"},"example":{"$ref":"example.yaml"}}}}}}"#
+        )
+    );
+    assert_eq!(
+        graph
+            .documents()
+            .iter()
+            .map(|document| document.source_id.as_str())
+            .collect::<Vec<_>>(),
+        [ENTRY, PARAMETERS]
+    );
+}
+
+#[test]
+fn a_header_reference_inside_a_response_another_document_defines_is_refused_where_it_is_written() {
+    let entry = "swagger: '2.0'
+info: {title: t, version: '1'}
+paths:
+  /a:
+    get:
+      produces: [application/json]
+      responses: {'200': {$ref: 'parameters.yaml#/ok'}}
+";
+    let parameters = "ok: {description: ok, schema: {type: object}, headers: {X-Rate: {$ref: 'header.yaml'}, X-Tags: {type: array, items: {$ref: 'items.yaml#/Tag'}}}}\n";
+
+    let (_workspace, graph, diagnostics) = load_in_workspace(&[
+        ("entry.yaml", entry),
+        ("parameters.yaml", parameters),
+        ("items.yaml", "Tag: {type: string}\n"),
+    ]);
+
+    // The header is refused as it is in a response the entry writes itself, and the load goes on.
+    assert_eq!(
+        reported(&diagnostics),
+        [(
+            "OASTS2343",
+            Severity::Error,
+            "$ref 'header.yaml' to another document stands where Swagger 2.0 allows no reference, since only a schema, a parameter, a response or a path item may be one; the object holding it is ignored",
+            Some(PARAMETERS),
+            Some("/ok/headers/X-Rate/$ref"),
+        )]
+    );
+    let graph = graph.expect("the graph loads");
+    assert_eq!(
+        entry_node(&graph, "/paths/~1a/get/responses"),
+        r#"{"200":{"description":"ok","content":{"application/json":{"schema":{"$ref":"parameters.yaml#/ok/schema"}}},"headers":{"X-Tags":{"schema":{"type":"array","items":{"$ref":"items.yaml#/Tag"}}}}}}"#
+    );
+    // A header's items are a schema, so their reference is followed.
+    let items = graph
+        .resolve_from(
+            graph.entry().id,
+            "/paths/~1a/get/responses/200/headers/X-Tags/schema/items",
+            "items.yaml#/Tag",
+        )
+        .map(|node| node.value.to_string())
+        .map_err(|diagnostic| diagnostic.code);
+    assert_eq!(items, Ok(r#"{"type":"string"}"#.to_owned()));
+}
+
+#[test]
+fn a_parameter_another_document_defines_reads_the_schema_its_items_name_in_the_swagger_2_0_dialect()
+{
+    let entry = operation_with("[{$ref: 'parameters.yaml#/tags'}]");
+    let parameters =
+        "tags: {name: tags, in: query, type: array, items: {$ref: 'items.yaml#/Tag'}}\n";
+    let items = "Tag: {type: string, x-nullable: true}\n";
+
+    let (_workspace, graph, diagnostics) = load_in_workspace(&[
+        ("entry.yaml", &entry),
+        ("parameters.yaml", parameters),
+        ("items.yaml", items),
+    ]);
+
+    assert_eq!(reported(&diagnostics), []);
+    let graph = graph.expect("the graph loads");
+    assert_eq!(
+        entry_node(&graph, "/paths/~1a/get/parameters"),
+        r#"[{"name":"tags","in":"query","schema":{"type":"array","items":{"$ref":"items.yaml#/Tag"}},"style":"form","explode":false}]"#
+    );
+    let node = graph
+        .resolve_from(
+            graph.entry().id,
+            "/paths/~1a/get/parameters/0/schema/items",
+            "items.yaml#/Tag",
+        )
+        .expect("the reference the copy writes resolves");
+    // The items are a schema the Swagger 2.0 document reads, so they are rewritten in its dialect.
+    assert_eq!(
+        node.value.to_string(),
+        r#"{"type":"string","nullable":true}"#
+    );
+}
+
+#[test]
+fn a_chain_from_a_document_of_parameters_into_a_converted_document_reads_it_as_openapi_3_0() {
+    let entry = "swagger: '2.0'
+info: {title: t, version: '1'}
+paths:
+  /a:
+    get:
+      produces: [application/json]
+      responses: {'200': {$ref: 'parameters.yaml#/ok'}}
+";
+    let parameters = "ok: {$ref: 'other.yaml#/responses/Listed'}\n";
+    let other = "swagger: '2.0'
+info: {title: o, version: '1'}
+paths: {}
+responses:
+  Listed: {description: listed, headers: {X-Tags: {type: array, items: {$ref: 'items.yaml#/Tag'}}}}
+";
+    let items = "Tag: {type: string}\n";
+
+    let (_workspace, graph, diagnostics) = load_in_workspace(&[
+        ("entry.yaml", entry),
+        ("parameters.yaml", parameters),
+        ("other.yaml", other),
+        ("items.yaml", items),
+    ]);
+
+    assert_eq!(reported(&diagnostics), []);
+    let graph = graph.expect("the graph loads");
+    assert_eq!(
+        entry_node(&graph, "/paths/~1a/get/responses"),
+        r#"{"200":{"description":"listed","headers":{"X-Tags":{"schema":{"type":"array","items":{"$ref":"items.yaml#/Tag"}}}}}}"#
+    );
+    // Read as OpenAPI 3.0, the converted header's schema names the items, so the walk loads their document.
+    let items = graph
+        .resolve_from(
+            graph.entry().id,
+            "/paths/~1a/get/responses/200/headers/X-Tags/schema/items",
+            "items.yaml#/Tag",
+        )
+        .map(|node| node.value.to_string())
+        .map_err(|diagnostic| diagnostic.code);
+    assert_eq!(items, Ok(r#"{"type":"string"}"#.to_owned()));
+}
