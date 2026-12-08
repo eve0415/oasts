@@ -956,7 +956,7 @@ fn multipart_repeats_multi_parts_and_turns_other_arrays_into_strings() {
                 "n",
                 "csv",
                 "multipart/form-data",
-                "/paths/~1p/post/parameters/2/collectionFormat"
+                "/paths/~1p/post/parameters/2"
             ),
         ]
     );
@@ -1036,7 +1036,7 @@ fn collection_formats_are_checked_once_and_judged_per_form_media() {
                 "r",
                 "csv",
                 multipart,
-                "/paths/~1p/post/parameters/3/collectionFormat"
+                "/paths/~1p/post/parameters/3"
             ),
         ]
     );

@@ -816,6 +816,13 @@ impl<'doc> Converter<'doc> {
                 .map(|(style, explode)| FieldSerialization::Encoding(style, explode)),
         };
         let Some(serialization) = serialization else {
+            // `csv` is the default of a field that writes no `collectionFormat`, which then has no node of its own.
+            let origin = &field.parameter.origin;
+            let at = if field.parameter.parameter.contains_key("collectionFormat") {
+                append_pointer(origin, "collectionFormat")
+            } else {
+                origin.clone()
+            };
             self.push_swagger_diagnostic(
                 CODE_SWAGGER_COLLECTION_FORMAT,
                 Severity::Warning,
@@ -824,7 +831,7 @@ impl<'doc> Converter<'doc> {
                     field.name,
                     format.name()
                 ),
-                &append_pointer(&field.parameter.origin, "collectionFormat"),
+                &at,
             );
             return FieldSerialization::Caller;
         };
