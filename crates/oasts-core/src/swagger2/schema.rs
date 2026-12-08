@@ -209,7 +209,7 @@ impl Converter<'_> {
         }
     }
 
-    /// Writes `type`: `file` becomes a string with the format of `file`, `[T, "null"]` becomes `T` with `nullable`, and any other list is dropped with a warning.
+    /// Writes `type`: `file` becomes a string with the format of `file`, `[T]` becomes `T`, `[T, "null"]` becomes `T` with `nullable`, and any other list is dropped with a warning.
     fn convert_type(
         &mut self,
         converted: &mut Map<String, Value>,
@@ -221,7 +221,7 @@ impl Converter<'_> {
         let (declared, nullable) = match value {
             Value::String(declared) => (declared.as_str(), false),
             Value::Array(types) => {
-                let Some(declared) = nullable_pair(types) else {
+                let Some(listed) = listed_type(types) else {
                     self.push_swagger_diagnostic(
                         CODE_SWAGGER_TYPE_LIST,
                         Severity::Warning,
@@ -233,7 +233,7 @@ impl Converter<'_> {
                     );
                     return;
                 };
-                (declared, true)
+                listed
             }
             _ => {
                 converted.insert("type".to_owned(), value.clone());
@@ -276,19 +276,21 @@ impl Converter<'_> {
     }
 }
 
-/// The one type a `type` value declares: a string, or the non-null member of a `[T, "null"]` pair in either order.
+/// The one type a `type` value declares: a string, the member of a one-element list, or the non-null member of a `[T, "null"]` pair in either order.
 pub(super) fn single_type(value: &Value) -> Option<&str> {
     match value {
         Value::String(declared) => Some(declared),
-        Value::Array(types) => nullable_pair(types),
+        Value::Array(types) => listed_type(types).map(|(declared, _)| declared),
         _ => None,
     }
 }
 
-fn nullable_pair(types: &[Value]) -> Option<&str> {
+/// The one type a `type` list declares and whether it adds null: `[T]` is `T` (draft-04 reads a one-element list as its member), and `[T, "null"]` in either order is a nullable `T`.
+fn listed_type(types: &[Value]) -> Option<(&str, bool)> {
     match types {
+        [Value::String(declared)] if declared != "null" => Some((declared, false)),
         [Value::String(first), Value::String(second)] => match (first.as_str(), second.as_str()) {
-            ("null", declared) | (declared, "null") if declared != "null" => Some(declared),
+            ("null", declared) | (declared, "null") if declared != "null" => Some((declared, true)),
             _ => None,
         },
         _ => None,
@@ -457,6 +459,29 @@ mod tests {
                 .reverse
                 .origin("/components/schemas/NullFirst/nullable"),
             "/definitions/NullFirst/type"
+        );
+        assert!(conversion.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn a_one_element_type_list_becomes_its_type() {
+        let (text, conversion) = schemas(json!({
+            "Text": { "type": ["string"], "maxLength": 3 },
+            "Upload": { "type": ["file"] },
+            "List": { "type": ["array"] }
+        }));
+
+        assert_eq!(
+            text,
+            concat!(
+                r#"{"Text":{"type":"string","maxLength":3},"#,
+                r#""Upload":{"type":"string","format":"binary"},"#,
+                r#""List":{"type":"array","items":{}}}"#
+            )
+        );
+        assert_eq!(
+            conversion.reverse.origin("/components/schemas/Text/type"),
+            "/definitions/Text/type"
         );
         assert!(conversion.diagnostics.is_empty());
     }
