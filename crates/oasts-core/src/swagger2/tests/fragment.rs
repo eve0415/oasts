@@ -543,3 +543,45 @@ components:
         r#"{"T":{"type":"array","items":[{"type":"string"},{"type":"string","format":"binary"}]},"U":{"type":"array","items":[{"type":"string"}]}}"#
     );
 }
+
+#[test]
+fn a_parameter_an_openapi_document_reads_from_a_document_of_parameters_reaches_schemas_by_openapi_rules()
+ {
+    let entry = "openapi: 3.0.3
+info: {title: t, version: '1'}
+paths:
+  /a:
+    get:
+      parameters: [{$ref: 'parameters.yaml#/p'}]
+      responses: {'200': {description: ok}}
+components:
+  schemas:
+    Pet: {$ref: 'v2.yaml#/definitions/Pet'}
+";
+    let parameters = "p: {name: p, in: query, content: {application/json: {schema: {$ref: 'shared.yaml#/S'}}}}\n";
+    let swagger = "swagger: '2.0'\ninfo: {title: v, version: '1'}\npaths: {}\ndefinitions:\n  Pet: {$ref: 'shared.yaml#/S'}\n";
+
+    let (graph, diagnostics) = load(&[
+        ("entry.yaml", entry),
+        ("parameters.yaml", parameters),
+        ("v2.yaml", swagger),
+        ("shared.yaml", "S: {type: string, x-nullable: true}\n"),
+    ]);
+
+    let graph = graph.expect("the graph loads");
+    // The parameter is OpenAPI 3.0, so the schema under its `content` is one the OpenAPI document reads too.
+    assert_eq!(
+        reported(&diagnostics),
+        [(
+            "OASTS2342",
+            Severity::Error,
+            "schema is reached from the Swagger 2.0 document 'workspace/v2.yaml' and the OpenAPI document 'workspace/entry.yaml', so its Swagger 2.0 keywords would change what the OpenAPI document reads; split it into two documents",
+            Some(SHARED),
+            Some("/S"),
+        )]
+    );
+    assert_eq!(
+        tree(&graph, SHARED),
+        r#"{"S":{"type":"string","x-nullable":true}}"#
+    );
+}
