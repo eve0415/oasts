@@ -1,4 +1,4 @@
-//! The loader detects a Swagger 2.0 entry, reads it as its OpenAPI 3.0 tree, and reports what it finds there at the 2.0 nodes the user wrote; referenced documents are read as written.
+//! The loader detects every Swagger 2.0 document, reads it as its OpenAPI 3.0 tree, resolves references from other documents into it through its forward map, and reports what it finds there at the 2.0 nodes the user wrote.
 
 use std::fs;
 use std::sync::Arc;
@@ -11,11 +11,19 @@ use crate::diag::{Diagnostic, DiagnosticSink, Severity};
 use crate::inputs::InputRecorder;
 use crate::ir::OasVersion;
 use crate::loader::{DocumentGraph, DocumentOrigin, load_graph};
+use crate::pipeline::compile;
+use crate::source::FetcherHandle;
 
 const ENTRY: &str = "workspace/entry.yaml";
 
 /// Loads the first of `files` as the entry from a workspace holding them all, returning the graph and every diagnostic in the order the loader reported them.
 fn load(files: &[(&str, &str)]) -> (Option<DocumentGraph>, Vec<Diagnostic>) {
+    let (_, graph, diagnostics) = load_in_workspace(files);
+    (graph, diagnostics)
+}
+
+/// Loads as [`load`] does, keeping the workspace, so the graph can still resolve a reference to a file in it.
+fn load_in_workspace(files: &[(&str, &str)]) -> (TempDir, Option<DocumentGraph>, Vec<Diagnostic>) {
     let directory = TempDir::new().expect("a temporary directory");
     let workspace = directory.path().join("workspace");
     fs::create_dir_all(&workspace).expect("the workspace directory");
@@ -34,7 +42,7 @@ fn load(files: &[(&str, &str)]) -> (Option<DocumentGraph>, Vec<Diagnostic>) {
     let config = load_single(Some(&config_path), directory.path()).expect("the config resolves");
     let mut sink = DiagnosticSink::new();
     let graph = load_graph(&config, &mut InputRecorder::off(), &mut sink);
-    (graph, sink.as_slice().to_vec())
+    (directory, graph, sink.as_slice().to_vec())
 }
 
 /// A diagnostic as code, severity, message, source and pointer.
@@ -160,30 +168,260 @@ fn an_entry_declaring_another_swagger_version_is_refused_at_swagger() {
     }
 }
 
+const OTHER: &str = "workspace/other.yaml";
+
+/// The edge the walk recorded for one `$ref` as written, as the document and pointer it reached.
+fn edge_target<'graph>(
+    graph: &'graph DocumentGraph,
+    reference: &str,
+) -> (&'graph str, &'graph str) {
+    let edge = graph
+        .edges()
+        .iter()
+        .find(|edge| edge.reference == reference)
+        .unwrap_or_else(|| panic!("the walk followed '{reference}'"));
+    (
+        graph
+            .document(edge.to.doc_id)
+            .expect("an edge names a loaded document")
+            .source_id
+            .as_str(),
+        edge.to.json_pointer.as_str(),
+    )
+}
+
 #[test]
-fn a_referenced_document_with_a_swagger_member_is_read_as_written() {
+fn a_referenced_document_declaring_swagger_2_0_is_converted_and_its_definitions_resolve() {
     let entry = "openapi: 3.0.3\ninfo: {title: t, version: '1'}\npaths: {}\ncomponents:\n  schemas:\n    Pet: {$ref: 'other.yaml#/definitions/X'}\n";
-    let others = [
-        "swagger: '2.0'\ninfo: {title: o, version: '1'}\npaths: {}\ndefinitions:\n  X: {type: string, x-nullable: true}\n",
-        "swagger: '1.2'\ndefinitions:\n  X: {type: string}\n",
-        "swagger: '2.0'\nopenapi: 3.0.3\ndefinitions:\n  X: {type: string}\n",
-        "swagger: {type: object}\ndefinitions:\n  X: {type: string}\n",
+    let other = "swagger: '2.0'\ninfo: {title: o, version: '1'}\npaths: {}\ndefinitions:\n  X: {type: string, x-nullable: true}\n";
+
+    let (workspace, graph, diagnostics) =
+        load_in_workspace(&[("entry.yaml", entry), ("other.yaml", other)]);
+
+    assert_eq!(reported(&diagnostics), []);
+    let graph = graph.expect("the reference into definitions resolves");
+    let referenced = &graph.documents()[1];
+    assert_eq!(referenced.source_id, OTHER);
+    assert!(matches!(referenced.origin, DocumentOrigin::Swagger2(_)));
+    assert_eq!(
+        serde_json::to_string(&referenced.value).expect("serializes"),
+        r#"{"openapi":"3.0.4","info":{"title":"o","version":"1"},"paths":{},"components":{"schemas":{"X":{"type":"string","nullable":true}}}}"#
+    );
+    assert_eq!(
+        graph
+            .origin_pointers()
+            .keys()
+            .map(AsRef::as_ref)
+            .collect::<Vec<&str>>(),
+        [OTHER]
+    );
+    // The walk and the parser's own resolution both reach the converted schema.
+    assert_eq!(
+        edge_target(&graph, "other.yaml#/definitions/X"),
+        (OTHER, "/components/schemas/X")
+    );
+    let node = graph
+        .resolve_from(
+            graph.entry().id,
+            "/components/schemas/Pet",
+            "other.yaml#/definitions/X",
+        )
+        .expect("the parser resolves the reference");
+    assert_eq!(
+        (
+            node.doc_id,
+            node.json_pointer.as_str(),
+            node.value.to_string()
+        ),
+        (
+            referenced.id,
+            "/components/schemas/X",
+            r#"{"type":"string","nullable":true}"#.to_owned()
+        )
+    );
+    drop(workspace);
+}
+
+#[test]
+fn a_reference_into_a_converted_document_reaches_the_image_of_each_family() {
+    let entry = "openapi: 3.0.3
+info: {title: t, version: '1'}
+paths:
+  /x:
+    get:
+      parameters:
+        - $ref: 'other.yaml#/parameters/P'
+        - $ref: 'other.yaml#/paths/~1a/get/parameters/1'
+      responses:
+        '200': {$ref: 'other.yaml#/responses/R'}
+components:
+  schemas:
+    Y: {$ref: 'other.yaml#/components/schemas/X'}
+";
+    let other = "swagger: '2.0'
+info: {title: o, version: '1'}
+paths:
+  /a:
+    get:
+      parameters:
+        - {name: b, in: body, schema: {type: string}}
+        - {name: q, in: query, type: string}
+      responses: {'200': {description: ok}}
+parameters:
+  P: {name: p, in: query, type: integer}
+responses:
+  R: {description: r}
+definitions:
+  X: {type: string}
+";
+
+    let (workspace, graph, diagnostics) =
+        load_in_workspace(&[("entry.yaml", entry), ("other.yaml", other)]);
+
+    assert_eq!(reported(&diagnostics), []);
+    let graph = graph.expect("every reference resolves");
+    assert_eq!(
+        [
+            "other.yaml#/parameters/P",
+            "other.yaml#/paths/~1a/get/parameters/1",
+            "other.yaml#/responses/R",
+            "other.yaml#/components/schemas/X",
+        ]
+        .map(|reference| edge_target(&graph, reference)),
+        [
+            (OTHER, "/components/parameters/P"),
+            (OTHER, "/paths/~1a/get/parameters/0"),
+            (OTHER, "/components/responses/R"),
+            (OTHER, "/components/schemas/X"),
+        ]
+    );
+    let node = graph
+        .resolve_from(
+            graph.entry().id,
+            "/paths/~1x/get/parameters/1",
+            "other.yaml#/paths/~1a/get/parameters/1",
+        )
+        .expect("the parser resolves the reference");
+    assert_eq!(
+        node.value.to_string(),
+        r#"{"name":"q","in":"query","schema":{"type":"string"}}"#
+    );
+    drop(workspace);
+}
+
+#[test]
+fn a_reference_to_a_node_the_conversion_dropped_is_reported_where_it_points() {
+    let entry = "openapi: 3.0.3\ninfo: {title: t, version: '1'}\npaths:\n  /x:\n    get:\n      parameters: [{$ref: 'other.yaml#/paths/~1a/get/parameters/1'}]\n      responses: {'200': {description: ok}}\n";
+    let other = "swagger: '2.0'
+info: {title: o, version: '1'}
+paths:
+  /a:
+    get:
+      parameters:
+        - {name: b, in: body, schema: {type: string}}
+        - {name: c, in: cookie, type: string}
+      responses: {'200': {description: ok}}
+";
+
+    let (graph, diagnostics) = load(&[("entry.yaml", entry), ("other.yaml", other)]);
+
+    assert!(graph.is_none());
+    assert_eq!(
+        reported(&diagnostics),
+        [
+            (
+                "OASTS2102",
+                Severity::Error,
+                "parameter.in must be query, header, path, formData, or body; the parameter is ignored",
+                Some(OTHER),
+                Some("/paths/~1a/get/parameters/1/in"),
+            ),
+            (
+                "OASTS2005",
+                Severity::Error,
+                "JSON Pointer '/paths/~1a/get/parameters/1' does not resolve",
+                Some(OTHER),
+                Some("/paths/~1a/get/parameters/1"),
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_referenced_document_declaring_another_swagger_version_stops_the_load() {
+    let entry = "openapi: 3.0.3\ninfo: {title: t, version: '1'}\npaths: {}\ncomponents:\n  schemas:\n    Pet: {$ref: 'other.yaml#/definitions/X'}\n";
+    let cases = [
+        (
+            "swagger: '1.2'\ndefinitions:\n  X: {type: string}\n",
+            "unsupported Swagger version '1.2'; expected the string '2.0'",
+        ),
+        (
+            "swagger: 2.0\ndefinitions:\n  X: {type: string}\n",
+            "unsupported Swagger version 2.0; expected the string '2.0'",
+        ),
+        (
+            "swagger: '2.0'\nopenapi: 3.0.3\ndefinitions:\n  X: {type: string}\n",
+            "document declares both 'swagger' and 'openapi'; remove the one that does not name its version",
+        ),
     ];
 
-    for other in others {
+    for (other, message) in cases {
         let (graph, diagnostics) = load(&[("entry.yaml", entry), ("other.yaml", other)]);
-        let graph = graph.expect("the reference into definitions resolves");
-        assert!(diagnostics.is_empty(), "{other}");
-        assert!(graph.origin_pointers().is_empty(), "{other}");
-        let referenced = &graph.documents()[1];
-        assert_eq!(referenced.source_id, "workspace/other.yaml");
-        assert!(matches!(referenced.origin, DocumentOrigin::OpenApi));
+        assert!(graph.is_none(), "{other}");
         assert_eq!(
-            referenced.value,
-            crate::yaml::parse_yaml_document_value(other).expect("the case is valid YAML"),
+            reported(&diagnostics),
+            [(
+                "OASTS2101",
+                Severity::Error,
+                message,
+                Some(OTHER),
+                Some("/swagger")
+            )],
             "{other}"
         );
     }
+}
+
+#[test]
+fn a_referenced_document_whose_swagger_member_is_a_schema_is_read_as_written() {
+    let entry = "openapi: 3.0.3\ninfo: {title: t, version: '1'}\npaths: {}\ncomponents:\n  schemas:\n    Pet: {$ref: 'other.yaml#/definitions/X'}\n";
+    let other = "swagger: {type: object}\ndefinitions:\n  X: {type: string, x-nullable: true}\n";
+
+    let (graph, diagnostics) = load(&[("entry.yaml", entry), ("other.yaml", other)]);
+
+    assert_eq!(reported(&diagnostics), []);
+    let graph = graph.expect("the reference into definitions resolves");
+    assert!(graph.origin_pointers().is_empty());
+    let referenced = &graph.documents()[1];
+    assert!(matches!(referenced.origin, DocumentOrigin::OpenApi));
+    assert_eq!(
+        referenced.value,
+        crate::yaml::parse_yaml_document_value(other).expect("the case is valid YAML")
+    );
+    assert_eq!(
+        edge_target(&graph, "other.yaml#/definitions/X"),
+        (OTHER, "/definitions/X")
+    );
+}
+
+#[test]
+fn a_converted_document_under_a_later_entry_line_is_named_as_swagger_2_0() {
+    let entry = "openapi: 3.1.0\ninfo: {title: t, version: '1'}\npaths: {}\ncomponents:\n  schemas:\n    Pet: {$ref: 'other.yaml#/definitions/X'}\n";
+    let other = "swagger: '2.0'\ninfo: {title: o, version: '1'}\npaths: {}\ndefinitions:\n  X: {type: string}\n";
+
+    let (graph, diagnostics) = load(&[("entry.yaml", entry), ("other.yaml", other)]);
+
+    assert_eq!(
+        reported(&diagnostics),
+        [(
+            "OASTS2108",
+            Severity::Warning,
+            "document declares Swagger 2.0 but the entry document declares OpenAPI 3.1; it is interpreted under OpenAPI 3.1",
+            Some(OTHER),
+            Some("/swagger"),
+        )]
+    );
+    assert!(graph.is_some());
 }
 
 #[test]
@@ -523,4 +761,89 @@ definitions:
 
     assert!(graph.is_some());
     assert_eq!(reported(&diagnostics), []);
+}
+
+#[test]
+fn an_openapi_entry_reading_definitions_from_a_swagger_2_0_document_generates_what_it_did_before_the_document_was_converted()
+ {
+    let directory = TempDir::new().expect("a temporary directory");
+    let workspace = directory.path().join("workspace");
+    fs::create_dir_all(&workspace).expect("the workspace directory");
+    fs::write(
+        workspace.join("entry.yaml"),
+        "openapi: 3.0.3
+info: {title: t, version: '1'}
+paths:
+  /pets:
+    get:
+      operationId: listPets
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema: {type: array, items: {$ref: 'other.yaml#/definitions/Pet'}}
+components:
+  schemas:
+    Owner: {type: object, properties: {pet: {$ref: 'other.yaml#/definitions/Pet'}}}
+",
+    )
+    .expect("the entry is written");
+    fs::write(
+        workspace.join("other.yaml"),
+        "swagger: '2.0'
+info: {title: o, version: '1'}
+paths: {}
+definitions:
+  Pet:
+    type: object
+    required: [name]
+    properties:
+      name: {type: string}
+      tag: {$ref: '#/definitions/Tag'}
+  Tag: {type: string, enum: [a, b]}
+",
+    )
+    .expect("the referenced document is written");
+    let config_path = directory.path().join("oasts.yaml");
+    fs::write(
+        &config_path,
+        "schemaVersion: 1\nworkspaceRoot: workspace\ninput: { path: entry.yaml }\noutput: generated\ntypescript: { tsconfig: off }\nartifacts: { types: true }\n",
+    )
+    .expect("the config is written");
+    let config = load_single(Some(&config_path), directory.path()).expect("the config resolves");
+    let mut sink = DiagnosticSink::new();
+
+    let files = compile(
+        &config,
+        FetcherHandle::None,
+        true,
+        &mut InputRecorder::off(),
+        &mut sink,
+    );
+
+    assert_eq!(reported(sink.as_slice()), []);
+    let files = files.expect("the compile emits");
+    let files = files
+        .iter()
+        .map(|file| (file.relative_path.as_str(), file.content.as_str()))
+        .collect::<Vec<_>>();
+    // As generated while the referenced document was read as written: its definitions are the same schemas once converted, and their sources still name them as written.
+    assert_eq!(
+        files,
+        [
+            (
+                "types/components/pet.ts",
+                "// Generated by Oasts 0.0.6. Do not edit.\n// Config schema version: 1\n// Source digest: d65e5dd88c408957b5e3ec88968ac7240e5be1498033e25da4486a1e1560b827\n\nimport type { Tag } from \"./tag.js\";\n\n// Source: workspace/other.yaml#/definitions/Pet\nexport interface Pet {\n  name: string;\n  tag?: Tag;\n}\n"
+            ),
+            (
+                "types/components/tag.ts",
+                "// Generated by Oasts 0.0.6. Do not edit.\n// Config schema version: 1\n// Source digest: d65e5dd88c408957b5e3ec88968ac7240e5be1498033e25da4486a1e1560b827\n\n// Source: workspace/other.yaml#/definitions/Tag\nexport type Tag = \"a\" | \"b\";\n"
+            ),
+            (
+                "types/operations/listpets.ts",
+                "// Generated by Oasts 0.0.6. Do not edit.\n// Config schema version: 1\n// Source digest: d65e5dd88c408957b5e3ec88968ac7240e5be1498033e25da4486a1e1560b827\n\nimport type { Pet } from \"../components/pet.js\";\n\n// Source: workspace/entry.yaml#/paths/~1pets/get\n/**\n * @remarks\n * Responses\n * \n * - 200: ok\n */\nexport type ListPetsRequest = {};\n\n// Source: workspace/entry.yaml#/paths/~1pets/get/responses/200\nexport type ListPetsResponse200 = Pet[];\n\n// Source: workspace/entry.yaml#/paths/~1pets/get\n/**\n * @remarks\n * Responses\n * \n * - 200: ok\n */\nexport type ListPetsResponse = ListPetsResponse200;\n"
+            ),
+        ]
+    );
 }

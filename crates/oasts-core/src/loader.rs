@@ -23,8 +23,8 @@ use crate::diag::{Diagnostic, DiagnosticSink, Severity};
 use crate::inputs::InputRecorder;
 use crate::ir::{FIXED_METHODS, OasVersion, QUERY_METHOD};
 use crate::parse::{
-    detect_version, looks_like_uri_reference, self_requires_v3_2, unsupported_version,
-    version_mismatch,
+    ConvertedSide, detect_version, looks_like_uri_reference, self_requires_v3_2,
+    unsupported_version, version_mismatch,
 };
 use crate::source::{
     DocumentSource, FetchPolicy, FetchStep, FetcherHandle, RemoteFetcher, SourceHandle, is_rooted,
@@ -1410,16 +1410,12 @@ impl<'a> GraphBuilder<'a> {
         if let Some(warning) = warning {
             self.warnings.push(warning);
         }
-        // Only the entry is converted: a referenced document with a `swagger` member is read as it is written, so a reference into its `definitions` keeps resolving.
-        let origin = if self.documents.is_empty() {
-            self.convert_swagger2(&mut value, &source_id)?
-        } else {
-            DocumentOrigin::OpenApi
-        };
+        // Every document is converted: a reference from another document into one names its 2.0 nodes, which the converted document's forward map moves onto its 3.0 tree.
+        let origin = self.convert_swagger2(&mut value, &source_id)?;
         // The digest is of the bytes as written, whatever tree they were read as.
         let sha256 = Sha256::digest(raw).into();
         let (oas_version, self_uri) = self
-            .seat(&value, &location, &source_id, contains_anchor)
+            .seat(&value, &location, &source_id, contains_anchor, &origin)
             .map_err(|mut diagnostic| {
                 origin.translate(&mut diagnostic);
                 diagnostic
@@ -1439,7 +1435,7 @@ impl<'a> GraphBuilder<'a> {
         Ok(id)
     }
 
-    /// Replaces the entry's tree with the OpenAPI 3.0 tree it converts to when its root declares Swagger 2.0.
+    /// Replaces a document's tree with the OpenAPI 3.0 tree it converts to when its root declares Swagger 2.0.
     fn convert_swagger2(
         &mut self,
         value: &mut Value,
@@ -1464,8 +1460,9 @@ impl<'a> GraphBuilder<'a> {
         location: &DocumentLocation,
         source_id: &str,
         contains_anchor: bool,
+        origin: &DocumentOrigin,
     ) -> Result<(Option<OasVersion>, Option<Url>), Diagnostic> {
-        let oas_version = self.declared_version(value, source_id)?;
+        let oas_version = self.declared_version(value, source_id, origin)?;
         let id = DocId(self.documents.len());
         let self_uri = self.declared_self(value, oas_version, location, source_id)?;
         let claims = ResourceClaims {
@@ -1567,10 +1564,12 @@ impl<'a> GraphBuilder<'a> {
     /// Reads the OpenAPI line of a document about to be admitted.
     ///
     /// The entry document is admitted first, so an empty graph means `value` is the entry, whose unsupported version the parser reports. Under a supported entry, any later OpenAPI document must declare a supported line too, and one declaring a different line is read under the entry's. Under an unsupported entry nothing is checked, so the entry's own error is the one the compile stops on. A root whose `openapi` member is a schema declares no line.
+    /// A converted Swagger 2.0 document declares 3.0, and the warning names Swagger 2.0 for the side that declared it.
     fn declared_version(
         &mut self,
         value: &Value,
         source_id: &str,
+        origin: &DocumentOrigin,
     ) -> Result<Option<OasVersion>, Diagnostic> {
         let Some(field) = value
             .get("openapi")
@@ -1579,15 +1578,28 @@ impl<'a> GraphBuilder<'a> {
             return Ok(None);
         };
         let declared = field.as_str().and_then(detect_version);
-        let Some(entry_version) = self.documents.first().and_then(|entry| entry.oas_version) else {
+        let Some(entry) = self.documents.first() else {
+            return Ok(declared);
+        };
+        let Some(entry_version) = entry.oas_version else {
             return Ok(declared);
         };
         let Some(declared) = declared else {
             return Err(unsupported_version(field, source_id));
         };
         if entry_version != declared {
-            self.warnings
-                .push(version_mismatch(source_id, declared, entry_version));
+            // Both sides converted would both declare 3.0, so at most one of them did.
+            let converted = match (origin, &entry.origin) {
+                (DocumentOrigin::Swagger2(_), _) => ConvertedSide::Document,
+                (_, DocumentOrigin::Swagger2(_)) => ConvertedSide::Entry,
+                (DocumentOrigin::OpenApi, DocumentOrigin::OpenApi) => ConvertedSide::Neither,
+            };
+            self.warnings.push(version_mismatch(
+                source_id,
+                declared,
+                entry_version,
+                converted,
+            ));
         }
         Ok(Some(declared))
     }
