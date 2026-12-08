@@ -257,7 +257,9 @@ pub(crate) fn emit_msw_from_model(
     let projector = PrimitiveDomainProjector::new(&analyzed.ir, model.config.types.integer);
     if !model.config.artifacts.client.enabled {
         for operation in &analyzed.ir.operations {
-            diagnose_operation_response_media(operation, &projector, registrar.sink);
+            if !crate::fetch_method::is_forbidden(&operation.method) {
+                diagnose_operation_response_media(operation, &projector, registrar.sink);
+            }
         }
         if registrar.sink.has_errors() {
             return Vec::new();

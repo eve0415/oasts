@@ -31,7 +31,7 @@ use crate::ir::{
 };
 use crate::semantic::{TargetCase, normalize_identifier, normalize_interior_identifier};
 
-/// An operation emits no descriptor, or a read no query descriptor, because the descriptor could not work: a read with a bodyless success branch (a query function may not resolve `undefined`), a stream, a method Fetch forbids sending, or a `QUERY` body a key cannot tell apart.
+/// An operation emits no descriptor, or a read no query descriptor, because the descriptor could not work: a read with a bodyless success branch (a query function may not resolve `undefined`), a stream, or a `QUERY` body a key cannot tell apart. An operation whose method Fetch forbids sending never gets here: the client model plans no function for it.
 const CODE_INELIGIBLE_QUERY: &str = "OASTS6301";
 
 /// Names the emitted modules import unconditionally: `ParamValue` in `keys.ts`, the rest in every
@@ -1312,18 +1312,6 @@ fn emit_operation(
     let stem = uppercase_first(allocated_name);
     let encodes = request_transform_binding(model, plan);
 
-    // Fetch refuses to send the method, so every call fails before a request exists and a descriptor on either side could only reject.
-    if crate::fetch_method::is_forbidden(&operation.method) {
-        emission.diagnostics.push(warning_diagnostic(
-            CODE_INELIGIBLE_QUERY,
-            format!(
-                "operation '{allocated_name}' emits no descriptor: Fetch forbids sending HTTP method '{}', so every call fails before a request is made",
-                operation.wire_method()
-            ),
-            &operation.source,
-        ));
-        return;
-    }
     // A streaming operation is excluded on both sides, not just the query side: a stream handle is
     // consumable exactly once, so caching one under a query key hands every later cache reader an
     // already-drained iterable, and a mutation descriptor would resolve one into the same trap.
@@ -2947,18 +2935,19 @@ paths:
                 .iter()
                 .map(|diagnostic| (diagnostic.code, diagnostic.message.as_str()))
                 .collect::<Vec<_>>(),
+            // The client model plans no function for these, so the only warning is the client's.
             [
                 (
-                    CODE_INELIGIBLE_QUERY,
-                    "operation 'connectLocks' emits no descriptor: Fetch forbids sending HTTP method 'CONNECT', so every call fails before a request is made"
+                    "OASTS5501",
+                    "HTTP method 'CONNECT' gets no client function: Fetch forbids sending it, so every call would fail before a request is made"
                 ),
                 (
-                    CODE_INELIGIBLE_QUERY,
-                    "operation 'traceLocks' emits no descriptor: Fetch forbids sending HTTP method 'TRACE', so every call fails before a request is made"
+                    "OASTS5501",
+                    "HTTP method 'TRACE' gets no client function: Fetch forbids sending it, so every call would fail before a request is made"
                 ),
                 (
-                    CODE_INELIGIBLE_QUERY,
-                    "operation 'trackLocks' emits no descriptor: Fetch forbids sending HTTP method 'Track', so every call fails before a request is made"
+                    "OASTS5501",
+                    "HTTP method 'Track' gets no client function: Fetch forbids sending it, so every call would fail before a request is made"
                 ),
             ]
         );

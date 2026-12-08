@@ -9,7 +9,6 @@ import type { Filter } from "../generated/types/components/filter.js";
 import type { Item } from "../generated/types/components/item.js";
 import type { Webhooks } from "../generated/types/webhooks/index.js";
 import type { SearchItemsInput } from "../generated/client/operations/searchitems.js";
-import type { connectLocks } from "../generated/client/operations/connectlocks.js";
 import type { method4C4F434BLocks } from "../generated/client/operations/method4c4f434blocks.js";
 import type { method6C6F636BLocks } from "../generated/client/operations/method6c6f636blocks.js";
 import type { method7061746368Drafts } from "../generated/client/operations/method7061746368drafts.js";
@@ -80,15 +79,14 @@ type AssertHandlers = Expect<
   >
 >;
 
-// 4. A key Fetch forbids and keys that differ only by case still get a client function, and the case-only pair is told apart by spelling each method out in hex; MSW gets no handler for any of them.
+// 4. Keys that differ only by case still get a client function, told apart by spelling each method out in hex, though MSW gets no handler for either. `trace` and `CONNECT` keep their types above but get no client function, since Fetch forbids sending them.
 type AssertUnmockableClients = Expect<
   Equal<
     [
-      Awaited<ReturnType<typeof connectLocks>>["ok"],
       Awaited<ReturnType<typeof method4C4F434BLocks>>["ok"],
       Awaited<ReturnType<typeof method6C6F636BLocks>>["ok"],
     ],
-    [boolean, boolean, boolean]
+    [boolean, boolean]
   >
 >;
 

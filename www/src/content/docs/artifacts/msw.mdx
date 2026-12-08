@@ -136,7 +136,7 @@ MSW compares methods case-insensitively, and the client sends an `additionalOper
 </Aside>
 
 `TRACE`, `CONNECT` and `TRACK`, in any capitalization, get no handler and an `OASTS6202` warning: Fetch forbids sending them, so no fetch request can reach one.
-The client still has a function for each, which returns a `request-encode` failure without sending anything.
+The client omits them too, with an `OASTS5501` warning, so nothing in the generated code could send one.
 Methods of one path item that differ only by case get no handler either, each with an `OASTS6208` warning naming the group: MSW matches methods case-insensitively, so one handler would answer both.
 Such a group is two `additionalOperations` keys, such as `LOCK` and `lock`, or a key such as `patch` beside the fixed `patch` field, which the client sends as `PATCH`; then the fixed operation loses its handler too.
 The compiler refuses, with `OASTS2109`, a key that is a fixed method's uppercase name (`PATCH`), which OpenAPI 3.2 forbids, any spelling of a method Fetch uppercases itself (`post`, `Get`), and any spelling of `query` (`Query`), which runtimes such as Node uppercase although Fetch does not, since each request would go out as the fixed method.

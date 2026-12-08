@@ -8701,6 +8701,220 @@ mod tests {
         );
     }
 
+    /// Every client file and diagnostic for `document` under an aggregate client whose unchecked-data policy warns, so the client-only warnings an operation can raise are all visible.
+    fn emit_warning_client(document: &Value) -> (Vec<GeneratedFile>, Vec<Diagnostic>) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        fs::write(
+            temp.path().join("openapi.json"),
+            serde_json::to_vec_pretty(document).expect("document JSON"),
+        )
+        .expect("document");
+        let config = json!({
+            "schemaVersion": 1,
+            "input": { "path": "openapi.json" },
+            "output": "generated",
+            "artifacts": { "types": true, "client": true },
+            "client": {
+                "authEnforcement": "types",
+                "aggregate": true,
+                "baseUrl": { "source": "literal", "value": "https://api.example.test/v1" }
+            },
+            "validation": { "engine": "off", "unchecked": "warn" }
+        });
+        let config = load_single_from_json(
+            &temp.path().join("oasts.json"),
+            &serde_json::to_vec(&config).expect("config JSON"),
+        )
+        .expect("resolved config");
+        let mut sink = DiagnosticSink::new();
+        let graph = load_graph(&config, &mut InputRecorder::off(), &mut sink).expect("graph");
+        let ir = parse(&graph, &mut sink).expect("IR");
+        let analyzed = analyze(ir, &config, &mut sink);
+        let client = build_client_model(&analyzed, &config, &mut sink);
+        let mut registrar = Registrar::new(&mut sink);
+        let model = EmissionModel::new(&analyzed, &config, "digest".to_owned(), &mut registrar);
+        let files = emit_client_from_model(&model, &mut registrar, &client);
+        drop(model);
+        (files, sink.into_sorted_vec())
+    }
+
+    #[test]
+    fn a_method_fetch_forbids_gets_no_client_function_and_one_warning() {
+        // Each forbidden operation carries what would otherwise raise a client warning or pull in a helper region; `LOCK` carries the same and is sent.
+        let operation = |operation_id: &str, sse: bool| {
+            let stream = if sse {
+                json!({ "text/event-stream": { "itemSchema": { "type": "object", "properties": { "data": { "type": "string" } } } } })
+            } else {
+                json!({ "application/octet-stream": { "x-oasts-streaming": true } })
+            };
+            json!({
+                "operationId": operation_id,
+                "parameters": [{
+                    "name": "filter",
+                    "in": "query",
+                    "content": { "application/x-custom": { "schema": { "type": "string" } } }
+                }],
+                "responses": { "200": { "description": "ok", "content": stream } }
+            })
+        };
+        let document = json!({
+            "openapi": "3.2.0",
+            "info": { "title": "Forbidden", "version": "1.0.0" },
+            "paths": {
+                "/locks": {
+                    "trace": operation("traceLocks", true),
+                    "additionalOperations": {
+                        "CONNECT": operation("connectLocks", true),
+                        "Track": operation("trackLocks", false),
+                        "LOCK": operation("lockLocks", false)
+                    }
+                }
+            }
+        });
+        let (files, diagnostics) = emit_warning_client(&document);
+        assert_eq!(
+            diagnostics
+                .iter()
+                .map(|diagnostic| (
+                    diagnostic.code,
+                    diagnostic.severity,
+                    diagnostic.json_pointer.as_deref().unwrap_or_default(),
+                    diagnostic.message.as_str()
+                ))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    "OASTS5006",
+                    Severity::Warning,
+                    "/paths/~1locks/additionalOperations/LOCK/parameters/0",
+                    "parameter 'filter' media type 'application/x-custom' is caller-serialized; input is the pre-serialized string"
+                ),
+                (
+                    "OASTS5206",
+                    Severity::Warning,
+                    "/paths/~1locks/additionalOperations/LOCK/responses/200/content/application~1octet-stream",
+                    "response key '200' streams 'application/octet-stream' as raw bytes, which carries no schema and is never validated"
+                ),
+                (
+                    "OASTS5501",
+                    Severity::Warning,
+                    "/paths/~1locks/additionalOperations/CONNECT",
+                    "HTTP method 'CONNECT' gets no client function: Fetch forbids sending it, so every call would fail before a request is made"
+                ),
+                (
+                    "OASTS5501",
+                    Severity::Warning,
+                    "/paths/~1locks/trace",
+                    "HTTP method 'TRACE' gets no client function: Fetch forbids sending it, so every call would fail before a request is made"
+                ),
+                (
+                    "OASTS5501",
+                    Severity::Warning,
+                    "/paths/~1locks/additionalOperations/Track",
+                    "HTTP method 'Track' gets no client function: Fetch forbids sending it, so every call would fail before a request is made"
+                ),
+            ]
+        );
+        let mut paths = files
+            .iter()
+            .map(|file| file.relative_path.as_str())
+            .collect::<Vec<_>>();
+        paths.sort_unstable();
+        assert_eq!(
+            paths,
+            [
+                "client/api.ts",
+                "client/operations/locklocks.ts",
+                "runtime/result.ts",
+                "runtime/serialize.ts",
+                "runtime/standard-schema.ts",
+                "runtime/transport.ts",
+            ]
+        );
+        let aggregate = files
+            .iter()
+            .find(|file| file.relative_path == "client/api.ts")
+            .expect("aggregate module");
+        assert_eq!(
+            aggregate.content,
+            format!(
+                "{HEADER}import {{ lockLocks, lockLocksOrThrow }} from \"./operations/locklocks.js\";\n\nexport const api = {{ lockLocks, lockLocksOrThrow }} as const;\n"
+            )
+        );
+        // Only an omitted operation declares a response stream of events, so the runtime carries no event decoder.
+        assert!(!runtime_file(&files, "serialize.ts").contains("decodeSseStream"));
+    }
+
+    #[test]
+    fn a_document_whose_only_operation_is_a_trace_gets_a_client_with_no_function() {
+        // The XML object response would be refused with OASTS5201 on an operation the client plans.
+        for version in ["3.0.3", "3.1.1", "3.2.0"] {
+            let document = json!({
+                "openapi": version,
+                "info": { "title": "Trace only", "version": "1.0.0" },
+                "paths": {
+                    "/locks": {
+                        "trace": {
+                            "operationId": "traceLocks",
+                            "responses": {
+                                "200": {
+                                    "description": "traced",
+                                    "content": {
+                                        "application/xml": {
+                                            "schema": { "type": "object", "properties": { "id": { "type": "string" } } }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            let (files, diagnostics) = emit_warning_client(&document);
+            assert_eq!(
+                diagnostics
+                    .iter()
+                    .map(|diagnostic| (
+                        diagnostic.code,
+                        diagnostic.json_pointer.as_deref().unwrap_or_default(),
+                        diagnostic.message.as_str()
+                    ))
+                    .collect::<Vec<_>>(),
+                [(
+                    "OASTS5501",
+                    "/paths/~1locks/trace",
+                    "HTTP method 'TRACE' gets no client function: Fetch forbids sending it, so every call would fail before a request is made"
+                )],
+                "{version}"
+            );
+            let mut paths = files
+                .iter()
+                .map(|file| file.relative_path.as_str())
+                .collect::<Vec<_>>();
+            paths.sort_unstable();
+            assert_eq!(
+                paths,
+                [
+                    "client/api.ts",
+                    "runtime/result.ts",
+                    "runtime/serialize.ts",
+                    "runtime/standard-schema.ts",
+                    "runtime/transport.ts",
+                ],
+                "{version}"
+            );
+            let aggregate = files
+                .iter()
+                .find(|file| file.relative_path == "client/api.ts")
+                .expect("aggregate module");
+            assert_eq!(
+                aggregate.content,
+                format!("{HEADER}export const api = {{  }} as const;\n"),
+                "{version}"
+            );
+        }
+    }
+
     // --- multipart response decoding ------------------------------------------------------------
 
     /// Emits every client file for `document`, so a test can read both an operation module and the

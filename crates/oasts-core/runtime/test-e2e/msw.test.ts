@@ -253,8 +253,8 @@ before(async () => {
     await loadMethods(`client/operations/${operation.toLowerCase()}`, [operation]);
     await loadMethods(`msw/handlers/${operation.toLowerCase()}`, [`${operation}Handler`]);
   }
-  // Operations whose methods MSW cannot mock still get a client function.
-  for (const operation of ["traceLocks", "connectLocks", "patchDrafts", "method7061746368Drafts"]) {
+  // Operations whose methods differ only by case still get a client function, although MSW cannot mock them.
+  for (const operation of ["patchDrafts", "method7061746368Drafts"]) {
     await loadMethods(`client/operations/${operation.toLowerCase()}`, [operation]);
   }
 
@@ -1057,32 +1057,6 @@ test("a lowercase patch key is sent as written beside the fixed patch", async ()
     assert.equal(result["outcome"], 204, operation);
   }
   assert.deepEqual(sent, ["PATCH", "patch"]);
-});
-
-// Fetch forbids `TRACE`, `CONNECT` and `TRACK`, so `new Request` refuses them before anything is sent, and the client reports a request it could not encode rather than throwing; the generated MSW tree has no handler for either.
-test("a CONNECT operation fails to encode in the client exactly as a TRACE one does", async () => {
-  const sent: string[] = [];
-  const transport = methodExport("createTransport")({
-    baseUrl: BASE,
-    fetch: async (request: Request) => {
-      sent.push(request.method);
-      return new Response(null, { status: 204 });
-    },
-  });
-  for (const [operation, method] of [
-    ["traceLocks", "TRACE"],
-    ["connectLocks", "CONNECT"],
-  ] as const) {
-    const result = requiredRecord(
-      await methodExport(operation)(transport, {}),
-      `${operation} result`,
-    );
-    assert.equal(result["ok"], false, operation);
-    assert.equal(result["outcome"], "request-encode", operation);
-    assert.match(String(result["message"]), new RegExp(`'${method}'`, "u"), operation);
-    assert.ok(result["cause"] instanceof TypeError, operation);
-  }
-  assert.deepEqual(sent, []);
 });
 
 function isAsyncIterable(value: unknown): value is AsyncIterable<unknown> {
