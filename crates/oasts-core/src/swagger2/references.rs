@@ -478,11 +478,11 @@ const NON_SCHEMA: Position = Position::Written(WalkContext::NonSchema);
 const NON_SCHEMA_MAP: Position = Position::Written(WalkContext::NonSchemaMap);
 
 /// The position of a node copied as written that the loader reads in `context`, or `None` when it reads none of it.
+///
+/// The loader reads no member or element of an OpenAPI object as a map or list of schemas, except `components.schemas`, which the converter writes itself.
 fn written(context: WalkContext) -> Option<Position> {
     match context {
         WalkContext::Schema => Some(Position::CopiedSchema),
-        WalkContext::SchemaMap => Some(Position::CopiedSchemaMap),
-        WalkContext::SchemaArray => Some(Position::CopiedSchemaArray),
         WalkContext::Skip => None,
         context => Some(Position::Written(context)),
     }
@@ -536,7 +536,8 @@ fn member_position(position: Position, name: &str, child: &Value) -> Option<Posi
         Position::Paths | Position::Responses if extension => Some(NON_SCHEMA),
         Position::Paths => Some(Position::PathItem),
         Position::Responses | Position::RootResponses => Some(Position::Response),
-        Position::RootParameters => Some(
+        // A list of parameters holds them as elements, never as members.
+        Position::RootParameters | Position::ParameterList => Some(
             // A root formData parameter is kept in its 2.0 shape, which the loader walks as written.
             if child.get("in").and_then(Value::as_str) == Some("formData")
                 && child.get("$ref").is_none()
@@ -575,7 +576,6 @@ fn member_position(position: Position, name: &str, child: &Value) -> Option<Posi
             "examples" | "content" => None,
             _ => written_member(name, child, Position::Schema),
         },
-        Position::ParameterList => written_member(name, child, Position::CopiedSchema),
     }
 }
 
@@ -908,6 +908,10 @@ mod tests {
             (
                 json!({ "paths": { "/a": { "$ref": "paths.yaml#/a" } } }),
                 "/paths/~1a/$ref",
+            ),
+            (
+                json!({ "paths": { "/a": [{ "$ref": "paths.yaml#/a" }] } }),
+                "/paths/~1a/0/$ref",
             ),
             (
                 json!({ "paths": { "x-shared": { "$ref": "paths.yaml#/a" } } }),

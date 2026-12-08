@@ -394,7 +394,11 @@ impl<'doc> Converter<'doc> {
             // A chain that fails past its first hop keeps that hop, naming where its target now stands, so the target reports its own failure and a cycle stays a cycle; a reference to nothing keeps the pointer the user wrote, for the loader to report.
             self.reverse
                 .insert(to.to_owned(), from.to_owned(), Mode::Prefix);
-            return Outcome::Keep(self.first_hop(element).unwrap_or_else(|| element.clone()));
+            let first_hop = element
+                .get("$ref")
+                .and_then(Value::as_str)
+                .and_then(|reference| self.first_hop(reference));
+            return Outcome::Keep(first_hop.unwrap_or_else(|| element.clone()));
         };
         // A parameter the converter writes elsewhere is reported there; any other is reported once, where it is written.
         let reported = match &target {
@@ -476,11 +480,8 @@ impl<'doc> Converter<'doc> {
         Some((target, parameter))
     }
 
-    /// A Reference Object naming the target of an element's own `$ref` where the 3.0 tree holds it, or `None` when the element is no same-document reference to something.
-    fn first_hop(&self, element: &'doc Value) -> Option<Value> {
-        let Some(Value::String(reference)) = element.get("$ref") else {
-            return None;
-        };
+    /// A Reference Object naming the target of an element's own `$ref` where the 3.0 tree holds it, or `None` when it names nothing in this document.
+    fn first_hop(&self, reference: &'doc str) -> Option<Value> {
         let (pointer, _) = self.local_reference(reference)?;
         Some(self.reference_element(&ParameterTarget { pointer, reference }))
     }
