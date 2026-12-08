@@ -10,6 +10,7 @@ import type {
 } from "../generated-client/client/operations/listpets.js";
 import type { SearchPetsInput } from "../generated-client/client/operations/searchpets.js";
 import type { UploadPhotoInput } from "../generated-client/client/operations/uploadphoto.js";
+import type { Owner } from "../generated-client/types/components/owner.js";
 import type { Pet, PetRequest } from "../generated-client/types/components/pet.js";
 import type { AuthProvider } from "../generated-client/runtime/transport.js";
 
@@ -46,7 +47,7 @@ type AssertDelimitedArray = Expect<Equal<ListPetsInput["query"]["ids"], number[]
 
 // M38: `x-nullable: true` admits null.
 type AssertNullable = Expect<Equal<Pet["nickname"], string | null | undefined>>;
-type AssertNullableRef = Expect<Equal<Pet["owner"], { name?: string } | null | undefined>>;
+type AssertNullableRef = Expect<Equal<Pet["owner"], Owner | null | undefined>>;
 
 // M42: the readOnly `id` is absent from the request variant and present in the response one.
 type AssertReadOnlyDropped = Expect<Equal<"id" extends keyof PetRequest ? true : false, false>>;

@@ -343,7 +343,7 @@ paths:
           in: body
           required: true
           schema:
-            $ref: '#/definitions/Photo'
+            type: file
       responses:
         "200":
           description: The pet
@@ -501,6 +501,8 @@ definitions:
     properties:
       name:
         type: string
+      avatar:
+        $ref: '#/definitions/Photo'
   DeleteReason:
     type: object
     properties:
