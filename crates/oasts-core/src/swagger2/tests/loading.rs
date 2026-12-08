@@ -304,3 +304,63 @@ fn a_loader_warning_without_a_pointer_is_kept_as_it_is() {
         )]
     );
 }
+
+#[test]
+fn a_parameter_chain_failing_past_its_first_hop_is_reported_where_it_fails() {
+    let (graph, diagnostics) = load(&[(
+        "entry.yaml",
+        "swagger: '2.0'
+info: {title: t, version: '1'}
+paths:
+  /p:
+    get:
+      parameters:
+        - {name: b, in: body, schema: {}}
+        - $ref: '#/parameters/Alias'
+      responses: {'200': {description: ok}}
+parameters:
+  Alias: {$ref: '#/parameters/Missing'}
+",
+    )]);
+
+    assert!(graph.is_none());
+    assert_eq!(
+        reported(&diagnostics),
+        [(
+            "OASTS2005",
+            Severity::Error,
+            "JSON Pointer '/parameters/Missing' does not resolve",
+            Some(ENTRY),
+            Some("/parameters/Missing"),
+        )]
+    );
+}
+
+#[test]
+fn a_parameter_reference_cycle_through_a_shifted_index_is_a_cycle() {
+    let (graph, diagnostics) = load(&[(
+        "entry.yaml",
+        "swagger: '2.0'
+info: {title: t, version: '1'}
+paths:
+  /p:
+    get:
+      parameters:
+        - {name: b, in: body, schema: {}}
+        - $ref: '#/paths/~1p/get/parameters/1'
+      responses: {'200': {description: ok}}
+",
+    )]);
+
+    assert!(graph.is_none());
+    assert_eq!(
+        reported(&diagnostics),
+        [(
+            "OASTS2006",
+            Severity::Error,
+            "reference cycle passes through a non-schema OpenAPI position",
+            Some(ENTRY),
+            Some("/paths/~1p/get/parameters/1"),
+        )]
+    );
+}

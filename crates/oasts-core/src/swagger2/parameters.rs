@@ -391,10 +391,10 @@ impl<'doc> Converter<'doc> {
     /// A `$ref` to a parameter the converter writes elsewhere keeps naming it; a `$ref` to any other parameter is replaced by a converted copy, since its target stays in 2.0 shape.
     fn parameter_element(&mut self, element: &'doc Value, from: &str, to: &str) -> Outcome<'doc> {
         let Some((target, parameter)) = self.resolve_parameter(element) else {
-            // A reference to nothing keeps the pointer the user wrote, for the loader to report.
+            // A chain that fails past its first hop keeps that hop, naming where its target now stands, so the target reports its own failure and a cycle stays a cycle; a reference to nothing keeps the pointer the user wrote, for the loader to report.
             self.reverse
                 .insert(to.to_owned(), from.to_owned(), Mode::Prefix);
-            return Outcome::Keep(element.clone());
+            return Outcome::Keep(self.first_hop(element).unwrap_or_else(|| element.clone()));
         };
         // A parameter the converter writes elsewhere is reported there; any other is reported once, where it is written.
         let reported = match &target {
@@ -474,6 +474,15 @@ impl<'doc> Converter<'doc> {
             target = Some(ParameterTarget { pointer, reference });
         }
         Some((target, parameter))
+    }
+
+    /// A Reference Object naming the target of an element's own `$ref` where the 3.0 tree holds it, or `None` when the element is no same-document reference to something.
+    fn first_hop(&self, element: &'doc Value) -> Option<Value> {
+        let Some(Value::String(reference)) = element.get("$ref") else {
+            return None;
+        };
+        let (pointer, _) = self.local_reference(reference)?;
+        Some(self.reference_element(&ParameterTarget { pointer, reference }))
     }
 
     /// Whether the converter writes the parameter at the 2.0 pointer `target` in a place of its own: a root parameter, or an element of a converted `parameters` list.
@@ -2111,7 +2120,7 @@ mod tests {
     }
 
     #[test]
-    fn a_reference_cycle_is_kept_as_written() {
+    fn a_reference_cycle_stays_a_cycle_through_the_shifted_indices() {
         let conversion = operation(json!([
             { "$ref": "#/paths/~1p/get/parameters/1" },
             { "$ref": "#/paths/~1p/get/parameters/0" },
@@ -2123,13 +2132,45 @@ mod tests {
             listed(&conversion),
             concat!(
                 r##"[{"$ref":"#/paths/~1p/get/parameters/1"},{"$ref":"#/paths/~1p/get/parameters/0"},"##,
-                r##"{"$ref":"#/paths/~1p/get/parameters/3"}]"##
+                r##"{"$ref":"#/paths/~1p/get/parameters/2"}]"##
             )
         );
         assert_eq!(
             conversion.reverse.origin("/paths/~1p/get/parameters/2"),
             "/paths/~1p/get/parameters/3"
         );
+    }
+
+    #[test]
+    fn a_chain_that_fails_past_its_first_hop_keeps_that_hop_for_its_target_to_report() {
+        let conversion = converted(json!({
+            "swagger": "2.0",
+            "parameters": { "Alias": { "$ref": "#/parameters/Missing" } },
+            "x-alias": { "$ref": "#/x-missing" },
+            "paths": { "/p": { "get": { "parameters": [
+                { "name": "b", "in": "body", "schema": {} },
+                { "$ref": "#/parameters/Alias", "description": "beside" },
+                { "$ref": "#/x-alias" },
+                { "$ref": "#/x-gone", "description": "beside" }
+            ] } } }
+        }));
+
+        assert_eq!(
+            listed(&conversion),
+            concat!(
+                r##"[{"$ref":"#/components/parameters/Alias"},{"$ref":"#/x-alias"},"##,
+                r##"{"$ref":"#/x-gone","description":"beside"}]"##
+            )
+        );
+        assert_eq!(
+            text(&conversion.value["components"]["parameters"]),
+            r##"{"Alias":{"$ref":"#/parameters/Missing"}}"##
+        );
+        assert_eq!(
+            conversion.reverse.origin(&format!("{LIST}/0")),
+            format!("{LIST}/1")
+        );
+        assert!(conversion.diagnostics.is_empty());
     }
 
     #[test]
