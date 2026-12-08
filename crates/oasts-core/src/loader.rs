@@ -235,8 +235,12 @@ pub struct Swagger2Origin {
 
 impl DocumentOrigin {
     /// Rewrites the pointer of a diagnostic raised inside this document to the node the user wrote.
+    ///
+    /// A pointer that does not resolve is left as it is: the converter rewrites only references whose target exists, so that pointer is the one the user wrote in a `$ref`, already in the document's own terms, and no node of the converted tree stands at it.
     fn translate(&self, diagnostic: &mut Diagnostic) {
-        if let Self::Swagger2(origin) = self {
+        if let Self::Swagger2(origin) = self
+            && diagnostic.code != CODE_POINTER
+        {
             swagger2::translate(diagnostic, &origin.reverse);
         }
     }

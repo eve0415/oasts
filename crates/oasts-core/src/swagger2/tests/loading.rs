@@ -364,3 +364,33 @@ paths:
         )]
     );
 }
+
+#[test]
+fn a_reference_to_nothing_is_reported_at_the_pointer_it_wrote() {
+    let (graph, diagnostics) = load(&[(
+        "entry.yaml",
+        "swagger: '2.0'
+info: {title: t, version: '1'}
+paths:
+  /p:
+    post:
+      parameters:
+        - {name: b, in: body, schema: {$ref: '#/paths/~1p/post/parameters/1/nope'}}
+        - {name: q, in: query, type: string}
+        - {name: h, in: header, type: string}
+      responses: {'200': {description: ok}}
+",
+    )]);
+
+    assert!(graph.is_none());
+    assert_eq!(
+        reported(&diagnostics),
+        [(
+            "OASTS2005",
+            Severity::Error,
+            "JSON Pointer '/paths/~1p/post/parameters/1/nope' does not resolve",
+            Some(ENTRY),
+            Some("/paths/~1p/post/parameters/1/nope"),
+        )]
+    );
+}
