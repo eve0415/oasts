@@ -102,7 +102,7 @@ complete_count=0
 fragment_count=0
 
 while IFS=$'\t' read -r kind source line snippet; do
-  if [[ "$kind" == openapi ]] && has_root_key "$snippet" openapi; then
+  if [[ "$kind" == openapi ]] && { has_root_key "$snippet" openapi || has_root_key "$snippet" swagger; }; then
     if [[ -n "${page_documents[$source]-}" ]]; then
       echo "docs-snippets: $source has more than one complete openapi.yaml fence" >&2
       exit 1

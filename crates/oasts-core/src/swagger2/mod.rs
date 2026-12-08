@@ -311,6 +311,7 @@ impl<'doc> Converter<'doc> {
 #[cfg(test)]
 mod tests {
     mod every_construct;
+    mod fixtures;
     mod loading;
     mod petstore;
     mod pipeline;

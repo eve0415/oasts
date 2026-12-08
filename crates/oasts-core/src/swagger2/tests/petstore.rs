@@ -1,115 +1,11 @@
-//! The official Swagger 2.0 petstore example (`examples/v2.0/yaml/petstore.yaml` in `OAI/OpenAPI-Specification` at tag `3.1.1`) against the OpenAPI 3.0.4 document it converts to.
+//! The official Swagger 2.0 petstore example (`examples/v2.0/yaml/petstore.yaml` in `OAI/OpenAPI-Specification` at tag `3.1.1`, vendored as `fixtures/petstore-2.0/openapi.yaml`) against the OpenAPI 3.0.4 document it converts to.
 
 use serde_json::Value;
 
 use crate::swagger2::tests::converted;
 use crate::yaml::parse_yaml_value;
 
-/// The example byte for byte.
-const PETSTORE: &str = r#"swagger: "2.0"
-info:
-  version: 1.0.0
-  title: Swagger Petstore
-  license:
-    name: MIT
-host: petstore.swagger.io
-basePath: /v1
-schemes:
-  - http
-consumes:
-  - application/json
-produces:
-  - application/json
-paths:
-  /pets:
-    get:
-      summary: List all pets
-      operationId: listPets
-      tags:
-        - pets
-      parameters:
-        - name: limit
-          in: query
-          description: How many items to return at one time (max 100)
-          required: false
-          type: integer
-          format: int32
-      responses:
-        "200":
-          description: A paged array of pets
-          headers:
-            x-next:
-              type: string
-              description: A link to the next page of responses
-          schema:
-            $ref: '#/definitions/Pets'
-        default:
-          description: unexpected error
-          schema:
-            $ref: '#/definitions/Error'
-    post:
-      summary: Create a pet
-      operationId: createPets
-      tags:
-        - pets
-      responses:
-        "201":
-          description: Null response
-        default:
-          description: unexpected error
-          schema:
-            $ref: '#/definitions/Error'
-  /pets/{petId}:
-    get:
-      summary: Info for a specific pet
-      operationId: showPetById
-      tags:
-        - pets
-      parameters:
-        - name: petId
-          in: path
-          required: true
-          description: The id of the pet to retrieve
-          type: string
-      responses:
-        "200":
-          description: Expected response to a valid request
-          schema:
-            $ref: '#/definitions/Pets'
-        default:
-          description: unexpected error
-          schema:
-            $ref: '#/definitions/Error'
-definitions:
-  Pet:
-    type: "object"
-    required:
-      - id
-      - name
-    properties:
-      id:
-        type: integer
-        format: int64
-      name:
-        type: string
-      tag:
-        type: string
-  Pets:
-    type: array
-    items:
-      $ref: '#/definitions/Pet'
-  Error:
-    type: "object"
-    required:
-      - code
-      - message
-    properties:
-      code:
-        type: integer
-        format: int32
-      message:
-        type: string
-"#;
+const PETSTORE: &str = include_str!("../../../../../fixtures/petstore-2.0/openapi.yaml");
 
 /// The converted document, with `servers` where `host` stood, a header's `schema` where its `type` stood, a response's `content` where its `schema` stood, and `components` where `definitions` stood.
 const CONVERTED: &str = r#"openapi: "3.0.4"
