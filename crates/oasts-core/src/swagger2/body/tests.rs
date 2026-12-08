@@ -1298,6 +1298,35 @@ fn the_response_side_reads_urlencoded_as_text_and_names_produces() {
 }
 
 #[test]
+fn a_body_schema_referring_to_nothing_is_reported_and_its_text_media_typed_as_a_string() {
+    let conversion = converted(json!({
+        "swagger": "2.0",
+        "paths": { "/p": { "post": {
+            "consumes": ["application/json", "text/plain"],
+            "parameters": [{ "name": "b", "in": "body", "schema": { "$ref": "#/definitions/Missing" } }]
+        } } }
+    }));
+
+    // The media rule reads the schema as written, which projects no string, while the converted schema accepts any value.
+    assert_eq!(
+        request_body(&conversion),
+        r#"{"content":{"application/json":{"schema":{}},"text/plain":{"schema":{"type":"string"}}}}"#
+    );
+    assert_eq!(
+        diagnostics(&conversion),
+        vec![
+            text_retyped("text/plain", "/paths/~1p/post/consumes/1"),
+            (
+                "OASTS2005",
+                Severity::Error,
+                "JSON Pointer '/definitions/Missing' does not resolve".to_owned(),
+                "/definitions/Missing"
+            ),
+        ]
+    );
+}
+
+#[test]
 fn a_reference_into_a_body_an_operation_reaches_through_a_parameter_reference_follows_it_there() {
     let conversion = converted(json!({
         "swagger": "2.0",
