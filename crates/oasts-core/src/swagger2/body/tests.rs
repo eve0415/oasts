@@ -1338,9 +1338,9 @@ fn a_reference_into_a_body_schema_no_operation_keeps_is_reported_and_reads_any_v
     let orphan = |reference: &str, pointer| {
         (
             "OASTS2102",
-            Severity::Error,
+            Severity::Warning,
             format!(
-                "$ref '{reference}' names the schema of a body parameter that no operation keeps; it cannot be converted"
+                "$ref '{reference}' names the schema of a body parameter that no operation keeps; it cannot be converted, so it accepts any value"
             ),
             pointer,
         )

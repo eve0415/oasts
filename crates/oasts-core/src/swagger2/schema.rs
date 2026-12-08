@@ -94,12 +94,12 @@ impl Converter<'_> {
         if let Some(Value::String(reference)) = object.get("$ref")
             && self.names_orphan_body_schema(reference)
         {
-            // The 3.0 parameter list shifts once the body leaves it, so the pointer as written could name another parameter's schema.
+            // The 3.0 parameter list shifts once the body leaves it, so the pointer as written could name another parameter's schema; valid 2.0 can hold such a body, on a path item without operations or overridden by every operation, so this is a warning.
             self.push_swagger_diagnostic(
                 CODE_SHAPE,
-                Severity::Error,
+                Severity::Warning,
                 format!(
-                    "$ref '{reference}' names the schema of a body parameter that no operation keeps; it cannot be converted"
+                    "$ref '{reference}' names the schema of a body parameter that no operation keeps; it cannot be converted, so it accepts any value"
                 ),
                 &append_pointer(from, "$ref"),
             );
