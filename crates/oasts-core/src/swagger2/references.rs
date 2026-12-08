@@ -1046,6 +1046,14 @@ mod tests {
             json!({ "components": { "schemas": { "A": reference.clone() } }, "servers": [reference.clone()] }),
             json!({ "responses": { "x-r": { "description": "d", "headers": { "X": { "type": "string", "default": reference.clone() } } } } }),
             json!({ "definitions": { "A": { "$ref": "" } }, "paths": { "/a": { "$ref": "" } } }),
+            json!({ "paths": { "/a": { "get": {
+                "parameters": [{ "name": "q", "in": "query", "type": "string", "examples": { "a": reference.clone() }, "content": { "text/plain": reference.clone() } }],
+                "responses": { "200": {
+                    "description": "d",
+                    "content": { "application/json": reference.clone() },
+                    "headers": { "X": { "type": "string", "schema": reference.clone(), "content": { "text/plain": reference.clone() } } }
+                } }
+            } } } }),
         ];
 
         for document in cases {
