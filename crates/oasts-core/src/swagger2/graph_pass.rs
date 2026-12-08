@@ -3,7 +3,7 @@
 //! A `parameters` list element, an operation's response, or a root parameter or response whose `$ref` names another document is replaced by a copy of the object its chain of references ends at, and the document is converted from that tree.
 //! A schema in the copy that would move to a new base is written as a reference to where it stands, so the converted copy reads the same nodes the original does.
 
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -327,7 +327,7 @@ pub(crate) fn run<'walk>(
         };
         let images = reached.get(&admitted.document).unwrap_or(&empty);
         for (diagnostic, anchors) in diagnostics.into_iter().zip(anchors) {
-            if admitted.document != entry && !anchors.iter().any(|anchor| reaches(images, anchor)) {
+            if admitted.document != entry && !read_in(images, &anchors) {
                 continue;
             }
             match copy_holding(&copies, &diagnostic) {
@@ -348,9 +348,56 @@ pub(crate) fn run<'walk>(
     kept
 }
 
+/// The conversion diagnostics of a load that stopped, in the order the documents were admitted: a referenced document reports only what lies where the walk had read it before it stopped, as it does once a load succeeds.
+///
+/// `stop` is the source id and 2.0 pointer of the node the error that stopped the load names, which the walk was reading, so a problem that explains the error, such as why the node is missing, is kept.
+pub(crate) fn stopped<'walk, D: Borrow<Document>>(
+    documents: &[D],
+    admitted: Vec<Admitted>,
+    edges: &'walk [ReferenceEdge],
+    visited: &mut dyn Iterator<Item = (DocId, &'walk str)>,
+    entry: DocId,
+    stop: Option<(&str, &str)>,
+) -> Vec<Diagnostic> {
+    let mut reached = BTreeMap::new();
+    if admitted.iter().any(|admitted| admitted.document != entry) {
+        reached = reached_nodes(documents, visited, edges, entry);
+        if let Some((source, pointer)) = stop
+            && let Some(document) = documents
+                .iter()
+                .map(Borrow::borrow)
+                .find(|document| document.id != entry && document.source_id == source)
+        {
+            reached
+                .entry(document.id)
+                .or_default()
+                .insert(pointer.to_owned());
+        }
+    }
+    let empty = BTreeSet::new();
+    let mut kept = Vec::new();
+    for admitted in admitted {
+        let images = reached.get(&admitted.document).unwrap_or(&empty);
+        kept.extend(
+            admitted
+                .diagnostics
+                .into_iter()
+                .zip(admitted.anchors)
+                .filter(|(_, anchors)| admitted.document == entry || read_in(images, anchors))
+                .map(|(diagnostic, _)| diagnostic),
+        );
+    }
+    kept
+}
+
+/// Whether any construct a diagnostic was raised under holds, lies inside, or is a node in `images`.
+fn read_in(images: &BTreeSet<String>, anchors: &[String]) -> bool {
+    anchors.iter().any(|anchor| reaches(images, anchor))
+}
+
 /// The 2.0 pointers of every node the walk reached in each Swagger 2.0 document other than the entry.
-fn reached_nodes<'walk>(
-    documents: &[Document],
+fn reached_nodes<'walk, D: Borrow<Document>>(
+    documents: &[D],
     visited: &mut dyn Iterator<Item = (DocId, &'walk str)>,
     edges: &'walk [ReferenceEdge],
     entry: DocId,
@@ -361,7 +408,7 @@ fn reached_nodes<'walk>(
     let mut reached = BTreeMap::<DocId, BTreeSet<String>>::new();
     for (document, pointer) in visited.chain(targets) {
         if document != entry
-            && let DocumentOrigin::Swagger2(origin) = &documents[document.0].origin
+            && let DocumentOrigin::Swagger2(origin) = &documents[document.0].borrow().origin
         {
             reached
                 .entry(document)

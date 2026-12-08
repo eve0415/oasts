@@ -1437,3 +1437,129 @@ paths:
         ]
     );
 }
+
+const REFERENCED_PARAMETERS: &str = "swagger: '2.0'
+info: {title: other, version: '1'}
+paths:
+  /unused:
+    get:
+      parameters:
+        - {name: q, in: query, type: array, items: {type: string}, collectionFormat: nope}
+      responses: {'200': {description: ok}}
+parameters:
+  Body: {name: body, in: body, schema: {type: object}}
+  Body2: {name: body2, in: body, schema: {type: object}}
+  bad: {name: bad, in: query, type: array, items: {type: string}, collectionFormat: tsv}
+  unusedbad: {name: u, in: query, type: array, items: {type: string}, collectionFormat: zzz}
+";
+
+/// An entry naming three parameters of `other.yaml` and one of `frag.yaml`, with `definitions` given as YAML flow map members.
+fn entry_naming_parameters(definitions: &str) -> String {
+    format!(
+        "swagger: '2.0'
+info: {{title: t, version: '1'}}
+paths:
+  /pets:
+    post:
+      operationId: addPet
+      parameters:
+        - $ref: 'other.yaml#/parameters/Body'
+        - $ref: 'other.yaml#/parameters/Body2'
+        - $ref: 'other.yaml#/parameters/bad'
+        - $ref: 'frag.yaml#/bad'
+      responses: {{'201': {{description: ok}}}}
+definitions: {{{definitions}}}
+"
+    )
+}
+
+const FRAGMENT_PARAMETER: &str =
+    "bad: {name: fbad, in: header, type: array, items: {type: string}, collectionFormat: ssv}\n";
+
+#[test]
+fn a_load_that_stops_reports_a_referenced_document_only_where_the_walk_read_it_before_it_stopped() {
+    let entry = entry_naming_parameters(
+        "X: {$ref: 'other.yaml#/definitions/Missing'}, Y: {type: [string, integer]}",
+    );
+
+    let (graph, diagnostics) = load(&[
+        ("entry.yaml", &entry),
+        ("other.yaml", REFERENCED_PARAMETERS),
+        ("frag.yaml", FRAGMENT_PARAMETER),
+    ]);
+
+    assert!(graph.is_none());
+    // The entry reports everything, though the walk stopped before reaching `Y`; the referenced document only what the walk had read, so neither its unread path nor `unusedbad`.
+    assert_eq!(
+        reported(&diagnostics),
+        [
+            (
+                "OASTS2331",
+                Severity::Warning,
+                "schema type lists ['string', 'integer'], which OpenAPI 3.0 cannot express; the type is dropped",
+                Some(ENTRY),
+                Some("/definitions/Y/type"),
+            ),
+            (
+                "OASTS2311",
+                Severity::Warning,
+                "parameter 'bad' uses collectionFormat 'tsv', which OpenAPI 3.0 cannot express on a query parameter; it becomes a string the caller serializes",
+                Some(OTHER),
+                Some("/parameters/bad/collectionFormat"),
+            ),
+            (
+                "OASTS2005",
+                Severity::Error,
+                "JSON Pointer '/definitions/Missing' does not resolve",
+                Some(OTHER),
+                Some("/definitions/Missing"),
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_load_that_succeeds_reports_a_referenced_document_only_where_the_graph_reads_it() {
+    let entry = entry_naming_parameters("Y: {type: [string, integer]}");
+
+    let (graph, diagnostics) = load(&[
+        ("entry.yaml", &entry),
+        ("other.yaml", REFERENCED_PARAMETERS),
+        ("frag.yaml", FRAGMENT_PARAMETER),
+    ]);
+
+    assert!(graph.is_some());
+    assert_eq!(
+        reported(&diagnostics),
+        [
+            (
+                "OASTS2302",
+                Severity::Error,
+                "operation declares a second body parameter 'body2'; Swagger 2.0 allows one, so it is ignored",
+                Some(ENTRY),
+                Some("/paths/~1pets/post/parameters/1"),
+            ),
+            (
+                "OASTS2331",
+                Severity::Warning,
+                "schema type lists ['string', 'integer'], which OpenAPI 3.0 cannot express; the type is dropped",
+                Some(ENTRY),
+                Some("/definitions/Y/type"),
+            ),
+            (
+                "OASTS2311",
+                Severity::Warning,
+                "parameter 'bad' uses collectionFormat 'tsv', which OpenAPI 3.0 cannot express on a query parameter; it becomes a string the caller serializes",
+                Some(OTHER),
+                Some("/parameters/bad/collectionFormat"),
+            ),
+            (
+                "OASTS2311",
+                Severity::Warning,
+                "parameter 'fbad' uses collectionFormat 'ssv', which OpenAPI 3.0 cannot express on a header parameter; it becomes a string the caller serializes",
+                Some("workspace/frag.yaml"),
+                Some("/bad/collectionFormat"),
+            ),
+        ]
+    );
+}

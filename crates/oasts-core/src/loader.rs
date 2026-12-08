@@ -1057,11 +1057,24 @@ impl<'a> GraphBuilder<'a> {
             Ok(entry_id) => entry_id,
             Err(mut diagnostic) => {
                 self.translate_to_origin(&mut diagnostic);
-                sink.extend(
-                    self.swagger2
-                        .into_iter()
-                        .flat_map(|admitted| admitted.diagnostics),
-                );
+                // The entry is the first document admitted, so a load that stops before it admitted nothing.
+                if let Some(entry) = self.documents.first().map(|document| document.id) {
+                    let mut visited = self
+                        .visited
+                        .iter()
+                        .map(|key| (key.location.doc_id, key.location.json_pointer.as_ref()));
+                    sink.extend(graph_pass::stopped(
+                        &self.documents,
+                        std::mem::take(&mut self.swagger2),
+                        &self.edges,
+                        &mut visited,
+                        entry,
+                        diagnostic
+                            .source_id
+                            .as_deref()
+                            .zip(diagnostic.json_pointer.as_deref()),
+                    ));
+                }
                 sink.push(diagnostic);
                 return None;
             }
