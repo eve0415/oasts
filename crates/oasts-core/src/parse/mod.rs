@@ -9229,6 +9229,7 @@ mod tests {
             "petstore-2.0",
             "petstore-equivalence-2.0",
             "swagger2-showcase-2.0",
+            "petstore-separate-2.0",
         ] {
             let (_config, graph) = load_fixture(name);
             let mut sink = DiagnosticSink::new();
