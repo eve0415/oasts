@@ -1059,7 +1059,7 @@ fn references_into_a_body_schema_follow_it_to_the_first_media_that_keeps_it() {
             r##""FromPath":{"$ref":"#/paths/~1q/get/requestBody/content/application~1json/schema/properties/b"},"##,
             r##""Encoded":{"$ref":"#/paths/~1w%25/post/requestBody/content/application~1json/schema"},"##,
             r##""MissingTail":{"$ref":"#/parameters/Body/schema/properties/zz"},"##,
-            r##""Ignored":{"$ref":"#/paths/~1p/post/parameters/1/schema"}}"##
+            r##""Ignored":{}}"##
         )
     );
 }
@@ -1176,6 +1176,71 @@ fn the_response_side_reads_urlencoded_as_text_and_names_produces() {
                 "OASTS2102",
                 "'produces' must be a list of media type strings; the value is ignored",
                 "/produces"
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_reference_into_a_body_schema_no_operation_keeps_is_reported_and_reads_any_value() {
+    let conversion = converted(json!({
+        "swagger": "2.0",
+        "paths": {
+            "/redeclared": {
+                "parameters": [
+                    { "name": "b", "in": "body", "schema": { "properties": { "a": { "type": "string" } } } },
+                    { "name": "q", "in": "query", "type": "string" }
+                ],
+                "get": { "parameters": [{ "name": "b", "in": "body", "schema": {} }], "responses": {} }
+            },
+            "/bare": { "parameters": [{ "name": "b", "in": "body", "schema": { "type": "string" } }] },
+            "/twice": { "post": { "parameters": [
+                { "name": "first", "in": "body", "schema": { "type": "string" } },
+                { "name": "second", "in": "body", "schema": { "type": "integer" } }
+            ], "responses": {} } }
+        },
+        "definitions": {
+            "Redeclared": { "$ref": "#/paths/~1redeclared/parameters/0/schema/properties/a", "description": "d" },
+            "Bare": { "$ref": "#/paths/~1bare/parameters/0/schema" },
+            "Second": { "$ref": "#/paths/~1twice/post/parameters/1/schema" },
+            "First": { "$ref": "#/paths/~1twice/post/parameters/0/schema" }
+        }
+    }));
+
+    assert_eq!(
+        text(&conversion.value["components"]["schemas"]),
+        concat!(
+            r##"{"Redeclared":{},"Bare":{},"Second":{},"##,
+            r##""First":{"$ref":"#/paths/~1twice/post/requestBody/content/application~1json/schema"}}"##
+        )
+    );
+    let orphan = |reference: &str, pointer| {
+        (
+            "OASTS2102",
+            Severity::Error,
+            format!(
+                "$ref '{reference}' names the schema of a body parameter that no operation keeps; it cannot be converted"
+            ),
+            pointer,
+        )
+    };
+    assert_eq!(
+        diagnostics(&conversion),
+        vec![
+            (
+                "OASTS2302",
+                Severity::Error,
+                "operation declares a second body parameter 'second'; Swagger 2.0 allows one, so it is ignored".to_owned(),
+                "/paths/~1twice/post/parameters/1"
+            ),
+            orphan(
+                "#/paths/~1redeclared/parameters/0/schema/properties/a",
+                "/definitions/Redeclared/$ref"
+            ),
+            orphan("#/paths/~1bare/parameters/0/schema", "/definitions/Bare/$ref"),
+            orphan(
+                "#/paths/~1twice/post/parameters/1/schema",
+                "/definitions/Second/$ref"
             ),
         ]
     );

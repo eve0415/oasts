@@ -6,6 +6,7 @@ use super::pointer_map::Mode;
 use super::{CODE_SWAGGER_TUPLE_ITEMS, CODE_SWAGGER_TYPE_LIST, Converter};
 use crate::diag::Severity;
 use crate::loader::{append_pointer, push_pointer_index, push_pointer_token};
+use crate::parse::CODE_SHAPE;
 
 /// What a schema's `type: file` becomes (`2.0#data-types`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -90,15 +91,39 @@ impl Converter<'_> {
         let Value::Object(object) = schema else {
             return schema.clone();
         };
+        if let Some(Value::String(reference)) = object.get("$ref")
+            && self.names_orphan_body_schema(reference)
+        {
+            // The 3.0 parameter list shifts once the body leaves it, so the pointer as written could name another parameter's schema.
+            self.push_swagger_diagnostic(
+                CODE_SHAPE,
+                Severity::Error,
+                format!(
+                    "$ref '{reference}' names the schema of a body parameter that no operation keeps; it cannot be converted"
+                ),
+                &append_pointer(from, "$ref"),
+            );
+            return Value::Object(Map::new());
+        }
         let declared_type = object.get("type").and_then(single_type);
         let mut converted = Map::with_capacity(object.len());
         for (key, value) in object {
             match key.as_str() {
                 "$ref" => {
-                    let reference = value
+                    let reference = match value
                         .as_str()
-                        .and_then(|reference| self.rewrite_reference(reference))
-                        .map_or_else(|| value.clone(), Value::String);
+                        .and_then(|reference| Some((reference, self.rewrite_reference(reference)?)))
+                    {
+                        Some((written, rewritten)) => {
+                            self.rewritten.push((
+                                to.clone(),
+                                written.to_owned(),
+                                rewritten.clone(),
+                            ));
+                            Value::String(rewritten)
+                        }
+                        None => value.clone(),
+                    };
                     converted.insert(key.clone(), reference);
                 }
                 // A tool convention for 3.0's `nullable`: `true` sets it, beside a `$ref` too, and the key never survives.

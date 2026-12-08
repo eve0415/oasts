@@ -5,7 +5,9 @@ use std::collections::BTreeSet;
 use serde_json::{Map, Value};
 
 use super::Converter;
-use super::schema::{SchemaMember, schema_member};
+use super::parameters::{decoded_tokens, is_method};
+use super::pointer_map::Mode;
+use super::schema::{FileFormat, SchemaMember, schema_member};
 use crate::loader::{
     evaluate_pointer, percent_decode, push_pointer_index, push_pointer_token,
     unescape_pointer_token_borrowed,
@@ -45,6 +47,94 @@ impl<'doc> Converter<'doc> {
     }
 }
 
+impl Converter<'_> {
+    /// Converts, where the 3.0 tree holds it, each same-document target a schema position refers to that the conversion copied as data under an extension, such as `#/x-shared/B`, since the loader walks it as a schema where the reference stands.
+    ///
+    /// A target anywhere else was converted where it stands already, or lies under an example, a `default` or an `enum`, which the parser reads as data too, so it is left alone.
+    pub(super) fn convert_targets(&mut self, targets: &[Target<'_>], document: &mut Value) {
+        for target in targets {
+            if target.position == Position::Schema && under_extension(self.root, &target.pointer) {
+                self.convert_target(target, document);
+            }
+        }
+    }
+
+    /// Converts one target where the 3.0 tree holds it, if it holds it at all.
+    fn convert_target(&mut self, target: &Target<'_>, document: &mut Value) -> Option<()> {
+        let reference = self
+            .rewrite_reference(target.reference)
+            .unwrap_or_else(|| target.reference.to_owned());
+        let at = local_pointer(&reference)?;
+        let node = document.pointer_mut(&at)?;
+        *node = self.schema(target.node, &target.pointer, &at, FileFormat::Binary);
+        self.reverse
+            .insert(at, target.pointer.clone(), Mode::Prefix);
+        Some(())
+    }
+
+    /// Restores, as written, every rewritten reference whose target the conversion removed, such as a tuple's `items/0` or a replaced `format`, so the loader reports the pointer the user wrote.
+    pub(super) fn revert_unresolved(&self, document: &mut Value) {
+        for (at, written, rewritten) in &self.rewritten {
+            let resolves = local_pointer(rewritten)
+                .is_some_and(|pointer| evaluate_pointer(document, &pointer).is_ok());
+            if resolves {
+                continue;
+            }
+            if let Some(Value::Object(schema)) = document.pointer_mut(at)
+                && schema.get("$ref").and_then(Value::as_str) == Some(rewritten.as_str())
+            {
+                schema.insert("$ref".to_owned(), Value::String(written.clone()));
+            }
+        }
+    }
+}
+
+/// The percent-decoded, still escaped pointer a same-document reference names, or `None` for the whole document or an anchor.
+fn local_pointer(reference: &str) -> Option<String> {
+    let pointer = percent_decode(reference.strip_prefix('#')?).ok()?;
+    pointer.starts_with('/').then_some(pointer)
+}
+
+/// Whether the node at a 2.0 pointer lies under a member the converter copies as data because it is an extension (`x-`), read the way the reference scan reads the document.
+fn under_extension(root: &Map<String, Value>, pointer: &str) -> bool {
+    extension_on_path(root, pointer).unwrap_or(false)
+}
+
+fn extension_on_path(root: &Map<String, Value>, pointer: &str) -> Option<bool> {
+    enum Node<'doc> {
+        Object(&'doc Map<String, Value>),
+        Array(&'doc [Value]),
+    }
+    let mut position = Position::Document;
+    let mut node = Node::Object(root);
+    for token in decoded_tokens(pointer) {
+        let (child, next) = match node {
+            Node::Object(object) => {
+                let child = object.get(token.as_ref())?;
+                (child, member_position(position, &token, child))
+            }
+            Node::Array(elements) => (
+                elements.get(token.parse::<usize>().ok()?)?,
+                element_position(position),
+            ),
+        };
+        let extension = token.starts_with("x-");
+        let Some(next) = next else {
+            return Some(extension);
+        };
+        if extension && matches!(next, Position::NonSchema | Position::NonSchemaMap) {
+            return Some(true);
+        }
+        position = next;
+        node = match child {
+            Value::Object(object) => Node::Object(object),
+            Value::Array(elements) => Node::Array(elements),
+            _ => return Some(false),
+        };
+    }
+    Some(false)
+}
+
 /// A same-document reference's decoded pointer and the node it names in the 2.0 document.
 fn local_node<'doc>(
     root: &'doc Map<String, Value>,
@@ -64,57 +154,95 @@ fn local_node<'doc>(
 }
 
 /// How the loader reads a node of the converted document, translated back onto the 2.0 node it is built from.
+///
+/// The positions of 2.0 objects the converter rebuilds are kept apart, so their members are read as what they become: a parameter's or header's `default` and `enum` move into a 3.0 schema, where they are data, and fields the converter drops are never walked.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-enum Position {
+pub(super) enum Position {
     Schema,
     SchemaMap,
     SchemaArray,
+    /// An object the converter copies as written, which the loader reads as an OpenAPI object.
     NonSchema,
+    /// A map of such objects keyed by names the document chooses.
     NonSchemaMap,
+    Document,
+    Paths,
+    PathItem,
+    Operation,
+    ParameterList,
+    RootParameters,
+    /// A Parameter Object, its keywords moved into a 3.0 schema.
+    Parameter,
+    /// An operation's responses, whose `x-` members are copied as written.
+    Responses,
+    /// The root `responses`, every member of which is converted as a response.
+    RootResponses,
+    Response,
+    Headers,
+    /// A Header Object, its keywords moved into a 3.0 schema.
+    Header,
 }
 
-/// The 2.0 pointer of the first `$ref` member whose value names another document, at a position where the loader follows the converted reference.
+/// A same-document `$ref` target, with the position its reference stands in and the reference as written.
+#[derive(Clone, Debug)]
+pub(super) struct Target<'doc> {
+    pub(super) pointer: String,
+    pub(super) node: &'doc Value,
+    pub(super) position: Position,
+    pub(super) reference: &'doc str,
+}
+
+/// Whether a `$ref` names this document: a fragment, or the empty reference, which RFC 3986 section 4.4 resolves to the document itself.
+fn names_this_document(reference: &str) -> bool {
+    reference.is_empty() || reference.starts_with('#')
+}
+
+/// Scans the 2.0 document for the first `$ref` member whose value names another document, at a position where the loader follows the converted reference, and returns its 2.0 pointer as the error; otherwise returns every same-document target, each once per position, in the order the scan reached them.
 ///
-/// A string under an `x-` field, an example, a `default` or an `enum` is data, and a tuple `items` is replaced, so neither is a reference.
+/// A string under an `x-` field, an example, a converted parameter's or header's `default` or `enum`, or a field the converter drops is data, and a tuple `items` is replaced, so none of them is a reference.
 /// The loader walks a same-document target where the reference stands, so each target is scanned too, with the referring position, after the document itself: a reference found in document order wins over one found only through a target.
-pub(super) fn first_cross_document_reference(root: &Map<String, Value>) -> Option<String> {
+pub(super) fn scan_references(root: &Map<String, Value>) -> Result<Vec<Target<'_>>, String> {
     let mut scan = Scan {
         root,
         targets: Vec::new(),
         seen: BTreeSet::new(),
     };
     let mut pointer = String::new();
-    if scan.object(root, Position::NonSchema, &mut pointer) {
-        return Some(pointer);
+    if scan.object(root, Position::Document, &mut pointer) {
+        return Err(pointer);
     }
     let mut next = 0;
-    while let Some((target, node, position)) = scan.targets.get(next).cloned() {
+    while let Some(Target {
+        pointer: target,
+        node,
+        position,
+        ..
+    }) = scan.targets.get(next).cloned()
+    {
         next += 1;
         let mut pointer = target;
         if scan.value(node, position, &mut pointer) {
-            return Some(pointer);
+            return Err(pointer);
         }
     }
-    None
+    Ok(scan.targets)
 }
 
 struct Scan<'doc> {
     root: &'doc Map<String, Value>,
-    /// Same-document targets to scan, each with its pointer and the position its reference stands in.
-    targets: Vec<(String, &'doc Value, Position)>,
+    /// Same-document targets to scan, each with the position its reference stands in.
+    targets: Vec<Target<'doc>>,
     /// Target pointers already queued per position, so a reference cycle ends.
     seen: BTreeSet<(String, Position)>,
 }
 
 impl<'doc> Scan<'doc> {
-    fn value(&mut self, value: &Value, position: Position, pointer: &mut String) -> bool {
+    fn value(&mut self, value: &'doc Value, position: Position, pointer: &mut String) -> bool {
         match value {
             Value::Object(object) => self.object(object, position, pointer),
             Value::Array(elements) => {
-                let element = match position {
-                    Position::Schema | Position::SchemaArray => Position::Schema,
-                    Position::NonSchema | Position::NonSchemaMap => Position::NonSchema,
-                    Position::SchemaMap => return false,
+                let Some(element) = element_position(position) else {
+                    return false;
                 };
                 for (index, child) in elements.iter().enumerate() {
                     let length = pointer.len();
@@ -132,7 +260,7 @@ impl<'doc> Scan<'doc> {
 
     fn object(
         &mut self,
-        object: &Map<String, Value>,
+        object: &'doc Map<String, Value>,
         position: Position,
         pointer: &mut String,
     ) -> bool {
@@ -140,10 +268,10 @@ impl<'doc> Scan<'doc> {
         let reads_references = match position {
             Position::SchemaMap => pointer == "/definitions",
             Position::SchemaArray => false,
-            Position::Schema | Position::NonSchema | Position::NonSchemaMap => true,
+            _ => true,
         };
         if reads_references && let Some(Value::String(reference)) = object.get("$ref") {
-            if !reference.starts_with('#') {
+            if !names_this_document(reference) {
                 push_pointer_token(pointer, "$ref");
                 return true;
             }
@@ -151,14 +279,19 @@ impl<'doc> Scan<'doc> {
                 && let Some((target, node)) = local_node(self.root, reference)
                 && self.seen.insert((target.clone(), position))
             {
-                self.targets.push((target, node, position));
+                self.targets.push(Target {
+                    pointer: target,
+                    node,
+                    position,
+                    reference,
+                });
             }
         }
         for (name, child) in object {
             if reads_references && matches!(name.as_str(), "$ref" | "$id") {
                 continue;
             }
-            let Some(child_position) = member_position(position, pointer, name, child) else {
+            let Some(child_position) = member_position(position, name, child) else {
                 continue;
             };
             let length = pointer.len();
@@ -172,12 +305,20 @@ impl<'doc> Scan<'doc> {
     }
 }
 
-fn member_position(
-    position: Position,
-    pointer: &str,
-    name: &str,
-    child: &Value,
-) -> Option<Position> {
+/// The position of each element of an array at `position`, or `None` when the loader reads none of them.
+fn element_position(position: Position) -> Option<Position> {
+    match position {
+        Position::Schema | Position::SchemaArray => Some(Position::Schema),
+        Position::SchemaMap => None,
+        Position::ParameterList => Some(Position::Parameter),
+        _ => Some(Position::NonSchema),
+    }
+}
+
+/// The position of the member `name` of an object at `position`, or `None` for data and for a field the converter drops.
+fn member_position(position: Position, name: &str, child: &Value) -> Option<Position> {
+    let extension = name.starts_with("x-");
+    let object = child.is_object();
     match position {
         Position::SchemaMap | Position::SchemaArray => Some(Position::Schema),
         Position::NonSchemaMap => Some(Position::NonSchema),
@@ -187,27 +328,84 @@ fn member_position(
             SchemaMember::SchemaArray => Some(Position::SchemaArray),
             SchemaMember::Tuple | SchemaMember::Data => None,
         },
-        Position::NonSchema => non_schema_member(pointer, name, child),
+        Position::Document => match name {
+            "definitions" => Some(Position::SchemaMap),
+            "parameters" if object => Some(Position::RootParameters),
+            "responses" if object => Some(Position::RootResponses),
+            "paths" if object => Some(Position::Paths),
+            // Replaced by what the converter writes, or read only to build it.
+            "components" | "servers" | "consumes" | "produces" | "host" | "basePath"
+            | "schemes" => None,
+            _ => written_member(name, child),
+        },
+        Position::Paths | Position::Responses if extension => Some(Position::NonSchema),
+        Position::Paths => Some(Position::PathItem),
+        Position::Responses | Position::RootResponses => Some(Position::Response),
+        Position::RootParameters => Some(
+            // A root formData parameter is kept in its 2.0 shape, which the loader walks as written.
+            if child.get("in").and_then(Value::as_str) == Some("formData")
+                && child.get("$ref").is_none()
+            {
+                Position::NonSchema
+            } else {
+                Position::Parameter
+            },
+        ),
+        Position::Headers => Some(Position::Header),
+        Position::PathItem => match name {
+            "parameters" if child.is_array() => Some(Position::ParameterList),
+            method if is_method(method) => Some(Position::Operation),
+            "trace" | "servers" => None,
+            _ => written_member(name, child),
+        },
+        Position::Operation => match name {
+            "parameters" if child.is_array() => Some(Position::ParameterList),
+            "responses" if object => Some(Position::Responses),
+            "consumes" | "produces" | "schemes" | "requestBody" | "servers" | "callbacks" => None,
+            _ => written_member(name, child),
+        },
+        Position::Parameter | Position::Header => match name {
+            "default" | "enum" => None,
+            // An Items Object becomes the `items` of a 3.0 schema, and a list of them a tuple the converter replaces.
+            "items" => object.then_some(Position::Schema),
+            _ => written_member(name, child),
+        },
+        Position::Response => match name {
+            "headers" if object => Some(Position::Headers),
+            // Keyed by media, and moved into `content` as each media's example.
+            "examples" => None,
+            _ => written_member(name, child),
+        },
+        Position::NonSchema | Position::ParameterList => written_member(name, child),
     }
 }
 
-/// A member of a 2.0 object that is not a schema, read as the loader reads what it becomes.
-fn non_schema_member(pointer: &str, name: &str, child: &Value) -> Option<Position> {
+/// A member of an object the converter copies as written, read as the loader's `child_context` reads a non-schema member.
+fn written_member(name: &str, child: &Value) -> Option<Position> {
     if name.starts_with("x-") {
         return None;
     }
     match name {
-        // Data: response `examples` are keyed by media, and a parameter's or header's `default` and `enum` move into its 3.0 `schema`.
-        "example" | "examples" | "value" | "default" | "enum" => None,
+        "example" | "value" => None,
         "schema" => Some(Position::Schema),
-        "definitions" if pointer.is_empty() => Some(Position::SchemaMap),
-        // An Items Object becomes the `items` of a 3.0 schema.
-        "items" => child.is_object().then_some(Position::Schema),
-        "paths" | "responses" | "parameters" | "headers" | "securityDefinitions"
-            if child.is_object() =>
-        {
-            Some(Position::NonSchemaMap)
-        }
+        _ if !child.is_object() => Some(Position::NonSchema),
+        "paths"
+        | "webhooks"
+        | "responses"
+        | "parameters"
+        | "requestBodies"
+        | "headers"
+        | "securitySchemes"
+        | "pathItems"
+        | "mediaTypes"
+        | "content"
+        | "encoding"
+        | "additionalOperations"
+        | "variables"
+        | "examples"
+        | "callbacks"
+        | "links"
+        | "securityDefinitions" => Some(Position::NonSchemaMap),
         _ => Some(Position::NonSchema),
     }
 }
@@ -216,8 +414,13 @@ fn non_schema_member(pointer: &str, name: &str, child: &Value) -> Option<Positio
 mod tests {
     use serde_json::{Map, Value, json};
 
-    use super::first_cross_document_reference;
+    use super::scan_references;
     use crate::swagger2::Converter;
+    use crate::swagger2::tests::converted;
+
+    fn first_cross_document_reference(root: &Map<String, Value>) -> Option<String> {
+        scan_references(root).err()
+    }
 
     fn root(document: Value) -> Map<String, Value> {
         document
@@ -236,6 +439,102 @@ mod tests {
             },
             "tags": [{ "name": "pets" }]
         }))
+    }
+
+    #[test]
+    fn a_schema_target_copied_under_an_extension_is_converted_where_it_stands() {
+        let conversion = converted(json!({
+            "swagger": "2.0",
+            "definitions": {
+                "A": { "$ref": "#/x-shared/B" },
+                "C": { "$ref": "#/definitions/D/x-inline" },
+                "D": { "type": "object", "x-inline": { "type": "file" }, "example": { "x-nullable": true } },
+                "F": { "$ref": "#/definitions/D/example" },
+                "G": { "$ref": "#/paths/x-group/0" },
+                "Title": { "$ref": "#/info/title" },
+                "Tag": { "$ref": "#/tags/0" },
+                "Field": { "$ref": "#/parameters/x-f/items" }
+            },
+            "info": { "title": "t", "version": "1" },
+            "tags": [{ "name": "x-nullable" }],
+            "parameters": { "x-f": { "name": "f", "in": "formData", "type": "array", "items": { "type": "file" } } },
+            "x-shared": {
+                "B": {
+                    "x-nullable": true,
+                    "properties": {
+                        "d": { "$ref": "#/definitions/D" },
+                        "e": { "$ref": "#/x-more/E" }
+                    }
+                }
+            },
+            "x-more": { "E": { "type": ["integer", "null"] } },
+            "paths": { "x-group": [{ "items": [{}] }] }
+        }));
+
+        assert_eq!(
+            serde_json::to_string(&conversion.value).expect("serializes"),
+            concat!(
+                r##"{"openapi":"3.0.4","components":{"schemas":{"##,
+                r##""A":{"$ref":"#/x-shared/B"},"C":{"$ref":"#/components/schemas/D/x-inline"},"##,
+                r##""D":{"type":"object","x-inline":{"type":"string","format":"binary"},"example":{"x-nullable":true}},"##,
+                r##""F":{"$ref":"#/components/schemas/D/example"},"G":{"$ref":"#/paths/x-group/0"},"##,
+                r##""Title":{"$ref":"#/info/title"},"Tag":{"$ref":"#/tags/0"},"Field":{"$ref":"#/parameters/x-f/items"}},"##,
+                r##""parameters":{"x-f":{"name":"f","in":"formData","type":"array","items":{"type":"file"}}}},"##,
+                r##""info":{"title":"t","version":"1"},"tags":[{"name":"x-nullable"}],"##,
+                r##""x-shared":{"B":{"nullable":true,"properties":{"d":{"$ref":"#/components/schemas/D"},"e":{"$ref":"#/x-more/E"}}}},"##,
+                r##""x-more":{"E":{"type":"integer","nullable":true}},"##,
+                r##""paths":{"x-group":[{"items":{}}]}}"##
+            )
+        );
+        assert_eq!(
+            conversion.reverse.origin("/x-shared/B/nullable"),
+            "/x-shared/B/x-nullable"
+        );
+        assert_eq!(
+            conversion
+                .reverse
+                .origin("/components/schemas/D/x-inline/format"),
+            "/definitions/D/x-inline/type"
+        );
+        assert_eq!(
+            conversion.reverse.origin("/x-more/E/nullable"),
+            "/x-more/E/type"
+        );
+        assert_eq!(
+            conversion
+                .diagnostics
+                .iter()
+                .map(|diagnostic| (diagnostic.code, diagnostic.json_pointer.as_deref()))
+                .collect::<Vec<_>>(),
+            [("OASTS2332", Some("/paths/x-group/0/items"))]
+        );
+    }
+
+    #[test]
+    fn a_rewritten_reference_whose_target_the_conversion_removed_is_restored_as_written() {
+        let conversion = converted(json!({
+            "swagger": "2.0",
+            "definitions": {
+                "Tuple": { "type": "array", "items": [{ "type": "string" }] },
+                "Nullable": { "type": "string", "x-nullable": true },
+                "Listed": { "type": ["string", "integer", "boolean"] },
+                "ToTuple": { "$ref": "#/definitions/Tuple/items/0" },
+                "ToFlag": { "$ref": "#/definitions/Nullable/x-nullable" },
+                "ToListed": { "$ref": "#/definitions/Listed/type/1" },
+                "Kept": { "$ref": "#/definitions/Nullable/type" }
+            }
+        }));
+
+        assert_eq!(
+            serde_json::to_string(&conversion.value["components"]["schemas"]).expect("serializes"),
+            concat!(
+                r##"{"Tuple":{"type":"array","items":{}},"Nullable":{"type":"string","nullable":true},"Listed":{},"##,
+                r##""ToTuple":{"$ref":"#/definitions/Tuple/items/0"},"##,
+                r##""ToFlag":{"$ref":"#/definitions/Nullable/x-nullable"},"##,
+                r##""ToListed":{"$ref":"#/definitions/Listed/type/1"},"##,
+                r##""Kept":{"$ref":"#/components/schemas/Nullable/type"}}"##
+            )
+        );
     }
 
     #[test]
@@ -434,6 +733,83 @@ mod tests {
                 Some(pointer),
                 "{pointer}"
             );
+        }
+    }
+
+    #[test]
+    fn default_and_enum_are_references_wherever_the_converter_copies_them_as_written() {
+        let reference = json!({ "$ref": "other.yaml#/A" });
+        let cases = [
+            (
+                json!({ "info": { "default": reference.clone() } }),
+                "/info/default/$ref",
+            ),
+            (
+                json!({ "info": { "enum": [reference.clone()] } }),
+                "/info/enum/0/$ref",
+            ),
+            (
+                json!({ "parameters": { "f": { "name": "f", "in": "formData", "type": "string", "default": reference.clone() } } }),
+                "/parameters/f/default/$ref",
+            ),
+            (
+                json!({ "parameters": { "f": { "name": "f", "in": "formData", "type": "array", "items": { "type": "string", "enum": [reference.clone()] } } } }),
+                "/parameters/f/items/enum/0/$ref",
+            ),
+            (
+                json!({ "paths": { "/a": { "get": { "default": reference.clone() } } } }),
+                "/paths/~1a/get/default/$ref",
+            ),
+            (
+                json!({ "paths": { "/a": { "get": { "responses": { "200": { "description": "d", "default": reference.clone() } } } } } }),
+                "/paths/~1a/get/responses/200/default/$ref",
+            ),
+            (
+                json!({ "info": { "examples": { "a": reference.clone() } } }),
+                "/info/examples/a/$ref",
+            ),
+            (
+                json!({ "info": { "parameters": [{ "default": reference.clone() }] } }),
+                "/info/parameters/0/default/$ref",
+            ),
+        ];
+
+        for (document, pointer) in cases {
+            let root = root(document);
+            assert_eq!(
+                first_cross_document_reference(&root).as_deref(),
+                Some(pointer),
+                "{pointer}"
+            );
+        }
+    }
+
+    #[test]
+    fn default_and_enum_moved_into_a_schema_and_fields_the_converter_drops_are_data() {
+        let reference = json!({ "$ref": "other.yaml#/A" });
+        let cases = [
+            json!({ "parameters": { "q": { "name": "q", "in": "query", "type": "string", "default": reference.clone(), "enum": [reference.clone()] } } }),
+            json!({ "parameters": { "f": { "$ref": "#/x-f" } }, "x-f": { "name": "f", "in": "formData", "type": "string", "default": reference.clone() } }),
+            json!({ "paths": { "/a": {
+                "parameters": [{ "name": "f", "in": "formData", "type": "string", "default": reference.clone() }],
+                "get": {
+                    "parameters": [{ "$ref": "#/x-shared/h" }],
+                    "responses": { "200": { "description": "d", "headers": { "X-A": { "type": "string", "default": reference.clone(), "enum": [reference.clone()] } } } }
+                }
+            } }, "x-shared": { "h": { "name": "h", "in": "header", "type": "string", "default": reference.clone() } } }),
+            json!({ "paths": { "/a": {
+                "trace": reference.clone(),
+                "servers": [reference.clone()],
+                "get": { "requestBody": reference.clone(), "callbacks": { "c": reference.clone() }, "servers": [reference.clone()] }
+            } } }),
+            json!({ "components": { "schemas": { "A": reference.clone() } }, "servers": [reference.clone()] }),
+            json!({ "responses": { "x-r": { "description": "d", "headers": { "X": { "type": "string", "default": reference.clone() } } } } }),
+            json!({ "definitions": { "A": { "$ref": "" } }, "paths": { "/a": { "$ref": "" } } }),
+        ];
+
+        for document in cases {
+            let root = root(document);
+            assert_eq!(first_cross_document_reference(&root), None, "{root:?}");
         }
     }
 

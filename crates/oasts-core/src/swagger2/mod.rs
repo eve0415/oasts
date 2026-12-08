@@ -60,16 +60,19 @@ pub(crate) fn convert(
     root: &Map<String, Value>,
     source_id: &str,
 ) -> Result<Conversion, Diagnostic> {
-    if let Some(pointer) = references::first_cross_document_reference(root) {
-        return Err(Diagnostic::input(
+    let targets = match references::scan_references(root) {
+        Ok(targets) => targets,
+        Err(pointer) => return Err(Diagnostic::input(
             CODE_SWAGGER_CROSS_DOCUMENT,
             "a $ref from a Swagger 2.0 document to another document is not supported yet; bundle the description into one document",
         )
         .with_source(source_id)
-        .with_json_pointer(pointer));
-    }
+        .with_json_pointer(pointer)),
+    };
     let mut converter = Converter::new(root, source_id);
-    let value = converter.document();
+    let mut value = converter.document();
+    converter.convert_targets(&targets, &mut value);
+    converter.revert_unresolved(&mut value);
     let mut diagnostics = converter.diagnostics;
     first_of_each(&mut diagnostics);
     Ok(Conversion {
@@ -102,6 +105,10 @@ pub(crate) struct Converter<'doc> {
     diagnostics: Vec<Diagnostic>,
     /// Same-document reference targets that moved, as escaped 2.0 pointer prefixes to the escaped 3.0 prefixes that replace them.
     pub(crate) reference_prefixes: BTreeMap<String, String>,
+    /// The escaped 2.0 pointers of body parameter schemas that no operation keeps, so nothing in the 3.0 tree stands for them.
+    pub(crate) orphan_body_schemas: BTreeSet<String>,
+    /// Every `$ref` the dialect walk rewrote: the escaped 3.0 pointer of its schema, the reference as written, and as rewritten.
+    rewritten: Vec<(String, String, String)>,
 }
 
 impl<'doc> Converter<'doc> {
@@ -115,7 +122,10 @@ impl<'doc> Converter<'doc> {
                 "/definitions".to_owned(),
                 "/components/schemas".to_owned(),
             )]),
+            orphan_body_schemas: BTreeSet::new(),
+            rewritten: Vec::new(),
         };
+        converter.register_parameter_references();
         converter.register_request_body_references();
         converter.register_response_references();
         converter

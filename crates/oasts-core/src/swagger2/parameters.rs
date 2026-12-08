@@ -31,6 +31,15 @@ impl Location {
         }
     }
 
+    /// The `style` and `explode` an array parameter here takes for `format`, or `None` when 3.0 has no style for it, since it defines the delimited styles for query parameters only.
+    const fn style(self, format: CollectionFormat) -> Option<(&'static str, bool)> {
+        match (self, format) {
+            (Self::Query, format) => format.query_style(),
+            (Self::Path | Self::Header, CollectionFormat::Csv) => Some(("simple", false)),
+            (Self::Path | Self::Header, _) => None,
+        }
+    }
+
     const fn owner(self) -> CollectionOwner {
         match self {
             Self::Query => CollectionOwner::Query,
@@ -230,6 +239,91 @@ pub(crate) fn is_method(key: &str) -> bool {
 }
 
 impl<'doc> Converter<'doc> {
+    /// Registers the references into converted query, path and header parameters, whose type keywords move into a `schema` (M22), before anything is walked, since any schema may refer to them.
+    ///
+    /// A keyword such as `/parameters/X/items` moves to `/components/parameters/X/schema/items`, or under `content/text~1plain/schema` for a parameter the caller serializes, and a list element's to its 3.0 index; `name`, `in`, `description`, `required`, a query parameter's `allowEmptyValue` and `x-` keys stay on the parameter.
+    pub(crate) fn register_parameter_references(&mut self) {
+        let root = self.root;
+        if let Some(Value::Object(parameters)) = root.get("parameters") {
+            for (name, entry) in parameters {
+                let from = append_pointer("/parameters", name);
+                let to = append_pointer("/components/parameters", name);
+                self.register_parameter(entry, &from, &to);
+            }
+        }
+        let Some(Value::Object(paths)) = root.get("paths") else {
+            return;
+        };
+        for (template, item) in paths {
+            let Value::Object(item) = item else {
+                continue;
+            };
+            if template.starts_with("x-") {
+                continue;
+            }
+            let item_pointer = append_pointer("/paths", template);
+            let lists = item
+                .iter()
+                .filter(|(key, _)| key.as_str() == "parameters")
+                .map(|(_, list)| (append_pointer(&item_pointer, "parameters"), list))
+                .chain(item.iter().filter(|(key, _)| is_method(key)).filter_map(
+                    |(method, operation)| {
+                        let pointer = append_pointer(&item_pointer, method);
+                        Some((
+                            append_pointer(&pointer, "parameters"),
+                            operation.get("parameters")?,
+                        ))
+                    },
+                ))
+                .collect::<Vec<_>>();
+            for (pointer, list) in lists {
+                let mut kept = 0;
+                for (index, element) in list.as_array().into_iter().flatten().enumerate() {
+                    self.register_parameter(
+                        element,
+                        &append_pointer_index(&pointer, index),
+                        &append_pointer_index(&pointer, kept),
+                    );
+                    if self.stays_in_list(element) {
+                        kept += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Registers the keys of one parameter written in place at the 2.0 pointer `from`, converted at `to`.
+    fn register_parameter(&mut self, element: &Value, from: &str, to: &str) {
+        let Kind::Converted(location, parameter) = kind(element) else {
+            return;
+        };
+        if parameter.contains_key("$ref") {
+            return;
+        }
+        let array = parameter.get("type").and_then(Value::as_str) == Some("array");
+        let schema_to =
+            if array && array_serialization(parameter, location) == Serialization::Content {
+                let mut schema = append_pointer(to, "content");
+                push_pointer_token(&mut schema, "text/plain");
+                schema
+            } else {
+                to.to_owned()
+            };
+        for key in parameter.keys() {
+            let image = if moves_into_schema(key) && key != "x-nullable" {
+                append_pointer(&append_pointer(&schema_to, "schema"), key)
+            } else if matches!(key.as_str(), "name" | "in" | "description" | "required")
+                || (key == "allowEmptyValue" && location == Location::Query)
+                || (key.starts_with("x-") && !matches!(key.as_str(), "x-nullable" | "x-example"))
+            {
+                append_pointer(to, key)
+            } else {
+                continue;
+            };
+            self.register_reference(append_pointer(from, key), image);
+        }
+    }
+
     /// Converts a `parameters` list at the 2.0 pointer `pointer`, which names the same list in the 3.0 tree.
     ///
     /// Elements that stay get one row each from their 3.0 index to their 2.0 index, because removing body, formData and invalid entries shifts the indices after them.
@@ -670,12 +764,7 @@ impl<'doc> Converter<'doc> {
         let nested = self
             .nested_collection_format(parameter, from)
             .map(|(pointer, _)| pointer);
-        let style = match (location, format) {
-            (Location::Query, format) => format.query_style(),
-            // 3.0 defines the delimited styles for query parameters only.
-            (Location::Path | Location::Header, CollectionFormat::Csv) => Some(("simple", false)),
-            (Location::Path | Location::Header, _) => None,
-        };
+        let style = location.style(format);
         let name = parameter
             .get("name")
             .and_then(Value::as_str)
@@ -702,10 +791,7 @@ impl<'doc> Converter<'doc> {
                 pointer,
             );
         }
-        match style {
-            Some((style, explode)) if nested.is_none() => Serialization::Style(style, explode),
-            _ => Serialization::Content,
-        }
+        array_serialization(parameter, location)
     }
 
     /// Reads the `collectionFormat` of `owner_object`, the 2.0 object at `owner_pointer`, reporting a value its owner may not take (M19) and reading it as `csv`, so conversion goes on.
@@ -715,22 +801,7 @@ impl<'doc> Converter<'doc> {
         owner_pointer: &str,
         owner: CollectionOwner,
     ) -> CollectionFormat {
-        let Some(value) = owner_object.get("collectionFormat") else {
-            return CollectionFormat::Csv;
-        };
-        let format = match value.as_str() {
-            Some("csv") => Some(CollectionFormat::Csv),
-            Some("ssv") => Some(CollectionFormat::Ssv),
-            Some("tsv") => Some(CollectionFormat::Tsv),
-            Some("pipes") => Some(CollectionFormat::Pipes),
-            Some("multi")
-                if matches!(owner, CollectionOwner::Query | CollectionOwner::FormData) =>
-            {
-                Some(CollectionFormat::Multi)
-            }
-            _ => None,
-        };
-        format.unwrap_or_else(|| {
+        written_collection_format(owner_object, owner).unwrap_or_else(|| {
             self.push_swagger_diagnostic(
                 CODE_SHAPE,
                 Severity::Error,
@@ -779,6 +850,43 @@ impl<'doc> Converter<'doc> {
     }
 }
 
+/// The `collectionFormat` an object declares, `csv` when it declares none, or `None` for a value its owner may not take (M19).
+fn written_collection_format(
+    owner_object: &Map<String, Value>,
+    owner: CollectionOwner,
+) -> Option<CollectionFormat> {
+    let Some(value) = owner_object.get("collectionFormat") else {
+        return Some(CollectionFormat::Csv);
+    };
+    match value.as_str() {
+        Some("csv") => Some(CollectionFormat::Csv),
+        Some("ssv") => Some(CollectionFormat::Ssv),
+        Some("tsv") => Some(CollectionFormat::Tsv),
+        Some("pipes") => Some(CollectionFormat::Pipes),
+        Some("multi") if matches!(owner, CollectionOwner::Query | CollectionOwner::FormData) => {
+            Some(CollectionFormat::Multi)
+        }
+        _ => None,
+    }
+}
+
+/// How an array parameter is serialized (M13-M15, M18), decided without reporting anything, so that what references are registered against and what the conversion writes agree: an invalid `collectionFormat` reads as `csv`, and one nested in array items makes the parameter a string the caller serializes.
+fn array_serialization(parameter: &Map<String, Value>, location: Location) -> Serialization {
+    let format =
+        written_collection_format(parameter, location.owner()).unwrap_or(CollectionFormat::Csv);
+    let mut level = parameter.get("items");
+    let mut nested = false;
+    while let Some(Value::Object(items)) = level {
+        nested |= items.contains_key("collectionFormat")
+            && items.get("type").and_then(Value::as_str) == Some("array");
+        level = items.get("items");
+    }
+    match location.style(format) {
+        Some((style, explode)) if !nested => Serialization::Style(style, explode),
+        _ => Serialization::Content,
+    }
+}
+
 /// The node a parameter list element's `$ref` chain ends at.
 #[derive(Debug)]
 struct ParameterTarget<'doc> {
@@ -789,7 +897,7 @@ struct ParameterTarget<'doc> {
 }
 
 /// The unescaped tokens of a pointer that resolved already, so every token unescapes.
-fn decoded_tokens(pointer: &str) -> Vec<Cow<'_, str>> {
+pub(super) fn decoded_tokens(pointer: &str) -> Vec<Cow<'_, str>> {
     pointer
         .strip_prefix('/')
         .into_iter()
@@ -1903,6 +2011,47 @@ mod tests {
                     "/x-shared/cookie/in"
                 ),
             ]
+        );
+    }
+
+    #[test]
+    fn a_schema_reference_into_a_converted_parameter_follows_its_keywords_into_schema() {
+        let conversion = converted(json!({
+            "swagger": "2.0",
+            "parameters": {
+                "ids": { "name": "ids", "in": "query", "type": "array", "items": { "type": "integer", "items": {} }, "x-doc": {}, "collectionFormat": "csv" },
+                "tabbed": { "name": "tabbed", "in": "header", "type": "array", "items": { "type": "string" }, "collectionFormat": "tsv" }
+            },
+            "paths": { "/a": { "get": { "parameters": [
+                { "name": "b", "in": "body", "schema": {} },
+                { "name": "q", "in": "query", "type": "array", "items": { "type": "string" } }
+            ] } } },
+            "definitions": {
+                "Items": { "$ref": "#/parameters/ids/items" },
+                "Deeper": { "$ref": "#/parameters/ids/items/items" },
+                "Name": { "$ref": "#/parameters/ids/name" },
+                "Extension": { "$ref": "#/parameters/ids/x-doc" },
+                "Whole": { "$ref": "#/parameters/ids" },
+                "Format": { "$ref": "#/parameters/ids/collectionFormat" },
+                "Missing": { "$ref": "#/parameters/ids/maximum" },
+                "Tabbed": { "$ref": "#/parameters/tabbed/items" },
+                "Listed": { "$ref": "#/paths/~1a/get/parameters/1/items" }
+            }
+        }));
+
+        assert_eq!(
+            text(&conversion.value["components"]["schemas"]),
+            concat!(
+                r##"{"Items":{"$ref":"#/components/parameters/ids/schema/items"},"##,
+                r##""Deeper":{"$ref":"#/components/parameters/ids/schema/items/items"},"##,
+                r##""Name":{"$ref":"#/components/parameters/ids/name"},"##,
+                r##""Extension":{"$ref":"#/components/parameters/ids/x-doc"},"##,
+                r##""Whole":{"$ref":"#/parameters/ids"},"##,
+                r##""Format":{"$ref":"#/parameters/ids/collectionFormat"},"##,
+                r##""Missing":{"$ref":"#/parameters/ids/maximum"},"##,
+                r##""Tabbed":{"$ref":"#/components/parameters/tabbed/content/text~1plain/schema/items"},"##,
+                r##""Listed":{"$ref":"#/paths/~1a/get/parameters/0/schema/items"}}"##
+            )
         );
     }
 

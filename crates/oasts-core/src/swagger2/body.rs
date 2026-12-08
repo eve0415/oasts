@@ -221,6 +221,7 @@ impl<'doc> Converter<'doc> {
         let Some(Value::Object(paths)) = root.get("paths") else {
             return;
         };
+        let mut candidates = Vec::new();
         for (template, item) in paths {
             let Value::Object(item) = item else {
                 continue;
@@ -235,6 +236,7 @@ impl<'doc> Converter<'doc> {
                     self.request_body_entries(list, &append_pointer(&item_pointer, "parameters"))
                 })
                 .unwrap_or_default();
+            candidates.extend(body_schemas(&path_request_body));
             for (method, operation) in item {
                 let Value::Object(operation) = operation else {
                     continue;
@@ -249,6 +251,7 @@ impl<'doc> Converter<'doc> {
                         self.request_body_entries(list, &append_pointer(&pointer, "parameters"))
                     })
                     .unwrap_or_default();
+                candidates.extend(body_schemas(&own));
                 let merged = self.merged_request_body(&path_request_body, list, own);
                 let Some(body) = merged
                     .iter()
@@ -275,6 +278,27 @@ impl<'doc> Converter<'doc> {
                 }
             }
         }
+        // A path-level body every operation redeclares, one on a path item without operations, and a second body (M8) have no image.
+        for schema in candidates {
+            if !self.reference_prefixes.contains_key(&schema) {
+                self.orphan_body_schemas.insert(schema);
+            }
+        }
+    }
+
+    /// Whether a same-document `$ref` names a node inside the schema of a body parameter that no operation keeps.
+    pub(crate) fn names_orphan_body_schema(&self, reference: &str) -> bool {
+        if self.orphan_body_schemas.is_empty() {
+            return false;
+        }
+        let Some((pointer, _)) = self.local_reference(reference) else {
+            return false;
+        };
+        pointer
+            .match_indices('/')
+            .map(|(end, _)| &pointer[..end])
+            .chain([pointer.as_str()])
+            .any(|prefix| self.orphan_body_schemas.contains(prefix))
     }
 
     /// Records that references under the escaped 2.0 prefix `from` move to the escaped 3.0 prefix `to`, keeping the first image registered.
@@ -807,6 +831,20 @@ fn string_schema() -> Value {
     let mut schema = Map::with_capacity(1);
     schema.insert("type".to_owned(), Value::String("string".to_owned()));
     Value::Object(schema)
+}
+
+/// The 2.0 pointers of the schemas of the body parameters written in place in a list.
+fn body_schemas<'list>(
+    parameters: &'list [RequestBodyParameter<'_>],
+) -> impl Iterator<Item = String> + 'list {
+    parameters
+        .iter()
+        .filter(|parameter| {
+            parameter.location == BodyLocation::Body
+                && parameter.origin == parameter.pointer
+                && parameter.parameter.contains_key("schema")
+        })
+        .map(|parameter| append_pointer(&parameter.pointer, "schema"))
 }
 
 /// Whether a root parameter is written as a body parameter itself, not through a `$ref`.
