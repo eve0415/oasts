@@ -2080,7 +2080,12 @@ mod tests {
             "x-kept": { "$ref": "#/paths/~1q/get/parameters/0" },
             "x-scalar": "not a parameter",
             "paths": {
-                "/p": { "get": { "parameters": [{ "$ref": "#/x-alias" }, { "$ref": "#/x-kept" }, { "$ref": "#/x-scalar" }] } },
+                "/p": { "get": { "parameters": [
+                    { "name": "b", "in": "body", "schema": {} },
+                    { "$ref": "#/x-alias" },
+                    { "$ref": "#/x-kept" },
+                    { "$ref": "#/x-scalar" }
+                ] } },
                 "/q": { "get": { "parameters": [{ "name": "q", "in": "query", "type": "string" }] } }
             },
             "parameters": { "limit": { "name": "limit", "in": "query", "type": "integer" } }
@@ -2092,8 +2097,13 @@ mod tests {
         );
         assert_eq!(
             conversion.reverse.origin(&format!("{LIST}/0")),
-            format!("{LIST}/0")
+            format!("{LIST}/1")
         );
+        assert_eq!(
+            conversion.reverse.origin(&format!("{LIST}/1")),
+            format!("{LIST}/2")
+        );
+        assert_eq!(conversion.reverse.origin(&format!("{LIST}/2")), "/x-scalar");
         assert!(conversion.diagnostics.is_empty());
     }
 
