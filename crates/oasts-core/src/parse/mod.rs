@@ -12779,6 +12779,48 @@ mod tests {
     }
 
     #[test]
+    fn a_discriminator_without_a_union_is_blamed_on_the_document_that_wrote_it() {
+        let entry = json!({
+            "openapi": "3.1.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": {},
+            "components": { "schemas": {
+                "Ext": { "$ref": "lib.json#/components/schemas/Pet" }
+            } }
+        });
+        let library = json!({
+            "openapi": "3.1.0",
+            "info": { "title": "lib", "version": "1" },
+            "components": { "schemas": {
+                "Pet": { "type": "object", "discriminator": { "propertyName": "kind" } }
+            } }
+        });
+        let (_temp, _ir, sink) = parse_documents(&[("openapi.json", entry), ("lib.json", library)]);
+        let sites = sink
+            .as_slice()
+            .iter()
+            .filter(|diagnostic| diagnostic.code == "OASTS2222")
+            .map(|diagnostic| {
+                (
+                    diagnostic
+                        .source_id
+                        .as_deref()
+                        .and_then(|id| id.rsplit('/').next())
+                        .map(str::to_owned),
+                    diagnostic.json_pointer.as_deref().map(str::to_owned),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            sites,
+            [(
+                Some("lib.json".to_owned()),
+                Some("/components/schemas/Pet/discriminator".to_owned())
+            )]
+        );
+    }
+
+    #[test]
     fn schema_parser_covers_every_shape_and_dialect_branch() {
         let document: Value = serde_json::from_str(
             r##"{
