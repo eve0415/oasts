@@ -231,6 +231,7 @@ In the order they happen. The first two are refused before a request is made; th
 | `OASTS2215` | error | A `$recursiveRef` written with a value other than `"#"` |
 | `OASTS2216` | warning | A `$dynamicRef` or `$recursiveRef` whose target genuinely depends on the path evaluation took to reach it |
 | `OASTS2221` | warning | A discriminator `mapping` or `defaultMapping` value that is not a JSON string, so it cannot name a schema |
+| `OASTS2222` | warning | A `discriminator` on a schema with neither `oneOf` nor `anyOf`, such as a parent that other schemas extend through `allOf`, which OpenAPI 3.0.4 allows. Oasts reads a discriminator only beside `oneOf` or `anyOf`, so it generates no union for it and ignores it |
 
 ### Names
 
