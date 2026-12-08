@@ -7,7 +7,7 @@
 //! Identifier clashes go through the same file-local import aliasing the client uses instead.
 //!
 //! Positions reaching a date/time or Temporal transform stay refused (`OASTS6203`/`OASTS6204`), since no handler codec decodes or encodes their wire grammars.
-//! So does a request value whose decoder would dispatch a union through a converting object branch, which the union codec does not yet type for a decode.
+//! So does a request value whose decoder would dispatch a union through a converting object branch, and a request or response value whose codec converts a tuple with prefix and rest items of different types, neither of which the pair codecs type yet.
 //!
 //! Every refusal here is scoped to one operation and carries warning severity, because `pipeline`
 //! discards every generated file the moment any error is raised: an error would let one operation
@@ -26,8 +26,7 @@ use super::client::{
 use super::model::TextEventInt64;
 use super::paths::{TRANSFORM_SUBDIR, relative_import};
 use super::transform::{
-    HandlerCodec, HandlerCodecDirection, emit_handler_codecs,
-    handler_decode_dispatches_converting_object_union,
+    HandlerCodec, HandlerCodecDirection, emit_handler_codecs, untyped_handler_conversion,
 };
 use super::{
     Emission, EmissionModel, Emitter as TypesEmitter, EmitterFactory, GeneratedFile,
@@ -898,14 +897,9 @@ fn emit_operation(
         let untyped = body
             .codecs
             .iter()
-            .filter(|codec| {
-                handler_decode_dispatches_converting_object_union(&renderer, &codec.schema)
-            })
-            .map(|codec| {
-                body_projection_diagnostic(
-                    &codec.source,
-                    "the application type applies an int64 transform through a union whose object branch converts as well, and a handler's codec does not type the value such a union passes through unconverted",
-                )
+            .filter_map(|codec| {
+                untyped_handler_conversion(&renderer, &codec.schema, HandlerCodecDirection::Decode)
+                    .map(|untyped| body_projection_diagnostic(&codec.source, untyped.reason()))
             })
             .collect::<Vec<_>>();
         if !untyped.is_empty() {
@@ -927,6 +921,26 @@ fn emit_operation(
         .diagnostics
         .extend(empty_response_stream_diagnostics(operation, projector));
     let response_codecs = response_codecs(model, operation, projector, &stem);
+    if !response_codecs.is_empty() {
+        let renderer = factory.worker();
+        let untyped = response_codecs
+            .iter()
+            .filter_map(|codec| {
+                untyped_handler_conversion(
+                    &renderer,
+                    &codec.codec.schema,
+                    HandlerCodecDirection::Encode,
+                )
+                .map(|untyped| {
+                    response_body_projection_diagnostic(&codec.codec.source, untyped.reason())
+                })
+            })
+            .collect::<Vec<_>>();
+        if !untyped.is_empty() {
+            emission.diagnostics.extend(untyped);
+            return;
+        }
+    }
     let request_codecs = projected_body
         .as_ref()
         .map_or(&[][..], |body| body.codecs.as_slice());
@@ -7395,6 +7409,62 @@ paths:
         let styled = field("styled");
         assert!(styled.contains(", payload: \"text\", scalar: \"int64\", contentType: { kind: \"none\" }, filename: false },"));
         assert!(!styled.contains("json: {"));
+    }
+
+    #[test]
+    fn a_tuple_whose_prefix_and_rest_differ_in_type_is_refused_in_either_direction() {
+        let mixed = "{ type: array, prefixItems: [{ type: integer, format: int64 }], items: { type: number } }";
+        let same = "{ type: array, prefixItems: [{ type: integer, format: int64 }], items: { type: integer, format: int64 } }";
+        let closed = "{ type: array, prefixItems: [{ type: integer, format: int64 }, { type: string }], items: false }";
+        let operation = |id: &str, request: &str, response: &str| {
+            format!(
+                "  /{id}:\n    post:\n      operationId: {id}\n      requestBody:\n        content:\n          application/json:\n            schema: {request}\n      responses:\n        \"200\":\n          description: ok\n          content:\n            application/json:\n              schema: {response}\n"
+            )
+        };
+        let document = [
+            "openapi: 3.1.0\ninfo: { title: Tuples, version: 1.0.0 }\npaths:\n".to_owned(),
+            operation("mixedRequest", mixed, same),
+            operation("mixedResponse", same, mixed),
+            operation("sameRest", same, same),
+            operation("closedTuple", closed, closed),
+        ]
+        .concat();
+        let (files, diagnostics) = generate_with_config(&document, |config| {
+            config.types.integer = IntegerRepresentation::Bigint;
+        });
+        let refused = diagnostics
+            .iter()
+            .map(|diagnostic| {
+                (
+                    diagnostic.code,
+                    diagnostic.json_pointer.as_deref(),
+                    diagnostic.message.as_str(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            refused,
+            [
+                (
+                    CODE_BODY_PROJECTION,
+                    Some("/paths/~1mixedRequest/post/requestBody/content/application~1json"),
+                    "request body cannot be projected into its declared type, so no handler is emitted: the application type applies an int64 transform inside a tuple whose prefix and rest items differ in type, and a handler's codec does not type the rest it slices off the tuple",
+                ),
+                (
+                    CODE_BODY_PROJECTION,
+                    Some("/paths/~1mixedResponse/post/responses/200/content/application~1json"),
+                    "response body cannot be encoded from its declared type, so no handler is emitted: the application type applies an int64 transform inside a tuple whose prefix and rest items differ in type, and a handler's codec does not type the rest it slices off the tuple",
+                ),
+            ]
+        );
+        for handler in ["samerest", "closedtuple"] {
+            generated(&files, &format!("msw/handlers/{handler}.ts"));
+        }
+        assert!(
+            files
+                .iter()
+                .all(|file| !file.relative_path.starts_with("msw/handlers/mixed"))
+        );
     }
 
     #[test]

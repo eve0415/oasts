@@ -2239,18 +2239,46 @@ pub(crate) fn emit_handler_codecs(
     )
 }
 
-/// Whether a handler's request decoder for `schema` would dispatch a union by kind through a converting object branch, which the emitted decoder cannot type; the walk is the decoder's own, so it stops at a `$ref` exactly where the decoder calls a component codec instead.
-pub(crate) fn handler_decode_dispatches_converting_object_union(
+/// A conversion whose codec expression does not type as its declared type, which refuses a handler rather than emit a codec module that fails to compile.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum UntypedHandlerConversion {
+    /// A decode dispatches a union by kind through a converting object branch, whose fall-through value keeps the wire type intersected with `any[]`.
+    ConvertingObjectUnion,
+    /// A tuple converts an element while its prefix and rest items differ in type, and the rest it slices off types as the union of every element.
+    MixedTuple,
+}
+
+impl UntypedHandlerConversion {
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            Self::ConvertingObjectUnion => {
+                "the application type applies an int64 transform through a union whose object branch converts as well, and a handler's codec does not type the value such a union passes through unconverted"
+            }
+            Self::MixedTuple => {
+                "the application type applies an int64 transform inside a tuple whose prefix and rest items differ in type, and a handler's codec does not type the rest it slices off the tuple"
+            }
+        }
+    }
+}
+
+/// The first conversion a handler's codec for `schema` cannot type in `direction`; the walk is the codec's own, so it stops at a `$ref` exactly where the codec calls a component codec instead.
+pub(crate) fn untyped_handler_conversion(
     emitter: &Emitter<'_, '_>,
     schema: &SchemaNode,
-) -> bool {
+    direction: HandlerCodecDirection,
+) -> Option<UntypedHandlerConversion> {
     let aliases = ModuleAliases {
         kernel: HashMap::default(),
         siblings: HashMap::default(),
     };
-    let mut builder = PairBuilder::new(emitter, TypePosition::Request, &aliases);
-    builder.convert(schema, Direction::Decode, "value", "path", Frame::ROOT);
-    builder.decodes_converting_object_union
+    let (position, direction) = match direction {
+        HandlerCodecDirection::Decode => (TypePosition::Request, Direction::Decode),
+        HandlerCodecDirection::Encode => (TypePosition::Response, Direction::Encode),
+    };
+    let mut builder = PairBuilder::new(emitter, position, &aliases);
+    builder.checks_typing = true;
+    builder.convert(schema, direction, "value", "path", Frame::ROOT);
+    builder.untyped
 }
 
 /// Renders a handler's codecs under `aliases`, which `emit_handler_codecs` may have to settle in a second pass.
@@ -2942,8 +2970,10 @@ struct PairBuilder<'a, 'model, 'input> {
     /// Component-scoped non-JSON encoders inline references so their date-only semantics propagate
     /// without creating a parallel recursive codec graph.
     inline_non_json_refs: bool,
-    /// Set once a decode or revive walk dispatches a union by kind through a converting object branch, whose fall-through value keeps the wire type intersected with `any[]` and so does not type as the application union.
-    decodes_converting_object_union: bool,
+    /// Whether the walk renders the types a tuple's conversion compares, which only a handler's typing check pays for.
+    checks_typing: bool,
+    /// The first conversion along the walk whose expression does not type as its declared type.
+    untyped: Option<UntypedHandlerConversion>,
 }
 
 impl<'a, 'model, 'input> PairBuilder<'a, 'model, 'input> {
@@ -2963,7 +2993,8 @@ impl<'a, 'model, 'input> PairBuilder<'a, 'model, 'input> {
             non_json_roots: Vec::new(),
             non_json_encode: false,
             inline_non_json_refs: false,
-            decodes_converting_object_union: false,
+            checks_typing: false,
+            untyped: None,
         }
     }
 
@@ -3591,8 +3622,27 @@ impl<'a, 'model, 'input> PairBuilder<'a, 'model, 'input> {
             } else {
                 parts.push(format!("...{value}.slice({})", prefix_items.len()));
             }
+            if self.checks_typing
+                && converted
+                && prefix_items
+                    .iter()
+                    .any(|item| self.types_differ(item, schema))
+            {
+                self.untyped
+                    .get_or_insert(UntypedHandlerConversion::MixedTuple);
+            }
         }
         converted.then(|| format!("[{}]", parts.join(", ")))
+    }
+
+    /// Whether `left` and `right` render as different application or wire types in this position.
+    fn types_differ(&self, left: &SchemaNode, right: &SchemaNode) -> bool {
+        [TypeAxis::Application, TypeAxis::Wire]
+            .into_iter()
+            .any(|axis| {
+                self.emitter.render_type(left, self.position, axis, 0)
+                    != self.emitter.render_type(right, self.position, axis, 0)
+            })
     }
 
     fn convert_union(
@@ -3629,7 +3679,8 @@ impl<'a, 'model, 'input> PairBuilder<'a, 'model, 'input> {
                         .iter()
                         .any(|branch| branch.converts && branch.kinds.contains(JsonKinds::OBJECT))
                 {
-                    self.decodes_converting_object_union = true;
+                    self.untyped
+                        .get_or_insert(UntypedHandlerConversion::ConvertingObjectUnion);
                 }
                 let arms = kinds
                     .iter()
