@@ -13,7 +13,7 @@ mod schema;
 mod security;
 mod servers;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value};
 
@@ -70,11 +70,26 @@ pub(crate) fn convert(
     }
     let mut converter = Converter::new(root, source_id);
     let value = converter.document();
+    let mut diagnostics = converter.diagnostics;
+    first_of_each(&mut diagnostics);
     Ok(Conversion {
         value,
-        diagnostics: converter.diagnostics,
+        diagnostics,
         reverse: converter.reverse,
     })
+}
+
+/// Keeps the first of each set of identical diagnostics, in order: one 2.0 node converted at several 3.0 positions, such as a schema shared by several media or a path-level body pushed into several operations, reports the same problem once.
+fn first_of_each(diagnostics: &mut Vec<Diagnostic>) {
+    let first = {
+        let mut seen = BTreeSet::new();
+        diagnostics
+            .iter()
+            .map(|diagnostic| seen.insert(diagnostic.identity()))
+            .collect::<Vec<_>>()
+    };
+    let mut first = first.into_iter();
+    diagnostics.retain(|_| first.next().unwrap_or(true));
 }
 
 /// The state one conversion builds while it reads the 2.0 tree.
@@ -106,7 +121,7 @@ impl<'doc> Converter<'doc> {
         converter
     }
 
-    /// Records a diagnostic at a 2.0 pointer into the user's document, once: a 2.0 node converted at several 3.0 positions, such as a schema shared by several media or a path-level body pushed into several operations, reports the same problem once.
+    /// Records a diagnostic at a 2.0 pointer into the user's document; repeats are removed once the conversion ends.
     pub(crate) fn push_swagger_diagnostic(
         &mut self,
         code: &'static str,
@@ -118,13 +133,7 @@ impl<'doc> Converter<'doc> {
             .with_source(self.source_id)
             .with_json_pointer(pointer);
         diagnostic.severity = severity;
-        if !self
-            .diagnostics
-            .iter()
-            .any(|recorded| recorded.identity() == diagnostic.identity())
-        {
-            self.diagnostics.push(diagnostic);
-        }
+        self.diagnostics.push(diagnostic);
     }
 
     /// Builds the 3.0 root, keeping the 2.0 key order: a key the converter synthesizes takes the position of the first 2.0 key it is built from.
