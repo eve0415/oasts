@@ -297,9 +297,6 @@ impl<'doc> Converter<'doc> {
         let Kind::Converted(location, parameter) = kind(element) else {
             return;
         };
-        if parameter.contains_key("$ref") {
-            return;
-        }
         let array = parameter.get("type").and_then(Value::as_str) == Some("array");
         let schema_to =
             if array && array_serialization(parameter, location) == Serialization::Content {
@@ -488,17 +485,14 @@ impl<'doc> Converter<'doc> {
         match tokens.as_slice() {
             ["parameters", _] => self.root.get("parameters").is_some_and(Value::is_object),
             ["paths", template, rest @ ..] if !template.starts_with("x-") => {
-                let Some(item) = self
+                let item = self
                     .root
                     .get("paths")
-                    .and_then(|paths| paths.get(*template))
-                else {
-                    return false;
-                };
+                    .and_then(|paths| paths.get(*template));
                 let list = match rest {
-                    ["parameters", _] => item.get("parameters"),
+                    ["parameters", _] => item.and_then(|item| item.get("parameters")),
                     [method, "parameters", _] if is_method(method) => item
-                        .get(*method)
+                        .and_then(|item| item.get(*method))
                         .and_then(|operation| operation.get("parameters")),
                     _ => None,
                 };
@@ -2061,8 +2055,9 @@ mod tests {
             "swagger": "2.0",
             "x-alias": { "$ref": "#/parameters/limit" },
             "x-kept": { "$ref": "#/paths/~1q/get/parameters/0" },
+            "x-scalar": "not a parameter",
             "paths": {
-                "/p": { "get": { "parameters": [{ "$ref": "#/x-alias" }, { "$ref": "#/x-kept" }] } },
+                "/p": { "get": { "parameters": [{ "$ref": "#/x-alias" }, { "$ref": "#/x-kept" }, { "$ref": "#/x-scalar" }] } },
                 "/q": { "get": { "parameters": [{ "name": "q", "in": "query", "type": "string" }] } }
             },
             "parameters": { "limit": { "name": "limit", "in": "query", "type": "integer" } }
@@ -2070,7 +2065,7 @@ mod tests {
 
         assert_eq!(
             listed(&conversion),
-            r##"[{"$ref":"#/components/parameters/limit"},{"$ref":"#/paths/~1q/get/parameters/0"}]"##
+            r##"[{"$ref":"#/components/parameters/limit"},{"$ref":"#/paths/~1q/get/parameters/0"},{"$ref":"#/x-scalar"}]"##
         );
         assert_eq!(
             conversion.reverse.origin(&format!("{LIST}/0")),

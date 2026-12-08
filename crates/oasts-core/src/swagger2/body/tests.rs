@@ -900,7 +900,7 @@ fn multipart_repeats_multi_parts_and_turns_other_arrays_into_strings() {
                 "name": "s", "in": "formData", "description": "d", "type": "array", "items": { "type": "string" },
                 "collectionFormat": "ssv", "x-k": 1, "x-example": ["a"], "x-nullable": true
             },
-            { "name": "n", "in": "formData", "type": "array", "items": { "type": "integer" } }
+            { "name": "n", "in": "formData", "type": "array", "items": { "type": "integer" }, "x-nullable": false }
         ]),
     );
 

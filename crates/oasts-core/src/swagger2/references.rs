@@ -77,11 +77,9 @@ impl Converter<'_> {
         for (at, written, rewritten) in &self.rewritten {
             let resolves = local_pointer(rewritten)
                 .is_some_and(|pointer| evaluate_pointer(document, &pointer).is_ok());
-            if resolves {
-                continue;
-            }
-            if let Some(Value::Object(schema)) = document.pointer_mut(at)
-                && schema.get("$ref").and_then(Value::as_str) == Some(rewritten.as_str())
+            // Every walked schema lands where it was walked, so `at` still holds the rewritten reference.
+            if !resolves
+                && let Some(schema) = document.pointer_mut(at).and_then(Value::as_object_mut)
             {
                 schema.insert("$ref".to_owned(), Value::String(written.clone()));
             }
@@ -521,9 +519,18 @@ mod tests {
                 "ToTuple": { "$ref": "#/definitions/Tuple/items/0" },
                 "ToFlag": { "$ref": "#/definitions/Nullable/x-nullable" },
                 "ToListed": { "$ref": "#/definitions/Listed/type/1" },
-                "Kept": { "$ref": "#/definitions/Nullable/type" }
-            }
+                "Kept": { "$ref": "#/definitions/Nullable/type" },
+                "Shared": { "$ref": "#/x-shared/B" },
+                "Inner": { "$ref": "#/x-shared/B/properties/t" }
+            },
+            "x-shared": { "B": { "properties": { "t": { "$ref": "#/definitions/Tuple/items/0" } } } }
         }));
+
+        // Converted once as part of B and once as a target of its own, then restored once.
+        assert_eq!(
+            serde_json::to_string(&conversion.value["x-shared"]).expect("serializes"),
+            r##"{"B":{"properties":{"t":{"$ref":"#/definitions/Tuple/items/0"}}}}"##
+        );
 
         assert_eq!(
             serde_json::to_string(&conversion.value["components"]["schemas"]).expect("serializes"),
@@ -532,7 +539,8 @@ mod tests {
                 r##""ToTuple":{"$ref":"#/definitions/Tuple/items/0"},"##,
                 r##""ToFlag":{"$ref":"#/definitions/Nullable/x-nullable"},"##,
                 r##""ToListed":{"$ref":"#/definitions/Listed/type/1"},"##,
-                r##""Kept":{"$ref":"#/components/schemas/Nullable/type"}}"##
+                r##""Kept":{"$ref":"#/components/schemas/Nullable/type"},"##,
+                r##""Shared":{"$ref":"#/x-shared/B"},"Inner":{"$ref":"#/x-shared/B/properties/t"}}"##
             )
         );
     }
