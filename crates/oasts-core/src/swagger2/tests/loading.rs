@@ -257,7 +257,7 @@ fn an_identifier_error_while_seating_the_entry_names_the_node_as_written() {
 }
 
 #[test]
-fn loader_warnings_come_before_the_conversion_diagnostics() {
+fn conversion_diagnostics_come_before_the_loader_warnings() {
     let (graph, diagnostics) = load(&[(
         "entry.yaml",
         "swagger: '2.0'
@@ -274,18 +274,18 @@ definitions:
         reported(&diagnostics),
         [
             (
-                "OASTS2201",
-                Severity::Warning,
-                "'$self' requires OpenAPI 3.2 and is ignored",
-                Some(ENTRY),
-                Some("/$self"),
-            ),
-            (
                 "OASTS2331",
                 Severity::Warning,
                 "schema type lists ['string', 'integer'], which OpenAPI 3.0 cannot express; the type is dropped",
                 Some(ENTRY),
                 Some("/definitions/A/type"),
+            ),
+            (
+                "OASTS2201",
+                Severity::Warning,
+                "'$self' requires OpenAPI 3.2 and is ignored",
+                Some(ENTRY),
+                Some("/$self"),
             ),
         ]
     );
@@ -372,8 +372,54 @@ paths:
 }
 
 #[test]
-fn a_reference_to_nothing_is_reported_at_the_pointer_it_wrote_and_never_resolves_in_the_converted_tree()
- {
+fn a_load_that_stops_keeps_every_conversion_diagnostic_before_its_error() {
+    let (graph, diagnostics) = load(&[(
+        "entry.yaml",
+        "swagger: '2.0'
+info: {title: t, version: '1'}
+paths:
+  /p:
+    get:
+      parameters:
+        - {name: ids, in: query, type: array, items: {type: string}, collectionFormat: bogus}
+        - {name: f, in: query, type: file}
+        - {name: b, in: body, schema: {}}
+        - $ref: '#/paths/~1p/get/parameters/3'
+      responses: {'200': {description: ok}}
+",
+    )]);
+
+    assert!(graph.is_none());
+    assert_eq!(
+        reported(&diagnostics),
+        [
+            (
+                "OASTS2102",
+                Severity::Error,
+                "parameter.collectionFormat must be csv, ssv, tsv, pipes, or multi",
+                Some(ENTRY),
+                Some("/paths/~1p/get/parameters/0/collectionFormat"),
+            ),
+            (
+                "OASTS2102",
+                Severity::Error,
+                "parameter.type 'file' is allowed only on formData parameters; the parameter is ignored",
+                Some(ENTRY),
+                Some("/paths/~1p/get/parameters/1/type"),
+            ),
+            (
+                "OASTS2006",
+                Severity::Error,
+                "reference cycle passes through a non-schema OpenAPI position",
+                Some(ENTRY),
+                Some("/paths/~1p/get/parameters/3"),
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_reference_to_nothing_is_reported_where_it_points_and_never_resolves_in_the_converted_tree() {
     let (graph, diagnostics) = load(&[(
         "entry.yaml",
         "swagger: '2.0'

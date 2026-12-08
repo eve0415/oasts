@@ -748,11 +748,8 @@ pub fn load_graph_with_host(
     inputs: &mut InputRecorder,
     sink: &mut DiagnosticSink,
 ) -> Option<DocumentGraph> {
-    match GraphBuilder::new(config, source, fetcher, inputs).and_then(GraphBuilder::build) {
-        Ok((graph, warnings)) => {
-            sink.extend(warnings);
-            Some(graph)
-        }
+    match GraphBuilder::new(config, source, fetcher, inputs) {
+        Ok(builder) => builder.build(sink),
         Err(diagnostic) => {
             sink.push(diagnostic);
             None
@@ -975,18 +972,24 @@ impl<'a> GraphBuilder<'a> {
 
     /// Loads the graph, reporting every diagnostic inside a converted document at the 2.0 node it came from.
     ///
-    /// The conversion's own diagnostics carry 2.0 pointers already, so they are appended untranslated.
-    fn build(mut self) -> Result<(DocumentGraph, Vec<Diagnostic>), Diagnostic> {
-        let entry_id = self.load_and_walk().map_err(|mut diagnostic| {
-            self.translate_to_origin(&mut diagnostic);
-            diagnostic
-        })?;
+    /// The conversion's own diagnostics carry 2.0 pointers already, so they are reported first, untranslated, whether the load succeeds or stops.
+    fn build(mut self, sink: &mut DiagnosticSink) -> Option<DocumentGraph> {
+        let entry_id = match self.load_and_walk() {
+            Ok(entry_id) => entry_id,
+            Err(mut diagnostic) => {
+                self.translate_to_origin(&mut diagnostic);
+                sink.extend(self.conversion_diagnostics);
+                sink.push(diagnostic);
+                return None;
+            }
+        };
         self.report_unused_pins();
         let mut warnings = std::mem::take(&mut self.warnings);
         for warning in &mut warnings {
             self.translate_to_origin(warning);
         }
-        warnings.append(&mut self.conversion_diagnostics);
+        sink.extend(std::mem::take(&mut self.conversion_diagnostics));
+        sink.extend(warnings);
         let documents = self
             .documents
             .into_iter()
@@ -996,21 +999,18 @@ impl<'a> GraphBuilder<'a> {
                 Rc::try_unwrap(document).expect("document handles do not escape graph traversal")
             })
             .collect();
-        Ok((
-            DocumentGraph {
-                source: self.source,
-                documents,
-                path_to_id: self.path_to_id,
-                uri_to_id: self.uri_to_id,
-                identifiers: self.identifiers,
-                entry_id,
-                edges: self.edges,
-                workspace_root: self.workspace_root,
-                allow_roots: self.allow_roots,
-                max_ref_depth: self.config.limits.max_ref_depth,
-            },
-            warnings,
-        ))
+        Some(DocumentGraph {
+            source: self.source,
+            documents,
+            path_to_id: self.path_to_id,
+            uri_to_id: self.uri_to_id,
+            identifiers: self.identifiers,
+            entry_id,
+            edges: self.edges,
+            workspace_root: self.workspace_root,
+            allow_roots: self.allow_roots,
+            max_ref_depth: self.config.limits.max_ref_depth,
+        })
     }
 
     /// Loads the entry and walks every reference reachable from it.
