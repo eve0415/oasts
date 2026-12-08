@@ -341,6 +341,8 @@ pub(crate) fn run<'walk>(
     }
     // Moved after every conversion, so converting the document they moved to cannot drop them.
     kept.extend(moved);
+    // The documents of schemas a Swagger 2.0 document reads are rewritten last, from the references the walk followed; converting a Swagger 2.0 document again changes none of them.
+    kept.extend(super::fragment::rewrite(documents, edges, entry));
     keep_first_of_each(&mut kept, 0);
     kept
 }

@@ -5,6 +5,7 @@
 
 mod body;
 pub(crate) mod forward_map;
+mod fragment;
 pub(crate) mod graph_pass;
 mod parameters;
 mod paths;
@@ -49,6 +50,8 @@ pub(crate) const CODE_SWAGGER_TEXT_MEDIA: &str = "OASTS2322";
 pub(crate) const CODE_SWAGGER_TYPE_LIST: &str = "OASTS2331";
 /// A schema whose `items` is a list of schemas.
 pub(crate) const CODE_SWAGGER_TUPLE_ITEMS: &str = "OASTS2332";
+/// A schema of a document of schemas that both a Swagger 2.0 document and an OpenAPI document read, holding a keyword the Swagger 2.0 dialect rewrites.
+pub(crate) const CODE_SWAGGER_SHARED_FRAGMENT: &str = "OASTS2342";
 
 /// The patch version carries no meaning (`3.0.4#versions`); 3.0.4 is the current 3.0 patch.
 const CONVERTED_VERSION: &str = "3.0.4";
@@ -180,6 +183,17 @@ fn merged_repeats(
     kept.into_iter().unzip()
 }
 
+/// What a converter reads.
+#[derive(Clone, Copy, Debug)]
+enum Dialect<'doc> {
+    /// A Swagger 2.0 document, converted whole into an OpenAPI 3.0 tree.
+    Document,
+    /// The schemas of a document of schemas, rewritten where they stand; `shared` as [`Converter::fragment`] takes it.
+    Fragment {
+        shared: &'doc BTreeMap<String, (String, String)>,
+    },
+}
+
 /// The state one conversion builds while it reads the 2.0 tree.
 pub(crate) struct Converter<'doc> {
     /// The Swagger 2.0 root object, read and never changed.
@@ -202,6 +216,8 @@ pub(crate) struct Converter<'doc> {
     rewritten: Vec<(String, String, String)>,
     /// Rows from 2.0 pointer prefixes to where the 3.0 tree holds the same nodes.
     pub(crate) forward: ForwardMap,
+    /// What the tree being converted is.
+    dialect: Dialect<'doc>,
     /// The 2.0 pointers of the body and formData elements of `parameters` lists, which have no image unless an operation keeps them.
     request_body_elements: Vec<String>,
     /// Root parameters written as a `$ref` to a body or formData parameter, which the converter writes no component for, with the 2.0 pointer their chain ends at.
@@ -229,6 +245,7 @@ impl<'doc> Converter<'doc> {
             orphan_body_schemas: BTreeSet::new(),
             rewritten: Vec::new(),
             forward: ForwardMap::default(),
+            dialect: Dialect::Document,
             request_body_elements: Vec::new(),
             root_parameter_aliases: Vec::new(),
         };
@@ -236,6 +253,34 @@ impl<'doc> Converter<'doc> {
         converter.register_request_body_references();
         converter.register_response_references();
         converter
+    }
+
+    /// A converter for the schemas of a document of schemas a Swagger 2.0 document reads, rewritten where they stand.
+    ///
+    /// Such a document has no Swagger 2.0 root, so `root` is empty and nothing reads it: no reference is rewritten, since each names a node of that document where it stands, and none is reported as missing, since the loader resolved each one already.
+    /// A schema `$id` is kept, since the loader registered it when it admitted the document.
+    /// `shared` holds the pointers of the schemas an OpenAPI document reads too, each with the Swagger 2.0 document and the OpenAPI document that reach it.
+    pub(crate) fn fragment(
+        root: &'doc Map<String, Value>,
+        source_id: &'doc str,
+        shared: &'doc BTreeMap<String, (String, String)>,
+    ) -> Self {
+        Self {
+            root,
+            source_id,
+            reverse: PointerMap::default(),
+            diagnostics: Vec::new(),
+            anchors: Vec::new(),
+            construct: None,
+            external: None,
+            reference_prefixes: BTreeMap::new(),
+            orphan_body_schemas: BTreeSet::new(),
+            rewritten: Vec::new(),
+            forward: ForwardMap::default(),
+            dialect: Dialect::Fragment { shared },
+            request_body_elements: Vec::new(),
+            root_parameter_aliases: Vec::new(),
+        }
     }
 
     /// Records a diagnostic at a 2.0 pointer into the user's document; repeats are removed once the conversion ends.
@@ -448,6 +493,7 @@ mod tests {
     mod equivalence;
     mod every_construct;
     mod fixtures;
+    mod fragment;
     mod graph_pass;
     mod loading;
     mod petstore;

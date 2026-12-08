@@ -28,6 +28,9 @@ impl<'doc> Converter<'doc> {
 
     /// Reports a same-document `$ref` whose target the 2.0 document lacks as the loader reports it, at the pointer it names, and says whether it did, so the caller drops the reference: left in place, it would resolve against the converted tree, possibly to another node.
     pub(crate) fn report_missing_target(&mut self, reference: &str) -> bool {
+        if self.is_fragment() {
+            return false;
+        }
         let Some(pointer) = missing_target(self.root, reference) else {
             return false;
         };

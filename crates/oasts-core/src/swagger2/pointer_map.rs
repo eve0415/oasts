@@ -45,6 +45,11 @@ impl PointerMap {
         }
     }
 
+    /// Whether the map holds no entry, so every pointer maps to itself.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     /// Returns the 2.0 pointer for a 3.0 pointer, allocating only when a tail is appended to a moved prefix.
     pub(crate) fn origin<'map>(&'map self, pointer: &'map str) -> Cow<'map, str> {
         let mut end = pointer.len();

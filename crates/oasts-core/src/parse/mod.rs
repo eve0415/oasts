@@ -21,7 +21,7 @@ use crate::ir::{
     is_root_component_pointer,
 };
 use crate::loader::{
-    DocId, DocumentGraph, DocumentOrigin, DynamicResolution, SECURITY_SCHEME_TYPES, append_pointer,
+    DocId, DocumentGraph, DynamicResolution, SECURITY_SCHEME_TYPES, append_pointer,
     append_pointer_index, may_name_security_scheme,
 };
 use crate::media::{admits_form_data, canonical_content_key};
@@ -5774,8 +5774,8 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             .document(doc_id)
             .expect("parser node IDs originate from the document graph");
         let mut source = SourceRef::new(document.source_id.as_str(), pointer);
-        if let DocumentOrigin::Swagger2(origin) = &document.origin {
-            source.origin_pointer = Some(origin.reverse.origin(pointer).into());
+        if let Some(reverse) = document.origin.reverse() {
+            source.origin_pointer = Some(reverse.origin(pointer).into());
         }
         source
     }

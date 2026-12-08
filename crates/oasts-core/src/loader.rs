@@ -227,6 +227,15 @@ pub enum DocumentOrigin {
     OpenApi,
     /// A Swagger 2.0 document, read as the OpenAPI 3.0 tree it converts to.
     Swagger2(Box<Swagger2Origin>),
+    /// A document of schemas a Swagger 2.0 document reads, whose Swagger 2.0 schema keywords were rewritten where they stand.
+    Swagger2Fragment(FragmentOrigin),
+}
+
+/// How a rewritten document of schemas relates to the bytes it came from.
+#[derive(Clone, Debug)]
+pub struct FragmentOrigin {
+    /// Maps each key the rewrite renamed or synthesized to the key it came from, and every other pointer to itself.
+    pub(crate) reverse: Arc<PointerMap>,
 }
 
 /// How a converted Swagger 2.0 document relates to the bytes it came from.
@@ -243,10 +252,19 @@ impl DocumentOrigin {
     ///
     /// A pointer that does not resolve is left as it is, because it is always one the user wrote: the converter rewrites a reference only when its 2.0 target exists, restores it as written when the conversion removed that target, and reports and drops one whose 2.0 target is missing itself.
     fn translate(&self, diagnostic: &mut Diagnostic) {
-        if let Self::Swagger2(origin) = self
+        if let Some(reverse) = self.reverse()
             && diagnostic.code != CODE_POINTER
         {
-            swagger2::translate(diagnostic, &origin.reverse);
+            swagger2::translate(diagnostic, reverse);
+        }
+    }
+
+    /// The map from pointers into the tree as read back to the nodes the user wrote, for a document whose tree differs from its bytes.
+    pub(crate) const fn reverse(&self) -> Option<&Arc<PointerMap>> {
+        match self {
+            Self::OpenApi => None,
+            Self::Swagger2(origin) => Some(&origin.reverse),
+            Self::Swagger2Fragment(origin) => Some(&origin.reverse),
         }
     }
 }
@@ -419,12 +437,9 @@ impl DocumentGraph {
     pub(crate) fn origin_pointers(&self) -> OriginPointers {
         self.documents
             .iter()
-            .filter_map(|document| match &document.origin {
-                DocumentOrigin::Swagger2(origin) => Some((
-                    document.source_id.as_str().into(),
-                    Arc::clone(&origin.reverse),
-                )),
-                DocumentOrigin::OpenApi => None,
+            .filter_map(|document| {
+                let reverse = document.origin.reverse()?;
+                Some((document.source_id.as_str().into(), Arc::clone(reverse)))
             })
             .collect()
     }
@@ -871,7 +886,7 @@ impl WalkContext {
     }
 
     /// Whether an object walked in this context may be a Reference Object, so its `$ref` is followed and its `$ref` and `$id` members are not walked as children.
-    const fn reads_references(self) -> bool {
+    pub(crate) const fn reads_references(self) -> bool {
         !matches!(self, Self::SchemaMap | Self::SchemaArray | Self::Skip)
     }
 }
@@ -1614,7 +1629,11 @@ impl<'a> GraphBuilder<'a> {
             let converted = match (origin, &entry.origin) {
                 (DocumentOrigin::Swagger2(_), _) => ConvertedSide::Document,
                 (_, DocumentOrigin::Swagger2(_)) => ConvertedSide::Entry,
-                (DocumentOrigin::OpenApi, DocumentOrigin::OpenApi) => ConvertedSide::Neither,
+                // No fragment exists before the graph is loaded.
+                (
+                    DocumentOrigin::OpenApi | DocumentOrigin::Swagger2Fragment(_),
+                    DocumentOrigin::OpenApi | DocumentOrigin::Swagger2Fragment(_),
+                ) => ConvertedSide::Neither,
             };
             self.warnings.push(version_mismatch(
                 source_id,
@@ -3666,7 +3685,7 @@ pub(crate) fn array_child_context(context: WalkContext) -> WalkContext {
 }
 
 /// Whether a compile under the entry document's OpenAPI line reads a Media Type Object's `itemSchema` as a schema. It is an OpenAPI 3.2 field, and an earlier document's `itemSchema` is an ordinary value the parser reports and ignores, so its `$id`s and anchors claim nothing.
-fn reads_item_schema(entry_version: Option<OasVersion>) -> bool {
+pub(crate) fn reads_item_schema(entry_version: Option<OasVersion>) -> bool {
     entry_version.is_some_and(|version| version >= OasVersion::V3_2)
 }
 
