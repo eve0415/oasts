@@ -10,12 +10,15 @@ pub(crate) mod pointer_map;
 mod references;
 mod responses;
 mod schema;
+mod security;
+mod servers;
 
 use std::collections::BTreeMap;
 
 use serde_json::{Map, Value};
 
 use crate::diag::{Diagnostic, Severity};
+use crate::loader::append_pointer;
 use pointer_map::{Mode, PointerMap};
 use schema::FileFormat;
 
@@ -129,6 +132,7 @@ impl<'doc> Converter<'doc> {
         let root = self.root;
         let mut document = Map::with_capacity(root.len());
         let mut components: Option<(usize, Map<String, Value>)> = None;
+        let mut servers = false;
         for (key, value) in root {
             match key.as_str() {
                 "swagger" => {
@@ -184,14 +188,37 @@ impl<'doc> Converter<'doc> {
                         Mode::Prefix,
                     );
                 }
+                "securityDefinitions" => {
+                    let position = document.len();
+                    let schemes = self.security_definitions(value);
+                    let (_, section) = components.get_or_insert_with(|| (position, Map::new()));
+                    section.insert("securitySchemes".to_owned(), schemes);
+                    self.reverse.insert(
+                        "/components/securitySchemes".to_owned(),
+                        "/securityDefinitions".to_owned(),
+                        Mode::Prefix,
+                    );
+                }
+                // One `servers` list stands where the first of the three did.
+                "host" | "basePath" | "schemes" => {
+                    if !servers {
+                        servers = true;
+                        document.insert("servers".to_owned(), self.root_servers());
+                        self.reverse.insert(
+                            "/servers".to_owned(),
+                            append_pointer("", key),
+                            Mode::Ancestor,
+                        );
+                    }
+                }
                 // Read by each operation that has a request body or a response schema (M5); not 3.0 fields.
                 "consumes" | "produces" => {}
                 "paths" => {
                     let paths = self.paths(value);
                     document.insert(key.clone(), paths);
                 }
-                // Not a Swagger 2.0 field (`2.0#swagger-object` allows only its fixed fields and `x-` extensions), and the converter writes its own.
-                "components" => {}
+                // Not Swagger 2.0 fields (`2.0#swagger-object` allows only its fixed fields and `x-` extensions), and the converter writes its own.
+                "components" | "servers" => {}
                 _ => {
                     document.insert(key.clone(), value.clone());
                 }
@@ -227,6 +254,7 @@ impl<'doc> Converter<'doc> {
 
 #[cfg(test)]
 mod tests {
+    mod every_construct;
     mod petstore;
 
     use serde_json::{Value, json};

@@ -234,16 +234,15 @@ fn text(value: &Value) -> String {
 }
 
 #[test]
-fn the_petstore_example_converts_to_the_expected_paths_and_components() {
+fn the_petstore_example_converts_to_the_expected_document() {
     let conversion = converted(parsed(PETSTORE));
     let expected = parsed(CONVERTED);
 
-    for key in ["paths", "components"] {
-        assert_eq!(conversion.value[key], expected[key], "{key}");
-        assert_eq!(text(&conversion.value[key]), text(&expected[key]), "{key}");
-    }
+    assert_eq!(conversion.value, expected);
+    assert_eq!(text(&conversion.value), text(&expected));
     assert!(conversion.diagnostics.is_empty());
     let origin = |pointer: &str| conversion.reverse.origin(pointer).into_owned();
+    assert_eq!(origin("/servers"), "/host");
     assert_eq!(
         origin("/paths/~1pets/get/parameters/0/schema"),
         "/paths/~1pets/get/parameters/0"

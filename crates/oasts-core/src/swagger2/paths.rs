@@ -4,6 +4,7 @@ use serde_json::{Map, Value};
 
 use super::Converter;
 use super::parameters::{RequestBodyParameter, is_method};
+use super::pointer_map::Mode;
 use crate::loader::{append_pointer, push_pointer_token};
 
 /// The parameters of one converted operation.
@@ -110,9 +111,19 @@ impl<'doc> Converter<'doc> {
                     let responses = self.responses(operation, pointer, value);
                     converted.insert(key.clone(), responses);
                 }
-                // Not 3.0 Operation fields: the media lists become request body and response `content` keys, and `schemes` become `servers`.
-                // A written `requestBody` is not a 2.0 field either, and the converter writes its own.
-                "consumes" | "produces" | "schemes" | "requestBody" => {}
+                "schemes" => {
+                    if let Some(servers) = self.operation_servers(operation) {
+                        converted.insert("servers".to_owned(), servers);
+                        self.reverse.insert(
+                            append_pointer(pointer, "servers"),
+                            append_pointer(pointer, "schemes"),
+                            Mode::Ancestor,
+                        );
+                    }
+                }
+                // Not 3.0 Operation fields: the media lists become request body and response `content` keys.
+                // A written `requestBody` or `servers` is not a 2.0 field either, and the converter writes its own.
+                "consumes" | "produces" | "requestBody" | "servers" => {}
                 _ => {
                     converted.insert(key.clone(), value.clone());
                 }
