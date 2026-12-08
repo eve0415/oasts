@@ -376,6 +376,36 @@ mod tests {
     }
 
     #[test]
+    fn external_docs_are_copied_wherever_swagger_2_0_allows_them() {
+        let docs = json!({ "description": "More", "url": "https://example.com/docs", "x-k": 1 });
+        let conversion = converted(json!({
+            "swagger": "2.0",
+            "externalDocs": docs.clone(),
+            "tags": [{ "name": "pets", "externalDocs": docs.clone() }],
+            "paths": { "/p": { "get": { "externalDocs": docs.clone(), "responses": {} } } },
+            "definitions": { "A": { "type": "string", "externalDocs": docs.clone() } }
+        }));
+
+        let docs = serde_json::to_string(&docs).expect("serializes");
+        assert_eq!(
+            serde_json::to_string(&conversion.value).expect("serializes"),
+            format!(
+                concat!(
+                    r#"{{"openapi":"3.0.4","externalDocs":{docs},"tags":[{{"name":"pets","externalDocs":{docs}}}],"#,
+                    r#""paths":{{"/p":{{"get":{{"externalDocs":{docs},"responses":{{}}}}}}}},"#,
+                    r#""components":{{"schemas":{{"A":{{"type":"string","externalDocs":{docs}}}}}}}}}"#
+                ),
+                docs = docs
+            )
+        );
+        assert_eq!(
+            conversion.reverse.origin("/externalDocs/url"),
+            "/externalDocs/url"
+        );
+        assert!(conversion.diagnostics.is_empty());
+    }
+
+    #[test]
     fn definitions_become_components_schemas_at_their_position_with_names_kept() {
         let conversion = converted(json!({
             "swagger": "2.0",

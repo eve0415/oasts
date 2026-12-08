@@ -1518,3 +1518,20 @@ fn references_into_form_fields_follow_them_to_the_first_property_that_keeps_thei
         )
     );
 }
+
+#[test]
+fn a_body_on_a_get_operation_is_converted_like_any_other() {
+    let conversion = converted(json!({
+        "swagger": "2.0",
+        "paths": { "/p": { "get": {
+            "parameters": [{ "name": "b", "in": "body", "description": "filter", "schema": { "type": "object" } }],
+            "responses": {}
+        } } }
+    }));
+
+    assert_eq!(
+        text(&conversion.value["paths"]["/p"]["get"]),
+        r#"{"requestBody":{"description":"filter","content":{"application/json":{"schema":{"type":"object"}}}},"responses":{}}"#
+    );
+    assert!(conversion.diagnostics.is_empty());
+}
