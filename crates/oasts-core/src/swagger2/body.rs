@@ -616,6 +616,11 @@ impl<'doc> Converter<'doc> {
             }
             (Some(format), nested.is_some())
         } else {
+            self.check_unused_collection_formats(
+                object,
+                &parameter.origin,
+                CollectionOwner::FormData,
+            );
             (None, false)
         };
         FormField {
@@ -651,7 +656,9 @@ impl<'doc> Converter<'doc> {
             push_pointer_token(&mut property_to, field.name);
             let serialization = self.field_serialization(field, media, form);
             let property = match serialization {
-                FieldSerialization::Caller => caller_serialized(field.parameter.parameter),
+                FieldSerialization::Caller => {
+                    self.caller_serialized(field.parameter.parameter, origin, &property_to)
+                }
                 FieldSerialization::Plain | FieldSerialization::Encoding(..) => {
                     self.field_schema(field.parameter.parameter, origin, &property_to, file)
                 }
@@ -766,24 +773,34 @@ impl<'doc> Converter<'doc> {
         }
         self.schema(&Value::Object(source), from, to, file)
     }
-}
 
-/// The property of a form field the caller serializes: `type: string` where `type` stood, with `description` and the `x-` keys that do not describe the array form.
-fn caller_serialized(parameter: &Map<String, Value>) -> Value {
-    let mut property = Map::with_capacity(parameter.len());
-    for (key, value) in parameter {
-        match key.as_str() {
-            "type" => {
-                property.insert(key.clone(), Value::String("string".to_owned()));
+    /// The property of a form field read at `from` that the caller serializes, written at `to`: `type: string` where `type` stood, `x-nullable: true` as `nullable` (M38), and `description` and the `x-` keys that do not describe the array form.
+    fn caller_serialized(&mut self, parameter: &Map<String, Value>, from: &str, to: &str) -> Value {
+        let mut property = Map::with_capacity(parameter.len());
+        for (key, value) in parameter {
+            match key.as_str() {
+                "type" => {
+                    property.insert(key.clone(), Value::String("string".to_owned()));
+                }
+                "x-nullable" => {
+                    if value.as_bool() == Some(true) {
+                        property.insert("nullable".to_owned(), Value::Bool(true));
+                        self.reverse.insert(
+                            append_pointer(to, "nullable"),
+                            append_pointer(from, "x-nullable"),
+                            Mode::Ancestor,
+                        );
+                    }
+                }
+                "x-example" => {}
+                key if key == "description" || key.starts_with("x-") => {
+                    property.insert(key.to_owned(), value.clone());
+                }
+                _ => {}
             }
-            "x-nullable" | "x-example" => {}
-            key if key == "description" || key.starts_with("x-") => {
-                property.insert(key.to_owned(), value.clone());
-            }
-            _ => {}
         }
+        Value::Object(property)
     }
-    Value::Object(property)
 }
 
 fn string_schema() -> Value {

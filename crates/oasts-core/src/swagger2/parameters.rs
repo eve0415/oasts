@@ -30,6 +30,14 @@ impl Location {
             Self::Header => "header",
         }
     }
+
+    const fn owner(self) -> CollectionOwner {
+        match self {
+            Self::Query => CollectionOwner::Query,
+            Self::Path => CollectionOwner::Path,
+            Self::Header => CollectionOwner::Header,
+        }
+    }
 }
 
 /// The two parameter locations that describe a request body rather than a 3.0 parameter.
@@ -48,7 +56,9 @@ enum Kind<'doc> {
     RequestBody(BodyLocation, &'doc Map<String, Value>),
     /// `type: file` outside formData, which 2.0 forbids (`2.0#parameterType`).
     File,
-    /// An `in` that 2.0 does not define, or a value that is not an object: copied for the parser to report.
+    /// An `in` that 2.0 does not define (`2.0#parameterIn`), such as 3.0's `cookie`, which the 3.0 parser would accept.
+    InvalidLocation(&'doc Map<String, Value>),
+    /// A value that is not an object, or a `$ref` the loader cannot follow: copied for the loader and parser to report.
     Unknown,
 }
 
@@ -59,17 +69,16 @@ fn kind(parameter: &Value) -> Kind<'_> {
     let location = match parameter.get("in").and_then(Value::as_str) {
         Some("body") => return Kind::RequestBody(BodyLocation::Body, parameter),
         Some("formData") => return Kind::RequestBody(BodyLocation::FormData, parameter),
-        Some("query") => Some(Location::Query),
-        Some("path") => Some(Location::Path),
-        Some("header") => Some(Location::Header),
-        _ => None,
+        Some("query") => Location::Query,
+        Some("path") => Location::Path,
+        Some("header") => Location::Header,
+        _ if parameter.contains_key("$ref") => return Kind::Unknown,
+        _ => return Kind::InvalidLocation(parameter),
     };
     if parameter.get("type").and_then(Value::as_str) == Some("file") {
         return Kind::File;
     }
-    location.map_or(Kind::Unknown, |location| {
-        Kind::Converted(location, parameter)
-    })
+    Kind::Converted(location, parameter)
 }
 
 /// A body or formData parameter taken out of a `parameters` list, for the request body built from it.
@@ -287,6 +296,8 @@ impl<'doc> Converter<'doc> {
     }
 
     /// Converts one parameter list element read at `from` and written, if it stays, at `to`.
+    ///
+    /// A `$ref` to a parameter the converter writes elsewhere keeps naming it; a `$ref` to any other parameter is replaced by a converted copy, since its target stays in 2.0 shape.
     fn parameter_element(&mut self, element: &'doc Value, from: &str, to: &str) -> Outcome<'doc> {
         let Some((target, parameter)) = self.resolve_parameter(element) else {
             // A reference to nothing keeps the pointer the user wrote, for the loader to report.
@@ -294,39 +305,74 @@ impl<'doc> Converter<'doc> {
                 .insert(to.to_owned(), from.to_owned(), Mode::Prefix);
             return Outcome::Keep(element.clone());
         };
-        let converted = match (kind(parameter), target) {
-            (Kind::RequestBody(location, parameter), target) => {
+        // A parameter the converter writes elsewhere is reported there; any other is reported once, where it is written.
+        let reported = match &target {
+            Some(target) if self.converted_site(&target.pointer) => None,
+            Some(target) => Some(target.pointer.as_str()),
+            None => Some(from),
+        };
+        let origin = reported.unwrap_or(from).to_owned();
+        let converted = match (kind(parameter), &target) {
+            (Kind::RequestBody(location, parameter), _) => {
                 return Outcome::RequestBody(RequestBodyParameter {
                     location,
                     parameter,
                     pointer: from.to_owned(),
-                    origin: target.unwrap_or_else(|| from.to_owned()),
+                    origin: target
+                        .as_ref()
+                        .map_or_else(|| from.to_owned(), |target| target.pointer.clone()),
                 });
             }
-            // Reported once, where the parameter is written.
-            (Kind::File, Some(_)) => return Outcome::Drop,
-            (Kind::File, None) => {
-                self.push_swagger_diagnostic(
-                    CODE_SHAPE,
-                    Severity::Error,
-                    "parameter.type 'file' is allowed only on formData parameters; the parameter is ignored".to_owned(),
-                    &append_pointer(from, "type"),
-                );
+            (Kind::File, _) => {
+                if let Some(pointer) = reported {
+                    self.push_swagger_diagnostic(
+                        CODE_SHAPE,
+                        Severity::Error,
+                        "parameter.type 'file' is allowed only on formData parameters; the parameter is ignored".to_owned(),
+                        &append_pointer(pointer, "type"),
+                    );
+                }
                 return Outcome::Drop;
             }
-            (Kind::Converted(..) | Kind::Unknown, Some(_)) => self.reference_element(element),
+            (Kind::InvalidLocation(parameter), _) => {
+                if let Some(pointer) = reported {
+                    // A missing `in` has no node of its own, so the parameter carries the report.
+                    let at = if parameter.contains_key("in") {
+                        append_pointer(pointer, "in")
+                    } else {
+                        pointer.to_owned()
+                    };
+                    self.push_swagger_diagnostic(
+                        CODE_SHAPE,
+                        Severity::Error,
+                        "parameter.in must be query, header, path, formData, or body".to_owned(),
+                        &at,
+                    );
+                }
+                return Outcome::Drop;
+            }
+            (Kind::Converted(location, parameter), Some(target))
+                if !self.converted_site(&target.pointer) =>
+            {
+                self.convert_parameter(parameter, location, &target.pointer, to)
+            }
+            (Kind::Converted(..) | Kind::Unknown, Some(target)) => {
+                self.reference_element(element, target)
+            }
             (Kind::Converted(location, parameter), None) => {
                 self.convert_parameter(parameter, location, from, to)
             }
             (Kind::Unknown, None) => parameter.clone(),
         };
-        self.reverse
-            .insert(to.to_owned(), from.to_owned(), Mode::Prefix);
+        self.reverse.insert(to.to_owned(), origin, Mode::Prefix);
         Outcome::Keep(converted)
     }
 
-    /// The parameter an element describes, past every same-document `$ref`, with the escaped 2.0 pointer of the last target when there was one; `None` for a reference to nothing or a reference cycle.
-    fn resolve_parameter(&self, element: &'doc Value) -> Option<(Option<String>, &'doc Value)> {
+    /// The parameter an element describes, past every same-document `$ref`, with the last reference and the escaped 2.0 pointer it names when there was one; `None` for a reference to nothing or a reference cycle.
+    fn resolve_parameter(
+        &self,
+        element: &'doc Value,
+    ) -> Option<(Option<ParameterTarget<'doc>>, &'doc Value)> {
         let mut parameter = element;
         let mut target = None;
         let mut seen = BTreeSet::new();
@@ -336,9 +382,36 @@ impl<'doc> Converter<'doc> {
                 return None;
             }
             parameter = next;
-            target = Some(pointer);
+            target = Some(ParameterTarget { pointer, reference });
         }
         Some((target, parameter))
+    }
+
+    /// Whether the converter writes the parameter at the 2.0 pointer `target` in a place of its own: a root parameter, or an element of a converted `parameters` list.
+    fn converted_site(&self, target: &str) -> bool {
+        let tokens = decoded_tokens(target);
+        let tokens = tokens.iter().map(AsRef::as_ref).collect::<Vec<&str>>();
+        match tokens.as_slice() {
+            ["parameters", _] => self.root.get("parameters").is_some_and(Value::is_object),
+            ["paths", template, rest @ ..] if !template.starts_with("x-") => {
+                let Some(item) = self
+                    .root
+                    .get("paths")
+                    .and_then(|paths| paths.get(*template))
+                else {
+                    return false;
+                };
+                let list = match rest {
+                    ["parameters", _] => item.get("parameters"),
+                    [method, "parameters", _] if is_method(method) => item
+                        .get(*method)
+                        .and_then(|operation| operation.get("parameters")),
+                    _ => None,
+                };
+                list.is_some_and(Value::is_array)
+            }
+            _ => false,
+        }
     }
 
     /// The body and formData entries of a `parameters` list at the 2.0 pointer `pointer`, in list order, read without converting anything.
@@ -360,7 +433,7 @@ impl<'doc> Converter<'doc> {
                 Some(RequestBodyParameter {
                     location,
                     parameter,
-                    origin: target.unwrap_or_else(|| pointer.clone()),
+                    origin: target.map_or_else(|| pointer.clone(), |target| target.pointer),
                     pointer,
                 })
             })
@@ -375,13 +448,15 @@ impl<'doc> Converter<'doc> {
             })
     }
 
-    /// A reference element, its `$ref` rewritten when the node it names directly moved in the 3.0 tree.
-    fn reference_element(&self, element: &Value) -> Value {
+    /// A reference element naming the parameter its chain of `$ref`s ends at, where the 3.0 tree holds it: a chain through other nodes is shortened to its last reference, which the converted tree still resolves.
+    fn reference_element(&self, element: &Value, target: &ParameterTarget<'_>) -> Value {
         let mut element = element.clone();
+        let rewritten = self
+            .parameter_reference(target.reference, &target.pointer)
+            .unwrap_or_else(|| target.reference.to_owned());
         if let Value::Object(object) = &mut element
             && let Some(Value::String(reference)) = object.get_mut("$ref")
-            && let Some((target, _)) = self.local_reference(reference)
-            && let Some(rewritten) = self.parameter_reference(reference, &target)
+            && *reference != rewritten
         {
             *reference = rewritten;
         }
@@ -393,12 +468,7 @@ impl<'doc> Converter<'doc> {
     /// `#/parameters/X` becomes `#/components/parameters/X`; a reference into a converted `parameters` list follows the element to its 3.0 index.
     /// Only the reference itself is rewritten: a reference to a node inside a parameter stays as written, since the parameter's keywords moved into its `schema`.
     fn parameter_reference(&self, reference: &str, target: &str) -> Option<String> {
-        // The target resolved already, so every token unescapes.
-        let tokens = target
-            .strip_prefix('/')?
-            .split('/')
-            .map(|token| unescape_pointer_token_borrowed(token).unwrap_or(Cow::Borrowed(token)))
-            .collect::<Vec<_>>();
+        let tokens = decoded_tokens(target);
         let tokens = tokens.iter().map(AsRef::as_ref).collect::<Vec<&str>>();
         let (list, index) = match tokens.as_slice() {
             ["parameters", _] => {
@@ -472,8 +542,12 @@ impl<'doc> Converter<'doc> {
         from: &str,
         to: &str,
     ) -> Value {
-        let serialization = (parameter.get("type").and_then(Value::as_str) == Some("array"))
-            .then(|| self.serialization(parameter, location, from));
+        let serialization = if parameter.get("type").and_then(Value::as_str) == Some("array") {
+            Some(self.serialization(parameter, location, from))
+        } else {
+            self.check_unused_collection_formats(parameter, from, location.owner());
+            None
+        };
         let schema_to = if serialization == Some(Serialization::Content) {
             let content = append_pointer(to, "content");
             self.reverse
@@ -592,12 +666,7 @@ impl<'doc> Converter<'doc> {
         location: Location,
         from: &str,
     ) -> Serialization {
-        let owner = match location {
-            Location::Query => CollectionOwner::Query,
-            Location::Path => CollectionOwner::Path,
-            Location::Header => CollectionOwner::Header,
-        };
-        let format = self.collection_format(parameter, from, owner);
+        let format = self.collection_format(parameter, from, location.owner());
         let nested = self
             .nested_collection_format(parameter, from)
             .map(|(pointer, _)| pointer);
@@ -672,7 +741,7 @@ impl<'doc> Converter<'doc> {
         })
     }
 
-    /// The 2.0 pointer and value of the first `collectionFormat` an array Items Object nested in `parameter` declares (M18), after checking each such value; one on an Items Object that is not an array means nothing and is dropped silently, as on a parameter (M20).
+    /// The 2.0 pointer and value of the first `collectionFormat` an array Items Object nested in `parameter` declares (M18), after checking every nested value; one on an Items Object that is not an array means nothing and is dropped, as on a parameter (M20), once checked.
     pub(crate) fn nested_collection_format(
         &mut self,
         parameter: &Map<String, Value>,
@@ -682,17 +751,51 @@ impl<'doc> Converter<'doc> {
         let mut pointer = append_pointer(from, "items");
         let mut level = parameter.get("items");
         while let Some(Value::Object(items)) = level {
-            if items.contains_key("collectionFormat")
-                && items.get("type").and_then(Value::as_str) == Some("array")
-            {
+            if items.contains_key("collectionFormat") {
                 let format = self.collection_format(items, &pointer, CollectionOwner::Items);
-                first.get_or_insert_with(|| (append_pointer(&pointer, "collectionFormat"), format));
+                if items.get("type").and_then(Value::as_str) == Some("array") {
+                    first.get_or_insert_with(|| {
+                        (append_pointer(&pointer, "collectionFormat"), format)
+                    });
+                }
             }
             push_pointer_token(&mut pointer, "items");
             level = items.get("items");
         }
         first
     }
+
+    /// Checks the `collectionFormat` of an object that is not an array and of its Items Objects: the value means nothing there (M20), so it is dropped, but one its owner may not take is still invalid 2.0 (M19).
+    pub(crate) fn check_unused_collection_formats(
+        &mut self,
+        object: &Map<String, Value>,
+        pointer: &str,
+        owner: CollectionOwner,
+    ) {
+        if object.contains_key("collectionFormat") {
+            self.collection_format(object, pointer, owner);
+        }
+        self.nested_collection_format(object, pointer);
+    }
+}
+
+/// The node a parameter list element's `$ref` chain ends at.
+#[derive(Debug)]
+struct ParameterTarget<'doc> {
+    /// The escaped, percent-decoded 2.0 pointer of the target.
+    pointer: String,
+    /// The last `$ref` of the chain, as written.
+    reference: &'doc str,
+}
+
+/// The unescaped tokens of a pointer that resolved already, so every token unescapes.
+fn decoded_tokens(pointer: &str) -> Vec<Cow<'_, str>> {
+    pointer
+        .strip_prefix('/')
+        .into_iter()
+        .flat_map(|tokens| tokens.split('/'))
+        .map(|token| unescape_pointer_token_borrowed(token).unwrap_or(Cow::Borrowed(token)))
+        .collect()
 }
 
 /// The `(name, in)` pair that identifies a parameter for the path-level merge (`2.0#pathItemParameters`).
@@ -1168,34 +1271,73 @@ mod tests {
     }
 
     #[test]
-    fn a_collection_format_on_items_that_are_not_an_array_is_dropped_silently() {
-        let conversion = operation(json!([{
-            "name": "v", "in": "query", "type": "array",
-            "items": { "type": "string", "collectionFormat": "multi" }
-        }]));
+    fn a_collection_format_on_items_that_are_not_an_array_is_dropped_and_an_invalid_one_reported() {
+        let conversion = operation(json!([
+            {
+                "name": "v", "in": "query", "type": "array",
+                "items": { "type": "string", "collectionFormat": "multi" }
+            },
+            {
+                "name": "w", "in": "query", "type": "array",
+                "items": { "type": "string", "collectionFormat": "ssv" }
+            }
+        ]));
 
         assert_eq!(
             listed(&conversion),
-            r#"[{"name":"v","in":"query","schema":{"type":"array","items":{"type":"string"}},"style":"form","explode":false}]"#
+            concat!(
+                r#"[{"name":"v","in":"query","schema":{"type":"array","items":{"type":"string"}},"style":"form","explode":false},"#,
+                r#"{"name":"w","in":"query","schema":{"type":"array","items":{"type":"string"}},"style":"form","explode":false}]"#
+            )
         );
-        assert!(conversion.diagnostics.is_empty());
+        assert_eq!(
+            diagnostics(&conversion),
+            vec![(
+                "OASTS2102",
+                Severity::Error,
+                "items.collectionFormat must be csv, ssv, tsv, or pipes",
+                SOURCE,
+                "/paths/~1p/get/parameters/0/items/collectionFormat"
+            )]
+        );
     }
 
     #[test]
-    fn a_collection_format_on_a_parameter_that_is_not_an_array_is_dropped_silently() {
+    fn a_collection_format_on_a_parameter_that_is_not_an_array_is_dropped_and_an_invalid_one_reported()
+     {
         let conversion = operation(json!([
             { "name": "s", "in": "query", "type": "string", "collectionFormat": "pipe" },
-            { "name": "t", "in": "path", "required": true, "type": "integer", "collectionFormat": "tsv" }
+            { "name": "t", "in": "path", "required": true, "type": "integer", "collectionFormat": "tsv" },
+            { "name": "u", "in": "header", "type": "string", "collectionFormat": "multi" }
         ]));
 
         assert_eq!(
             listed(&conversion),
             concat!(
                 r#"[{"name":"s","in":"query","schema":{"type":"string"}},"#,
-                r#"{"name":"t","in":"path","required":true,"schema":{"type":"integer"}}]"#
+                r#"{"name":"t","in":"path","required":true,"schema":{"type":"integer"}},"#,
+                r#"{"name":"u","in":"header","schema":{"type":"string"}}]"#
             )
         );
-        assert!(conversion.diagnostics.is_empty());
+        assert_eq!(
+            diagnostics(&conversion),
+            vec![
+                (
+                    "OASTS2102",
+                    Severity::Error,
+                    "parameter.collectionFormat must be csv, ssv, tsv, pipes, or multi",
+                    SOURCE,
+                    "/paths/~1p/get/parameters/0/collectionFormat"
+                ),
+                (
+                    "OASTS2102",
+                    Severity::Error,
+                    "parameter.collectionFormat must be csv, ssv, tsv, or pipes",
+                    SOURCE,
+                    "/paths/~1p/get/parameters/2/collectionFormat"
+                ),
+            ]
+        );
     }
 
     #[test]
@@ -1228,26 +1370,100 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_location_or_a_value_that_is_not_an_object_is_copied_as_written() {
-        let conversion = operation(json!([
-            { "name": "c", "in": "cookie", "type": "string", "x-example": "kept" },
-            "not a parameter",
-            { "name": "f", "in": "cookie", "type": "file" }
-        ]));
+    fn a_location_2_0_does_not_define_drops_the_parameter_and_later_indices_shift() {
+        let document = json!({
+            "swagger": "2.0",
+            "paths": { "/p": { "get": { "parameters": [
+                { "name": "c", "in": "cookie", "type": "string", "x-example": "kept" },
+                "not a parameter",
+                { "name": "f", "in": "cookie", "type": "file" },
+                { "name": "n", "type": "string" },
+                { "$ref": 5 },
+                { "name": "q", "in": "query", "type": "string" }
+            ] } } }
+        });
+        let conversion = converted(document);
 
         assert_eq!(
             listed(&conversion),
-            r#"[{"name":"c","in":"cookie","type":"string","x-example":"kept"},"not a parameter"]"#
+            concat!(
+                r#"["not a parameter",{"$ref":5},"#,
+                r#"{"name":"q","in":"query","schema":{"type":"string"}}]"#
+            )
         );
         assert_eq!(
+            conversion.reverse.origin(&format!("{LIST}/2/schema/type")),
+            format!("{LIST}/5/type")
+        );
+        let message = "parameter.in must be query, header, path, formData, or body";
+        assert_eq!(
             diagnostics(&conversion),
-            vec![(
-                "OASTS2102",
-                Severity::Error,
-                "parameter.type 'file' is allowed only on formData parameters; the parameter is ignored",
-                SOURCE,
-                "/paths/~1p/get/parameters/2/type"
-            )]
+            vec![
+                (
+                    "OASTS2102",
+                    Severity::Error,
+                    message,
+                    SOURCE,
+                    "/paths/~1p/get/parameters/0/in"
+                ),
+                (
+                    "OASTS2102",
+                    Severity::Error,
+                    message,
+                    SOURCE,
+                    "/paths/~1p/get/parameters/2/in"
+                ),
+                (
+                    "OASTS2102",
+                    Severity::Error,
+                    message,
+                    SOURCE,
+                    "/paths/~1p/get/parameters/3"
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_reference_past_a_dropped_location_follows_the_shifted_index() {
+        let conversion = converted(json!({
+            "swagger": "2.0",
+            "paths": {
+                "/a": { "get": { "parameters": [
+                    { "name": "c", "in": "cookie", "type": "string" },
+                    { "name": "q", "in": "query", "type": "string" }
+                ] } },
+                "/b": { "get": { "parameters": [
+                    { "$ref": "#/paths/~1a/get/parameters/1" },
+                    { "$ref": "#/paths/~1a/get/parameters/0" }
+                ] } }
+            },
+            "parameters": { "cookie": { "name": "c", "in": "cookie", "type": "string" } }
+        }));
+
+        assert_eq!(
+            text(&conversion.value["paths"]["/b"]["get"]["parameters"]),
+            r##"[{"$ref":"#/paths/~1a/get/parameters/0"}]"##
+        );
+        assert_eq!(conversion.value.get("components"), None);
+        assert_eq!(
+            diagnostics(&conversion),
+            vec![
+                (
+                    "OASTS2102",
+                    Severity::Error,
+                    "parameter.in must be query, header, path, formData, or body",
+                    SOURCE,
+                    "/paths/~1a/get/parameters/0/in"
+                ),
+                (
+                    "OASTS2102",
+                    Severity::Error,
+                    "parameter.in must be query, header, path, formData, or body",
+                    SOURCE,
+                    "/parameters/cookie/in"
+                ),
+            ]
         );
     }
 
@@ -1581,12 +1797,12 @@ mod tests {
             concat!(
                 r##"[{"$ref":"#/paths/~1a/get/parameters/0"},"##,
                 r##"{"$ref":"#/paths/~1a/parameters/0"},"##,
-                r##"{"$ref":"#/paths/~1b/get/parameters/0"},"##,
-                r##"{"$ref":"#/paths/~1a/get/parameters/1"},"##,
+                r##"{"$ref":"#/paths/~1a/get/parameters/0"},"##,
+                r##"{"$ref":"#/components/parameters/limit"},"##,
                 r##"{"$ref":"#/paths/~1a/get/parameters/0"},"##,
                 r##"{"$ref":"#/paths/~1100%25/get/parameters/0"},"##,
                 r##"{"$ref":"#/paths/~1a/get/parameters/1/type"},"##,
-                r##"{"$ref":"#/paths/~1c/x-shared/0"},"##,
+                r##"{"name":"x","in":"query","schema":{"type":"string"}},"##,
                 r##"{"$ref":"#/paths/~1c/get/parameters/0"}]"##
             )
         );
@@ -1622,23 +1838,96 @@ mod tests {
     }
 
     #[test]
-    fn a_reference_outside_root_parameters_and_paths_lists_is_kept_as_written() {
+    fn a_reference_outside_root_parameters_and_paths_lists_becomes_a_converted_copy() {
         let conversion = converted(json!({
             "swagger": "2.0",
-            "x-shared": { "limit": { "name": "limit", "in": "query", "type": "integer" } },
+            "x-shared": {
+                "limit": { "name": "limit", "in": "query", "type": "array", "items": { "type": "integer" }, "x-example": [1] },
+                "upload": { "name": "upload", "in": "header", "type": "file" },
+                "cookie": { "name": "c", "in": "cookie", "type": "string" }
+            },
             "paths": {
-                "x-group": [{ "name": "g", "in": "query", "type": "string" }],
+                "x-group": [{ "name": "g", "in": "header", "type": "string" }],
                 "/p": { "get": { "parameters": [
                     { "$ref": "#/x-shared/limit" },
+                    { "$ref": "#/x-shared/upload" },
+                    { "$ref": "#/x-shared/cookie" },
                     { "$ref": "#/paths/x-group/0" }
+                ] } },
+                "/q": { "get": { "parameters": [
+                    { "$ref": "#/x-shared/upload" },
+                    { "$ref": "#/x-shared/limit" }
                 ] } }
             }
         }));
 
         assert_eq!(
             listed(&conversion),
-            r##"[{"$ref":"#/x-shared/limit"},{"$ref":"#/paths/x-group/0"}]"##
+            concat!(
+                r#"[{"name":"limit","in":"query","schema":{"type":"array","items":{"type":"integer"}},"example":[1],"style":"form","explode":false},"#,
+                r#"{"name":"g","in":"header","schema":{"type":"string"}}]"#
+            )
         );
+        assert_eq!(
+            text(&conversion.value["paths"]["/q"]["get"]["parameters"]),
+            r#"[{"name":"limit","in":"query","schema":{"type":"array","items":{"type":"integer"}},"example":[1],"style":"form","explode":false}]"#
+        );
+        let origin = |pointer: &str| conversion.reverse.origin(pointer).into_owned();
+        assert_eq!(origin(&format!("{LIST}/0")), "/x-shared/limit");
+        assert_eq!(
+            origin(&format!("{LIST}/0/schema/items/type")),
+            "/x-shared/limit/items/type"
+        );
+        assert_eq!(
+            origin(&format!("{LIST}/0/example")),
+            "/x-shared/limit/x-example"
+        );
+        assert_eq!(origin(&format!("{LIST}/0/style")), "/x-shared/limit");
+        assert_eq!(origin(&format!("{LIST}/1/name")), "/paths/x-group/0/name");
+        assert_eq!(origin("/paths/~1q/get/parameters/0"), "/x-shared/limit");
+        assert_eq!(
+            diagnostics(&conversion),
+            vec![
+                (
+                    "OASTS2102",
+                    Severity::Error,
+                    "parameter.type 'file' is allowed only on formData parameters; the parameter is ignored",
+                    SOURCE,
+                    "/x-shared/upload/type"
+                ),
+                (
+                    "OASTS2102",
+                    Severity::Error,
+                    "parameter.in must be query, header, path, formData, or body",
+                    SOURCE,
+                    "/x-shared/cookie/in"
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_reference_chain_names_the_parameter_it_ends_at() {
+        let conversion = converted(json!({
+            "swagger": "2.0",
+            "x-alias": { "$ref": "#/parameters/limit" },
+            "x-kept": { "$ref": "#/paths/~1q/get/parameters/0" },
+            "paths": {
+                "/p": { "get": { "parameters": [{ "$ref": "#/x-alias" }, { "$ref": "#/x-kept" }] } },
+                "/q": { "get": { "parameters": [{ "name": "q", "in": "query", "type": "string" }] } }
+            },
+            "parameters": { "limit": { "name": "limit", "in": "query", "type": "integer" } }
+        }));
+
+        assert_eq!(
+            listed(&conversion),
+            r##"[{"$ref":"#/components/parameters/limit"},{"$ref":"#/paths/~1q/get/parameters/0"}]"##
+        );
+        assert_eq!(
+            conversion.reverse.origin(&format!("{LIST}/0")),
+            format!("{LIST}/0")
+        );
+        assert!(conversion.diagnostics.is_empty());
     }
 
     #[test]

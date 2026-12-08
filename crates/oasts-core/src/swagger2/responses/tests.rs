@@ -539,6 +539,31 @@ fn an_invalid_header_collection_format_is_reported_and_read_as_csv() {
 }
 
 #[test]
+fn a_header_that_is_not_an_array_drops_its_collection_format_and_reports_an_invalid_one() {
+    let conversion = get(
+        None,
+        json!({ "200": { "description": "ok", "headers": {
+            "X-Multi": { "type": "string", "collectionFormat": "multi" },
+            "X-Ssv": { "type": "integer", "collectionFormat": "ssv" }
+        } } }),
+    );
+
+    assert_eq!(
+        text(&conversion.value["paths"]["/p"]["get"]["responses"]["200"]["headers"]),
+        r#"{"X-Multi":{"schema":{"type":"string"}},"X-Ssv":{"schema":{"type":"integer"}}}"#
+    );
+    assert_eq!(
+        diagnostics(&conversion),
+        vec![(
+            "OASTS2102",
+            Severity::Error,
+            "header.collectionFormat must be csv, ssv, tsv, or pipes".to_owned(),
+            "/paths/~1p/get/responses/200/headers/X-Multi/collectionFormat"
+        )]
+    );
+}
+
+#[test]
 fn responses_keep_extensions_and_default_and_copy_what_is_not_a_response() {
     let conversion = get(
         None,

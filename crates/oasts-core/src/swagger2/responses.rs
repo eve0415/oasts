@@ -334,8 +334,12 @@ impl<'doc> Converter<'doc> {
         let Value::Object(header) = header else {
             return header.clone();
         };
-        let caller_serialized = header.get("type").and_then(Value::as_str) == Some("array")
-            && self.header_serialized_by_caller(name, header, from);
+        let caller_serialized = if header.get("type").and_then(Value::as_str) == Some("array") {
+            self.header_serialized_by_caller(name, header, from)
+        } else {
+            self.check_unused_collection_formats(header, from, CollectionOwner::ResponseHeader);
+            false
+        };
         let schema_to = if caller_serialized {
             let content = append_pointer(to, "content");
             self.reverse

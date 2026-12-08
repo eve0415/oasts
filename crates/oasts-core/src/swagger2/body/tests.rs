@@ -699,6 +699,42 @@ fn consumes_without_form_media_falls_back_with_a_warning() {
 }
 
 #[test]
+fn a_form_field_that_is_not_an_array_drops_its_collection_format_and_reports_an_invalid_one() {
+    let conversion = post(
+        None,
+        json!([
+            { "name": "g", "in": "formData", "type": "string", "collectionFormat": "pipe" },
+            { "name": "h", "in": "formData", "type": "integer", "collectionFormat": "multi", "items": { "type": "string", "collectionFormat": "multi" } }
+        ]),
+    );
+
+    assert_eq!(
+        request_body(&conversion),
+        concat!(
+            r#"{"content":{"application/x-www-form-urlencoded":{"schema":{"type":"object","properties":{"#,
+            r#""g":{"type":"string"},"h":{"type":"integer","items":{"type":"string"}}}}}}}"#
+        )
+    );
+    assert_eq!(
+        diagnostics(&conversion),
+        vec![
+            (
+                "OASTS2102",
+                Severity::Error,
+                "parameter.collectionFormat must be csv, ssv, tsv, pipes, or multi".to_owned(),
+                "/paths/~1p/post/parameters/0/collectionFormat"
+            ),
+            (
+                "OASTS2102",
+                Severity::Error,
+                "items.collectionFormat must be csv, ssv, tsv, or pipes".to_owned(),
+                "/paths/~1p/post/parameters/1/items/collectionFormat"
+            ),
+        ]
+    );
+}
+
+#[test]
 fn urlencoded_collection_formats_become_encoding_styles() {
     let field = |name: &str, format: Option<&str>| {
         let mut field = json!({ "name": name, "in": "formData", "type": "array", "items": { "type": "string" } });
@@ -716,7 +752,7 @@ fn urlencoded_collection_formats_become_encoding_styles() {
             field("d", Some("ssv")),
             field("e", Some("pipes")),
             field("f", Some("tsv")),
-            { "name": "g", "in": "formData", "type": "string", "collectionFormat": "pipe" }
+            { "name": "g", "in": "formData", "type": "string", "collectionFormat": "pipes" }
         ]),
     );
     let array = r#"{"type":"array","items":{"type":"string"}}"#;
@@ -777,8 +813,14 @@ fn multipart_repeats_multi_parts_and_turns_other_arrays_into_strings() {
         request_body(&conversion),
         concat!(
             r#"{"content":{"multipart/form-data":{"schema":{"type":"object","properties":{"#,
-            r#""m":{"type":"array","items":{"type":"string"}},"s":{"description":"d","type":"string","x-k":1},"n":{"type":"string"}}}}}}"#
+            r#""m":{"type":"array","items":{"type":"string"}},"s":{"description":"d","type":"string","x-k":1,"nullable":true},"n":{"type":"string"}}}}}}"#
         )
+    );
+    assert_eq!(
+        conversion.reverse.origin(
+            "/paths/~1p/post/requestBody/content/multipart~1form-data/schema/properties/s/nullable"
+        ),
+        "/paths/~1p/post/parameters/1/x-nullable"
     );
     assert_eq!(
         diagnostics(&conversion),
