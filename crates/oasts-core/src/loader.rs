@@ -3300,7 +3300,7 @@ fn pointer_or_anchor(
         })
 }
 
-fn percent_decode(value: &str) -> Result<String, String> {
+pub(crate) fn percent_decode(value: &str) -> Result<String, String> {
     let bytes = value.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -3333,7 +3333,7 @@ const fn hex_value(byte: u8) -> Option<u8> {
     }
 }
 
-fn evaluate_pointer<'a>(value: &'a Value, pointer: &str) -> Result<&'a Value, String> {
+pub(crate) fn evaluate_pointer<'a>(value: &'a Value, pointer: &str) -> Result<&'a Value, String> {
     validate_pointer(pointer)?;
     evaluate_pointer_trusted(value, pointer)
 }
@@ -3397,7 +3397,7 @@ fn unescape_pointer_token(token: &str) -> Result<String, String> {
 /// Decodes a single JSON Pointer token, borrowing the input unchanged when it
 /// holds no `~` escape so the walk pays no allocation for the common token; only
 /// a genuinely escaped token allocates to expand `~0`/`~1`.
-fn unescape_pointer_token_borrowed(token: &str) -> Result<Cow<'_, str>, String> {
+pub(crate) fn unescape_pointer_token_borrowed(token: &str) -> Result<Cow<'_, str>, String> {
     if !token.contains('~') {
         return Ok(Cow::Borrowed(token));
     }
@@ -3424,7 +3424,7 @@ pub(crate) fn append_pointer(pointer: &str, token: &str) -> String {
     result
 }
 
-fn push_pointer_token(pointer: &mut String, token: &str) {
+pub(crate) fn push_pointer_token(pointer: &mut String, token: &str) {
     pointer.push('/');
     for character in token.chars() {
         match character {
@@ -3435,7 +3435,7 @@ fn push_pointer_token(pointer: &mut String, token: &str) {
     }
 }
 
-fn push_pointer_index(pointer: &mut String, index: usize) {
+pub(crate) fn push_pointer_index(pointer: &mut String, index: usize) {
     push_pointer_token(pointer, index.format_into(&mut NumBuffer::new()));
 }
 
