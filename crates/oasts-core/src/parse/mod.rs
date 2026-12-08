@@ -96,6 +96,8 @@ const CODE_DYNAMIC_SCOPE: &str = "OASTS2216";
 /// out of tag resolution — diagnosed rather than dropped silently so a malformed entry is no
 /// quieter than a dangling one.
 const CODE_MAPPING_VALUE_SHAPE: &str = "OASTS2221";
+/// A `discriminator` on a schema with neither `oneOf` nor `anyOf`, such as a parent that other schemas extend through `allOf`. Valid input, but a discriminator is read only beside a union, so none is generated for it.
+const CODE_DISCRIMINATOR_IGNORED: &str = "OASTS2222";
 const CODE_LINK_TARGET: &str = "OASTS3204";
 const CODE_SECURITY_FLOWS_SHAPE: &str = "OASTS5406";
 
@@ -3999,6 +4001,19 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
                 "schema must be an object or a boolean schema (OpenAPI 3.1 or later)",
             );
         };
+        // Checked before any dispatch below, since the `$ref`, `allOf`, dynamic-reference, tuple and
+        // typed paths all return without reading the discriminator.
+        if object.get("discriminator").is_some_and(Value::is_object)
+            && !object.contains_key("oneOf")
+            && !object.contains_key("anyOf")
+        {
+            self.sink.push(self.warning_diagnostic(
+                CODE_DISCRIMINATOR_IGNORED,
+                node.doc_id,
+                &append_pointer(&node.pointer, "discriminator"),
+                "'discriminator' without 'oneOf' or 'anyOf' is valid but generates no union; schemas extending this one through 'allOf' stay intersections and the discriminator is ignored",
+            ));
+        }
         if self.version < OasVersion::V3_2
             && object
                 .get("xml")
@@ -12665,6 +12680,163 @@ mod tests {
                 .map(|(tag, target)| (tag.as_str(), target.value.as_str()))
                 .collect::<Vec<_>>(),
             [("cat", "Cat")]
+        );
+    }
+
+    /// A discriminator is read only beside `oneOf` or `anyOf`, and every other dispatch path drops
+    /// it, so the drop is reported rather than left silent.
+    #[test]
+    fn a_discriminator_without_a_union_warns_in_every_version() {
+        let warnings = |version: &str, schemas: Value| {
+            let (_temp, _ir, sink) = parse_value(&json!({
+                "openapi": version,
+                "paths": {},
+                "components": { "schemas": schemas }
+            }));
+            sink.as_slice()
+                .iter()
+                .filter(|diagnostic| diagnostic.code == "OASTS2222")
+                .map(|diagnostic| {
+                    (
+                        diagnostic.severity,
+                        diagnostic.json_pointer.as_deref().map(str::to_owned),
+                        diagnostic.message.to_string(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let warned = |pointer: &str| {
+            vec![(
+                Severity::Warning,
+                Some(pointer.to_owned()),
+                "'discriminator' without 'oneOf' or 'anyOf' is valid but generates no union; schemas extending this one through 'allOf' stay intersections and the discriminator is ignored"
+                    .to_owned(),
+            )]
+        };
+        let discriminator = json!({ "propertyName": "kind" });
+        let cat = json!({ "$ref": "#/components/schemas/Cat" });
+        let pet_pointer = "/components/schemas/Pet/discriminator";
+        let silent = json!([
+            { "oneOf": [cat], "discriminator": discriminator },
+            { "anyOf": [cat], "discriminator": discriminator },
+            { "oneOf": [cat], "anyOf": [cat], "discriminator": discriminator },
+            { "allOf": [cat], "oneOf": [cat], "discriminator": discriminator },
+            { "allOf": [cat], "anyOf": [cat], "discriminator": discriminator },
+            { "type": "object", "properties": { "discriminator": { "type": "string" } } }
+        ]);
+        let warning_shapes = json!([
+            { "type": "object", "discriminator": discriminator },
+            { "allOf": [cat], "discriminator": discriminator },
+            { "$ref": "#/components/schemas/Cat", "discriminator": discriminator },
+            { "allOf": [cat], "type": "object", "discriminator": discriminator },
+            { "not": {}, "discriminator": discriminator },
+            { "if": {}, "discriminator": discriminator }
+        ]);
+        for version in ["3.0.3", "3.1.0", "3.2.0"] {
+            for shape in warning_shapes.as_array().expect("shape list") {
+                assert_eq!(
+                    warnings(
+                        version,
+                        json!({ "Pet": shape, "Cat": { "type": "object" } })
+                    ),
+                    warned(pet_pointer),
+                    "{version} {shape}"
+                );
+            }
+            for shape in silent.as_array().expect("shape list") {
+                assert_eq!(
+                    warnings(
+                        version,
+                        json!({ "Pet": shape, "Cat": { "type": "object" } })
+                    ),
+                    [],
+                    "{version} {shape}"
+                );
+            }
+            assert_eq!(
+                warnings(
+                    version,
+                    json!({ "Holder": { "type": "object", "properties": {
+                        "pet": { "type": "object", "discriminator": discriminator }
+                    } } })
+                ),
+                warned("/components/schemas/Holder/properties/pet/discriminator"),
+                "{version}"
+            );
+        }
+        for version in ["3.1.0", "3.2.0"] {
+            for shape in [
+                json!({ "prefixItems": [{ "type": "string" }], "discriminator": discriminator }),
+                json!({ "$recursiveRef": "#", "discriminator": discriminator }),
+            ] {
+                assert_eq!(
+                    warnings(version, json!({ "Pet": shape })),
+                    warned(pet_pointer),
+                    "{version} {shape}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_discriminator_that_is_not_an_object_without_a_union_does_not_warn() {
+        for version in ["3.0.3", "3.1.0", "3.2.0"] {
+            for discriminator in [json!("kind"), Value::Null] {
+                let (_temp, _ir, sink) = parse_value(&json!({
+                    "openapi": version,
+                    "paths": {},
+                    "components": { "schemas": {
+                        "Pet": { "type": "object", "discriminator": discriminator }
+                    } }
+                }));
+                assert!(
+                    sink.as_slice().is_empty(),
+                    "{version} {discriminator}: {:?}",
+                    sink.as_slice()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_discriminator_without_a_union_is_blamed_on_the_document_that_wrote_it() {
+        let entry = json!({
+            "openapi": "3.1.0",
+            "info": { "title": "t", "version": "1" },
+            "paths": {},
+            "components": { "schemas": {
+                "Ext": { "$ref": "lib.json#/components/schemas/Pet" }
+            } }
+        });
+        let library = json!({
+            "openapi": "3.1.0",
+            "info": { "title": "lib", "version": "1" },
+            "components": { "schemas": {
+                "Pet": { "type": "object", "discriminator": { "propertyName": "kind" } }
+            } }
+        });
+        let (_temp, _ir, sink) = parse_documents(&[("openapi.json", entry), ("lib.json", library)]);
+        let sites = sink
+            .as_slice()
+            .iter()
+            .filter(|diagnostic| diagnostic.code == "OASTS2222")
+            .map(|diagnostic| {
+                (
+                    diagnostic
+                        .source_id
+                        .as_deref()
+                        .and_then(|id| id.rsplit('/').next())
+                        .map(str::to_owned),
+                    diagnostic.json_pointer.as_deref().map(str::to_owned),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            sites,
+            [(
+                Some("lib.json".to_owned()),
+                Some("/components/schemas/Pet/discriminator".to_owned())
+            )]
         );
     }
 
