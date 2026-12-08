@@ -805,3 +805,33 @@ fn references_into_a_response_schema_follow_it_to_the_first_media_that_keeps_it(
         )
     );
 }
+
+#[test]
+fn a_response_schema_of_any_value_or_string_enum_keeps_its_text_media() {
+    let conversion = get(
+        Some(json!(["application/json", "text/plain"])),
+        json!({
+            "200": { "description": "ok", "schema": {} },
+            "201": { "description": "ok", "schema": { "enum": ["a"] } },
+            "202": { "description": "ok", "schema": { "enum": [1] } }
+        }),
+    );
+
+    assert_eq!(
+        responses(&conversion),
+        concat!(
+            r#"{"200":{"description":"ok","content":{"application/json":{"schema":{}},"text/plain":{"schema":{}}}},"#,
+            r#""201":{"description":"ok","content":{"application/json":{"schema":{"enum":["a"]}},"text/plain":{"schema":{"enum":["a"]}}}},"#,
+            r#""202":{"description":"ok","content":{"application/json":{"schema":{"enum":[1]}},"text/plain":{"schema":{"type":"string"}}}}}"#
+        )
+    );
+    assert_eq!(
+        diagnostics(&conversion),
+        vec![(
+            "OASTS2322",
+            Severity::Warning,
+            "Swagger 2.0 response media 'text/plain' cannot carry the shared schema; it is typed as a string".to_owned(),
+            "/paths/~1p/get/produces/1"
+        )]
+    );
+}

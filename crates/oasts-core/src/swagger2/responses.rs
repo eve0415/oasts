@@ -101,6 +101,10 @@ impl<'doc> Converter<'doc> {
         let produces = root_produces(self.root);
         let mut converted = Map::with_capacity(responses.len());
         for (name, entry) in responses {
+            if direct_schema(entry).is_some() {
+                // Read by no operation when every use of the root responses is inlined with its own media.
+                self.check_media_list(produces.as_ref(), Direction::Response);
+            }
             let from = append_pointer("/responses", name);
             let to = append_pointer("/components/responses", name);
             let response =

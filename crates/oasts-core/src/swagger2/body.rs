@@ -17,10 +17,19 @@ use super::{
 };
 use crate::diag::Severity;
 use crate::loader::{append_pointer, append_pointer_index, push_pointer_token};
-use crate::media::{is_xml, media_essence};
+use crate::media::{canonical_content_key, is_xml, media_essence};
 use crate::parse::CODE_SHAPE;
 
 const JSON: &str = "application/json";
+/// The keywords that make a schema without `type` describe something other than any value.
+const STRUCTURE: [&str; 6] = [
+    "properties",
+    "additionalProperties",
+    "items",
+    "allOf",
+    "oneOf",
+    "anyOf",
+];
 const MULTIPART: &str = "multipart/form-data";
 const URLENCODED: &str = "application/x-www-form-urlencoded";
 
@@ -91,6 +100,8 @@ fn classify(media: &str, direction: Direction) -> MediaClass {
 }
 
 /// The string entries of an effective list, each media once at its first index, with the 2.0 pointer of its entry.
+///
+/// Media are compared as the parser compares `content` keys, so `application/json` and `Application/JSON` are one media and the parser's duplicate-key error cannot fire on a valid list.
 fn media_entries<'doc>(list: Option<&MediaList<'doc>>) -> Vec<(&'doc str, String)> {
     let mut seen = BTreeSet::new();
     let Some(list) = list else {
@@ -103,7 +114,9 @@ fn media_entries<'doc>(list: Option<&MediaList<'doc>>) -> Vec<(&'doc str, String
         .enumerate()
         .filter_map(|(index, entry)| {
             let media = entry.as_str()?;
-            seen.insert(media)
+            let key =
+                canonical_content_key(media).map_or_else(|()| media.to_owned(), |key| key.full);
+            seen.insert(key)
                 .then(|| (media, append_pointer_index(&list.pointer, index)))
         })
         .collect()
@@ -309,7 +322,7 @@ impl<'doc> Converter<'doc> {
             .or_insert_with(|| to.replace('%', "%25"));
     }
 
-    /// Whether a schema reads as a string once converted: its `type`, after following same-document `$ref`s, is `string` or `file`.
+    /// Whether a schema reads as a string once converted, as the 3.0 client requires of a `text/*` media: after following same-document `$ref`s, its `type` is `string` or `file`, or it has no `type` and either an `enum` of strings only or none of the keywords that describe a structure.
     pub(crate) fn string_projecting(&self, schema: &'doc Value) -> bool {
         let mut schema = schema;
         let mut seen = BTreeSet::new();
@@ -322,23 +335,42 @@ impl<'doc> Converter<'doc> {
             }
             schema = target;
         }
-        matches!(
-            schema.get("type").and_then(single_type),
-            Some("string" | "file")
-        )
+        match schema
+            .get("type")
+            .map(|declared| (declared, single_type(declared)))
+        {
+            Some((_, Some(declared))) => matches!(declared, "string" | "file"),
+            // A `type` list other than one type, alone or with null, is dropped (M43), so the schema then has none.
+            None | Some((Value::Array(_), None)) => match schema.get("enum") {
+                Some(Value::Array(members)) => {
+                    !members.is_empty() && members.iter().all(Value::is_string)
+                }
+                Some(_) => false,
+                None => STRUCTURE
+                    .iter()
+                    .all(|keyword| schema.get(keyword).is_none()),
+            },
+            Some(_) => false,
+        }
     }
 
-    /// Reports an effective list that is not a list of strings; the parser never reads `consumes` or `produces`, so nothing else would.
-    fn check_media_list(&mut self, list: Option<&MediaList<'doc>>, direction: Direction) {
+    /// Reports an effective list that is not a list of strings, or each entry that is not a string; the parser never reads `consumes` or `produces`, so nothing else would.
+    pub(crate) fn check_media_list(
+        &mut self,
+        list: Option<&MediaList<'doc>>,
+        direction: Direction,
+    ) {
         let Some(list) = list else {
             return;
         };
-        let message = format!(
-            "'{}' must be a list of media type strings; the value is ignored",
-            direction.list_key()
-        );
+        let key = direction.list_key();
         let Value::Array(entries) = list.media else {
-            self.push_swagger_diagnostic(CODE_SHAPE, Severity::Error, message, &list.pointer);
+            self.push_swagger_diagnostic(
+                CODE_SHAPE,
+                Severity::Error,
+                format!("'{key}' must be a list of media type strings; the value is ignored"),
+                &list.pointer,
+            );
             return;
         };
         for (index, entry) in entries.iter().enumerate() {
@@ -346,7 +378,7 @@ impl<'doc> Converter<'doc> {
                 self.push_swagger_diagnostic(
                     CODE_SHAPE,
                     Severity::Error,
-                    message.clone(),
+                    format!("'{key}' must be a list of media type strings; the entry is ignored"),
                     &append_pointer_index(&list.pointer, index),
                 );
             }
@@ -444,6 +476,8 @@ impl<'doc> Converter<'doc> {
             if !is_direct_body(entry) {
                 continue;
             }
+            // Read by no operation when every use of the root bodies is inlined with its own media.
+            self.check_media_list(consumes.as_ref(), Direction::Request);
             let schema = parameter.get("schema");
             let placements = place_shared_schema(
                 consumes.as_ref(),
@@ -548,6 +582,15 @@ impl<'doc> Converter<'doc> {
         }
         if schema.is_none() {
             // A body parameter must have a schema (`2.0#parameterSchema`); without one each media takes any value.
+            self.push_swagger_diagnostic(
+                CODE_SHAPE,
+                Severity::Error,
+                format!(
+                    "body parameter '{}' has no 'schema'; Swagger 2.0 requires one, so the body accepts any value",
+                    parameter_name(body.parameter)
+                ),
+                &body.origin,
+            );
             let content = self.shared_content(placements, None, &schema_from, &content_to);
             converted.insert("content".to_owned(), content);
         }

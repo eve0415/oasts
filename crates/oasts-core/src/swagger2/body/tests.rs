@@ -11,6 +11,8 @@ const XML_OMITTED: &str =
     "is XML, which Oasts does not support; it is omitted and the operation keeps its other media";
 const TEXT_RETYPED: &str = "cannot carry the shared schema; it is typed as a string";
 const NOT_MEDIA: &str = "'consumes' must be a list of media type strings; the value is ignored";
+const NOT_MEDIA_ENTRY: &str =
+    "'consumes' must be a list of media type strings; the entry is ignored";
 
 /// Converts a document whose one operation, `POST /p`, declares `parameters` and, when given, `consumes`.
 fn post(consumes: Option<Value>, parameters: Value) -> Conversion {
@@ -418,7 +420,12 @@ fn a_consumes_that_is_not_a_list_of_strings_is_reported_and_ignored() {
     assert_eq!(
         diagnostics(&mixed),
         vec![
-            shape("/paths/~1p/post/consumes/1"),
+            (
+                "OASTS2102",
+                Severity::Error,
+                NOT_MEDIA_ENTRY.to_owned(),
+                "/paths/~1p/post/consumes/1"
+            ),
             text_retyped("text/plain", "/paths/~1p/post/consumes/2"),
         ]
     );
@@ -437,8 +444,96 @@ fn a_body_without_schema_gives_each_media_any_value_and_still_omits_xml() {
     );
     assert_eq!(
         diagnostics(&conversion),
-        vec![xml_omitted("application/xml", "/paths/~1p/post/consumes/2")]
+        vec![
+            xml_omitted("application/xml", "/paths/~1p/post/consumes/2"),
+            (
+                "OASTS2102",
+                Severity::Error,
+                "body parameter 'b' has no 'schema'; Swagger 2.0 requires one, so the body accepts any value".to_owned(),
+                "/paths/~1p/post/parameters/0"
+            ),
+        ]
     );
+}
+
+#[test]
+fn a_root_body_without_schema_is_reported_once_at_the_parameter() {
+    let conversion = converted(json!({
+        "swagger": "2.0",
+        "parameters": { "Bare": { "name": "bare", "in": "body" } },
+        "paths": {
+            "/a": { "post": { "parameters": [{ "$ref": "#/parameters/Bare" }] } },
+            "/b": { "put": { "parameters": [{ "$ref": "#/parameters/Bare" }] } }
+        }
+    }));
+
+    assert_eq!(
+        text(&conversion.value["components"]["requestBodies"]),
+        r#"{"Bare":{"content":{"application/json":{}}}}"#
+    );
+    assert_eq!(
+        text(&conversion.value["paths"]["/b"]["put"]["requestBody"]),
+        r#"{"content":{"application/json":{}}}"#
+    );
+    assert_eq!(
+        diagnostics(&conversion),
+        vec![(
+            "OASTS2102",
+            Severity::Error,
+            "body parameter 'bare' has no 'schema'; Swagger 2.0 requires one, so the body accepts any value".to_owned(),
+            "/parameters/Bare"
+        )]
+    );
+}
+
+#[test]
+fn a_root_media_list_read_only_by_root_components_is_reported_once() {
+    let conversion = converted(json!({
+        "swagger": "2.0",
+        "consumes": ["application/json", 1],
+        "produces": "application/json",
+        "parameters": {
+            "One": { "name": "one", "in": "body", "schema": {} },
+            "Two": { "name": "two", "in": "body", "schema": {} },
+            "Query": { "name": "q", "in": "query", "type": "string" }
+        },
+        "responses": {
+            "Ok": { "description": "ok", "schema": {} },
+            "Done": { "description": "done", "schema": {} },
+            "Empty": { "description": "empty" }
+        }
+    }));
+
+    assert_eq!(
+        diagnostics(&conversion),
+        vec![
+            (
+                "OASTS2102",
+                Severity::Error,
+                NOT_MEDIA_ENTRY.to_owned(),
+                "/consumes/1"
+            ),
+            (
+                "OASTS2102",
+                Severity::Error,
+                "'produces' must be a list of media type strings; the value is ignored".to_owned(),
+                "/produces"
+            ),
+        ]
+    );
+}
+
+#[test]
+fn root_media_lists_are_not_read_without_a_root_body_or_response_schema() {
+    let conversion = converted(json!({
+        "swagger": "2.0",
+        "consumes": "application/json",
+        "produces": "application/json",
+        "parameters": { "Query": { "name": "q", "in": "query", "type": "string" } },
+        "responses": { "Empty": { "description": "empty" } }
+    }));
+
+    assert_eq!(diagnostics(&conversion), vec![]);
 }
 
 #[test]
@@ -1243,5 +1338,89 @@ fn a_reference_into_a_body_schema_no_operation_keeps_is_reported_and_reads_any_v
                 "/definitions/Second/$ref"
             ),
         ]
+    );
+}
+
+#[test]
+fn a_schema_the_client_reads_as_a_string_keeps_its_place_beside_json() {
+    let cases = [
+        (json!({}), true),
+        (
+            json!({ "description": "anything", "x-nullable": true }),
+            true,
+        ),
+        (json!({ "enum": ["a", "b"] }), true),
+        (json!({ "type": ["string"] }), true),
+        (
+            json!({ "type": ["string", "integer", "boolean"], "maxLength": 3 }),
+            true,
+        ),
+        (json!({ "$ref": "#/definitions/Any" }), true),
+        (json!({ "enum": ["a", 1] }), false),
+        (json!({ "enum": [] }), false),
+        (json!({ "enum": "a" }), false),
+        (
+            json!({ "type": ["integer", "boolean", "null"], "enum": [1] }),
+            false,
+        ),
+        (json!({ "type": "integer", "enum": ["a"] }), false),
+        (json!({ "type": 5 }), false),
+        (json!({ "properties": {} }), false),
+        (json!({ "additionalProperties": {} }), false),
+        (json!({ "items": {} }), false),
+        (json!({ "allOf": [{}] }), false),
+        (json!({ "oneOf": [{}] }), false),
+        (json!({ "anyOf": [{}] }), false),
+    ];
+
+    for (schema, keeps) in cases {
+        let conversion = converted(json!({
+            "swagger": "2.0",
+            "paths": { "/p": { "post": {
+                "consumes": ["application/json", "text/plain"],
+                "parameters": [{ "name": "b", "in": "body", "schema": schema.clone() }],
+                "responses": {}
+            } } },
+            "definitions": { "Any": {} }
+        }));
+        let content = &conversion.value["paths"]["/p"]["post"]["requestBody"]["content"];
+        let expected = if keeps {
+            content["application/json"]["schema"].clone()
+        } else {
+            json!({ "type": "string" })
+        };
+
+        assert_eq!(content["text/plain"]["schema"], expected, "{schema}");
+        let retyped = conversion
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == "OASTS2322")
+            .count();
+        assert_eq!(retyped, usize::from(!keeps), "{schema}");
+    }
+}
+
+#[test]
+fn media_the_parser_reads_as_one_content_key_are_kept_once_at_their_first_entry() {
+    let conversion = post(
+        Some(json!([
+            "application/json",
+            "Application/JSON",
+            "text/plain; charset=UTF-8",
+            "text/plain;charset=utf-8",
+            "not a media",
+            "not a media",
+            "text/plain"
+        ])),
+        json!([{ "name": "b", "in": "body", "schema": { "type": "string" } }]),
+    );
+
+    assert_eq!(
+        request_body(&conversion),
+        concat!(
+            r#"{"content":{"application/json":{"schema":{"type":"string"}},"#,
+            r#""text/plain; charset=UTF-8":{"schema":{"type":"string"}},"#,
+            r#""not a media":{"schema":{"type":"string"}},"text/plain":{"schema":{"type":"string"}}}}"#
+        )
     );
 }
