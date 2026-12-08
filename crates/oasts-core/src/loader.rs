@@ -29,6 +29,7 @@ use crate::parse::{
 use crate::source::{
     DocumentSource, FetchPolicy, FetchStep, FetcherHandle, RemoteFetcher, SourceHandle, is_rooted,
 };
+use crate::swagger2::forward_map::ForwardMap;
 use crate::swagger2::pointer_map::PointerMap;
 use crate::swagger2::{self, OriginPointers};
 use crate::yaml::parse_yaml_document_value;
@@ -232,6 +233,8 @@ pub enum DocumentOrigin {
 pub struct Swagger2Origin {
     /// Maps every pointer into the converted tree to the 2.0 node it came from, shared with every compile stage that reports at those pointers.
     pub(crate) reverse: Arc<PointerMap>,
+    /// Maps every pointer into the 2.0 document to where the converted tree holds that node, for references from other documents, which are written in 2.0 vocabulary.
+    pub(crate) forward: ForwardMap,
 }
 
 impl DocumentOrigin {
@@ -248,6 +251,47 @@ impl DocumentOrigin {
 }
 
 impl Document {
+    /// Moves the target of a reference from another document into a converted Swagger 2.0 document onto the node the converted tree holds there.
+    ///
+    /// Such a reference is written in 2.0 vocabulary, such as `other.yaml#/definitions/Pet`, while one that names its own document by fragment was rewritten by the conversion already, and a plain-name fragment names an anchor, so both are left alone.
+    /// A target the conversion dropped, or one whose image names nothing, is reported at the pointer the reference wrote.
+    fn forwarded(
+        &self,
+        reference: &str,
+        url: &Url,
+        target: NodeLocation,
+    ) -> Result<NodeLocation, Diagnostic> {
+        let DocumentOrigin::Swagger2(origin) = &self.origin else {
+            return Ok(target);
+        };
+        let names_this_document = reference.is_empty() || reference.starts_with('#');
+        let pointer_fragment = url
+            .fragment()
+            .is_none_or(|fragment| fragment.is_empty() || fragment.starts_with('/'));
+        if names_this_document || !pointer_fragment {
+            return Ok(target);
+        }
+        let image = match origin.forward.image(&target.json_pointer) {
+            Some(image) if image == target.json_pointer => return Ok(target),
+            Some(image) => Some(image.into_owned()),
+            None => None,
+        };
+        match image {
+            Some(json_pointer) if evaluate_pointer(&self.value, &json_pointer).is_ok() => {
+                Ok(NodeLocation {
+                    doc_id: target.doc_id,
+                    json_pointer,
+                })
+            }
+            _ => Err(input_error(
+                CODE_POINTER,
+                format!("JSON Pointer '{}' does not resolve", target.json_pointer),
+                Some(&self.source_id),
+                Some(&target.json_pointer),
+            )),
+        }
+    }
+
     /// The base URI relative references in this document resolve against: its `$self` when it declares one, otherwise its retrieval URI.
     fn base_uri(&self) -> Result<Url, String> {
         self.self_uri
@@ -522,13 +566,15 @@ impl DocumentGraph {
             };
             target_id
         };
+        let target_document = &self.documents[target_id.0];
         let target = pointer_or_anchor(
-            &rebased_on_self(&self.documents[target_id.0], &target_url),
+            &rebased_on_self(target_document, &target_url),
             target_id,
             &self.identifiers.anchors,
             Some(&base_document.source_id),
             None,
         )?;
+        let target = target_document.forwarded(reference, &target_url, target)?;
         self.node_from_location(target)
     }
 
@@ -1407,6 +1453,7 @@ impl<'a> GraphBuilder<'a> {
         self.conversion_diagnostics.extend(conversion.diagnostics);
         Ok(DocumentOrigin::Swagger2(Box::new(Swagger2Origin {
             reverse: Arc::new(conversion.reverse),
+            forward: conversion.forward,
         })))
     }
 
@@ -1796,13 +1843,15 @@ impl<'a> GraphBuilder<'a> {
                         .with_json_pointer(&reference_pointer),
                     LoadFailure::Content(diagnostic) => diagnostic,
                 })?;
-            pointer_or_anchor(
-                &rebased_on_self(&self.documents[target_id.0], &target_url),
+            let target_document = &self.documents[target_id.0];
+            let target = pointer_or_anchor(
+                &rebased_on_self(target_document, &target_url),
                 target_id,
                 &self.identifiers.anchors,
                 self.source_id(from.doc_id),
                 Some(&reference_pointer),
-            )?
+            )?;
+            target_document.forwarded(reference, &target_url, target)?
         };
         let target_document = Rc::clone(&self.documents[target.doc_id.0]);
         let target_source = target_document.source_id.clone();
@@ -6608,6 +6657,140 @@ mod tests {
         assert_eq!(io.json_pointer.as_deref(), Some("/pointer"));
         assert_eq!(to_u32(usize::MAX), u32::MAX);
         assert_eq!(encode_relative_path(Path::new("/")), Ok(String::new()));
+    }
+
+    #[test]
+    fn a_reference_from_another_document_into_a_converted_one_moves_to_its_image() {
+        let mut forward = ForwardMap::default();
+        forward.insert(
+            "/definitions".to_owned(),
+            Some("/components/schemas".to_owned()),
+        );
+        forward.insert("/parameters/Gone".to_owned(), None);
+        forward.insert(
+            "/parameters/Moved".to_owned(),
+            Some("/components/parameters/Nowhere".to_owned()),
+        );
+        let converted = |origin: DocumentOrigin| Document {
+            id: DocId(1),
+            location: DocumentLocation::File(PathBuf::from("/workspace/other.yaml")),
+            source_id: "workspace/other.yaml".to_owned(),
+            value: json!({
+                "openapi": "3.0.4",
+                "paths": { "/a": {} },
+                "components": { "schemas": { "Pet": { "type": "string" } } }
+            }),
+            sha256: [0; 32],
+            oas_version: Some(OasVersion::V3_0),
+            self_uri: None,
+            origin,
+        };
+        let swagger = converted(DocumentOrigin::Swagger2(Box::new(Swagger2Origin {
+            reverse: Arc::new(PointerMap::default()),
+            forward,
+        })));
+        let openapi = converted(DocumentOrigin::OpenApi);
+        let forwarded = |document: &Document, reference: &str, pointer: &str| {
+            let url = Url::parse("file:///workspace/other.yaml")
+                .expect("a file URL")
+                .join(reference)
+                .expect("the reference resolves");
+            let target = NodeLocation {
+                doc_id: DocId(1),
+                json_pointer: pointer.to_owned(),
+            };
+            document
+                .forwarded(reference, &url, target)
+                .map(|target| target.json_pointer)
+                .map_err(|diagnostic| {
+                    (
+                        diagnostic.code,
+                        diagnostic.severity,
+                        diagnostic.message,
+                        diagnostic.source_id.map(String::from),
+                        diagnostic.json_pointer.map(String::from),
+                    )
+                })
+        };
+        type Forwarded = Result<
+            String,
+            (
+                &'static str,
+                Severity,
+                String,
+                Option<String>,
+                Option<String>,
+            ),
+        >;
+        let unresolved = |pointer: &str| -> Forwarded {
+            Err((
+                CODE_POINTER,
+                Severity::Error,
+                format!("JSON Pointer '{pointer}' does not resolve"),
+                Some("workspace/other.yaml".to_owned()),
+                Some(pointer.to_owned()),
+            ))
+        };
+        let moved = |pointer: &str| -> Forwarded { Ok(pointer.to_owned()) };
+
+        let cases = [
+            (
+                "other.yaml#/definitions/Pet",
+                "/definitions/Pet",
+                moved("/components/schemas/Pet"),
+            ),
+            (
+                "other.yaml#/definitions/Pet/type",
+                "/definitions/Pet/type",
+                moved("/components/schemas/Pet/type"),
+            ),
+            ("other.yaml#/paths/~1a", "/paths/~1a", moved("/paths/~1a")),
+            (
+                "other.yaml#/paths/~1missing",
+                "/paths/~1missing",
+                moved("/paths/~1missing"),
+            ),
+            ("other.yaml", "", moved("")),
+            ("other.yaml#", "", moved("")),
+            (
+                "other.yaml#/parameters/Gone/in",
+                "/parameters/Gone/in",
+                unresolved("/parameters/Gone/in"),
+            ),
+            (
+                "other.yaml#/parameters/Moved",
+                "/parameters/Moved",
+                unresolved("/parameters/Moved"),
+            ),
+            (
+                "other.yaml#/definitions/Missing",
+                "/definitions/Missing",
+                unresolved("/definitions/Missing"),
+            ),
+            // A reference naming its own document by fragment was rewritten by the conversion, and an anchor is no pointer.
+            (
+                "#/definitions/Pet",
+                "/definitions/Pet",
+                moved("/definitions/Pet"),
+            ),
+            ("", "/definitions/Pet", moved("/definitions/Pet")),
+            (
+                "other.yaml#Pet",
+                "/components/schemas/Pet",
+                moved("/components/schemas/Pet"),
+            ),
+        ];
+        for (reference, pointer, expected) in cases {
+            assert_eq!(
+                forwarded(&swagger, reference, pointer),
+                expected,
+                "{reference}"
+            );
+        }
+        assert_eq!(
+            forwarded(&openapi, "other.yaml#/definitions/Pet", "/definitions/Pet"),
+            moved("/definitions/Pet")
+        );
     }
 
     #[test]
