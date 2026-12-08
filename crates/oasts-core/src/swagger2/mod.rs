@@ -3,6 +3,8 @@
 //! The converter reads the original 2.0 tree and builds a new 3.0 tree beside it, recording in a [`PointerMap`] where every moved or synthesized node came from.
 //! Its diagnostics carry 2.0 pointers into the user's document already.
 
+mod parameters;
+mod paths;
 pub(crate) mod pointer_map;
 mod references;
 mod schema;
@@ -17,6 +19,8 @@ use schema::FileFormat;
 
 /// A `$ref` from a Swagger 2.0 document to another document, which this build does not convert yet.
 pub(crate) const CODE_SWAGGER_CROSS_DOCUMENT: &str = "OASTS9202";
+/// A `collectionFormat` OpenAPI 3.0 has no style for, which becomes a string the caller serializes.
+pub(crate) const CODE_SWAGGER_COLLECTION_FORMAT: &str = "OASTS2311";
 /// A schema `type` list other than one type and `"null"`.
 pub(crate) const CODE_SWAGGER_TYPE_LIST: &str = "OASTS2331";
 /// A schema whose `items` is a list of schemas.
@@ -126,6 +130,22 @@ impl<'doc> Converter<'doc> {
                         "/definitions".to_owned(),
                         Mode::Prefix,
                     );
+                }
+                "parameters" => {
+                    let position = document.len();
+                    if let Some(parameters) = self.root_parameters(value) {
+                        let (_, section) = components.get_or_insert_with(|| (position, Map::new()));
+                        section.insert("parameters".to_owned(), parameters);
+                        self.reverse.insert(
+                            "/components/parameters".to_owned(),
+                            "/parameters".to_owned(),
+                            Mode::Prefix,
+                        );
+                    }
+                }
+                "paths" => {
+                    let paths = self.paths(value);
+                    document.insert(key.clone(), paths);
                 }
                 // Not a Swagger 2.0 field (`2.0#swagger-object` allows only its fixed fields and `x-` extensions), and the converter writes its own.
                 "components" => {}

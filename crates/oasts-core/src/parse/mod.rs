@@ -28,7 +28,7 @@ use crate::media::{admits_form_data, canonical_content_key};
 use crate::semantic::CODE_ENUM_RULE_14;
 
 const CODE_VERSION: &str = "OASTS2101";
-const CODE_SHAPE: &str = "OASTS2102";
+pub(crate) const CODE_SHAPE: &str = "OASTS2102";
 const CODE_RESPONSE_STATUS: &str = "OASTS2103";
 const CODE_OPERATION_REF: &str = "OASTS2104";
 /// An `additionalOperations` key OpenAPI 3.2 forbids: one that is not an HTTP method token, or one a request sends as a method a fixed path item field defines.

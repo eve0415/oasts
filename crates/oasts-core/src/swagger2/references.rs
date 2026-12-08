@@ -17,6 +17,11 @@ impl<'doc> Converter<'doc> {
         local_node(self.root, reference).map(|(_, node)| node)
     }
 
+    /// The node a same-document `$ref` names, as [`Converter::local_target`] resolves it, with its percent-decoded, still escaped pointer.
+    pub(crate) fn local_reference(&self, reference: &str) -> Option<(String, &'doc Value)> {
+        local_node(self.root, reference)
+    }
+
     /// The rewritten form of a same-document `$ref` whose target moved, or `None` to keep it as written.
     ///
     /// A reference is rewritten only when its whole target exists in the 2.0 document, so an unresolvable one keeps the pointer the user wrote for the loader to report.
