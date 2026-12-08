@@ -2058,6 +2058,310 @@ fn emit_operation_pairs(
     })
 }
 
+/// Which way one handler codec converts: a request value the handler decodes, or a response value it encodes before writing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum HandlerCodecDirection {
+    /// A JSON request body, item or part the kernel parsed: `decode{name}` and `revive{name}`, as the client decodes a response.
+    Decode,
+    /// A JSON response body, item, event data or part the resolver returned: `encode{name}`, as the client encodes a request.
+    Encode,
+}
+
+/// One JSON value an MSW handler converts under the bigint integer representation, run in the handler's direction rather than the client's.
+pub(crate) struct HandlerCodec<'plan> {
+    /// The stem the codec exports are named from: `decode{name}`, `revive{name}` or `encode{name}`.
+    pub(crate) name: String,
+    pub(crate) schema: &'plan SchemaNode,
+    /// Where a failed conversion points when no leaf names a position.
+    pub(crate) source: &'plan SourceRef,
+    pub(crate) direction: HandlerCodecDirection,
+}
+
+/// The handler-direction codec module of one MSW handler, at `relative_path`, and the aliasing diagnostics it raised.
+///
+/// The client's operation codecs run the other way, so a handler gets its own: each composes the client's component codecs for a `$ref` and converts an inline schema itself, and imports only `client/transform/`, whose kernel holds the lossless parse a revive reads.
+/// The pair types are written inline in each signature from the types artifact, since the client's operation modules, which declare the client's own pairs, are not imported.
+pub(crate) fn emit_handler_codecs(
+    emitter: &Emitter<'_, '_>,
+    codecs: &[HandlerCodec<'_>],
+    relative_path: &str,
+    source: &SourceRef,
+) -> (GeneratedFile, Vec<Diagnostic>) {
+    let position = |direction| match direction {
+        HandlerCodecDirection::Decode => TypePosition::Request,
+        HandlerCodecDirection::Encode => TypePosition::Response,
+    };
+    let mut type_imports = BTreeMap::new();
+    for codec in codecs {
+        for axis in [TypeAxis::Application, TypeAxis::Wire] {
+            emitter.collect_operation_imports(
+                codec.schema,
+                position(codec.direction),
+                axis,
+                &mut type_imports,
+            );
+        }
+    }
+    // The component types this module imports bind names too, so a component named after a kernel import makes the kernel import yield.
+    let mut own_declared: BTreeSet<String> = BTreeSet::new();
+    for codec in codecs {
+        match codec.direction {
+            HandlerCodecDirection::Decode => {
+                own_declared.insert(format!("decode{}", codec.name));
+                own_declared.insert(format!("revive{}", codec.name));
+            }
+            HandlerCodecDirection::Encode => {
+                own_declared.insert(format!("encode{}", codec.name));
+            }
+        }
+    }
+    let mut declared = own_declared.clone();
+    declared.extend(type_imports.values().flatten().cloned());
+    let module_imports = transform_module_imports();
+    for allocated in &emitter.model.analyzed.schema_names {
+        for direction in [Direction::Decode, Direction::Encode, Direction::Revive] {
+            let pair = format!("{}{}", direction.prefix(), allocated.name);
+            if module_imports.values().any(|names| names.contains(&pair)) {
+                declared.insert(pair);
+            }
+        }
+    }
+    // Rendered twice on a collision, for the reason `emit_operation_pairs` gives.
+    let mut siblings: BTreeSet<String> = BTreeSet::new();
+    let mut settled = false;
+    let (aliases, rendered, diagnostics) = loop {
+        let (kernel, alias_diagnostics) =
+            super::assign_import_aliases(&declared, &BTreeSet::new(), &module_imports, source);
+        let kernel_locals = kernel_local_names(&module_imports, &kernel);
+        let reserved: BTreeSet<&str> = kernel_locals.iter().map(String::as_str).collect();
+        let (sibling_aliases, sibling_diagnostics) = super::assign_import_aliases(
+            &own_declared,
+            &reserved,
+            &sibling_alias_imports(&siblings),
+            source,
+        );
+        let aliases = ModuleAliases {
+            kernel,
+            siblings: sibling_aliases,
+        };
+        let rendered = render_handler_codecs(emitter, codecs, &aliases);
+        let imported = sibling_import_names(&rendered.pair_imports);
+        if !settled
+            && imported
+                .iter()
+                .any(|name| own_declared.contains(name) || reserved.contains(name.as_str()))
+        {
+            settled = true;
+            siblings = imported;
+            continue;
+        }
+        break (
+            aliases,
+            rendered,
+            alias_diagnostics
+                .into_iter()
+                .chain(sibling_diagnostics)
+                .collect::<Vec<_>>(),
+        );
+    };
+    let RenderedPairs {
+        bodies,
+        pointers,
+        helpers,
+        pair_imports,
+    } = rendered;
+    let model = emitter.model;
+    let extension = import_extension(model);
+    let mut content = emitter.header();
+    let header_len = content.len();
+    for (file, names) in type_imports {
+        content.push_str(&format!(
+            "import type {{ {} }} from {};\n",
+            names.into_iter().collect::<Vec<_>>().join(", "),
+            render_ts_string(&relative_import(
+                relative_path,
+                &[model.dirs.types, "components", &file],
+                &extension,
+            ))
+        ));
+    }
+    content.push_str(&format!(
+        "import type {{ {} }} from {};\n",
+        super::import_clause("ApplicationPath".to_owned(), &aliases.kernel),
+        render_ts_string(&relative_import(
+            relative_path,
+            &[model.dirs.client, TRANSFORM_SUBDIR, "result"],
+            &extension,
+        ))
+    ));
+    // Never empty: each codec is planned only where an int64 is reached, so every body converts through `guarded`.
+    content.push_str(&format!(
+        "import {{ {} }} from {};\n",
+        helpers
+            .into_iter()
+            .map(|helper| super::import_clause(helper.to_owned(), &aliases.kernel))
+            .collect::<Vec<_>>()
+            .join(", "),
+        render_ts_string(&relative_import(
+            relative_path,
+            &[model.dirs.client, TRANSFORM_SUBDIR, "runtime"],
+            &extension,
+        ))
+    ));
+    for (file, names) in pair_imports {
+        content.push_str(&format!(
+            "import {{ {} }} from {};\n",
+            names
+                .into_iter()
+                .map(|codec| super::import_clause(codec, &aliases.siblings))
+                .collect::<Vec<_>>()
+                .join(", "),
+            render_ts_string(&relative_import(
+                relative_path,
+                &[model.dirs.client, TRANSFORM_SUBDIR, "components", &file],
+                &extension,
+            ))
+        ));
+    }
+    content.push('\n');
+    write_pointer_constants(&mut content, &pointers, &bodies);
+    content.push_str(&bodies);
+    (
+        GeneratedFile {
+            relative_path: relative_path.to_owned(),
+            content: super::insert_temporal_reference(
+                content,
+                header_len,
+                model.consumer_provides_temporal,
+            ),
+        },
+        diagnostics,
+    )
+}
+
+/// A conversion whose codec expression does not type as its declared type, which refuses a handler rather than emit a codec module that fails to compile.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum UntypedHandlerConversion {
+    /// A decode dispatches a union by kind through a converting object branch, whose fall-through value keeps the wire type intersected with `any[]`.
+    ConvertingObjectUnion,
+    /// A tuple converts an element while its prefix and rest items differ in type, and the rest it slices off types as the union of every element.
+    MixedTuple,
+}
+
+impl UntypedHandlerConversion {
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            Self::ConvertingObjectUnion => {
+                "the application type applies an int64 transform through a union whose object branch converts as well, and a handler's codec does not type the value such a union passes through unconverted"
+            }
+            Self::MixedTuple => {
+                "the application type applies an int64 transform inside a tuple whose prefix and rest items differ in type, and a handler's codec does not type the rest it slices off the tuple"
+            }
+        }
+    }
+}
+
+/// The first conversion a handler's codec for `schema` cannot type in `direction`; the walk is the codec's own, so it stops at a `$ref` exactly where the codec calls a component codec instead.
+pub(crate) fn untyped_handler_conversion(
+    emitter: &Emitter<'_, '_>,
+    schema: &SchemaNode,
+    direction: HandlerCodecDirection,
+) -> Option<UntypedHandlerConversion> {
+    let aliases = ModuleAliases {
+        kernel: HashMap::default(),
+        siblings: HashMap::default(),
+    };
+    let (position, direction) = match direction {
+        HandlerCodecDirection::Decode => (TypePosition::Request, Direction::Decode),
+        HandlerCodecDirection::Encode => (TypePosition::Response, Direction::Encode),
+    };
+    let mut builder = PairBuilder::new(emitter, position, &aliases);
+    builder.checks_typing = true;
+    builder.convert(schema, direction, "value", "path", Frame::ROOT);
+    builder.untyped
+}
+
+/// Renders a handler's codecs under `aliases`, which `emit_handler_codecs` may have to settle in a second pass.
+fn render_handler_codecs(
+    emitter: &Emitter<'_, '_>,
+    codecs: &[HandlerCodec<'_>],
+    aliases: &ModuleAliases,
+) -> RenderedPairs {
+    let path_type = local_import_name("ApplicationPath", &aliases.kernel);
+    let mut rendered = RenderedPairs::default();
+    for codec in codecs {
+        let position = match codec.direction {
+            HandlerCodecDirection::Decode => TypePosition::Request,
+            HandlerCodecDirection::Encode => TypePosition::Response,
+        };
+        let application = emitter.render_type(codec.schema, position, TypeAxis::Application, 0);
+        let wire = emitter.render_type(codec.schema, position, TypeAxis::Wire, 0);
+        let directions: &[Direction] = match codec.direction {
+            HandlerCodecDirection::Decode => &[Direction::Decode, Direction::Revive],
+            HandlerCodecDirection::Encode => &[Direction::Encode],
+        };
+        for &direction in directions {
+            let mut builder = PairBuilder::new(emitter, position, aliases);
+            builder.pointers = std::mem::take(&mut rendered.pointers);
+            builder.helpers = std::mem::take(&mut rendered.helpers);
+            builder.pair_imports = std::mem::take(&mut rendered.pair_imports);
+            let converted = builder.convert(codec.schema, direction, "value", "path", Frame::ROOT);
+            if direction == Direction::Revive {
+                builder.helpers.insert("withLosslessJson");
+            }
+            rendered.pointers = builder.pointers;
+            rendered.helpers = builder.helpers;
+            rendered.pair_imports = builder.pair_imports;
+            let name = &codec.name;
+            let signature = match direction {
+                Direction::Decode => {
+                    let body = guarded_body(
+                        converted,
+                        direction,
+                        &mut rendered.pointers,
+                        &mut rendered.helpers,
+                        codec.source,
+                    );
+                    format!(
+                        "decode{name}(value: {wire}, path: {path_type} = []): {application} {{\n  return {body};\n}}"
+                    )
+                }
+                Direction::Revive => {
+                    let expression = converted.unwrap_or("value".to_owned());
+                    let with_lossless = local_import_name("withLosslessJson", &aliases.kernel);
+                    let parameter = revive_parameter(&expression);
+                    let body = guarded_body(
+                        Some(format!("{with_lossless}(lossless, () => ({expression}))")),
+                        direction,
+                        &mut rendered.pointers,
+                        &mut rendered.helpers,
+                        codec.source,
+                    );
+                    format!(
+                        "revive{name}({parameter}: {wire}, lossless: unknown, path: {path_type} = []): {wire} {{\n  return {body};\n}}"
+                    )
+                }
+                Direction::Encode => {
+                    let body = guarded_body(
+                        converted,
+                        direction,
+                        &mut rendered.pointers,
+                        &mut rendered.helpers,
+                        codec.source,
+                    );
+                    format!(
+                        "encode{name}(value: {application}, path: {path_type} = []): {wire} {{\n  return {body};\n}}"
+                    )
+                }
+            };
+            rendered.bodies.push_str("\nexport function ");
+            rendered.bodies.push_str(&signature);
+            rendered.bodies.push('\n');
+        }
+    }
+    rendered
+}
+
 /// The operation request surface represented as the object shape its client module emits.
 fn operation_input_schema(
     emitter: &Emitter<'_, '_>,
@@ -2666,6 +2970,10 @@ struct PairBuilder<'a, 'model, 'input> {
     /// Component-scoped non-JSON encoders inline references so their date-only semantics propagate
     /// without creating a parallel recursive codec graph.
     inline_non_json_refs: bool,
+    /// Whether the walk renders the types a tuple's conversion compares, which only a handler's typing check pays for.
+    checks_typing: bool,
+    /// The first conversion along the walk whose expression does not type as its declared type.
+    untyped: Option<UntypedHandlerConversion>,
 }
 
 impl<'a, 'model, 'input> PairBuilder<'a, 'model, 'input> {
@@ -2685,6 +2993,8 @@ impl<'a, 'model, 'input> PairBuilder<'a, 'model, 'input> {
             non_json_roots: Vec::new(),
             non_json_encode: false,
             inline_non_json_refs: false,
+            checks_typing: false,
+            untyped: None,
         }
     }
 
@@ -3312,8 +3622,27 @@ impl<'a, 'model, 'input> PairBuilder<'a, 'model, 'input> {
             } else {
                 parts.push(format!("...{value}.slice({})", prefix_items.len()));
             }
+            if self.checks_typing
+                && converted
+                && prefix_items
+                    .iter()
+                    .any(|item| self.types_differ(item, schema))
+            {
+                self.untyped
+                    .get_or_insert(UntypedHandlerConversion::MixedTuple);
+            }
         }
         converted.then(|| format!("[{}]", parts.join(", ")))
+    }
+
+    /// Whether `left` and `right` render as different application or wire types in this position.
+    fn types_differ(&self, left: &SchemaNode, right: &SchemaNode) -> bool {
+        [TypeAxis::Application, TypeAxis::Wire]
+            .into_iter()
+            .any(|axis| {
+                self.emitter.render_type(left, self.position, axis, 0)
+                    != self.emitter.render_type(right, self.position, axis, 0)
+            })
     }
 
     fn convert_union(
@@ -3345,6 +3674,14 @@ impl<'a, 'model, 'input> PairBuilder<'a, 'model, 'input> {
                 frame,
             ),
             Ok(ResolvedDispatch::Kind(kinds)) => {
+                if direction != Direction::Encode
+                    && kinds
+                        .iter()
+                        .any(|branch| branch.converts && branch.kinds.contains(JsonKinds::OBJECT))
+                {
+                    self.untyped
+                        .get_or_insert(UntypedHandlerConversion::ConvertingObjectUnion);
+                }
                 let arms = kinds
                     .iter()
                     .filter(|branch| branch.converts)

@@ -625,6 +625,9 @@ generate_and_verify showcase-3.2 oasts-msw.yaml "$work/showcase-3.2-msw" msw "sh
 for f in scalar-parts-3.0 scalar-parts-3.1 scalar-parts-3.2; do
   generate_and_verify "$f" oasts-msw.yaml "$work/$f-msw" msw "$f" link
 done
+# int64 values under the bigint representation, which a handler converts in its own direction: a request body, item or part decoded and a response encoded through codecs of its own, a parameter read from its digits, and a component's read-only and write-only twins.
+generate_and_verify int64-transform-3.1 oasts-msw.yaml "$work/int64-transform-msw" msw "int64-transform-3.1 (msw)" link
+generate_and_verify int64-transform-3.2 oasts-msw.yaml "$work/int64-transform-3.2-msw" msw "int64-transform-3.2 (msw)" link
 
 # The tanstack artifact. Descriptors import no TanStack package, so unlike the msw and zod rows this
 # one needs no node_modules link — if it ever does, something started depending on a peer.

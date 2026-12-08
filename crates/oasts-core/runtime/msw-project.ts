@@ -46,6 +46,8 @@ type ScalarShape =
   | { readonly kind: "string"; readonly enum?: readonly unknown[] }
   | { readonly kind: "number"; readonly enum?: readonly unknown[] }
   | { readonly kind: "integer"; readonly enum?: readonly unknown[] }
+  // An int64 under the bigint integer representation, which decodes to the bigint its digits spell; an int64 `enum` or `const` stays an `integer`, since its members stay numbers.
+  | { readonly kind: "int64"; readonly enum?: never }
   | { readonly kind: "boolean"; readonly enum?: readonly unknown[] }
   | { readonly kind: "null"; readonly enum?: readonly unknown[] };
 
@@ -120,13 +122,15 @@ type ProjectedScalar<S extends ScalarShape> = S extends {
   readonly enum: infer E extends readonly unknown[];
 }
   ? E[number]
-  : S extends { readonly kind: "string" }
-    ? string
-    : S extends { readonly kind: "number" | "integer" }
-      ? number
-      : S extends { readonly kind: "boolean" }
-        ? boolean
-        : null;
+  : S extends { readonly kind: "int64" }
+    ? bigint
+    : S extends { readonly kind: "string" }
+      ? string
+      : S extends { readonly kind: "number" | "integer" }
+        ? number
+        : S extends { readonly kind: "boolean" }
+          ? boolean
+          : null;
 
 // Generated descriptors stop two levels before this guard. It terminates instantiation only when
 // callers widen a descriptor back to the recursive ParameterShape union.
@@ -190,6 +194,47 @@ export type RequestBodyMediaKind =
   | "json-lines"
   | "json-seq";
 
+/**
+ * The `JSON.parse` reviver that reads each number's source text, which a handler takes from the client transform kernel as its `losslessInt64Reviver` and hands in through a descriptor, since this module imports nothing from the client output.
+ * It makes every integer token outside the safe range the bigint it spells; `null` means the runtime gives a reviver no `context.source`.
+ */
+export type LosslessJsonParseReviver = (key: string, value: unknown) => unknown;
+
+// Declared on methods, as the client runtime's hooks are, so a codec naming the wire and application types of its slot assigns where the kernel hands it a `JSON.parse` result.
+type JsonValueDecoderHost = {
+  revive(value: unknown, lossless: unknown): unknown;
+  decode(value: unknown): unknown;
+};
+
+/**
+ * The conversion of one JSON value an int64 reaches under the bigint integer representation, a body, an item or a part, emitted with the handler.
+ * The text is parsed a second time with `lossless`, `revive` takes the exact token at each int64 path of the plain parse, so a `type: number` value keeps its plain parse, and `decode` converts the result to the value the resolver receives.
+ * A `null` reviver skips the second parse and the revive, so `decode` reads the plain parse and refuses an int64 token the parse rounded.
+ */
+export type JsonValueDecoder = {
+  readonly lossless: LosslessJsonParseReviver | null;
+  readonly revive: JsonValueDecoderHost["revive"];
+  readonly decode: JsonValueDecoderHost["decode"];
+};
+
+function decodedJson(text: string, decoder: JsonValueDecoder | undefined): unknown {
+  return convertedJson(JSON.parse(text), text, decoder);
+}
+
+// `plain` is the plain parse of `text`.
+function convertedJson(
+  plain: unknown,
+  text: string,
+  decoder: JsonValueDecoder | undefined,
+): unknown {
+  if (decoder === undefined) {
+    return plain;
+  }
+  return decoder.decode(
+    decoder.lossless === null ? plain : decoder.revive(plain, JSON.parse(text, decoder.lossless)),
+  );
+}
+
 type BodyFieldDescriptor = {
   readonly name: string;
   readonly required: boolean;
@@ -203,7 +248,7 @@ export type UrlencodedFieldDescriptor = BodyFieldDescriptor &
         readonly helper: Extract<ParameterHelper, `query-${string}`>;
         readonly shape: ParameterShape;
       }
-    | { readonly decoder: "json" }
+    | { readonly decoder: "json"; readonly json?: JsonValueDecoder }
     | { readonly decoder: "text"; readonly shape: ParameterShape }
   );
 
@@ -225,6 +270,8 @@ export type MultipartValueDescriptor = {
   readonly scalar?: ScalarPartKind;
   // The string literals of a `|string` scalar that keep their string reading.
   readonly literals?: readonly string[];
+  // How a JSON payload of this part converts where an int64 reaches it; a text payload reads its int64 by `scalar` instead.
+  readonly json?: JsonValueDecoder;
   readonly contentType: MultipartContentTypeDescriptor;
 };
 
@@ -275,6 +322,8 @@ export type RequestBodyMediaDescriptor = {
   // A streamed body's part, and the bytes one part body may hold.
   readonly part?: MultipartStreamPartDescriptor;
   readonly limit?: number;
+  // How a JSON body, or each item of a JSON Lines or JSON text sequence body, converts where an int64 reaches it.
+  readonly json?: JsonValueDecoder;
 };
 
 export type RequestBodyDescriptor = {
@@ -514,6 +563,8 @@ async function decodeRequestBody(
       request.body,
       selected.descriptor.kind,
       selected.descriptor.sourcePointer,
+      null,
+      selected.descriptor.json,
     );
   }
   if (selected.descriptor.kind === "multipart-stream") {
@@ -533,7 +584,7 @@ async function decodeRequestBody(
   }
   const text = BODY_UTF8_DECODER.decode(bytes);
   if (selected.descriptor.kind === "json") {
-    return JSON.parse(text);
+    return decodedJson(text, selected.descriptor.json);
   }
   if (selected.descriptor.kind === "urlencoded") {
     return decodeUrlencodedBody(text, urlencodedFields(selected.descriptor));
@@ -546,6 +597,7 @@ async function decodeRequestBody(
  *
  * The items are read after the handler has handed the resolver its input, so a failure surfaces from the iteration itself: a read or framing failure, an `onSkip` that throws and a JSON Lines line that is not JSON reject it with an `OastsHandlerError` of code `body-decode`.
  * A JSON text sequence record that does not parse is skipped, as RFC 7464 sections 2.1 and 2.3 recommend, and handed to `onSkip` with the parse error; `null` skips it unreported.
+ * Where an int64 reaches the items, each parsed item converts through `decoder`, and an item that does not convert rejects the iteration as a JSON Lines line that is not JSON does, in either framing.
  * A body that is `null` is a sequence of no items.
  */
 export function decodeSequenceBody(
@@ -553,9 +605,10 @@ export function decodeSequenceBody(
   framing: "json-lines" | "json-seq",
   sourcePointer: SourcePointer,
   onSkip: ((record: string, cause: unknown) => void) | null = null,
+  decoder?: JsonValueDecoder,
 ): AsyncIterable<unknown> {
   return cancelBodyOnReturn((state) =>
-    sequenceBodyItems(body, framing, sourcePointer, onSkip, state),
+    sequenceBodyItems(body, framing, sourcePointer, onSkip, decoder, state),
   );
 }
 
@@ -563,20 +616,24 @@ export function decodeSequenceBody(
 const SKIPPED_BODY_RECORD = Symbol("skipped record");
 
 // RFC 7464 sections 2.1 and 2.3: a JSON text sequence parser continues past a record that does not parse, and can report it; JSON Lines has no such rule.
+// Only the parse is skipped past: a record that parses but does not convert is no parse failure, so it rejects in both framings.
 function parsedBodyRecord(
   record: string,
   framing: "json-lines" | "json-seq",
   onSkip: ((record: string, cause: unknown) => void) | null,
+  decoder: JsonValueDecoder | undefined,
 ): unknown {
   if (framing === "json-lines") {
-    return JSON.parse(record);
+    return decodedJson(record, decoder);
   }
+  let plain: unknown;
   try {
-    return JSON.parse(record);
+    plain = JSON.parse(record);
   } catch (cause) {
     onSkip?.(record, cause);
     return SKIPPED_BODY_RECORD;
   }
+  return convertedJson(plain, record, decoder);
 }
 
 async function* sequenceBodyItems(
@@ -584,6 +641,7 @@ async function* sequenceBodyItems(
   framing: "json-lines" | "json-seq",
   sourcePointer: SourcePointer,
   onSkip: ((record: string, cause: unknown) => void) | null,
+  decoder: JsonValueDecoder | undefined,
   state: BodyReturnState,
 ): AsyncGenerator {
   if (body === null) {
@@ -616,7 +674,7 @@ async function* sequenceBodyItems(
       for (const record of records) {
         let item: unknown;
         try {
-          item = parsedBodyRecord(record, framing, onSkip);
+          item = parsedBodyRecord(record, framing, onSkip, decoder);
         } catch (cause) {
           throw bodyError("body-decode", sourcePointer, ["body"], cause);
         }
@@ -1364,7 +1422,7 @@ function decodeUrlencodedField(
 ): unknown {
   if (field.decoder === "json") {
     const raw = singleQueryValue(pairs, field.name, "query parameter");
-    return raw === MISSING ? MISSING : JSON.parse(decodeComponent(raw));
+    return raw === MISSING ? MISSING : decodedJson(decodeComponent(raw), field.json);
   }
   const descriptor: ParameterDescriptor = {
     location: "query",
@@ -1787,7 +1845,7 @@ function decodePartContent(
   }
   const text = BODY_UTF8_DECODER.decode(body);
   if (payload === "json") {
-    return JSON.parse(text);
+    return decodedJson(text, content.json);
   }
   return content.scalar === undefined
     ? text
@@ -1993,6 +2051,8 @@ type ParameterDescriptor<S extends ParameterShape = ParameterShape> = {
   readonly cookieParameterNames?: readonly string[];
   /** The cookie API keys the operation's security reaches, whose cookies a `cookie-style` parameter never reads. */
   readonly credentialNames?: readonly string[];
+  /** For a JSON-content parameter whose shape reaches an `int64`, the reviver its text is parsed a second time with, so the int64 reads the exact token while every other number keeps the plain parse. */
+  readonly lossless?: LosslessJsonParseReviver | null;
 };
 
 type RequiredParameterDescriptor<S extends ParameterShape> = ParameterDescriptor<S> & {
@@ -2046,7 +2106,12 @@ export type QuerystringDescriptor = {
       /** The query API keys the client appends after the querystring, which are not its fields. */
       readonly credentialNames: readonly string[];
     }
-  | { readonly kind: "json" | "text"; readonly shape: ParameterShape }
+  | {
+      readonly kind: "json" | "text";
+      readonly shape: ParameterShape;
+      /** As a JSON-content parameter's. */
+      readonly lossless?: LosslessJsonParseReviver | null;
+    }
 );
 
 // A JSON-content form field carries no shape, which is why the emitter emits no querystring handler with one.
@@ -2115,7 +2180,7 @@ function decodeQuerystring(search: string, descriptor: QuerystringDescriptor): u
   }
   const text = decodeComponent(search);
   return descriptor.kind === "json"
-    ? decodeJson(text, descriptor.shape)
+    ? decodeJson(text, descriptor.shape, descriptor.lossless)
     : validateJson(text, descriptor.shape);
 }
 
@@ -2132,23 +2197,29 @@ function projectWireValue(context: ProjectionContext, descriptor: ParameterDescr
   }
   if (descriptor.helper === "content-json-path") {
     const raw = rawPathParameter(context, descriptor.name);
-    return raw === MISSING ? MISSING : decodeJson(decodeComponent(raw), descriptor.shape);
+    return raw === MISSING
+      ? MISSING
+      : decodeJson(decodeComponent(raw), descriptor.shape, descriptor.lossless);
   }
   if (descriptor.helper === "content-json-query") {
     if (descriptor.location === "cookie") {
       const raw = cookieValue(context, descriptor.name);
-      return raw === MISSING ? MISSING : decodeJson(decodeComponent(raw), descriptor.shape);
+      return raw === MISSING
+        ? MISSING
+        : decodeJson(decodeComponent(raw), descriptor.shape, descriptor.lossless);
     }
     const raw = singleQueryValue(
       queryPairs(context.request.url),
       descriptor.name,
       "query parameter",
     );
-    return raw === MISSING ? MISSING : decodeJson(decodeComponent(raw), descriptor.shape);
+    return raw === MISSING
+      ? MISSING
+      : decodeJson(decodeComponent(raw), descriptor.shape, descriptor.lossless);
   }
   if (descriptor.helper === "content-json-header") {
     const raw = context.request.headers.get(descriptor.name);
-    return raw === null ? MISSING : decodeJson(raw, descriptor.shape);
+    return raw === null ? MISSING : decodeJson(raw, descriptor.shape, descriptor.lossless);
   }
   if (descriptor.location === "path") {
     const raw = rawPathParameter(context, descriptor.name);
@@ -2883,6 +2954,12 @@ function decodeScalar(value: string, shape: ParameterShape): unknown {
     }
     throw new TypeError("boolean parameter is neither true nor false");
   }
+  if (shape.kind === "int64") {
+    if (!SCALAR_PART_INT64.test(value)) {
+      throw new TypeError("int64 parameter is not the integer text its schema declares");
+    }
+    return BigInt(value);
+  }
   if (shape.kind === "number" || shape.kind === "integer") {
     const decoded = Number(value);
     if (!Number.isFinite(decoded) || String(decoded) !== value) {
@@ -2943,19 +3020,40 @@ function decodeComposedShape(
 
 const NULL_SHAPE: ParameterShape = { kind: "null" };
 
-function decodeJson(text: string, shape: ParameterShape): unknown {
-  return validateJson(JSON.parse(text), shape);
+function decodeJson(
+  text: string,
+  shape: ParameterShape,
+  lossless: LosslessJsonParseReviver | null | undefined,
+): unknown {
+  const plain: unknown = JSON.parse(text);
+  return validateJson(
+    plain,
+    shape,
+    lossless === null || lossless === undefined ? plain : JSON.parse(text, lossless),
+  );
 }
 
-function validateJson(value: unknown, shape: ParameterShape): unknown {
+// `lossless` is the same value parsed with the lossless reviver, walked in step with `value` and read only at an `int64`, so a `type: number` value keeps its plain parse.
+function validateJson(value: unknown, shape: ParameterShape, lossless: unknown = value): unknown {
   if (shape.kind === "nullable") {
-    return value === null ? null : validateJson(value, shape.value);
+    return value === null ? null : validateJson(value, shape.value, lossless);
   }
   if (shape.kind === "union") {
-    return decodeSingleCandidate(shape.variants, (variant) => validateJson(value, variant));
+    return decodeSingleCandidate(shape.variants, (variant) =>
+      validateJson(value, variant, lossless),
+    );
   }
   if (shape.kind === "intersection") {
-    return decodeIntersection(shape.variants, (variant) => validateJson(value, variant));
+    return decodeIntersection(shape.variants, (variant) => validateJson(value, variant, lossless));
+  }
+  if (shape.kind === "int64") {
+    if (typeof lossless === "bigint") {
+      return lossless;
+    }
+    if (typeof value !== "number" || !Number.isSafeInteger(value)) {
+      throw new TypeError("JSON parameter is not an int64 its token spells exactly");
+    }
+    return BigInt(value);
   }
   if (shape.kind === "literal") {
     return decodeSingleCandidate(shape.values, (candidate) => {
@@ -2996,7 +3094,9 @@ function validateJson(value: unknown, shape: ParameterShape): unknown {
     if (!Array.isArray(value)) {
       throw new TypeError("JSON parameter is not an array");
     }
-    return value.map((item) => validateJson(item, shape.items));
+    return value.map((item, index) =>
+      validateJson(item, shape.items, losslessMember(lossless, index)),
+    );
   }
   if (!isRecord(value)) {
     throw new TypeError("JSON parameter is not an object");
@@ -3004,7 +3104,11 @@ function validateJson(value: unknown, shape: ParameterShape): unknown {
   const decoded: Record<string, unknown> = {};
   for (const [name, property] of Object.entries(shape.properties)) {
     if (Object.hasOwn(value, name)) {
-      define(decoded, name, validateJson(value[name], property.shape));
+      define(
+        decoded,
+        name,
+        validateJson(value[name], property.shape, losslessMember(lossless, name)),
+      );
     } else if (property.required) {
       throw new TypeError(`required JSON object property ${name} is absent`);
     }
@@ -3017,21 +3121,30 @@ function validateJson(value: unknown, shape: ParameterShape): unknown {
     if (additionalShape === false) {
       throw new TypeError(`JSON object property ${name} is not declared`);
     }
-    define(decoded, name, validateJson(item, additionalShape));
+    define(decoded, name, validateJson(item, additionalShape, losslessMember(lossless, name)));
   }
   return decoded;
+}
+
+// The lossless parse has the plain parse's structure, so a member the walk reaches exists in it too; `Object` only gives the read a target to type against.
+function losslessMember(lossless: unknown, key: string | number): unknown {
+  const twin: object = Object(lossless);
+  return Reflect.get(twin, key);
 }
 
 function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function decodeSingleCandidate<T, R>(candidates: readonly T[], decode: (candidate: T) => R): R {
-  // Held in a wrapper rather than as a bare R, because R may itself admit undefined and "no branch
-  // accepted this" has to stay distinguishable from "a branch decoded it to undefined".
-  let accepted: { readonly value: R } | undefined;
+function decodeSingleCandidate<T>(
+  candidates: readonly T[],
+  decode: (candidate: T) => unknown,
+): unknown {
+  // Held in a wrapper rather than as a bare value, because a branch may decode to undefined and "no
+  // branch accepted this" has to stay distinguishable from "a branch decoded it to undefined".
+  let accepted: { readonly value: unknown } | undefined;
   for (const candidate of candidates) {
-    let value: R;
+    let value: unknown;
     try {
       value = decode(candidate);
     } catch {
@@ -3039,9 +3152,13 @@ function decodeSingleCandidate<T, R>(candidates: readonly T[], decode: (candidat
     }
     if (accepted === undefined) {
       accepted = { value };
-    } else if (!jsonEqual(value, accepted.value)) {
+      continue;
+    }
+    const agreed = agreedDecoding(value, accepted.value);
+    if (agreed === DISTINCT) {
       throw new TypeError("parameter has more than one distinct declared decoding");
     }
+    accepted = { value: agreed };
   }
   if (accepted === undefined) {
     throw new TypeError("parameter matches no declared schema branch");
@@ -3053,15 +3170,51 @@ function decodeIntersection(
   candidates: readonly ParameterShape[],
   decode: (candidate: ParameterShape) => unknown,
 ): unknown {
-  if (candidates.length === 0) {
+  const [first, ...rest] = candidates;
+  if (first === undefined) {
     throw new TypeError("an empty intersection has no projection plan");
   }
-  const decoded = candidates.map(decode);
-  const first = decoded[0];
-  if (decoded.some((candidate) => !jsonEqual(candidate, first))) {
-    throw new TypeError("intersection branches produced distinct values");
+  let agreed: unknown = decode(first);
+  for (const candidate of rest) {
+    agreed = agreedDecoding(decode(candidate), agreed);
+    if (agreed === DISTINCT) {
+      throw new TypeError("intersection branches produced distinct values");
+    }
   }
-  return first;
+  return agreed;
+}
+
+const DISTINCT: unique symbol = Symbol("distinct decodings");
+
+/**
+ * The value two branch decodings of one parameter both describe, or `DISTINCT`.
+ * Under the bigint integer representation a branch that declares an int64 reads its exact token, while a branch that leaves the member undeclared keeps the plain parse, which is the number that token rounds to; the two describe one value, and the bigint is kept.
+ */
+function agreedDecoding(left: unknown, right: unknown): unknown {
+  if (Object.is(left, right)) {
+    return left;
+  }
+  if (typeof left === "bigint" || typeof right === "bigint") {
+    const [exact, plain] = typeof left === "bigint" ? [left, right] : [right, left];
+    return typeof plain === "number" && Number(exact) === plain ? exact : DISTINCT;
+  }
+  if (Array.isArray(left) && Array.isArray(right) && left.length === right.length) {
+    const merged = left.map((item, index) => agreedDecoding(item, right[index]));
+    return merged.includes(DISTINCT) ? DISTINCT : merged;
+  }
+  if (
+    isRecord(left) &&
+    isRecord(right) &&
+    Object.keys(left).length === Object.keys(right).length &&
+    Object.keys(left).every((key) => Object.hasOwn(right, key))
+  ) {
+    const merged: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(left)) {
+      define(merged, key, agreedDecoding(item, right[key]));
+    }
+    return Object.values(merged).includes(DISTINCT) ? DISTINCT : merged;
+  }
+  return DISTINCT;
 }
 
 function jsonEqual(left: unknown, right: unknown): boolean {

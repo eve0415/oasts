@@ -10,6 +10,7 @@ import "./json-text-parts.test.ts";
 import "./media-classification.test.ts";
 import "./media-validation.test.ts";
 import "./msw.test.ts";
+import "./msw-int64.test.ts";
 import "./multipart-response.test.ts";
 import "./positional-validation.test.ts";
 import "./querystring-validation.test.ts";

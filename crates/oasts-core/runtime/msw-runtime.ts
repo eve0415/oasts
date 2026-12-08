@@ -87,6 +87,39 @@ export type MultipartStreamResponsePayload = {
 /** How one declared response media is written: a payload kind, or the description of a multipart stream's parts, which the kernel needs to frame them. */
 export type ResponsePayload = ResponsePayloadKind | MultipartStreamResponsePayload;
 
+// Declared on a method, as the client runtime's encoder hook is, so a codec naming the application type of the value it converts assigns where the kernel hands it what the resolver returned.
+type ValueEncoderHost = {
+  encode(value: unknown): unknown;
+};
+
+/** A codec emitted with the handler that converts a value an int64 reaches under the bigint integer representation into the one `JSON.stringify` writes, its bigints as raw JSON digits. */
+export type ValueEncoder = ValueEncoderHost["encode"];
+
+/**
+ * The codecs a handler runs on what its resolver returns, by the declared response key the resolver names as `match`, then by content type.
+ * Keyed by both because two statuses can declare one content type with different schemas; a JSON body is converted whole, each item of a JSON Lines or JSON text sequence body and each event's JSON data on its own, and each part of a multipart stream sent as JSON.
+ */
+export type ResponseEncoders = Readonly<Record<string, Readonly<Record<string, ValueEncoder>>>>;
+
+function responseEncoder(
+  encoders: ResponseEncoders | undefined,
+  match: number | string | undefined,
+  contentType: string,
+): ValueEncoder | undefined {
+  if (encoders === undefined || match === undefined) {
+    return undefined;
+  }
+  const key = String(match);
+  const byMedia = Object.hasOwn(encoders, key) ? encoders[key] : undefined;
+  return byMedia !== undefined && Object.hasOwn(byMedia, contentType)
+    ? byMedia[contentType]
+    : undefined;
+}
+
+function encodedValue(value: unknown, encode: ValueEncoder | undefined): unknown {
+  return encode === undefined ? value : encode(value);
+}
+
 /**
  * Builds the response a resolver asked for.
  *
@@ -95,18 +128,24 @@ export type ResponsePayload = ResponsePayloadKind | MultipartStreamResponsePaylo
  * drifted from the compiler's — a body typed as its declared schema was then written with
  * `String(...)` and reached the wire as `[object Object]`. Two copies of one rule is the defect;
  * deleting the copy is the fix, and it holds however the compiler's own rule changes.
+ *
+ * `encoders`, keyed by `match`, the declared response key the resolver named, converts what the resolver returned where an int64 reaches it, before it is written.
  */
 export function respondWith(
   status: number,
   contentType: string | null,
   body: unknown,
   payloads: Readonly<Record<string, ResponsePayload>>,
+  encoders?: ResponseEncoders,
+  match?: number | string,
 ): HttpResponse<never>;
 export function respondWith(
   status: number,
   contentType: string | null,
   body: unknown,
   payloads: Readonly<Record<string, ResponsePayload>>,
+  encoders?: ResponseEncoders,
+  match?: number | string,
 ) {
   if (contentType === undefined || (contentType === null && body !== null)) {
     throw new TypeError("a no-payload response cannot carry contentType or body");
@@ -121,9 +160,10 @@ export function respondWith(
     // JavaScript can still get here, and guessing would put the wrong bytes on the wire.
     throw new TypeError(`content type ${contentType} is not declared for this response`);
   }
+  const encode = responseEncoder(encoders, match, contentType);
   if (typeof payload === "object") {
     const boundary = randomMultipartBoundary();
-    return new HttpResponse(multipartStreamOf(body, payload.part, boundary), {
+    return new HttpResponse(multipartStreamOf(body, payload.part, boundary, encode), {
       status,
       headers: { "Content-Type": `${payload.media}; boundary=${boundary}` },
     });
@@ -135,12 +175,12 @@ export function respondWith(
     payload === "stream"
       ? streamOf(body)
       : payload === "json"
-        ? (JSON.stringify(body) ?? null)
+        ? (JSON.stringify(encodedValue(body, encode)) ?? null)
         : payload === "binary"
           ? bytesOf(body)
           : payload === "text"
             ? textOf(body)
-            : sequenceOf(body, payload);
+            : sequenceOf(body, payload, encode);
   return new HttpResponse(responseBody, {
     status,
     headers: { "Content-Type": contentType },
@@ -183,6 +223,7 @@ function streamOf(body: unknown): ReadableStream<Uint8Array> | null {
 function sequenceOf(
   body: unknown,
   payload: SequentialPayloadKind,
+  encode: ValueEncoder | undefined,
 ): ReadableStream<Uint8Array> | null {
   // Checked before iterability, because a stream is itself async-iterable: a stream is bytes the resolver already framed.
   if (body instanceof ReadableStream) {
@@ -196,7 +237,8 @@ function sequenceOf(
       "a sequential response body must be an iterable of items or a ReadableStream",
     );
   }
-  return framedStream(body, SEQUENCE_FRAMES[payload]);
+  const frame = SEQUENCE_FRAMES[payload];
+  return framedStream(body, (item) => frame(item, encode));
 }
 
 function isItemIterable(value: unknown): value is AsyncIterable<unknown> | Iterable<unknown> {
@@ -276,9 +318,12 @@ function sseEventOf(value: unknown): object & { readonly data: unknown } {
   return value;
 }
 
-function sseJsonFrame(value: unknown): string {
+function sseJsonFrame(value: unknown, encode: ValueEncoder | undefined): string {
   const event = sseEventOf(value);
-  const data = jsonText(event.data, "SSE event data is not JSON-serializable");
+  const data = jsonText(
+    encodedValue(event.data, encode),
+    "SSE event data is not JSON-serializable",
+  );
   return `${sseFieldLines(event, false)}data: ${data}\n\n`;
 }
 
@@ -299,14 +344,18 @@ function sseTextFrame(value: unknown): string {
   return `${fields}${lines}\n`;
 }
 
+// A text event's `data` is a string, so no codec converts it and its frame takes none.
 const SEQUENCE_FRAMES = {
-  "json-lines": (item: unknown): string =>
-    `${jsonText(item, "sequence item is not JSON-serializable")}\n`,
-  "json-seq": (item: unknown): string =>
-    `\u001e${jsonText(item, "sequence item is not JSON-serializable")}\n`,
+  "json-lines": (item: unknown, encode: ValueEncoder | undefined): string =>
+    `${jsonText(encodedValue(item, encode), "sequence item is not JSON-serializable")}\n`,
+  "json-seq": (item: unknown, encode: ValueEncoder | undefined): string =>
+    `\u001e${jsonText(encodedValue(item, encode), "sequence item is not JSON-serializable")}\n`,
   "sse-json": sseJsonFrame,
   "sse-text": sseTextFrame,
-} as const satisfies Record<SequentialPayloadKind, (item: unknown) => string>;
+} as const satisfies Record<
+  SequentialPayloadKind,
+  (item: unknown, encode: ValueEncoder | undefined) => string
+>;
 
 // A source that throws on close is reporting its own cleanup, so that failure never replaces the one being reported.
 const IGNORE_SOURCE_CLOSE_FAILURE = (): void => {};
@@ -391,9 +440,10 @@ function multipartStreamOf(
   body: unknown,
   part: MultipartStreamPartDescriptor,
   boundary: string,
+  encode: ValueEncoder | undefined,
 ): ReadableStream<Uint8Array> {
   if (body instanceof ReadableStream) {
-    return encodeMultipartStreamResponse(readableStreamParts(body), part, boundary);
+    return encodeMultipartStreamResponse(readableStreamParts(body), part, boundary, encode);
   }
   if (ArrayBuffer.isView(body)) {
     throw new TypeError(
@@ -403,17 +453,19 @@ function multipartStreamOf(
   if (!isItemIterable(body)) {
     throw new TypeError("a multipart stream response body must be an iterable of parts");
   }
-  return encodeMultipartStreamResponse(body, part, boundary);
+  return encodeMultipartStreamResponse(body, part, boundary, encode);
 }
 
 /**
  * Frames each item as one part under `boundary`, written as `part` describes, taking an item from `items` only as the stream is read.
  * A part missing a required header, carrying a control character in a header value or the boundary anywhere, or an item that is not what `part` takes, errors the stream after the parts before it and closes the source; so do no items at all, since a multipart body carries at least one part (RFC 2046 §5.1.1).
+ * `encode` converts each part body sent as JSON, where an int64 reaches the part.
  */
 export function encodeMultipartStreamResponse(
   items: AsyncIterable<unknown> | Iterable<unknown>,
   part: MultipartStreamPartDescriptor,
   boundary: string,
+  encode?: ValueEncoder,
 ): ReadableStream<Uint8Array> {
   const iterator = Symbol.asyncIterator in items ? items[Symbol.asyncIterator]() : fromSync(items);
   const marker = MULTIPART_ENCODER.encode(boundary);
@@ -435,7 +487,7 @@ export function encodeMultipartStreamResponse(
         }
         let encapsulated: Uint8Array;
         try {
-          encapsulated = await encapsulatedStreamPart(part, step.value, framed);
+          encapsulated = await encapsulatedStreamPart(part, step.value, framed, encode);
           if (bytesContain(encapsulated, marker)) {
             throw new TypeError(
               `multipart stream part ${framed} carries the boundary ${JSON.stringify(boundary)}, which would end it early`,
@@ -510,6 +562,7 @@ async function encapsulatedStreamPart(
   part: MultipartStreamPartDescriptor,
   item: unknown,
   index: number,
+  encode: ValueEncoder | undefined,
 ): Promise<Uint8Array> {
   if (item === null || item === undefined) {
     throw new TypeError(`multipart stream part ${index} cannot be null or undefined`);
@@ -542,7 +595,12 @@ async function encapsulatedStreamPart(
       `multipart stream part ${index} takes bytes only under a byte media type, not under its JSON media type`,
     );
   }
-  const payload = await streamPartPayload(media.payload, body, index);
+  // A part sent as text keeps a bigint's digits as `String` writes them, so only a JSON payload converts.
+  const payload = await streamPartPayload(
+    media.payload,
+    media.payload === "json" ? encodedValue(body, encode) : body,
+    index,
+  );
   const filename =
     part.filename === true
       ? (selectedFilename ?? (body instanceof File ? body.name : undefined))
