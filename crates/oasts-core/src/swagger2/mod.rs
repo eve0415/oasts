@@ -235,6 +235,9 @@ impl<'doc> Converter<'doc> {
         }
         if let Some((position, section)) = components {
             document.shift_insert(position, "components".to_owned(), Value::Object(section));
+            // Built from several 2.0 sections, so its nearest real 2.0 ancestor is the document.
+            self.reverse
+                .insert("/components".to_owned(), String::new(), Mode::Ancestor);
         }
         Value::Object(document)
     }
@@ -359,7 +362,8 @@ mod tests {
             conversion.reverse.origin("/components/schemas"),
             "/definitions"
         );
-        assert_eq!(conversion.reverse.origin("/components"), "/components");
+        assert_eq!(conversion.reverse.origin("/components"), "");
+        assert_eq!(conversion.reverse.origin("/components/securitySchemes"), "");
     }
 
     #[test]
