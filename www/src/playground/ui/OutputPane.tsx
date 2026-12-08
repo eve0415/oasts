@@ -60,8 +60,7 @@ export const OutputPane = ({ files, selected, onSelect, stale, busy }: OutputPan
 			<div className="pg-output-empty">
 				<h2>Nothing to compile yet</h2>
 				<p>
-					Paste an OpenAPI 3.0, 3.1 or 3.2 document on the left and the TypeScript appears here as you
-					type.
+					Paste a Swagger 2.0 or OpenAPI 3.0, 3.1 or 3.2 document on the left and the TypeScript appears here as you type.
 				</p>
 			</div>
 		);

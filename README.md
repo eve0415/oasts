@@ -2,7 +2,7 @@
 
 # oasts
 
-**Compile OpenAPI 3.0/3.1/3.2 into TypeScript types and a zero-dependency typed client — deterministic, fast, Rust-powered.**
+**Compile Swagger 2.0 and OpenAPI 3.0/3.1/3.2 into TypeScript types and a zero-dependency typed client — deterministic, fast, Rust-powered.**
 
 [![npm version](https://img.shields.io/npm/v/@oasts/cli)](https://www.npmjs.com/package/@oasts/cli)
 [![npm downloads](https://img.shields.io/npm/dm/@oasts/cli)](https://www.npmjs.com/package/@oasts/cli)
