@@ -1,6 +1,7 @@
 //! The loader detects a Swagger 2.0 entry, reads it as its OpenAPI 3.0 tree, and reports what it finds there at the 2.0 nodes the user wrote; referenced documents are read as written.
 
 use std::fs;
+use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -82,6 +83,11 @@ fn an_entry_declaring_swagger_2_0_is_read_as_its_openapi_3_0_tree() {
         origins[ENTRY].origin("/components/schemas/A/nullable"),
         "/definitions/A/x-nullable"
     );
+    // Every stage shares the document's map rather than a copy of it.
+    let DocumentOrigin::Swagger2(origin) = &entry.origin else {
+        panic!("the entry is converted");
+    };
+    assert!(Arc::ptr_eq(&origins[ENTRY], &origin.reverse));
 }
 
 #[test]

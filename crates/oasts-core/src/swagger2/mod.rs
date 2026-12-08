@@ -15,6 +15,7 @@ mod servers;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use serde_json::{Map, Value};
 
@@ -47,7 +48,7 @@ pub(crate) const CODE_SWAGGER_TUPLE_ITEMS: &str = "OASTS2332";
 const CONVERTED_VERSION: &str = "3.0.4";
 
 /// The reverse maps of every converted document in a graph, keyed by the document's source id.
-pub(crate) type OriginPointers = BTreeMap<Box<str>, PointerMap>;
+pub(crate) type OriginPointers = BTreeMap<Box<str>, Arc<PointerMap>>;
 
 /// Reads whether a root declares Swagger 2.0, returning its root object when it does.
 ///

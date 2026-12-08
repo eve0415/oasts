@@ -9,6 +9,7 @@ use std::fmt;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use serde::de::{MapAccess, SeqAccess, Visitor};
@@ -229,8 +230,8 @@ pub enum DocumentOrigin {
 /// How a converted Swagger 2.0 document relates to the bytes it came from.
 #[derive(Clone, Debug)]
 pub struct Swagger2Origin {
-    /// Maps every pointer into the converted tree to the 2.0 node it came from.
-    pub(crate) reverse: PointerMap,
+    /// Maps every pointer into the converted tree to the 2.0 node it came from, shared with every compile stage that reports at those pointers.
+    pub(crate) reverse: Arc<PointerMap>,
 }
 
 impl DocumentOrigin {
@@ -374,9 +375,10 @@ impl DocumentGraph {
         self.documents
             .iter()
             .filter_map(|document| match &document.origin {
-                DocumentOrigin::Swagger2(origin) => {
-                    Some((document.source_id.as_str().into(), origin.reverse.clone()))
-                }
+                DocumentOrigin::Swagger2(origin) => Some((
+                    document.source_id.as_str().into(),
+                    Arc::clone(&origin.reverse),
+                )),
                 DocumentOrigin::OpenApi => None,
             })
             .collect()
@@ -1404,7 +1406,7 @@ impl<'a> GraphBuilder<'a> {
         *value = conversion.value;
         self.conversion_diagnostics.extend(conversion.diagnostics);
         Ok(DocumentOrigin::Swagger2(Box::new(Swagger2Origin {
-            reverse: conversion.reverse,
+            reverse: Arc::new(conversion.reverse),
         })))
     }
 
