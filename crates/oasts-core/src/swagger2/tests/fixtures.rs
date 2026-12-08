@@ -44,10 +44,16 @@ pub(super) fn compile_fixture(name: &str, config: &str) -> (Vec<GeneratedFile>, 
 
 #[test]
 fn swagger_fixtures_convert_and_compile_byte_identically_twice() {
-    for (name, configs) in [(
-        "petstore-2.0",
-        ["oasts.yaml", "oasts-client.yaml"].as_slice(),
-    )] {
+    for (name, configs) in [
+        (
+            "petstore-2.0",
+            ["oasts.yaml", "oasts-client.yaml"].as_slice(),
+        ),
+        (
+            "petstore-equivalence-2.0",
+            super::equivalence::CONFIGS.as_slice(),
+        ),
+    ] {
         let document = document(name);
         let first = converted(document.clone());
         let second = converted(document);
