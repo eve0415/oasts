@@ -1,6 +1,6 @@
 # oasts
 
-OpenAPI 3.0/3.1/3.2 → TypeScript compiler. Rust core in `crates/`, Node packaging via napi in `packages/oasts`.
+Swagger 2.0 and OpenAPI 3.0/3.1/3.2 → TypeScript compiler. Rust core in `crates/`, Node packaging via napi in `packages/oasts`.
 
 - pnpm only. npm and npx are blocked here (devEngines pin, plus deny rules in `.claude/settings.json`).
 - Generated files are gitignored and absent on a fresh checkout. Bootstrap in order: `pnpm install --frozen-lockfile`, then `cargo run -p oasts-gen`, then `pnpm -C packages/oasts build:napi`, then `pnpm -C packages/oasts build`.

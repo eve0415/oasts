@@ -1,0 +1,270 @@
+---
+title: Swagger 2.0
+description: How a Swagger 2.0 document is converted to OpenAPI 3.0 as it is read, what maps where, and the constructs that need your attention.
+sidebar:
+  order: 8
+---
+
+A Swagger 2.0 document is converted to OpenAPI 3.0 as it is read, and from there on it is compiled under the OpenAPI 3.0 rules like any other 3.0 document.
+No option turns this on, and no converted document is written anywhere: diagnostics and generated `// Source:` comments point into the document you wrote.
+
+## Using a Swagger 2.0 document
+
+Point `input.path` or `input.url` at it, in JSON or YAML, as you would an OpenAPI document:
+
+```yaml title="oasts.yaml"
+schemaVersion: 1
+input:
+  path: ./openapi.yaml
+output: ./generated
+artifacts:
+  types: true
+  client: true
+validation:
+  engine: "off"
+  unchecked: allow
+```
+
+```yaml title="openapi.yaml"
+swagger: "2.0"
+info:
+  title: Pets
+  version: 1.0.0
+host: api.example.com
+basePath: /v1
+schemes:
+  - https
+consumes:
+  - application/json
+produces:
+  - application/json
+paths:
+  /pets:
+    get:
+      operationId: listPets
+      parameters:
+        - name: tags
+          in: query
+          type: array
+          items:
+            type: string
+          collectionFormat: multi
+      responses:
+        "200":
+          description: The pets.
+          schema:
+            type: array
+            items:
+              $ref: "#/definitions/Pet"
+    post:
+      operationId: createPet
+      parameters:
+        - name: pet
+          in: body
+          required: true
+          schema:
+            $ref: "#/definitions/Pet"
+      responses:
+        "201":
+          description: The stored pet.
+          schema:
+            $ref: "#/definitions/Pet"
+  /pets/{petId}/photo:
+    put:
+      operationId: uploadPhoto
+      consumes:
+        - multipart/form-data
+      parameters:
+        - name: petId
+          in: path
+          required: true
+          type: integer
+          format: int64
+        - name: photo
+          in: formData
+          required: true
+          type: file
+        - name: caption
+          in: formData
+          type: string
+      responses:
+        "204":
+          description: Stored.
+definitions:
+  Pet:
+    type: object
+    required:
+      - name
+    properties:
+      id:
+        type: integer
+        format: int64
+      name:
+        type: string
+      nickname:
+        type: string
+        x-nullable: true
+```
+
+```ts title="generated/types/components/pet.ts"
+// Source: workspace/openapi.yaml#/definitions/Pet
+export interface Pet {
+  id?: number;
+  name: string;
+  nickname?: string | null;
+}
+```
+
+```ts title="generated/client/operations/uploadphoto.ts"
+export type UploadPhotoInput = {
+  path: {
+    petId: number;
+  };
+  body: {
+    photo: Blob | File;
+    caption?: string;
+  };
+};
+```
+
+The root must say `swagger: "2.0"`, with the quotes in YAML: an unquoted `swagger: 2.0` is a number, which the Swagger 2.0 specification does not allow, and is refused with `OASTS2101`.
+So are any other string or number `swagger` value and a document declaring one beside `openapi`.
+
+## What converts
+
+Each Swagger 2.0 construct becomes the OpenAPI 3.0 construct that means the same thing, and the generated code is what that 3.0 construct generates:
+
+| Swagger 2.0 | OpenAPI 3.0 | Generated |
+| --- | --- | --- |
+| `host`, `basePath`, `schemes` | Root `servers`: one `scheme://host/basePath` URL per scheme, `//host/basePath` without `schemes`, and the bare `basePath` without `host`. With none of the three, no `servers`. An operation's own `schemes` becomes its `servers` when the root has a `host` and the URLs differ | The URL the client calls under [`client.baseUrl.source: server`](/artifacts/client#base-url) |
+| `consumes`, `produces` | The media types of the request body and of each response's `content`, the operation's list replacing the root's, an empty one included. Where no media type is listed, a body or a response is `application/json` | One result branch per media type, as [below](#one-schema-several-media-types) |
+| An `in: body` parameter | `requestBody`, with its `description` and `required`, and its `schema` under each media type | The `body` input |
+| `in: formData` parameters | A `requestBody` whose schema is an object with one property per parameter, under the form media types `consumes` lists. Without one, `multipart/form-data` when a parameter is `type: file`, and `application/x-www-form-urlencoded` otherwise, with an `OASTS2303` warning when `consumes` lists other media types | A `body` object with one member per field: see [Multipart parts](/artifacts/client#multipart-parts) |
+| `type: file` | `type: string`, `format: binary`, or `format: byte` in an urlencoded form. A `type: file` response goes to every listed media type except JSON ones, and to `application/octet-stream` when only JSON media types are listed, or none | A `Blob \| File` multipart field, a string urlencoded field, and binary data in a body or a response |
+| `collectionFormat` | `style` and `explode`, or a string the caller serializes: see [`collectionFormat`](#collectionformat) | The serializer the client uses |
+| `securityDefinitions` | `components.securitySchemes`. `basic` is the `http` scheme `basic`, `apiKey` is unchanged, and an `oauth2` scheme's `flow` becomes its one flow: `implicit` and `password` keep their names, `application` is `clientCredentials` and `accessCode` is `authorizationCode` | The providers in [Auth](/artifacts/client#auth) |
+| `definitions`, root `parameters` and `responses` | `components.schemas`, `components.parameters` and `components.responses`, with their names kept as written. A root body parameter, and a root response with a `schema`, are written in place at each use, since their media types come from the operation | The same type names as in an OpenAPI 3.0 document |
+| `x-nullable: true`, or a `type` list of one type and `"null"` | `nullable: true`, beside a `$ref` too | `T \| null` |
+| `x-example` on a parameter, a form field or a header | `example` | Nothing, as a parameter's or header's own `example` in an OpenAPI 3.0 document |
+| `discriminator: kind` | A Discriminator Object whose `propertyName` is `kind`, left on the schema that declares it | No union of its own: see [Limitations](#limitations) |
+
+Path-level `in: body` and `in: formData` parameters are pushed into each operation of the path, where an operation parameter with the same `name` and `in` replaces them.
+Swagger 2.0 allows one body parameter per operation, and never beside form parameters, so a second body parameter is an `OASTS2302` error and form parameters beside a body an `OASTS2301` error, and either stops the compile.
+A `type` list of one type is that type, any other list, `["null"]` included, is dropped with `OASTS2331`, an `items` list with `OASTS2332`, and an array with no `items` takes `items: {}`, the draft-04 default.
+The rest of the Swagger 2.0 schema keywords, `info`, `tags`, `externalDocs`, the operation fields and `x-` extensions are copied as written.
+
+## One schema, several media types
+
+Swagger 2.0 gives a body parameter, and a response, one `schema` for every media type its `consumes` or `produces` lists, where OpenAPI 3.0 gives each media type its own.
+The schema is copied to every media type, except where a media type could not carry it:
+
+- An XML media type (`application/xml`, `text/xml` or a `+xml` type) listed beside one that is not XML is omitted with `OASTS2321`, since oasts has no XML codec: the operation keeps its other media types, and the client neither sends the XML one nor lists it in `Accept`.
+- A text media type (`text/*` other than `text/event-stream`, and `application/x-www-form-urlencoded` in `produces`) listed beside one that is neither text nor XML, such as JSON, a binary type or a form type, gets a string schema with `OASTS2322` when the shared schema is not a string.
+- An XML or text media type listed alone keeps the schema, and so does a text media type whose only neighbours were XML, and when the client is generated it refuses one the schema does not suit as it would in an OpenAPI 3.0 document, with `OASTS5201` or `OASTS5203`.
+- A response whose schema is `type: file` is the exception: its binary schema goes to every listed media type except JSON ones, XML included, with no warning, as the table [above](#what-converts) says.
+
+```yaml title="openapi.yaml"
+/pets:
+  get:
+    operationId: listPets
+    produces:
+      - application/json
+      - application/xml
+      - text/plain
+    responses:
+      "200":
+        description: The pets.
+        schema:
+          $ref: "#/definitions/Pet"
+```
+
+```text
+warning[OASTS2321]: Swagger 2.0 response media 'application/xml' is XML, which Oasts does not support; it is omitted and the operation keeps its other media
+  --> workspace/openapi.yaml:1:1 /paths/~1pets/get/produces/1
+warning[OASTS2322]: Swagger 2.0 response media 'text/plain' cannot carry the shared schema; it is typed as a string
+  --> workspace/openapi.yaml:1:1 /paths/~1pets/get/produces/2
+```
+
+```ts title="generated/client/operations/listpets.ts"
+export type ListPetsResult =
+  | { outcome: 200; ok: true; status: 200; data: Pet; contentType: "application/json"; meta: ResponseMeta }
+  | { outcome: 200; ok: true; status: 200; data: string; contentType: "text/plain"; meta: ResponseMeta }
+  | { outcome: "unmatched"; ok: false; status: number; error: UnknownHttpError; meta: ResponseMeta }
+  | ResponsePhaseFailure<200>
+  | RequestPhaseFailure;
+```
+
+Omitting the XML media type departs from OpenAPI 3.x documents, which keep an XML media type listed beside others and refuse it there when its schema is not a string.
+An OpenAPI 3.x document can give XML a schema of its own, or leave it out, while a Swagger 2.0 document cannot, so oasts leaves it out rather than refuse an operation whose other media types can carry the schema.
+
+## `collectionFormat`
+
+A Swagger 2.0 array parameter says how its items are joined with `collectionFormat`, which OpenAPI 3.0 replaced with `style` and `explode`.
+Each value becomes the style that joins the items the same way, where OpenAPI 3.0 has one:
+
+| `collectionFormat` | Query parameter | Path or header parameter | Urlencoded form field | Multipart form field | Response header |
+| --- | --- | --- | --- | --- | --- |
+| `csv`, or none | `form`, `explode: false` | `simple` | `form`, `explode: false` | a string | `simple` |
+| `multi` | `form`, `explode: true` | `OASTS2102` | `form`, `explode: true` | repeated parts | `OASTS2102` |
+| `ssv` | `spaceDelimited` | a string | `spaceDelimited` | a string | a string |
+| `pipes` | `pipeDelimited` | a string | `pipeDelimited` | a string | a string |
+| `tsv` | a string | a string | a string | a string | a string |
+
+`csv` and an absent `collectionFormat` are written out as `explode: false`, because the OpenAPI 3.0 default for a query array, `form` with `explode: true`, is what Swagger 2.0 calls `multi`.
+A multipart array is a string unless it says `multi`, since a multipart field has no OpenAPI 3.0 style that joins its items.
+
+Where OpenAPI 3.0 has no style, the conversion warns with `OASTS2311` and the value becomes a string you join yourself:
+
+- A parameter becomes a `text/plain` parameter, so the client takes the joined string, with `OASTS5006`, and the MSW artifact emits no handler for its operation, with `OASTS6203`.
+- A form field becomes a string field, and a response header is read as a string.
+- A `collectionFormat` inside `items`, as in an array of arrays, makes the whole parameter such a string.
+
+A value outside `csv`, `ssv`, `tsv`, `pipes` and `multi`, such as `pipe`, is an error, `OASTS2102`, and so is `multi` where the table says so or inside `items`; a valid `collectionFormat` on a parameter that is not an array is ignored.
+
+## Pointers in diagnostics and generated files
+
+A diagnostic about a converted document points at the node in the document you wrote, not at its OpenAPI 3.0 image: `OASTS2322` above names `/paths/~1pets/get/produces/2`, and a schema problem names its pointer under `/definitions`.
+The same holds for every `// Source:` comment, such as `workspace/openapi.yaml#/definitions/Pet` on `Pet` above.
+
+[`naming.overrides.schemasBySource`](/guides/naming#overrides) is keyed by that pointer too:
+
+```yaml title="oasts.yaml"
+naming:
+  overrides:
+    schemasBySource:
+      "workspace/openapi.yaml#/definitions/Pet": Animal
+```
+
+A key written with the converted pointer, `workspace/openapi.yaml#/components/schemas/Pet`, matches nothing and is refused with `OASTS0202`.
+`naming.overrides.schemas` takes the name under `definitions`, which the conversion keeps as written.
+
+## Several documents
+
+A `$ref` from a Swagger 2.0 document to another document is followed as in OpenAPI, and a referenced Swagger 2.0 document is converted too, so `$ref: "./common.yaml#/definitions/Owner"` reaches `Owner` there.
+A schema, a parameter in a `parameters` list or under the root `parameters`, and a response in an operation's `responses` or under the root `responses` may be a `$ref` to another document.
+
+- **A path item in another document** is refused with `OASTS2341` and skipped, and so is one in the same document named by file name: its body, form fields and media types depend on the `consumes` and `produces` of the document that holds it. Move the path item into the document that lists it under `paths`.
+- **A `$ref` to another document anywhere else**, such as one standing for the whole `definitions` map, is refused with `OASTS2343`, and the object holding it is ignored, since Swagger 2.0 allows no reference there.
+- **A body parameter or a response from another document** keeps its schema in that document, so a schema written in place there gets a type of its own named after it, such as `PetBodySchema` for `#/parameters/petBody/schema`, where the same parameter in the entry document would be written into the operation's types.
+- **A document of schemas that declares no version**, such as a `schemas.yaml` holding `Pet:` at its root, is read under the Swagger 2.0 rules where a Swagger 2.0 document reaches it, so `x-nullable` there means `nullable`. Where only OpenAPI documents reach it, it is read under theirs.
+- **A schema both kinds of document reach** that holds a keyword the conversion rewrites (`x-nullable`, `type: file`, a string `discriminator`, a `type` list, an `items` list, or an array without `items`) is refused with `OASTS2342`, since it would mean one thing to one reader and another to the other. Split it into two documents.
+
+A Swagger 2.0 document counts as OpenAPI 3.0 when it is mixed with OpenAPI documents, so a 3.0 entry document reads one with no warning, and a 3.0 document under a Swagger 2.0 entry document is read as usual.
+Under a 3.1 or 3.2 entry document, a referenced Swagger 2.0 document gets an `OASTS2108` warning, and its converted schemas are read under that version: `nullable` is not a 3.1 keyword, so `x-nullable` no longer admits `null`, and a boolean `exclusiveMinimum` or `exclusiveMaximum` no longer excludes its bound.
+A 3.1 or 3.2 document under a Swagger 2.0 entry document gets the same warning and is read under OpenAPI 3.0.
+
+## Limitations
+
+- **A discriminator on a parent schema generates no union.** In Swagger 2.0 the parent declares `discriminator` and the children extend it through `allOf`, and oasts reads a discriminator only beside `oneOf` or `anyOf`. Each child stays an intersection with its parent, such as `Pet & { indoor?: boolean }`, and the parent gets an `OASTS2222` warning.
+- **A body on a `GET` or `HEAD` operation** is converted like any other, so its call fails with the `request-encode` outcome, because `fetch` refuses to send a body with those methods.
+- **There is no XML codec**, so XML media types are omitted or refused as [above](#one-schema-several-media-types).
+- **No OAuth flow is run.** An `oauth2` scheme takes [the token you obtained](/guides/auth#the-credential-each-scheme-kind-wants), as in OpenAPI.
+- **Vendor extensions beyond `x-nullable` and `x-example` are not interpreted.** `x-ms-paths`, `x-ms-enum` and `x-discriminator-value` are copied and ignored, as an extension oasts does not read is in OpenAPI.
+- **The converted document is not written out.** No command prints or saves the OpenAPI 3.0 document; the conversion exists only inside one compile.
+- **Swagger 1.2 is refused.** A 1.2 resource listing declares `swaggerVersion` rather than `swagger`, so it is refused with `OASTS2101` for its missing `openapi` field, and `swagger: "1.2"` is refused with `OASTS2101` too.
+
+## Diagnostics
+
+The conversion's own codes are listed under [Swagger 2.0 conversion](/concepts/diagnostics#swagger-20-conversion).
+Three codes of the [document and schema](/concepts/diagnostics#document-and-schema) stage cover Swagger 2.0 too: `OASTS2101` for the `swagger` field, `OASTS2102` for a field of the wrong shape, such as an invalid `collectionFormat` or a body parameter without `schema`, and `OASTS2108` for a document read under another version.
+`OASTS2222` is the discriminator warning in [Limitations](#limitations).

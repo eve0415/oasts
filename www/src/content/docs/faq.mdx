@@ -16,8 +16,9 @@ The point is that the output has to compile in your project, not in ours.
 
 ## Which OpenAPI versions?
 
-**3.0, 3.1 and 3.2.**
+**Swagger 2.0, and OpenAPI 3.0, 3.1 and 3.2.**
 Any `3.0.x`, `3.1.x` or `3.2.x` patch release is accepted, and any other `openapi` value, `3.3.0` included, is rejected with `OASTS2101`.
+A Swagger 2.0 document, one whose root says `swagger: "2.0"` with the version quoted, is converted to OpenAPI 3.0 as it is read and compiled under the 3.0 rules, and diagnostics and generated `// Source:` comments still point into the document you wrote; see [Swagger 2.0](/guides/swagger-2) for what converts and the few things that cannot.
 
 A 3.2 document is compiled under the 3.1 rules plus what 3.2 adds and changes:
 
@@ -33,7 +34,7 @@ A few 3.2 fields are accepted and not used: a Tag's `summary`, `parent` and `kin
 `allowEmptyValue`, which 3.2 deprecates, is not read in any version.
 Two things stay out of scope: no OAuth flow helper is generated, so an `oauth2` scheme takes [the token you obtained](/guides/auth#the-credential-each-scheme-kind-wants), and there is no XML codec, so an XML body or response whose schema admits anything other than a string is refused with `OASTS5201`.
 
-Every document one compile reads is interpreted under the entry document's version, so a referenced document declaring a different one gets an `OASTS2108` warning saying so.
+Every document one compile reads is interpreted under the entry document's version, so a referenced document declaring a different one gets an `OASTS2108` warning saying so; a Swagger 2.0 document counts as OpenAPI 3.0 here.
 
 A 3.2 construct in a 3.0 or 3.1 document is never silently reinterpreted: it is warned about, refused, or read under the older version's rules.
 
