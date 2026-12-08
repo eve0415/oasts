@@ -4,6 +4,9 @@
 //! Its diagnostics carry 2.0 pointers into the user's document already.
 
 mod body;
+pub(crate) mod forward_map;
+mod fragment;
+pub(crate) mod graph_pass;
 mod parameters;
 mod paths;
 pub(crate) mod pointer_map;
@@ -19,14 +22,18 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value};
 
-use crate::diag::{Diagnostic, Severity, keep_first_of_each};
+use crate::diag::{Diagnostic, Severity};
 use crate::loader::append_pointer;
 use crate::parse::{CODE_VERSION, written_version};
+use forward_map::ForwardMap;
+use graph_pass::External;
 use pointer_map::{Mode, PointerMap};
 use schema::FileFormat;
 
-/// A `$ref` from a Swagger 2.0 document to another document, which this build does not convert yet.
-pub(crate) const CODE_SWAGGER_CROSS_DOCUMENT: &str = "OASTS9202";
+/// A path item `$ref` from a Swagger 2.0 document to another document, whose request body, form fields and media depend on the document that holds it.
+pub(crate) const CODE_SWAGGER_PATH_ITEM_REF: &str = "OASTS2341";
+/// A `$ref` from a Swagger 2.0 document to another document where Swagger 2.0 allows no reference.
+pub(crate) const CODE_SWAGGER_REFERENCE_POSITION: &str = "OASTS2343";
 /// A `collectionFormat` OpenAPI 3.0 has no style for, which becomes a string the caller serializes.
 pub(crate) const CODE_SWAGGER_COLLECTION_FORMAT: &str = "OASTS2311";
 /// Body and formData parameters in one operation, which Swagger 2.0 forbids; the body is kept.
@@ -43,6 +50,8 @@ pub(crate) const CODE_SWAGGER_TEXT_MEDIA: &str = "OASTS2322";
 pub(crate) const CODE_SWAGGER_TYPE_LIST: &str = "OASTS2331";
 /// A schema whose `items` is a list of schemas.
 pub(crate) const CODE_SWAGGER_TUPLE_ITEMS: &str = "OASTS2332";
+/// A schema of a document of schemas that both a Swagger 2.0 document and an OpenAPI document read, holding a keyword the Swagger 2.0 dialect rewrites.
+pub(crate) const CODE_SWAGGER_SHARED_FRAGMENT: &str = "OASTS2342";
 
 /// The patch version carries no meaning (`3.0.4#versions`); 3.0.4 is the current 3.0 patch.
 const CONVERTED_VERSION: &str = "3.0.4";
@@ -91,43 +100,98 @@ pub(crate) fn translate(diagnostic: &mut Diagnostic, reverse: &PointerMap) {
     diagnostic.json_pointer = Some(translated);
 }
 
-/// A converted document: the 3.0 tree, the converter's diagnostics at 2.0 pointers, and the map from 3.0 pointers back to 2.0 ones.
+/// A converted document: the 3.0 tree, the converter's diagnostics at 2.0 pointers, the map from 3.0 pointers back to 2.0 ones, and the map from 2.0 pointers to 3.0 ones.
 #[derive(Debug)]
 pub(crate) struct Conversion {
     pub(crate) value: Value,
     pub(crate) diagnostics: Vec<Diagnostic>,
+    /// For each diagnostic, the 2.0 pointers of the top-level constructs, such as `/definitions/X` or `/paths/<p>`, whose conversion raised it.
+    pub(crate) anchors: Vec<Vec<String>>,
     pub(crate) reverse: PointerMap,
+    pub(crate) forward: ForwardMap,
+    /// Whether the document holds a `$ref` to another document that the conversion kept for the loader to follow.
+    pub(crate) external: bool,
 }
 
 /// Converts the root object of a Swagger 2.0 document.
 ///
-/// A `$ref` to another document is fatal, because the loader would otherwise follow it before any conversion diagnostic is reported; the first one in document order is the error, and one reached only through a same-document target comes after all of those.
-/// Every other problem is a diagnostic in the returned [`Conversion`], and conversion goes on.
-pub(crate) fn convert(
-    root: &Map<String, Value>,
-    source_id: &str,
-) -> Result<Conversion, Diagnostic> {
-    let targets = match references::scan_references(root) {
-        Ok(targets) => targets,
-        Err(pointer) => return Err(Diagnostic::input(
-            CODE_SWAGGER_CROSS_DOCUMENT,
-            "a $ref from a Swagger 2.0 document to another document is not supported yet; bundle the description into one document",
-        )
-        .with_source(source_id)
-        .with_json_pointer(pointer)),
+/// A `$ref` to another document where Swagger 2.0 allows none is reported, and the object holding it is removed before anything is converted, so the loader never follows it; one in a schema, a `parameters` list, a root parameter or a response is left as written for the loader to follow.
+/// Every problem is a diagnostic in the returned [`Conversion`], and conversion goes on.
+/// With `external`, a schema `$ref` to another document is followed into it where the conversion reads what a schema is, as a same-document one is.
+pub(crate) fn convert<'doc>(
+    root: &'doc Map<String, Value>,
+    source_id: &'doc str,
+    external: Option<External<'doc>>,
+) -> Conversion {
+    let references::Scanned {
+        targets,
+        refusals,
+        external: holds_external,
+    } = references::scan_references(root);
+    let pruned;
+    let (root, targets) = if refusals.is_empty() {
+        (root, targets)
+    } else {
+        pruned = references::without_refused(root, &refusals);
+        (&pruned, references::scan_references(&pruned).targets)
     };
-    let mut converter = Converter::new(root, source_id);
+    let mut converter = Converter::new(root, source_id, external);
+    converter.report_refusals(&refusals);
     let mut value = converter.document();
     converter.convert_targets(&targets, &mut value);
     converter.revert_unresolved(&mut value);
-    let mut diagnostics = converter.diagnostics;
+    converter.complete_forward_map();
     // One 2.0 node converted at several 3.0 positions, such as a schema shared by several media or a path-level body pushed into several operations, reports the same problem once.
-    keep_first_of_each(&mut diagnostics, 0);
-    Ok(Conversion {
+    let (diagnostics, anchors) = merged_repeats(converter.diagnostics, converter.anchors);
+    Conversion {
         value,
         diagnostics,
+        anchors,
         reverse: converter.reverse,
-    })
+        forward: converter.forward,
+        external: holds_external,
+    }
+}
+
+/// Keeps the first of each diagnostic raised more than once, with the anchors of every repeat.
+fn merged_repeats(
+    diagnostics: Vec<Diagnostic>,
+    anchors: Vec<Vec<String>>,
+) -> (Vec<Diagnostic>, Vec<Vec<String>>) {
+    let mut first = BTreeMap::new();
+    let mut kept: Vec<(Diagnostic, Vec<String>)> = Vec::with_capacity(diagnostics.len());
+    for (diagnostic, anchors) in diagnostics.into_iter().zip(anchors) {
+        // The fields of `Diagnostic::identity`, owned, since the diagnostic moves on.
+        let identity = (
+            diagnostic.code,
+            diagnostic.source_id.clone(),
+            diagnostic.json_pointer.clone(),
+            diagnostic.message.clone(),
+        );
+        if let Some(&index) = first.get(&identity) {
+            let (_, merged): &mut (Diagnostic, Vec<String>) = &mut kept[index];
+            for anchor in anchors {
+                if !merged.contains(&anchor) {
+                    merged.push(anchor);
+                }
+            }
+        } else {
+            first.insert(identity, kept.len());
+            kept.push((diagnostic, anchors));
+        }
+    }
+    kept.into_iter().unzip()
+}
+
+/// What a converter reads.
+#[derive(Clone, Copy, Debug)]
+enum Dialect<'doc> {
+    /// A Swagger 2.0 document, converted whole into an OpenAPI 3.0 tree.
+    Document,
+    /// The schemas of a document of schemas, rewritten where they stand; `shared` as [`Converter::fragment`] takes it.
+    Fragment {
+        shared: &'doc BTreeMap<String, (String, String)>,
+    },
 }
 
 /// The state one conversion builds while it reads the 2.0 tree.
@@ -138,32 +202,85 @@ pub(crate) struct Converter<'doc> {
     /// Rows from 3.0 pointer prefixes to the 2.0 nodes they came from.
     pub(crate) reverse: PointerMap,
     diagnostics: Vec<Diagnostic>,
+    /// The anchors of each diagnostic, in the same order.
+    anchors: Vec<Vec<String>>,
+    /// The 2.0 pointer of the top-level construct being converted, which anchors every diagnostic raised meanwhile.
+    construct: Option<String>,
+    /// Where `$ref`s to other documents lead, when the graph is loaded.
+    pub(crate) external: Option<External<'doc>>,
     /// Same-document reference targets that moved, as escaped 2.0 pointer prefixes to the escaped 3.0 prefixes that replace them.
     pub(crate) reference_prefixes: BTreeMap<String, String>,
     /// The escaped 2.0 pointers of body parameter schemas that no operation keeps, so nothing in the 3.0 tree stands for them.
     pub(crate) orphan_body_schemas: BTreeSet<String>,
     /// Every `$ref` the dialect walk rewrote: the escaped 3.0 pointer of its schema, the reference as written, and as rewritten.
     rewritten: Vec<(String, String, String)>,
+    /// Rows from 2.0 pointer prefixes to where the 3.0 tree holds the same nodes.
+    pub(crate) forward: ForwardMap,
+    /// What the tree being converted is.
+    dialect: Dialect<'doc>,
+    /// The 2.0 pointers of the body and formData elements of `parameters` lists, which have no image unless an operation keeps them.
+    request_body_elements: Vec<String>,
+    /// Root parameters written as a `$ref` to a body or formData parameter, which the converter writes no component for, with the 2.0 pointer their chain ends at.
+    root_parameter_aliases: Vec<(String, String)>,
 }
 
 impl<'doc> Converter<'doc> {
-    fn new(root: &'doc Map<String, Value>, source_id: &'doc str) -> Self {
+    fn new(
+        root: &'doc Map<String, Value>,
+        source_id: &'doc str,
+        external: Option<External<'doc>>,
+    ) -> Self {
         let mut converter = Self {
             root,
             source_id,
             reverse: PointerMap::default(),
             diagnostics: Vec::new(),
+            anchors: Vec::new(),
+            construct: None,
+            external,
             reference_prefixes: BTreeMap::from([(
                 "/definitions".to_owned(),
                 "/components/schemas".to_owned(),
             )]),
             orphan_body_schemas: BTreeSet::new(),
             rewritten: Vec::new(),
+            forward: ForwardMap::default(),
+            dialect: Dialect::Document,
+            request_body_elements: Vec::new(),
+            root_parameter_aliases: Vec::new(),
         };
         converter.register_parameter_references();
         converter.register_request_body_references();
         converter.register_response_references();
         converter
+    }
+
+    /// A converter for the schemas of a document of schemas a Swagger 2.0 document reads, rewritten where they stand.
+    ///
+    /// Such a document has no Swagger 2.0 root, so `root` is empty and nothing reads it: no reference is rewritten, since each names a node of that document where it stands, and none is reported as missing, since the loader resolved each one already.
+    /// A schema `$id` is kept, since the loader registered it when it admitted the document.
+    /// `shared` holds the pointers of the schemas an OpenAPI document reads too, each with the Swagger 2.0 document and the OpenAPI document that reach it.
+    pub(crate) fn fragment(
+        root: &'doc Map<String, Value>,
+        source_id: &'doc str,
+        shared: &'doc BTreeMap<String, (String, String)>,
+    ) -> Self {
+        Self {
+            root,
+            source_id,
+            reverse: PointerMap::default(),
+            diagnostics: Vec::new(),
+            anchors: Vec::new(),
+            construct: None,
+            external: None,
+            reference_prefixes: BTreeMap::new(),
+            orphan_body_schemas: BTreeSet::new(),
+            rewritten: Vec::new(),
+            forward: ForwardMap::default(),
+            dialect: Dialect::Fragment { shared },
+            request_body_elements: Vec::new(),
+            root_parameter_aliases: Vec::new(),
+        }
     }
 
     /// Records a diagnostic at a 2.0 pointer into the user's document; repeats are removed once the conversion ends.
@@ -179,6 +296,21 @@ impl<'doc> Converter<'doc> {
             .with_json_pointer(pointer);
         diagnostic.severity = severity;
         self.diagnostics.push(diagnostic);
+        self.anchors.push(vec![
+            self.construct.clone().unwrap_or_else(|| pointer.to_owned()),
+        ]);
+    }
+
+    /// Runs `convert` with `construct` as the anchor of every diagnostic it raises.
+    pub(crate) fn within<T>(
+        &mut self,
+        construct: String,
+        convert: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let outer = self.construct.replace(construct);
+        let converted = convert(self);
+        self.construct = outer;
+        converted
     }
 
     /// Builds the 3.0 root, keeping the 2.0 key order: a key the converter synthesizes takes the position of the first 2.0 key it is built from.
@@ -201,6 +333,12 @@ impl<'doc> Converter<'doc> {
                     );
                 }
                 "definitions" => {
+                    if value.is_object() {
+                        self.forward.insert(
+                            "/definitions".to_owned(),
+                            Some("/components/schemas".to_owned()),
+                        );
+                    }
                     let position = document.len();
                     let (_, section) = components.get_or_insert_with(|| (position, Map::new()));
                     section.insert("schemas".to_owned(), self.definitions(value));
@@ -287,6 +425,45 @@ impl<'doc> Converter<'doc> {
         Value::Object(document)
     }
 
+    /// Reports each refused `$ref` to another document at the `$ref` member, as written.
+    fn report_refusals(&mut self, refusals: &[references::Refusal<'_>]) {
+        for refusal in refusals {
+            let pointer = append_pointer(&refusal.holder, "$ref");
+            match refusal.kind {
+                references::RefusalKind::PathItem => self.push_swagger_diagnostic(
+                    CODE_SWAGGER_PATH_ITEM_REF,
+                    Severity::Error,
+                    "path item reference from a Swagger 2.0 document to another document cannot be converted, because its body, form and media types depend on the referencing document's consumes and produces; move the path item into this document".to_owned(),
+                    &pointer,
+                ),
+                references::RefusalKind::Position => self.push_swagger_diagnostic(
+                    CODE_SWAGGER_REFERENCE_POSITION,
+                    Severity::Error,
+                    format!(
+                        "$ref '{}' to another document stands where Swagger 2.0 allows no reference, since only a schema, a parameter, a response or a path item may be one; the object holding it is ignored",
+                        refusal.reference
+                    ),
+                    &pointer,
+                ),
+            }
+        }
+    }
+
+    /// Gives every `parameters` list element and root parameter the converter wrote no image for an entry once the whole tree is converted.
+    ///
+    /// A body or formData element no operation keeps has no image, and a root parameter that is a `$ref` to a body or formData parameter names the image of the parameter its chain ends at.
+    fn complete_forward_map(&mut self) {
+        for element in std::mem::take(&mut self.request_body_elements) {
+            if !self.forward.contains(&element) {
+                self.forward.insert(element, None);
+            }
+        }
+        for (alias, end) in std::mem::take(&mut self.root_parameter_aliases) {
+            let image = self.forward.image(&end).map(Cow::into_owned);
+            self.forward.insert(alias, image);
+        }
+    }
+
     /// Converts `definitions` into `components.schemas`, keeping every name as written.
     fn definitions(&mut self, definitions: &Value) -> Value {
         let Value::Object(definitions) = definitions else {
@@ -300,7 +477,9 @@ impl<'doc> Converter<'doc> {
             let (from_length, to_length) = (from.len(), to.len());
             crate::loader::push_pointer_token(&mut from, name);
             crate::loader::push_pointer_token(&mut to, name);
-            let converted = self.walk_schema(schema, &mut from, &mut to, FileFormat::Binary);
+            let converted = self.within(from.clone(), |converter| {
+                converter.walk_schema(schema, &mut from, &mut to, FileFormat::Binary)
+            });
             schemas.insert(name.clone(), converted);
             from.truncate(from_length);
             to.truncate(to_length);
@@ -314,6 +493,8 @@ mod tests {
     mod equivalence;
     mod every_construct;
     mod fixtures;
+    mod fragment;
+    mod graph_pass;
     mod loading;
     mod petstore;
     mod pipeline;
@@ -321,18 +502,13 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{Conversion, convert};
-    use crate::diag::{Diagnostic, Severity};
+    use crate::diag::Severity;
 
     const SOURCE: &str = "workspace/openapi.yaml";
 
     pub(super) fn converted(document: Value) -> Conversion {
         let root = document.as_object().expect("a test document is an object");
-        convert(root, SOURCE).expect("the document holds no cross-document reference")
-    }
-
-    fn refused(document: Value) -> Diagnostic {
-        let root = document.as_object().expect("a test document is an object");
-        convert(root, SOURCE).expect_err("the document holds a cross-document reference")
+        convert(root, SOURCE, None)
     }
 
     #[test]
@@ -471,45 +647,96 @@ mod tests {
     }
 
     #[test]
-    fn a_reference_to_another_document_refuses_the_conversion_at_the_first_one() {
-        let message = "a $ref from a Swagger 2.0 document to another document is not supported yet; bundle the description into one document";
-        let cases = [
-            (
-                json!({ "swagger": "2.0", "definitions": { "A": { "$ref": "common.yaml#/definitions/A" } } }),
-                "/definitions/A/$ref",
-            ),
-            (
-                json!({ "swagger": "2.0", "definitions": { "A": { "items": { "$ref": "https://example.com/schemas.json#/A" } } } }),
-                "/definitions/A/items/$ref",
-            ),
-            (
-                json!({
-                    "swagger": "2.0",
-                    "paths": { "/a": { "get": { "parameters": [{ "$ref": "params.yaml#/limit" }] } } },
-                    "definitions": { "A": { "$ref": "common.yaml#/A" } }
-                }),
-                "/paths/~1a/get/parameters/0/$ref",
-            ),
-        ];
+    fn a_reference_to_another_document_where_swagger_2_0_allows_one_is_kept_as_written() {
+        let conversion = converted(json!({
+            "swagger": "2.0",
+            "parameters": {
+                "limit": { "$ref": "params.yaml#/limit" },
+                "body": { "name": "b", "in": "body", "schema": { "$ref": "common.yaml#/definitions/Body" } }
+            },
+            "responses": { "Error": { "$ref": "responses.yaml#/Error" } },
+            "paths": { "/a": {
+                "parameters": [{ "$ref": "params.yaml#/trace" }],
+                "get": {
+                    "parameters": [{ "$ref": "params.yaml#/limit" }, { "name": "q", "in": "query", "type": "string" }],
+                    "responses": {
+                        "200": { "description": "ok", "schema": { "$ref": "https://example.com/schemas.json#/A" } },
+                        "default": { "$ref": "responses.yaml#/Error" }
+                    }
+                }
+            } },
+            "definitions": {
+                "A": { "$ref": "common.yaml#/definitions/A" },
+                "B": { "items": { "$ref": "https://example.com/schemas.json#/A" } }
+            }
+        }));
 
-        for (document, pointer) in cases {
-            let diagnostic = refused(document);
-            assert_eq!(
-                (
+        assert_eq!(
+            serde_json::to_string(&conversion.value).expect("serializes"),
+            concat!(
+                r#"{"openapi":"3.0.4","components":{"parameters":{"limit":{"$ref":"params.yaml#/limit"}},"#,
+                r#""requestBodies":{"body":{"content":{"application/json":{"schema":{"$ref":"common.yaml#/definitions/Body"}}}}},"#,
+                r#""responses":{"Error":{"$ref":"responses.yaml#/Error"}},"#,
+                r#""schemas":{"A":{"$ref":"common.yaml#/definitions/A"},"B":{"items":{"$ref":"https://example.com/schemas.json#/A"}}}},"#,
+                r#""paths":{"/a":{"parameters":[{"$ref":"params.yaml#/trace"}],"get":{"#,
+                r#""parameters":[{"$ref":"params.yaml#/limit"},{"name":"q","in":"query","schema":{"type":"string"}}],"#,
+                r#""responses":{"200":{"description":"ok","content":{"application/json":{"schema":{"$ref":"https://example.com/schemas.json#/A"}}}},"#,
+                r#""default":{"$ref":"responses.yaml#/Error"}}}}}}"#
+            )
+        );
+        assert_eq!(conversion.diagnostics, []);
+    }
+
+    #[test]
+    fn a_reference_to_another_document_where_swagger_2_0_allows_none_is_refused_and_its_object_ignored()
+     {
+        let conversion = converted(json!({
+            "swagger": "2.0",
+            "definitions": { "$ref": "definitions.yaml" },
+            "securityDefinitions": { "key": { "$ref": "auth.yaml#/key" } },
+            "paths": { "/a": { "get": {
+                "responses": { "200": { "description": "ok", "headers": { "X-Rate": { "$ref": "headers.yaml#/rate" } } } }
+            } } }
+        }));
+
+        assert_eq!(
+            serde_json::to_string(&conversion.value).expect("serializes"),
+            concat!(
+                r#"{"openapi":"3.0.4","components":{"securitySchemes":{}},"#,
+                r#""paths":{"/a":{"get":{"responses":{"200":{"description":"ok","headers":{}}}}}}}"#
+            )
+        );
+        let refused = |reference: &str, pointer: &str| {
+            (
+                "OASTS2343",
+                Severity::Error,
+                format!(
+                    "$ref '{reference}' to another document stands where Swagger 2.0 allows no reference, since only a schema, a parameter, a response or a path item may be one; the object holding it is ignored"
+                ),
+                Some(SOURCE),
+                Some(pointer.to_owned()),
+            )
+        };
+        assert_eq!(
+            conversion
+                .diagnostics
+                .iter()
+                .map(|diagnostic| (
                     diagnostic.code,
                     diagnostic.severity,
-                    diagnostic.message.as_str(),
+                    diagnostic.message.clone(),
                     diagnostic.source_id.as_deref(),
-                    diagnostic.json_pointer.as_deref(),
+                    diagnostic.json_pointer.as_deref().map(str::to_owned),
+                ))
+                .collect::<Vec<_>>(),
+            [
+                refused("definitions.yaml", "/definitions/$ref"),
+                refused("auth.yaml#/key", "/securityDefinitions/key/$ref"),
+                refused(
+                    "headers.yaml#/rate",
+                    "/paths/~1a/get/responses/200/headers/X-Rate/$ref"
                 ),
-                (
-                    "OASTS9202",
-                    Severity::Error,
-                    message,
-                    Some(SOURCE),
-                    Some(pointer)
-                )
-            );
-        }
+            ]
+        );
     }
 }

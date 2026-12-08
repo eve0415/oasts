@@ -888,6 +888,25 @@ fn a_kept_response_reference_holds_only_its_ref() {
 }
 
 #[test]
+fn a_response_naming_another_document_keeps_only_its_reference() {
+    let entry = json!({ "$ref": "frag.yaml#/ok", "schema": { "$ref": "missing2.yaml" } });
+    let conversion = converted(json!({
+        "swagger": "2.0",
+        "paths": { "/p": { "get": { "responses": { "200": entry } } } },
+        "responses": { "Ok": entry }
+    }));
+
+    assert_eq!(
+        text(&conversion.value),
+        concat!(
+            r#"{"openapi":"3.0.4","paths":{"/p":{"get":{"responses":{"200":{"$ref":"frag.yaml#/ok"}}}}},"#,
+            r#""components":{"responses":{"Ok":{"$ref":"frag.yaml#/ok"}}}}"#
+        )
+    );
+    assert_eq!(diagnostics(&conversion), []);
+}
+
+#[test]
 fn references_into_response_headers_follow_their_keywords_into_schema() {
     let conversion = converted(json!({
         "swagger": "2.0",

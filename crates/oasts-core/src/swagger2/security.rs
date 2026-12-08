@@ -19,6 +19,7 @@ impl Converter<'_> {
             let to = append_pointer("/components/securitySchemes", name);
             let scheme = self.security_scheme(scheme, &from, &to);
             schemes.insert(name.clone(), scheme);
+            self.forward.insert(from, Some(to));
         }
         Value::Object(schemes)
     }

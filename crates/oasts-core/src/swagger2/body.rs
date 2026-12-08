@@ -401,13 +401,15 @@ impl<'doc> Converter<'doc> {
 
     /// Records that references under the escaped 2.0 prefix `from` move to the escaped 3.0 prefix `to`, keeping the first image registered.
     pub(super) fn register_reference(&mut self, from: String, to: String) {
+        // A reference from another document is resolved to a pointer, already percent-decoded.
+        self.forward.insert_first(from.clone(), to.clone());
         // The 3.0 prefix is written into a URI fragment, which the loader percent-decodes.
         self.reference_prefixes
             .entry(from)
             .or_insert_with(|| to.replace('%', "%25"));
     }
 
-    /// Whether a schema reads as a string once converted, as the 3.0 client requires of a `text/*` media: after following same-document `$ref`s, its `type` is `string` or `file`, or it has no `type` and either an `enum` of strings only or none of the keywords that describe a structure.
+    /// Whether a schema reads as a string once converted, as the 3.0 client requires of a `text/*` media: after following its `$ref`s, its `type` is `string` or `file`, or it has no `type` and either an `enum` of strings only or none of the keywords that describe a structure.
     pub(crate) fn string_projecting(&self, schema: &'doc Value) -> bool {
         let Some(schema) = self.resolved_schema(schema) else {
             return false;
@@ -431,18 +433,9 @@ impl<'doc> Converter<'doc> {
         }
     }
 
-    /// The schema a same-document `$ref` chain starting at `schema` ends at, or `None` for a reference to nothing or a reference cycle.
+    /// The schema a `$ref` chain starting at `schema` ends at, or `None` for a reference to nothing or a reference cycle; a reference to another document is followed once the graph is loaded.
     pub(crate) fn resolved_schema(&self, schema: &'doc Value) -> Option<&'doc Value> {
-        let mut schema = schema;
-        let mut seen = BTreeSet::new();
-        while let Some(Value::String(reference)) = schema.get("$ref") {
-            let (pointer, target) = self.local_reference(reference)?;
-            if !seen.insert(pointer) {
-                return None;
-            }
-            schema = target;
-        }
-        Some(schema)
+        super::graph_pass::follow(self.root, self.external, schema).map(|chain| chain.end.node)
     }
 
     /// Reports an effective list that is not a list of strings, or each entry that is not a string; the parser never reads `consumes` or `produces`, so nothing else would.
@@ -576,24 +569,26 @@ impl<'doc> Converter<'doc> {
             if !is_direct_body(entry) {
                 continue;
             }
-            // Read by no operation when every use of the root bodies is inlined with its own media.
-            self.check_media_list(consumes.as_ref(), Direction::Request);
-            let schema = parameter.get("schema");
-            let placements = place_shared_schema(
-                consumes.as_ref(),
-                Direction::Request,
-                JSON,
-                schema.is_none_or(|schema| self.string_projecting(schema)),
-            );
             let origin = append_pointer("/parameters", name);
-            let to = append_pointer("/components/requestBodies", name);
-            let body = RequestBodyParameter {
-                location: BodyLocation::Body,
-                parameter,
-                pointer: origin.clone(),
-                origin,
-            };
-            let converted = self.body_request_body(&body, &placements, &to);
+            let converted = self.within(origin.clone(), |converter| {
+                // Read by no operation when every use of the root bodies is inlined with its own media.
+                converter.check_media_list(consumes.as_ref(), Direction::Request);
+                let schema = parameter.get("schema");
+                let placements = place_shared_schema(
+                    consumes.as_ref(),
+                    Direction::Request,
+                    JSON,
+                    schema.is_none_or(|schema| converter.string_projecting(schema)),
+                );
+                let to = append_pointer("/components/requestBodies", name);
+                let body = RequestBodyParameter {
+                    location: BodyLocation::Body,
+                    parameter,
+                    pointer: origin.clone(),
+                    origin,
+                };
+                converter.body_request_body(&body, &placements, &to)
+            });
             bodies.insert(name.clone(), converted);
         }
         (!bodies.is_empty()).then_some(Value::Object(bodies))
@@ -642,6 +637,8 @@ impl<'doc> Converter<'doc> {
                 JSON,
                 body.parameter.get("schema"),
             );
+            // A path-level body names the request body of the first operation that keeps it.
+            self.forward.insert_first(body.pointer.clone(), to.clone());
             return Some(self.body_request_body(body, &placements, &to));
         }
         if fields.is_empty() {
@@ -727,6 +724,19 @@ impl<'doc> Converter<'doc> {
             .map(|parameter| self.form_field(parameter))
             .collect::<Vec<_>>();
         let content_to = append_pointer(to, "content");
+        for field in &fields {
+            // The first form media whose property keeps the field's keywords, as its references move there, else the first form media; the list always names one.
+            let (name, _) = media
+                .iter()
+                .find(|(_, form)| !read_as_string(field.parameter.parameter, *form))
+                .unwrap_or(&media[0]);
+            let mut property = append_pointer(&content_to, name);
+            push_pointer_token(&mut property, "schema");
+            push_pointer_token(&mut property, "properties");
+            push_pointer_token(&mut property, field.name);
+            self.forward
+                .insert_first(field.parameter.pointer.clone(), property);
+        }
         let mut content = Map::with_capacity(media.len());
         for (name, form) in media {
             let mut media_to = append_pointer(&content_to, name);

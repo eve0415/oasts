@@ -23,12 +23,14 @@ use crate::diag::{Diagnostic, DiagnosticSink, Severity};
 use crate::inputs::InputRecorder;
 use crate::ir::{FIXED_METHODS, OasVersion, QUERY_METHOD};
 use crate::parse::{
-    detect_version, looks_like_uri_reference, self_requires_v3_2, unsupported_version,
-    version_mismatch,
+    ConvertedSide, detect_version, looks_like_uri_reference, self_requires_v3_2,
+    unsupported_version, version_mismatch,
 };
 use crate::source::{
     DocumentSource, FetchPolicy, FetchStep, FetcherHandle, RemoteFetcher, SourceHandle, is_rooted,
 };
+use crate::swagger2::forward_map::ForwardMap;
+use crate::swagger2::graph_pass::{self, Admitted};
 use crate::swagger2::pointer_map::PointerMap;
 use crate::swagger2::{self, OriginPointers};
 use crate::yaml::parse_yaml_document_value;
@@ -62,7 +64,7 @@ pub(crate) const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
 
 /// Stable index of a document within one graph.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct DocId(usize);
+pub struct DocId(pub(crate) usize);
 
 impl DocId {
     /// The entry document, which is always the first one admitted.
@@ -225,6 +227,15 @@ pub enum DocumentOrigin {
     OpenApi,
     /// A Swagger 2.0 document, read as the OpenAPI 3.0 tree it converts to.
     Swagger2(Box<Swagger2Origin>),
+    /// A document of schemas a Swagger 2.0 document reads, whose Swagger 2.0 schema keywords were rewritten where they stand.
+    Swagger2Fragment(FragmentOrigin),
+}
+
+/// How a rewritten document of schemas relates to the bytes it came from.
+#[derive(Clone, Debug)]
+pub struct FragmentOrigin {
+    /// Maps each key the rewrite renamed or synthesized to the key it came from, and every other pointer to itself.
+    pub(crate) reverse: Arc<PointerMap>,
 }
 
 /// How a converted Swagger 2.0 document relates to the bytes it came from.
@@ -232,6 +243,8 @@ pub enum DocumentOrigin {
 pub struct Swagger2Origin {
     /// Maps every pointer into the converted tree to the 2.0 node it came from, shared with every compile stage that reports at those pointers.
     pub(crate) reverse: Arc<PointerMap>,
+    /// Maps every pointer into the 2.0 document to where the converted tree holds that node, for references from other documents, which are written in 2.0 vocabulary.
+    pub(crate) forward: ForwardMap,
 }
 
 impl DocumentOrigin {
@@ -239,17 +252,67 @@ impl DocumentOrigin {
     ///
     /// A pointer that does not resolve is left as it is, because it is always one the user wrote: the converter rewrites a reference only when its 2.0 target exists, restores it as written when the conversion removed that target, and reports and drops one whose 2.0 target is missing itself.
     fn translate(&self, diagnostic: &mut Diagnostic) {
-        if let Self::Swagger2(origin) = self
+        if let Some(reverse) = self.reverse()
             && diagnostic.code != CODE_POINTER
         {
-            swagger2::translate(diagnostic, &origin.reverse);
+            swagger2::translate(diagnostic, reverse);
+        }
+    }
+
+    /// The map from pointers into the tree as read back to the nodes the user wrote, for a document whose tree differs from its bytes.
+    pub(crate) const fn reverse(&self) -> Option<&Arc<PointerMap>> {
+        match self {
+            Self::OpenApi => None,
+            Self::Swagger2(origin) => Some(&origin.reverse),
+            Self::Swagger2Fragment(origin) => Some(&origin.reverse),
         }
     }
 }
 
 impl Document {
+    /// Moves the target of a reference from another document into a converted Swagger 2.0 document onto the node the converted tree holds there.
+    ///
+    /// Such a reference is written in 2.0 vocabulary, such as `other.yaml#/definitions/Pet`, while one that names its own document by fragment was rewritten by the conversion already, and a plain-name fragment names an anchor, so both are left alone.
+    /// A target the conversion dropped, or one whose image names nothing, is reported at the pointer the reference wrote.
+    fn forwarded(
+        &self,
+        reference: &str,
+        url: &Url,
+        target: NodeLocation,
+    ) -> Result<NodeLocation, Diagnostic> {
+        let DocumentOrigin::Swagger2(origin) = &self.origin else {
+            return Ok(target);
+        };
+        let names_this_document = reference.is_empty() || reference.starts_with('#');
+        let pointer_fragment = url
+            .fragment()
+            .is_none_or(|fragment| fragment.is_empty() || fragment.starts_with('/'));
+        if names_this_document || !pointer_fragment {
+            return Ok(target);
+        }
+        let image = match origin.forward.image(&target.json_pointer) {
+            Some(image) if image == target.json_pointer => return Ok(target),
+            Some(image) => Some(image.into_owned()),
+            None => None,
+        };
+        match image {
+            Some(json_pointer) if evaluate_pointer(&self.value, &json_pointer).is_ok() => {
+                Ok(NodeLocation {
+                    doc_id: target.doc_id,
+                    json_pointer,
+                })
+            }
+            _ => Err(input_error(
+                CODE_POINTER,
+                format!("JSON Pointer '{}' does not resolve", target.json_pointer),
+                Some(&self.source_id),
+                Some(&target.json_pointer),
+            )),
+        }
+    }
+
     /// The base URI relative references in this document resolve against: its `$self` when it declares one, otherwise its retrieval URI.
-    fn base_uri(&self) -> Result<Url, String> {
+    pub(crate) fn base_uri(&self) -> Result<Url, String> {
         self.self_uri
             .clone()
             .map_or_else(|| self.location.retrieval_url(), Ok)
@@ -374,12 +437,9 @@ impl DocumentGraph {
     pub(crate) fn origin_pointers(&self) -> OriginPointers {
         self.documents
             .iter()
-            .filter_map(|document| match &document.origin {
-                DocumentOrigin::Swagger2(origin) => Some((
-                    document.source_id.as_str().into(),
-                    Arc::clone(&origin.reverse),
-                )),
-                DocumentOrigin::OpenApi => None,
+            .filter_map(|document| {
+                let reverse = document.origin.reverse()?;
+                Some((document.source_id.as_str().into(), Arc::clone(reverse)))
             })
             .collect()
     }
@@ -522,13 +582,15 @@ impl DocumentGraph {
             };
             target_id
         };
+        let target_document = &self.documents[target_id.0];
         let target = pointer_or_anchor(
-            &rebased_on_self(&self.documents[target_id.0], &target_url),
+            &rebased_on_self(target_document, &target_url),
             target_id,
             &self.identifiers.anchors,
             Some(&base_document.source_id),
             None,
         )?;
+        let target = target_document.forwarded(reference, &target_url, target)?;
         self.node_from_location(target)
     }
 
@@ -803,6 +865,12 @@ pub(crate) enum WalkContext {
     Link,
     SchemaMap,
     SchemaArray,
+    /// A Swagger 2.0 Parameter or Response Object that a Swagger 2.0 document reads from a document declaring neither `swagger` nor `openapi`: its `$ref` is followed, its `schema` and an object `items` are schemas, its `headers` is a map of Header Objects, and every other member is data, as the Swagger 2.0 conversion reads it.
+    Swagger2Object,
+    /// The `headers` of such a Swagger 2.0 response: each member is a Header Object, whatever its name.
+    Swagger2Headers,
+    /// A Swagger 2.0 Header Object, which is never a reference and whose object `items` is a schema.
+    Swagger2Header,
     Skip,
 }
 
@@ -819,13 +887,23 @@ impl WalkContext {
             | Self::Link
             | Self::SchemaMap
             | Self::SchemaArray
+            | Self::Swagger2Object
+            | Self::Swagger2Headers
+            | Self::Swagger2Header
             | Self::Skip => PositionKind::NonSchema,
         }
     }
 
     /// Whether an object walked in this context may be a Reference Object, so its `$ref` is followed and its `$ref` and `$id` members are not walked as children.
-    const fn reads_references(self) -> bool {
-        !matches!(self, Self::SchemaMap | Self::SchemaArray | Self::Skip)
+    pub(crate) const fn reads_references(self) -> bool {
+        !matches!(
+            self,
+            Self::SchemaMap
+                | Self::SchemaArray
+                | Self::Swagger2Headers
+                | Self::Swagger2Header
+                | Self::Skip
+        )
     }
 }
 
@@ -901,8 +979,8 @@ struct GraphBuilder<'a> {
     total_bytes: u64,
     visited: HashSet<VisitKey>,
     warnings: Vec<Diagnostic>,
-    /// What converting a Swagger 2.0 document reported, already at 2.0 pointers.
-    conversion_diagnostics: Vec<Diagnostic>,
+    /// Each Swagger 2.0 document as written, with what converting it reported, already at 2.0 pointers.
+    swagger2: Vec<Admitted>,
     /// URI-shaped security requirement keys that named no document when they were read, which a document read later may name by its `$self`.
     pending_security_keys: Vec<PendingSecurityKey>,
 }
@@ -965,7 +1043,7 @@ impl<'a> GraphBuilder<'a> {
             total_bytes: 0,
             visited: HashSet::new(),
             warnings: Vec::new(),
-            conversion_diagnostics: Vec::new(),
+            swagger2: Vec::new(),
             pending_security_keys: Vec::new(),
         })
     }
@@ -973,12 +1051,30 @@ impl<'a> GraphBuilder<'a> {
     /// Loads the graph, reporting every diagnostic inside a converted document at the 2.0 node it came from.
     ///
     /// The conversion's own diagnostics carry 2.0 pointers already, so they are reported first, untranslated, whether the load succeeds or stops.
+    /// Once the walk succeeds, each Swagger 2.0 document that reads another document is converted again with the graph in hand.
     fn build(mut self, sink: &mut DiagnosticSink) -> Option<DocumentGraph> {
         let entry_id = match self.load_and_walk() {
             Ok(entry_id) => entry_id,
             Err(mut diagnostic) => {
                 self.translate_to_origin(&mut diagnostic);
-                sink.extend(self.conversion_diagnostics);
+                // The entry is the first document admitted, so a load that stops before it admitted nothing.
+                if let Some(entry) = self.documents.first().map(|document| document.id) {
+                    let mut visited = self
+                        .visited
+                        .iter()
+                        .map(|key| (key.location.doc_id, key.location.json_pointer.as_ref()));
+                    sink.extend(graph_pass::stopped(
+                        &self.documents,
+                        std::mem::take(&mut self.swagger2),
+                        &self.edges,
+                        &mut visited,
+                        entry,
+                        diagnostic
+                            .source_id
+                            .as_deref()
+                            .zip(diagnostic.json_pointer.as_deref()),
+                    ));
+                }
                 sink.push(diagnostic);
                 return None;
             }
@@ -988,9 +1084,7 @@ impl<'a> GraphBuilder<'a> {
         for warning in &mut warnings {
             self.translate_to_origin(warning);
         }
-        sink.extend(std::mem::take(&mut self.conversion_diagnostics));
-        sink.extend(warnings);
-        let documents = self
+        let mut documents = self
             .documents
             .into_iter()
             .map(|document| {
@@ -998,7 +1092,19 @@ impl<'a> GraphBuilder<'a> {
                 // graph construction takes ownership here.
                 Rc::try_unwrap(document).expect("document handles do not escape graph traversal")
             })
-            .collect();
+            .collect::<Vec<_>>();
+        let mut visited = self
+            .visited
+            .iter()
+            .map(|key| (key.location.doc_id, key.location.json_pointer.as_ref()));
+        sink.extend(graph_pass::run(
+            &mut documents,
+            std::mem::take(&mut self.swagger2),
+            &self.edges,
+            &mut visited,
+            entry_id,
+        ));
+        sink.extend(warnings);
         Some(DocumentGraph {
             source: self.source,
             documents,
@@ -1364,16 +1470,12 @@ impl<'a> GraphBuilder<'a> {
         if let Some(warning) = warning {
             self.warnings.push(warning);
         }
-        // Only the entry is converted: a referenced document with a `swagger` member is read as it is written, so a reference into its `definitions` keeps resolving.
-        let origin = if self.documents.is_empty() {
-            self.convert_swagger2(&mut value, &source_id)?
-        } else {
-            DocumentOrigin::OpenApi
-        };
+        // Every document is converted: a reference from another document into one names its 2.0 nodes, which the converted document's forward map moves onto its 3.0 tree.
+        let origin = self.convert_swagger2(&mut value, &source_id)?;
         // The digest is of the bytes as written, whatever tree they were read as.
         let sha256 = Sha256::digest(raw).into();
         let (oas_version, self_uri) = self
-            .seat(&value, &location, &source_id, contains_anchor)
+            .seat(&value, &location, &source_id, contains_anchor, &origin)
             .map_err(|mut diagnostic| {
                 origin.translate(&mut diagnostic);
                 diagnostic
@@ -1393,7 +1495,7 @@ impl<'a> GraphBuilder<'a> {
         Ok(id)
     }
 
-    /// Replaces the entry's tree with the OpenAPI 3.0 tree it converts to when its root declares Swagger 2.0.
+    /// Replaces a document's tree with the OpenAPI 3.0 tree it converts to when its root declares Swagger 2.0.
     fn convert_swagger2(
         &mut self,
         value: &mut Value,
@@ -1402,11 +1504,18 @@ impl<'a> GraphBuilder<'a> {
         let Some(root) = swagger2::detect(value, source_id)? else {
             return Ok(DocumentOrigin::OpenApi);
         };
-        let conversion = swagger2::convert(root, source_id)?;
-        *value = conversion.value;
-        self.conversion_diagnostics.extend(conversion.diagnostics);
+        let conversion = swagger2::convert(root, source_id, None);
+        let root = std::mem::replace(value, conversion.value);
+        self.swagger2.push(Admitted {
+            document: DocId(self.documents.len()),
+            root,
+            diagnostics: conversion.diagnostics,
+            anchors: conversion.anchors,
+            external: conversion.external,
+        });
         Ok(DocumentOrigin::Swagger2(Box::new(Swagger2Origin {
             reverse: Arc::new(conversion.reverse),
+            forward: conversion.forward,
         })))
     }
 
@@ -1417,8 +1526,9 @@ impl<'a> GraphBuilder<'a> {
         location: &DocumentLocation,
         source_id: &str,
         contains_anchor: bool,
+        origin: &DocumentOrigin,
     ) -> Result<(Option<OasVersion>, Option<Url>), Diagnostic> {
-        let oas_version = self.declared_version(value, source_id)?;
+        let oas_version = self.declared_version(value, source_id, origin)?;
         let id = DocId(self.documents.len());
         let self_uri = self.declared_self(value, oas_version, location, source_id)?;
         let claims = ResourceClaims {
@@ -1520,10 +1630,12 @@ impl<'a> GraphBuilder<'a> {
     /// Reads the OpenAPI line of a document about to be admitted.
     ///
     /// The entry document is admitted first, so an empty graph means `value` is the entry, whose unsupported version the parser reports. Under a supported entry, any later OpenAPI document must declare a supported line too, and one declaring a different line is read under the entry's. Under an unsupported entry nothing is checked, so the entry's own error is the one the compile stops on. A root whose `openapi` member is a schema declares no line.
+    /// A converted Swagger 2.0 document declares 3.0, and the warning names Swagger 2.0 for the side that declared it.
     fn declared_version(
         &mut self,
         value: &Value,
         source_id: &str,
+        origin: &DocumentOrigin,
     ) -> Result<Option<OasVersion>, Diagnostic> {
         let Some(field) = value
             .get("openapi")
@@ -1532,15 +1644,32 @@ impl<'a> GraphBuilder<'a> {
             return Ok(None);
         };
         let declared = field.as_str().and_then(detect_version);
-        let Some(entry_version) = self.documents.first().and_then(|entry| entry.oas_version) else {
+        let Some(entry) = self.documents.first() else {
+            return Ok(declared);
+        };
+        let Some(entry_version) = entry.oas_version else {
             return Ok(declared);
         };
         let Some(declared) = declared else {
             return Err(unsupported_version(field, source_id));
         };
         if entry_version != declared {
-            self.warnings
-                .push(version_mismatch(source_id, declared, entry_version));
+            // Both sides converted would both declare 3.0, so at most one of them did.
+            let converted = match (origin, &entry.origin) {
+                (DocumentOrigin::Swagger2(_), _) => ConvertedSide::Document,
+                (_, DocumentOrigin::Swagger2(_)) => ConvertedSide::Entry,
+                // No fragment exists before the graph is loaded.
+                (
+                    DocumentOrigin::OpenApi | DocumentOrigin::Swagger2Fragment(_),
+                    DocumentOrigin::OpenApi | DocumentOrigin::Swagger2Fragment(_),
+                ) => ConvertedSide::Neither,
+            };
+            self.warnings.push(version_mismatch(
+                source_id,
+                declared,
+                entry_version,
+                converted,
+            ));
         }
         Ok(Some(declared))
     }
@@ -1796,15 +1925,18 @@ impl<'a> GraphBuilder<'a> {
                         .with_json_pointer(&reference_pointer),
                     LoadFailure::Content(diagnostic) => diagnostic,
                 })?;
-            pointer_or_anchor(
-                &rebased_on_self(&self.documents[target_id.0], &target_url),
+            let target_document = &self.documents[target_id.0];
+            let target = pointer_or_anchor(
+                &rebased_on_self(target_document, &target_url),
                 target_id,
                 &self.identifiers.anchors,
                 self.source_id(from.doc_id),
                 Some(&reference_pointer),
-            )?
+            )?;
+            target_document.forwarded(reference, &target_url, target)?
         };
         let target_document = Rc::clone(&self.documents[target.doc_id.0]);
+        let context = self.target_context(from.doc_id, context, &target_document);
         let target_source = target_document.source_id.clone();
         let target_value =
             evaluate_pointer(&target_document.value, &target.json_pointer).map_err(|message| {
@@ -1882,6 +2014,39 @@ impl<'a> GraphBuilder<'a> {
         );
         state.active_references.pop();
         result
+    }
+
+    /// The context the target of a `$ref` written in `context` in the document `referring` is walked in.
+    ///
+    /// A Swagger 2.0 document reads a parameter or a response from a document that declares neither `swagger` nor `openapi` by Swagger 2.0 rules, and so does a chain of references through such documents; a chain into any other document reads that document by its own rules.
+    fn target_context(
+        &self,
+        referring: DocId,
+        context: WalkContext,
+        target: &Document,
+    ) -> WalkContext {
+        let swagger2 = match context {
+            WalkContext::NonSchema => {
+                matches!(
+                    self.documents[referring.0].origin,
+                    DocumentOrigin::Swagger2(_)
+                )
+            }
+            WalkContext::Swagger2Object => true,
+            context => return context,
+        };
+        if swagger2
+            && target.oas_version.is_none()
+            && matches!(target.origin, DocumentOrigin::OpenApi)
+            && self
+                .documents
+                .first()
+                .is_some_and(|entry| entry.id != target.id)
+        {
+            WalkContext::Swagger2Object
+        } else {
+            WalkContext::NonSchema
+        }
     }
 
     /// Whether the object at `json_pointer` holds security requirements whose keys OpenAPI 3.2 may write as URI references: the entry document's root, or an operation.
@@ -3578,12 +3743,16 @@ pub(crate) fn array_child_context(context: WalkContext) -> WalkContext {
         | WalkContext::CallbackMap
         | WalkContext::LinkMap
         | WalkContext::Link => WalkContext::NonSchema,
-        WalkContext::SchemaMap | WalkContext::Skip => WalkContext::Skip,
+        WalkContext::SchemaMap
+        | WalkContext::Swagger2Object
+        | WalkContext::Swagger2Headers
+        | WalkContext::Swagger2Header
+        | WalkContext::Skip => WalkContext::Skip,
     }
 }
 
 /// Whether a compile under the entry document's OpenAPI line reads a Media Type Object's `itemSchema` as a schema. It is an OpenAPI 3.2 field, and an earlier document's `itemSchema` is an ordinary value the parser reports and ignores, so its `$id`s and anchors claim nothing.
-fn reads_item_schema(entry_version: Option<OasVersion>) -> bool {
+pub(crate) fn reads_item_schema(entry_version: Option<OasVersion>) -> bool {
     entry_version.is_some_and(|version| version >= OasVersion::V3_2)
 }
 
@@ -3602,6 +3771,18 @@ pub(crate) fn child_context(
         WalkContext::ExampleMap => WalkContext::Example,
         WalkContext::CallbackMap => WalkContext::NonSchemaMap,
         WalkContext::LinkMap => WalkContext::Link,
+        WalkContext::Swagger2Headers => WalkContext::Swagger2Header,
+        WalkContext::Swagger2Object if name == "schema" => WalkContext::Schema,
+        WalkContext::Swagger2Object if name == "headers" && value.is_object() => {
+            WalkContext::Swagger2Headers
+        }
+        WalkContext::Swagger2Object | WalkContext::Swagger2Header => {
+            if name == "items" && value.is_object() {
+                WalkContext::Schema
+            } else {
+                WalkContext::Skip
+            }
+        }
         // `serializedValue` is data too, but a string, which the walk never descends into.
         WalkContext::Example if name == "dataValue" => WalkContext::Skip,
         WalkContext::Link if matches!(name, "parameters" | "requestBody") => WalkContext::Skip,
@@ -6608,6 +6789,140 @@ mod tests {
         assert_eq!(io.json_pointer.as_deref(), Some("/pointer"));
         assert_eq!(to_u32(usize::MAX), u32::MAX);
         assert_eq!(encode_relative_path(Path::new("/")), Ok(String::new()));
+    }
+
+    #[test]
+    fn a_reference_from_another_document_into_a_converted_one_moves_to_its_image() {
+        let mut forward = ForwardMap::default();
+        forward.insert(
+            "/definitions".to_owned(),
+            Some("/components/schemas".to_owned()),
+        );
+        forward.insert("/parameters/Gone".to_owned(), None);
+        forward.insert(
+            "/parameters/Moved".to_owned(),
+            Some("/components/parameters/Nowhere".to_owned()),
+        );
+        let converted = |origin: DocumentOrigin| Document {
+            id: DocId(1),
+            location: DocumentLocation::File(PathBuf::from("/workspace/other.yaml")),
+            source_id: "workspace/other.yaml".to_owned(),
+            value: json!({
+                "openapi": "3.0.4",
+                "paths": { "/a": {} },
+                "components": { "schemas": { "Pet": { "type": "string" } } }
+            }),
+            sha256: [0; 32],
+            oas_version: Some(OasVersion::V3_0),
+            self_uri: None,
+            origin,
+        };
+        let swagger = converted(DocumentOrigin::Swagger2(Box::new(Swagger2Origin {
+            reverse: Arc::new(PointerMap::default()),
+            forward,
+        })));
+        let openapi = converted(DocumentOrigin::OpenApi);
+        let forwarded = |document: &Document, reference: &str, pointer: &str| {
+            let url = Url::parse("file:///workspace/other.yaml")
+                .expect("a file URL")
+                .join(reference)
+                .expect("the reference resolves");
+            let target = NodeLocation {
+                doc_id: DocId(1),
+                json_pointer: pointer.to_owned(),
+            };
+            document
+                .forwarded(reference, &url, target)
+                .map(|target| target.json_pointer)
+                .map_err(|diagnostic| {
+                    (
+                        diagnostic.code,
+                        diagnostic.severity,
+                        diagnostic.message,
+                        diagnostic.source_id.map(String::from),
+                        diagnostic.json_pointer.map(String::from),
+                    )
+                })
+        };
+        type Forwarded = Result<
+            String,
+            (
+                &'static str,
+                Severity,
+                String,
+                Option<String>,
+                Option<String>,
+            ),
+        >;
+        let unresolved = |pointer: &str| -> Forwarded {
+            Err((
+                CODE_POINTER,
+                Severity::Error,
+                format!("JSON Pointer '{pointer}' does not resolve"),
+                Some("workspace/other.yaml".to_owned()),
+                Some(pointer.to_owned()),
+            ))
+        };
+        let moved = |pointer: &str| -> Forwarded { Ok(pointer.to_owned()) };
+
+        let cases = [
+            (
+                "other.yaml#/definitions/Pet",
+                "/definitions/Pet",
+                moved("/components/schemas/Pet"),
+            ),
+            (
+                "other.yaml#/definitions/Pet/type",
+                "/definitions/Pet/type",
+                moved("/components/schemas/Pet/type"),
+            ),
+            ("other.yaml#/paths/~1a", "/paths/~1a", moved("/paths/~1a")),
+            (
+                "other.yaml#/paths/~1missing",
+                "/paths/~1missing",
+                moved("/paths/~1missing"),
+            ),
+            ("other.yaml", "", moved("")),
+            ("other.yaml#", "", moved("")),
+            (
+                "other.yaml#/parameters/Gone/in",
+                "/parameters/Gone/in",
+                unresolved("/parameters/Gone/in"),
+            ),
+            (
+                "other.yaml#/parameters/Moved",
+                "/parameters/Moved",
+                unresolved("/parameters/Moved"),
+            ),
+            (
+                "other.yaml#/definitions/Missing",
+                "/definitions/Missing",
+                unresolved("/definitions/Missing"),
+            ),
+            // A reference naming its own document by fragment was rewritten by the conversion, and an anchor is no pointer.
+            (
+                "#/definitions/Pet",
+                "/definitions/Pet",
+                moved("/definitions/Pet"),
+            ),
+            ("", "/definitions/Pet", moved("/definitions/Pet")),
+            (
+                "other.yaml#Pet",
+                "/components/schemas/Pet",
+                moved("/components/schemas/Pet"),
+            ),
+        ];
+        for (reference, pointer, expected) in cases {
+            assert_eq!(
+                forwarded(&swagger, reference, pointer),
+                expected,
+                "{reference}"
+            );
+        }
+        assert_eq!(
+            forwarded(&openapi, "other.yaml#/definitions/Pet", "/definitions/Pet"),
+            moved("/definitions/Pet")
+        );
     }
 
     #[test]

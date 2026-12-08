@@ -342,9 +342,16 @@ impl<'doc> Converter<'doc> {
             let from = append_pointer_index(pointer, index);
             let to = append_pointer_index(pointer, kept.len());
             match self.parameter_element(element, &from, &to) {
-                Outcome::Keep(converted) => kept.push(converted),
-                Outcome::RequestBody(parameter) => request_body.push(parameter),
-                Outcome::Drop => {}
+                Outcome::Keep(converted) => {
+                    self.forward.insert(from, Some(to));
+                    kept.push(converted);
+                }
+                // Its image is the request body of the operation that keeps it, if one does.
+                Outcome::RequestBody(parameter) => {
+                    self.request_body_elements.push(from);
+                    request_body.push(parameter);
+                }
+                Outcome::Drop => self.forward.insert(from, None),
             }
         }
         // A list emptied by removals is omitted; one written empty stays as written.
@@ -370,16 +377,29 @@ impl<'doc> Converter<'doc> {
             let (from_length, to_length) = (from.len(), to.len());
             push_pointer_token(&mut from, name);
             push_pointer_token(&mut to, name);
-            match self.parameter_element(entry, &from, &to) {
+            match self.within(from.clone(), |converter| {
+                converter.parameter_element(entry, &from, &to)
+            }) {
                 Outcome::Keep(parameter) => {
                     converted.insert(name.clone(), parameter);
+                    self.forward.insert(from.clone(), Some(to.clone()));
                 }
                 Outcome::RequestBody(parameter)
                     if parameter.location == BodyLocation::FormData && parameter.origin == from =>
                 {
                     converted.insert(name.clone(), entry.clone());
+                    self.forward.insert(from.clone(), Some(to.clone()));
                 }
-                Outcome::RequestBody(_) | Outcome::Drop => {}
+                // Written into `components.requestBodies` by the root request bodies.
+                Outcome::RequestBody(parameter) if parameter.origin == from => {
+                    let body = append_pointer("/components/requestBodies", name);
+                    self.forward.insert(from.clone(), Some(body));
+                }
+                Outcome::RequestBody(parameter) => {
+                    self.root_parameter_aliases
+                        .push((from.clone(), parameter.origin));
+                }
+                Outcome::Drop => self.forward.insert(from.clone(), None),
             }
             from.truncate(from_length);
             to.truncate(to_length);
@@ -398,7 +418,7 @@ impl<'doc> Converter<'doc> {
                 self.report_missing_target(reference);
                 return Outcome::Drop;
             }
-            Err(Unresolved::Other) => return self.unresolved_element(element, from, to),
+            Err(Unresolved::Other(written)) => return self.unresolved_element(written, from, to),
         };
         // A parameter the converter writes elsewhere is reported there; any other is reported once, where it is written.
         let reported = match &target {
@@ -461,17 +481,17 @@ impl<'doc> Converter<'doc> {
         Outcome::Keep(converted)
     }
 
-    /// Keeps an element whose chain the loader fails on in its own terms, as a cycle or a fragment that is no JSON Pointer.
+    /// Keeps an element whose chain the converter cannot resolve within this document, from `written`, the element's own `$ref`: a reference to another document, a cycle, or a fragment that is no JSON Pointer.
     ///
-    /// A chain that fails past its first hop keeps that hop, naming where its target now stands, so the target reports its own failure and a cycle stays a cycle; otherwise the element keeps the reference the user wrote, for the loader to report.
-    fn unresolved_element(&mut self, element: &'doc Value, from: &str, to: &str) -> Outcome<'doc> {
+    /// A chain that fails past its first hop keeps that hop, naming where its target now stands, so the target reports its own failure and a cycle stays a cycle; otherwise the element keeps the reference the user wrote, for the loader to follow or report.
+    /// Nothing beside `$ref` is kept, since a 2.0 reference stands for its target alone and the loader would otherwise follow the references beside it.
+    fn unresolved_element(&mut self, written: &'doc str, from: &str, to: &str) -> Outcome<'doc> {
         self.reverse
             .insert(to.to_owned(), from.to_owned(), Mode::Prefix);
-        let first_hop = element
-            .get("$ref")
-            .and_then(Value::as_str)
-            .and_then(|reference| self.first_hop(reference));
-        Outcome::Keep(first_hop.unwrap_or_else(|| element.clone()))
+        Outcome::Keep(
+            self.first_hop(written)
+                .unwrap_or_else(|| reference_object(written.to_owned())),
+        )
     }
 
     /// The parameter an element describes, past every same-document `$ref`, with the last reference and the escaped 2.0 pointer it names when there was one.
@@ -482,16 +502,18 @@ impl<'doc> Converter<'doc> {
         let mut parameter = element;
         let mut target = None;
         let mut seen = BTreeSet::new();
+        let mut own = None;
         while let Some(Value::String(reference)) = parameter.get("$ref") {
+            let written = *own.get_or_insert(reference.as_str());
             let Some((pointer, next)) = self.local_reference(reference) else {
                 return Err(if missing_target(self.root, reference).is_some() {
                     Unresolved::Missing(reference)
                 } else {
-                    Unresolved::Other
+                    Unresolved::Other(written)
                 });
             };
             if !seen.insert(pointer.clone()) {
-                return Err(Unresolved::Other);
+                return Err(Unresolved::Other(written));
             }
             parameter = next;
             target = Some(ParameterTarget { pointer, reference });
@@ -560,7 +582,7 @@ impl<'doc> Converter<'doc> {
         match self.resolve_parameter(element) {
             Ok((_, parameter)) => matches!(kind(parameter), Kind::Converted(..) | Kind::Unknown),
             Err(Unresolved::Missing(_)) => false,
-            Err(Unresolved::Other) => true,
+            Err(Unresolved::Other(_)) => true,
         }
     }
 
@@ -924,8 +946,8 @@ pub(super) fn schema_keywords(object: &Map<String, Value>) -> impl Iterator<Item
 enum Unresolved<'doc> {
     /// A reference, as written, whose target the 2.0 document lacks.
     Missing(&'doc str),
-    /// A reference cycle, or a reference that is not a JSON Pointer into this document.
-    Other,
+    /// A reference cycle, or a reference that is not a JSON Pointer into this document, with the element's own `$ref` as written.
+    Other(&'doc str),
 }
 
 /// The node a parameter list element's `$ref` chain ends at.
@@ -1669,7 +1691,7 @@ mod tests {
         );
 
         let root = object(&document);
-        let mut converter = Converter::new(root, SOURCE);
+        let mut converter = Converter::new(root, SOURCE, None);
         let get = object(&root["paths"]["/p"]["get"]);
         let parameters = converter.operation_parameters(get, "/paths/~1p/get", &[]);
         let set_aside = parameters
@@ -1773,7 +1795,7 @@ mod tests {
         );
 
         let root = object(&document);
-        let mut converter = Converter::new(root, SOURCE);
+        let mut converter = Converter::new(root, SOURCE, None);
         let path_item = object(&root["paths"]["/p"]);
         let path_list = converter.parameter_list(&path_item["parameters"], "/paths/~1p/parameters");
         let mut merged = |method: &str| {
@@ -1996,7 +2018,7 @@ mod tests {
             ] } } }
         });
         let root = object(&document);
-        let mut converter = Converter::new(root, SOURCE);
+        let mut converter = Converter::new(root, SOURCE, None);
         let set_aside = converter
             .operation_parameters(object(&root["paths"]["/a"]["get"]), "/paths/~1a/get", &[])
             .request_body
@@ -2228,6 +2250,29 @@ mod tests {
     }
 
     #[test]
+    fn an_element_naming_another_document_keeps_only_its_reference() {
+        let element = json!({ "$ref": "frag.yaml#/q", "schema": { "$ref": "missing2.yaml" } });
+        let conversion = converted(json!({
+            "swagger": "2.0",
+            "paths": { "/p": { "get": {
+                "parameters": [element],
+                "responses": { "200": { "description": "ok" } }
+            } } },
+            "parameters": { "Q": element }
+        }));
+
+        assert_eq!(
+            text(&conversion.value),
+            concat!(
+                r#"{"openapi":"3.0.4","paths":{"/p":{"get":{"parameters":[{"$ref":"frag.yaml#/q"}],"#,
+                r#""responses":{"200":{"description":"ok"}}}}},"#,
+                r#""components":{"parameters":{"Q":{"$ref":"frag.yaml#/q"}}}}"#
+            )
+        );
+        assert!(conversion.diagnostics.is_empty());
+    }
+
+    #[test]
     fn an_element_whose_chain_reaches_a_reference_to_nothing_is_dropped_and_reported_where_it_fails()
      {
         let conversion = converted(json!({
@@ -2306,7 +2351,7 @@ mod tests {
         let root = object(&document);
         let written = |format: &str| json!({ "collectionFormat": format });
         for (owner, message) in cases {
-            let mut converter = Converter::new(root, SOURCE);
+            let mut converter = Converter::new(root, SOURCE, None);
             let accepts_multi = matches!(owner, CollectionOwner::Query | CollectionOwner::FormData);
             let read = ["csv", "ssv", "tsv", "pipes", "multi", "pipe"].map(|format| {
                 converter.collection_format(object(&written(format)), &format!("/{format}"), owner)

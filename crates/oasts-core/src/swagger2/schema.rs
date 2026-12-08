@@ -91,6 +91,9 @@ impl Converter<'_> {
         let Value::Object(object) = schema else {
             return schema.clone();
         };
+        if let Some((swagger, openapi)) = self.shared_rewrite(from, object) {
+            return self.shared_schema(object, (swagger, openapi), from, to, file);
+        }
         let reference = object.get("$ref").and_then(Value::as_str);
         if reference.is_some_and(|reference| self.report_missing_target(reference)) {
             return Value::Object(Map::new());
@@ -140,7 +143,7 @@ impl Converter<'_> {
                 // `type: file` writes the format that carries its meaning.
                 "format" if declared_type == Some("file") => {}
                 // Swagger 2.0 defines no `$id` (`2.0#schema-object`), and the loader would resolve every reference inside the schema against it.
-                "$id" => {}
+                "$id" if !self.is_fragment() => {}
                 // 2.0 names only the property (`2.0#schemaDiscriminator`); no `oneOf` is synthesized.
                 "discriminator" if value.is_string() => {
                     let mut discriminator = Map::with_capacity(1);
@@ -167,7 +170,7 @@ impl Converter<'_> {
         Value::Object(converted)
     }
 
-    fn walk_member(
+    pub(super) fn walk_member(
         &mut self,
         name: &str,
         value: &Value,
@@ -189,6 +192,19 @@ impl Converter<'_> {
             }
             SchemaMember::Schema | SchemaMember::SchemaMap | SchemaMember::SchemaArray => {}
         }
+        self.descend(name, value, member, from, to, file)
+    }
+
+    /// Walks the member `name` of a schema, which holds a schema or a map or list of them as `member` says.
+    pub(super) fn descend(
+        &mut self,
+        name: &str,
+        value: &Value,
+        member: SchemaMember,
+        from: &mut String,
+        to: &mut String,
+        file: FileFormat,
+    ) -> Value {
         let (from_length, to_length) = (from.len(), to.len());
         push_pointer_token(from, name);
         push_pointer_token(to, name);
@@ -728,7 +744,7 @@ mod tests {
     #[test]
     fn the_walk_records_rows_under_the_pointers_it_is_given_and_writes_the_format_asked_for() {
         let root = Map::new();
-        let mut converter = Converter::new(&root, "workspace/openapi.yaml");
+        let mut converter = Converter::new(&root, "workspace/openapi.yaml", None);
         let to = "/paths/~1upload/post/requestBody/content/application~1x-www-form-urlencoded/schema/properties/file";
 
         let schema = converter.schema(

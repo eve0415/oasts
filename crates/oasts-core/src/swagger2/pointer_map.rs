@@ -31,6 +31,25 @@ impl PointerMap {
         self.entries.insert(prefix, Entry { origin, mode });
     }
 
+    /// Maps every 3.0 pointer whose origin is the 2.0 node at `origin`, or lies inside it, to that node itself, whatever lies below it, for a node copied from another document, which no pointer into this document can name.
+    pub(crate) fn clamp(&mut self, origin: &str) {
+        for entry in self.entries.values_mut() {
+            if entry
+                .origin
+                .strip_prefix(origin)
+                .is_some_and(|tail| tail.is_empty() || tail.starts_with('/'))
+            {
+                origin.clone_into(&mut entry.origin);
+                entry.mode = Mode::Ancestor;
+            }
+        }
+    }
+
+    /// Whether the map holds no entry, so every pointer maps to itself.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     /// Returns the 2.0 pointer for a 3.0 pointer, allocating only when a tail is appended to a moved prefix.
     pub(crate) fn origin<'map>(&'map self, pointer: &'map str) -> Cow<'map, str> {
         let mut end = pointer.len();
@@ -149,5 +168,49 @@ mod tests {
         assert_eq!(map.origin("/info/title"), "/info/title");
         assert_eq!(map.origin("/components"), "/components");
         assert_eq!(map.origin(""), "");
+    }
+
+    #[test]
+    fn clamping_a_node_maps_every_pointer_from_it_or_inside_it_to_the_node_itself() {
+        let mut map = map(&[
+            (
+                "/paths/~1a/get/parameters/0",
+                "/paths/~1a/get/parameters/1",
+                Mode::Prefix,
+            ),
+            (
+                "/paths/~1a/get/parameters/0/schema",
+                "/paths/~1a/get/parameters/1",
+                Mode::Prefix,
+            ),
+            (
+                "/paths/~1a/get/parameters/0/schema/nullable",
+                "/paths/~1a/get/parameters/1/x-nullable",
+                Mode::Ancestor,
+            ),
+            (
+                "/paths/~1a/get/parameters/1",
+                "/paths/~1a/get/parameters/10",
+                Mode::Prefix,
+            ),
+        ]);
+
+        map.clamp("/paths/~1a/get/parameters/1");
+
+        assert_eq!(
+            [
+                "/paths/~1a/get/parameters/0/schema/items",
+                "/paths/~1a/get/parameters/0/schema/nullable",
+                "/paths/~1a/get/parameters/0/name",
+                "/paths/~1a/get/parameters/1/schema",
+            ]
+            .map(|pointer| map.origin(pointer).into_owned()),
+            [
+                "/paths/~1a/get/parameters/1",
+                "/paths/~1a/get/parameters/1",
+                "/paths/~1a/get/parameters/1",
+                "/paths/~1a/get/parameters/10/schema",
+            ]
+        );
     }
 }

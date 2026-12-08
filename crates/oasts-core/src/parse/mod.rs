@@ -21,7 +21,7 @@ use crate::ir::{
     is_root_component_pointer,
 };
 use crate::loader::{
-    DocId, DocumentGraph, DocumentOrigin, DynamicResolution, SECURITY_SCHEME_TYPES, append_pointer,
+    DocId, DocumentGraph, DynamicResolution, SECURITY_SCHEME_TYPES, append_pointer,
     append_pointer_index, may_name_security_scheme,
 };
 use crate::media::{admits_form_data, canonical_content_key};
@@ -284,21 +284,38 @@ pub(crate) fn self_requires_v3_2(source_id: &str) -> Diagnostic {
     warning
 }
 
-/// The warning for a referenced OpenAPI document whose line differs from the entry document's.
+/// Which of two documents whose lines differ declared Swagger 2.0, which reads as OpenAPI 3.0 once converted.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ConvertedSide {
+    Neither,
+    /// The referenced document, so the entry's line is 3.1 or later.
+    Document,
+    /// The entry document, whose line is 3.0.
+    Entry,
+}
+
+/// The warning for a referenced OpenAPI document whose line differs from the entry document's, naming Swagger 2.0 for the side that declared it.
 pub(crate) fn version_mismatch(
     source_id: &str,
     declared: OasVersion,
     entry: OasVersion,
+    converted: ConvertedSide,
 ) -> Diagnostic {
     let (declared, entry) = (declared.label(), entry.label());
-    let mut warning = Diagnostic::input(
-        CODE_VERSION_MISMATCH,
-        format!(
+    let message = match converted {
+        ConvertedSide::Neither => format!(
             "document declares OpenAPI {declared} but the entry document declares OpenAPI {entry}; it is interpreted under OpenAPI {entry}"
         ),
-    )
-    .with_source(source_id)
-    .with_json_pointer("/openapi");
+        ConvertedSide::Document => format!(
+            "document declares Swagger 2.0 but the entry document declares OpenAPI {entry}; it is interpreted under OpenAPI {entry}"
+        ),
+        ConvertedSide::Entry => format!(
+            "document declares OpenAPI {declared} but the entry document declares Swagger 2.0; it is interpreted under OpenAPI {entry}"
+        ),
+    };
+    let mut warning = Diagnostic::input(CODE_VERSION_MISMATCH, message)
+        .with_source(source_id)
+        .with_json_pointer("/openapi");
     warning.severity = Severity::Warning;
     warning
 }
@@ -5757,8 +5774,8 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
             .document(doc_id)
             .expect("parser node IDs originate from the document graph");
         let mut source = SourceRef::new(document.source_id.as_str(), pointer);
-        if let DocumentOrigin::Swagger2(origin) = &document.origin {
-            source.origin_pointer = Some(origin.reverse.origin(pointer).into());
+        if let Some(reverse) = document.origin.reverse() {
+            source.origin_pointer = Some(reverse.origin(pointer).into());
         }
         source
     }
@@ -9212,6 +9229,7 @@ mod tests {
             "petstore-2.0",
             "petstore-equivalence-2.0",
             "swagger2-showcase-2.0",
+            "petstore-separate-2.0",
         ] {
             let (_config, graph) = load_fixture(name);
             let mut sink = DiagnosticSink::new();
