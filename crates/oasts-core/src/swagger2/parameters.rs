@@ -2208,6 +2208,26 @@ mod tests {
     }
 
     #[test]
+    fn an_element_whose_reference_is_no_json_pointer_stays_as_written_for_the_loader_to_report() {
+        let conversion = operation(json!([
+            { "name": "b", "in": "body", "schema": {} },
+            { "$ref": "#/parameters/~2" },
+            { "$ref": "#anchor" },
+            { "name": "q", "in": "query", "type": "string" },
+            { "$ref": "#/paths/~1p/get/parameters/3" }
+        ]));
+
+        assert_eq!(
+            listed(&conversion),
+            concat!(
+                r##"[{"$ref":"#/parameters/~2"},{"$ref":"#anchor"},"##,
+                r##"{"name":"q","in":"query","schema":{"type":"string"}},{"$ref":"#/paths/~1p/get/parameters/2"}]"##
+            )
+        );
+        assert!(conversion.diagnostics.is_empty());
+    }
+
+    #[test]
     fn an_element_whose_chain_reaches_a_reference_to_nothing_is_dropped_and_reported_where_it_fails()
      {
         let conversion = converted(json!({

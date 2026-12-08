@@ -1365,7 +1365,8 @@ fn a_reference_into_a_body_schema_no_operation_keeps_is_reported_and_reads_any_v
             "Redeclared": { "$ref": "#/paths/~1redeclared/parameters/0/schema/properties/a", "description": "d" },
             "Bare": { "$ref": "#/paths/~1bare/parameters/0/schema" },
             "Second": { "$ref": "#/paths/~1twice/post/parameters/1/schema" },
-            "First": { "$ref": "#/paths/~1twice/post/parameters/0/schema" }
+            "First": { "$ref": "#/paths/~1twice/post/parameters/0/schema" },
+            "Malformed": { "$ref": "#/paths/~1bare/parameters/~2" }
         }
     }));
 
@@ -1373,7 +1374,8 @@ fn a_reference_into_a_body_schema_no_operation_keeps_is_reported_and_reads_any_v
         text(&conversion.value["components"]["schemas"]),
         concat!(
             r##"{"Redeclared":{},"Bare":{},"Second":{},"##,
-            r##""First":{"$ref":"#/paths/~1twice/post/requestBody/content/application~1json/schema"}}"##
+            r##""First":{"$ref":"#/paths/~1twice/post/requestBody/content/application~1json/schema"},"##,
+            r##""Malformed":{"$ref":"#/paths/~1bare/parameters/~2"}}"##
         )
     );
     let orphan = |reference: &str, pointer| {
