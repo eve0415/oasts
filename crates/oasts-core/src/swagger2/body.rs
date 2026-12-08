@@ -321,8 +321,8 @@ impl<'doc> Converter<'doc> {
                     self.register_form_references(operation, &pointer, &merged);
                     continue;
                 };
-                // A body reached through a `$ref` to a root parameter is covered by the root family.
-                if body.origin != body.pointer {
+                // A body reached through a `$ref` to a root parameter is covered by the root family; one reached through a `$ref` to any other body is converted into this operation, under the pointer it is written at.
+                if body.origin.starts_with("/parameters/") {
                     continue;
                 }
                 let consumes = self.effective_media(operation, &pointer, "consumes");
@@ -336,7 +336,7 @@ impl<'doc> Converter<'doc> {
                 {
                     let mut to = append_pointer(&pointer, "requestBody");
                     push_content_schema(&mut to, media);
-                    self.register_reference(append_pointer(&body.pointer, "schema"), to);
+                    self.register_reference(append_pointer(&body.origin, "schema"), to);
                 }
             }
         }

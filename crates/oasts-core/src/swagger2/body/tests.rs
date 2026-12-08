@@ -1298,6 +1298,52 @@ fn the_response_side_reads_urlencoded_as_text_and_names_produces() {
 }
 
 #[test]
+fn a_reference_into_a_body_an_operation_reaches_through_a_parameter_reference_follows_it_there() {
+    let conversion = converted(json!({
+        "swagger": "2.0",
+        "x-shared": { "body": { "name": "s", "in": "body", "schema": { "properties": { "a": { "type": "string", "x-nullable": true } } } } },
+        "paths": {
+            "/bare": { "parameters": [{ "name": "b", "in": "body", "schema": { "type": "string" } }] },
+            "/use": { "post": { "parameters": [{ "$ref": "#/paths/~1bare/parameters/0" }], "responses": {} } },
+            "/again": { "put": { "parameters": [{ "$ref": "#/paths/~1bare/parameters/0" }], "responses": {} } },
+            "/x": { "post": { "parameters": [{ "$ref": "#/x-shared/body" }], "responses": {} } }
+        },
+        "definitions": {
+            "D": { "$ref": "#/paths/~1bare/parameters/0/schema" },
+            "E": { "$ref": "#/x-shared/body/schema/properties/a" }
+        }
+    }));
+
+    assert_eq!(
+        text(&conversion.value["components"]["schemas"]),
+        concat!(
+            r##"{"D":{"$ref":"#/paths/~1use/post/requestBody/content/application~1json/schema"},"##,
+            r##""E":{"$ref":"#/paths/~1x/post/requestBody/content/application~1json/schema/properties/a"}}"##
+        )
+    );
+    assert_eq!(
+        text(&conversion.value["paths"]["/x"]["post"]["requestBody"]),
+        r#"{"content":{"application/json":{"schema":{"properties":{"a":{"type":"string","nullable":true}}}}}}"#
+    );
+    assert_eq!(
+        text(&conversion.value["x-shared"]),
+        r#"{"body":{"name":"s","in":"body","schema":{"properties":{"a":{"type":"string","x-nullable":true}}}}}"#
+    );
+    let origin = |pointer: &str| conversion.reverse.origin(pointer).into_owned();
+    assert_eq!(
+        origin(
+            "/paths/~1x/post/requestBody/content/application~1json/schema/properties/a/nullable"
+        ),
+        "/x-shared/body/schema/properties/a/x-nullable"
+    );
+    assert_eq!(
+        origin("/paths/~1use/post/requestBody/content/application~1json/schema/type"),
+        "/paths/~1bare/parameters/0/schema/type"
+    );
+    assert!(conversion.diagnostics.is_empty());
+}
+
+#[test]
 fn a_reference_into_a_body_schema_no_operation_keeps_is_reported_and_reads_any_value() {
     let conversion = converted(json!({
         "swagger": "2.0",
