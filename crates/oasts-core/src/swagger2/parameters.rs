@@ -436,7 +436,7 @@ impl<'doc> Converter<'doc> {
                     self.push_swagger_diagnostic(
                         CODE_SHAPE,
                         Severity::Error,
-                        "parameter.in must be query, header, path, formData, or body".to_owned(),
+                        "parameter.in must be query, header, path, formData, or body; the parameter is ignored".to_owned(),
                         &at,
                     );
                 }
@@ -1510,7 +1510,8 @@ mod tests {
             conversion.reverse.origin(&format!("{LIST}/2/schema/type")),
             format!("{LIST}/5/type")
         );
-        let message = "parameter.in must be query, header, path, formData, or body";
+        let message =
+            "parameter.in must be query, header, path, formData, or body; the parameter is ignored";
         assert_eq!(
             diagnostics(&conversion),
             vec![
@@ -1567,14 +1568,14 @@ mod tests {
                 (
                     "OASTS2102",
                     Severity::Error,
-                    "parameter.in must be query, header, path, formData, or body",
+                    "parameter.in must be query, header, path, formData, or body; the parameter is ignored",
                     SOURCE,
                     "/paths/~1a/get/parameters/0/in"
                 ),
                 (
                     "OASTS2102",
                     Severity::Error,
-                    "parameter.in must be query, header, path, formData, or body",
+                    "parameter.in must be query, header, path, formData, or body; the parameter is ignored",
                     SOURCE,
                     "/parameters/cookie/in"
                 ),
@@ -2013,7 +2014,7 @@ mod tests {
                 (
                     "OASTS2102",
                     Severity::Error,
-                    "parameter.in must be query, header, path, formData, or body",
+                    "parameter.in must be query, header, path, formData, or body; the parameter is ignored",
                     SOURCE,
                     "/x-shared/cookie/in"
                 ),
