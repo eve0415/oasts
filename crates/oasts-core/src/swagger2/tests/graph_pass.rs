@@ -770,7 +770,7 @@ definitions:
 }
 
 /// Compiles the first of `files` with `artifacts`, a YAML flow map, from a workspace holding them all.
-fn compiled(
+pub(super) fn compiled(
     files: &[(&str, &str)],
     artifacts: &str,
 ) -> (Option<Vec<(String, String)>>, Vec<Diagnostic>) {

@@ -1,5 +1,6 @@
 //! A document of schemas a Swagger 2.0 document reads is read in the Swagger 2.0 dialect: its schemas are rewritten where they stand, and one an OpenAPI document reads too keeps its keywords as written.
 
+use super::graph_pass::compiled;
 use super::loading::{ENTRY, load, reported};
 use crate::diag::{DiagnosticSink, Severity};
 use crate::ir::SchemaNode;
@@ -206,19 +207,41 @@ fn a_problem_inside_a_rewritten_schema_names_the_key_as_written() {
 
 #[test]
 fn a_schema_named_under_a_key_the_rewrite_of_its_holder_removes_goes_with_it() {
-    let (graph, diagnostics) = load(&[
-        (
-            "entry.yaml",
-            &entry_reading("A: {$ref: 'gone.yaml#/A'}, Inside: {$ref: 'gone.yaml#/A/x-nullable'}"),
-        ),
-        ("gone.yaml", "A: {type: string, x-nullable: {type: file}}\n"),
-    ]);
+    let entry =
+        entry_reading("A: {$ref: 'gone.yaml#/A'}, Inside: {$ref: 'gone.yaml#/A/x-nullable'}");
+    let gone = "A: {type: string, x-nullable: {type: file}}\n";
+    let (graph, diagnostics) = load(&[("entry.yaml", &entry), ("gone.yaml", gone)]);
 
     let graph = graph.expect("the graph loads");
     assert_eq!(reported(&diagnostics), []);
     assert_eq!(
         tree(&graph, "workspace/gone.yaml"),
         r#"{"A":{"type":"string"}}"#
+    );
+    // A compile reports the reference at the pointer it wrote, as a reference to a removed node within one Swagger 2.0 document is reported.
+    let (files, diagnostics) = compiled(
+        &[("entry.yaml", &entry), ("gone.yaml", gone)],
+        "{ types: true }",
+    );
+    assert!(files.is_none());
+    assert_eq!(
+        reported(&diagnostics)[..2],
+        [
+            (
+                "OASTS2005",
+                Severity::Error,
+                "JSON Pointer '/A/x-nullable' does not resolve",
+                Some("workspace/gone.yaml"),
+                Some("/A/x-nullable"),
+            ),
+            (
+                "OASTS2211",
+                Severity::Error,
+                "schema reference 'gone.yaml#/A/x-nullable' could not be resolved",
+                Some(ENTRY),
+                Some("/definitions/Inside"),
+            ),
+        ]
     );
 }
 
@@ -477,5 +500,46 @@ fn the_order_the_entry_names_documents_in_changes_neither_trees_nor_diagnostics(
             .collect::<Vec<_>>(),
         ["schema is reached from the Swagger 2.0 document 'workspace/beta.yaml' and the OpenAPI document 'workspace/alpha.yaml', so its Swagger 2.0 keywords would change what the OpenAPI document reads; split it into two documents";
             7]
+    );
+}
+
+#[test]
+fn a_list_of_items_an_openapi_document_reads_into_is_kept_and_reported() {
+    let openapi = "openapi: 3.0.4
+info: {title: o, version: '1'}
+paths: {}
+components:
+  schemas:
+    O: {$ref: 'tuple.yaml#/T/items/0'}
+";
+    let (graph, diagnostics) = load(&[
+        (
+            "entry.yaml",
+            &entry_reading(
+                "T: {$ref: 'tuple.yaml#/T'}, O: {$ref: 'openapi.yaml#/components/schemas/O'}",
+            ),
+        ),
+        ("openapi.yaml", openapi),
+        (
+            "tuple.yaml",
+            "T: {type: array, items: [{type: string}, {type: file}]}\nU: {type: array, items: [{type: string}]}\n",
+        ),
+    ]);
+
+    let graph = graph.expect("the graph loads");
+    let shared = |pointer| {
+        (
+            "OASTS2342",
+            Severity::Error,
+            "schema is reached from the Swagger 2.0 document 'workspace/entry.yaml' and the OpenAPI document 'workspace/openapi.yaml', so its Swagger 2.0 keywords would change what the OpenAPI document reads; split it into two documents",
+            Some("workspace/tuple.yaml"),
+            Some(pointer),
+        )
+    };
+    // Rewriting `/T` would drop the list the OpenAPI document reads into, so `/T` keeps it, and an element the OpenAPI document does not read is still rewritten.
+    assert_eq!(reported(&diagnostics), [shared("/T")]);
+    assert_eq!(
+        tree(&graph, "workspace/tuple.yaml"),
+        r#"{"T":{"type":"array","items":[{"type":"string"},{"type":"string","format":"binary"}]},"U":{"type":"array","items":[{"type":"string"}]}}"#
     );
 }

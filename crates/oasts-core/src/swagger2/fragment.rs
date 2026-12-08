@@ -202,7 +202,7 @@ fn order<'doc>(
 struct Regions {
     /// For each such document, the schemas a rewrite starts from: every schema a Swagger 2.0 document reaches that is no member of another it reaches.
     roots: BTreeMap<DocId, BTreeSet<String>>,
-    /// For each such document, the schemas an OpenAPI document reaches too, with the source ids of the first Swagger 2.0 document and the first OpenAPI document reaching each.
+    /// For each such document, the schemas an OpenAPI document reaches too, or inside whose list-valued `items` it reaches one, with the source ids of the first Swagger 2.0 document and the first OpenAPI document reaching each.
     shared: BTreeMap<DocId, BTreeMap<String, (String, String)>>,
 }
 
@@ -273,7 +273,10 @@ fn regions(documents: &[Document], edges: &[ReferenceEdge], entry: DocId) -> Reg
     };
     for (node, origin) in &swagger2 {
         let (document, pointer) = node;
-        if let Some(other) = openapi.get(node) {
+        if let Some(other) = openapi
+            .get(node)
+            .or_else(|| tuple_reader(documents, &openapi, node))
+        {
             regions.shared.entry(*document).or_default().insert(
                 pointer.clone(),
                 (
@@ -291,6 +294,22 @@ fn regions(documents: &[Document], edges: &[ReferenceEdge], entry: DocId) -> Reg
         }
     }
     regions
+}
+
+/// The first OpenAPI document, in source-id order, that reads a schema inside the list-valued `items` of the schema at `node`, which rewriting that schema would remove.
+fn tuple_reader<'map>(
+    documents: &[Document],
+    openapi: &'map BTreeMap<Node, DocId>,
+    (document, pointer): &Node,
+) -> Option<&'map DocId> {
+    let schema = documents[document.0].value.pointer(pointer)?;
+    schema.get("items")?.as_array()?;
+    let inside = format!("{pointer}/items/");
+    openapi
+        .range((*document, inside.clone())..)
+        .take_while(|((other, nested), _)| other == document && nested.starts_with(&inside))
+        .map(|(_, origin)| origin)
+        .min_by_key(|origin| documents[origin.0].source_id.as_str())
 }
 
 impl<'doc> Converter<'doc> {
