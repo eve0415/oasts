@@ -1248,7 +1248,7 @@ fn the_response_side_reads_urlencoded_as_text_and_names_produces() {
     let schema = json!({ "type": "object" });
     let document = json!({ "swagger": "2.0" });
     let root = document.as_object().expect("a test document is an object");
-    let mut converter = Converter::new(root, SOURCE);
+    let mut converter = Converter::new(root, SOURCE, None);
     converter.shared_schema_media(
         Some(&list),
         Direction::Response,

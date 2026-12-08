@@ -728,7 +728,7 @@ mod tests {
     #[test]
     fn the_walk_records_rows_under_the_pointers_it_is_given_and_writes_the_format_asked_for() {
         let root = Map::new();
-        let mut converter = Converter::new(&root, "workspace/openapi.yaml");
+        let mut converter = Converter::new(&root, "workspace/openapi.yaml", None);
         let to = "/paths/~1upload/post/requestBody/content/application~1x-www-form-urlencoded/schema/properties/file";
 
         let schema = converter.schema(

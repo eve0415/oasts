@@ -1689,7 +1689,7 @@ mod tests {
         );
 
         let root = object(&document);
-        let mut converter = Converter::new(root, SOURCE);
+        let mut converter = Converter::new(root, SOURCE, None);
         let get = object(&root["paths"]["/p"]["get"]);
         let parameters = converter.operation_parameters(get, "/paths/~1p/get", &[]);
         let set_aside = parameters
@@ -1793,7 +1793,7 @@ mod tests {
         );
 
         let root = object(&document);
-        let mut converter = Converter::new(root, SOURCE);
+        let mut converter = Converter::new(root, SOURCE, None);
         let path_item = object(&root["paths"]["/p"]);
         let path_list = converter.parameter_list(&path_item["parameters"], "/paths/~1p/parameters");
         let mut merged = |method: &str| {
@@ -2016,7 +2016,7 @@ mod tests {
             ] } } }
         });
         let root = object(&document);
-        let mut converter = Converter::new(root, SOURCE);
+        let mut converter = Converter::new(root, SOURCE, None);
         let set_aside = converter
             .operation_parameters(object(&root["paths"]["/a"]["get"]), "/paths/~1a/get", &[])
             .request_body
@@ -2326,7 +2326,7 @@ mod tests {
         let root = object(&document);
         let written = |format: &str| json!({ "collectionFormat": format });
         for (owner, message) in cases {
-            let mut converter = Converter::new(root, SOURCE);
+            let mut converter = Converter::new(root, SOURCE, None);
             let accepts_multi = matches!(owner, CollectionOwner::Query | CollectionOwner::FormData);
             let read = ["csv", "ssv", "tsv", "pipes", "multi", "pipe"].map(|format| {
                 converter.collection_format(object(&written(format)), &format!("/{format}"), owner)

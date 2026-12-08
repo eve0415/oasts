@@ -294,7 +294,7 @@ impl Document {
     }
 
     /// The base URI relative references in this document resolve against: its `$self` when it declares one, otherwise its retrieval URI.
-    fn base_uri(&self) -> Result<Url, String> {
+    pub(crate) fn base_uri(&self) -> Result<Url, String> {
         self.self_uri
             .clone()
             .map_or_else(|| self.location.retrieval_url(), Ok)
@@ -948,7 +948,7 @@ struct GraphBuilder<'a> {
     total_bytes: u64,
     visited: HashSet<VisitKey>,
     warnings: Vec<Diagnostic>,
-    /// What converting each Swagger 2.0 document reported, already at 2.0 pointers.
+    /// Each Swagger 2.0 document as written, with what converting it reported, already at 2.0 pointers.
     swagger2: Vec<Admitted>,
     /// URI-shaped security requirement keys that named no document when they were read, which a document read later may name by its `$self`.
     pending_security_keys: Vec<PendingSecurityKey>,
@@ -1020,7 +1020,7 @@ impl<'a> GraphBuilder<'a> {
     /// Loads the graph, reporting every diagnostic inside a converted document at the 2.0 node it came from.
     ///
     /// The conversion's own diagnostics carry 2.0 pointers already, so they are reported first, untranslated, whether the load succeeds or stops.
-    /// Once the walk succeeds, a referenced Swagger 2.0 document reports only what lies where the graph reads it.
+    /// Once the walk succeeds, each Swagger 2.0 document that reads another document is converted again with the graph in hand.
     fn build(mut self, sink: &mut DiagnosticSink) -> Option<DocumentGraph> {
         let entry_id = match self.load_and_walk() {
             Ok(entry_id) => entry_id,
@@ -1040,7 +1040,7 @@ impl<'a> GraphBuilder<'a> {
         for warning in &mut warnings {
             self.translate_to_origin(warning);
         }
-        let documents = self
+        let mut documents = self
             .documents
             .into_iter()
             .map(|document| {
@@ -1054,7 +1054,7 @@ impl<'a> GraphBuilder<'a> {
             .iter()
             .map(|key| (key.location.doc_id, key.location.json_pointer.as_ref()));
         sink.extend(graph_pass::run(
-            &documents,
+            &mut documents,
             std::mem::take(&mut self.swagger2),
             &self.edges,
             &mut visited,
@@ -1460,12 +1460,14 @@ impl<'a> GraphBuilder<'a> {
         let Some(root) = swagger2::detect(value, source_id)? else {
             return Ok(DocumentOrigin::OpenApi);
         };
-        let conversion = swagger2::convert(root, source_id);
-        *value = conversion.value;
+        let conversion = swagger2::convert(root, source_id, None);
+        let root = std::mem::replace(value, conversion.value);
         self.swagger2.push(Admitted {
             document: DocId(self.documents.len()),
+            root,
             diagnostics: conversion.diagnostics,
             anchors: conversion.anchors,
+            external: conversion.external,
         });
         Ok(DocumentOrigin::Swagger2(Box::new(Swagger2Origin {
             reverse: Arc::new(conversion.reverse),

@@ -473,7 +473,7 @@ mod tests {
         });
         let bare = json!({ "swagger": "2.0" });
         let root = object(&document);
-        let converter = Converter::new(root, SOURCE);
+        let converter = Converter::new(root, SOURCE, None);
         let effective = |method: &str| {
             converter.effective_media(
                 object(&root["paths"]["/p"][method]),
@@ -497,7 +497,7 @@ mod tests {
         assert_eq!(effective("get").map(|list| list.media), Some(&json!([])));
         let bare_root = object(&bare);
         assert_eq!(
-            Converter::new(bare_root, SOURCE).effective_media(
+            Converter::new(bare_root, SOURCE, None).effective_media(
                 object(&root["paths"]["/p"]["put"]),
                 "/paths/~1p/put",
                 "produces"

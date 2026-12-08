@@ -409,7 +409,7 @@ impl<'doc> Converter<'doc> {
             .or_insert_with(|| to.replace('%', "%25"));
     }
 
-    /// Whether a schema reads as a string once converted, as the 3.0 client requires of a `text/*` media: after following same-document `$ref`s, its `type` is `string` or `file`, or it has no `type` and either an `enum` of strings only or none of the keywords that describe a structure.
+    /// Whether a schema reads as a string once converted, as the 3.0 client requires of a `text/*` media: after following its `$ref`s, its `type` is `string` or `file`, or it has no `type` and either an `enum` of strings only or none of the keywords that describe a structure.
     pub(crate) fn string_projecting(&self, schema: &'doc Value) -> bool {
         let Some(schema) = self.resolved_schema(schema) else {
             return false;
@@ -433,18 +433,9 @@ impl<'doc> Converter<'doc> {
         }
     }
 
-    /// The schema a same-document `$ref` chain starting at `schema` ends at, or `None` for a reference to nothing or a reference cycle.
+    /// The schema a `$ref` chain starting at `schema` ends at, or `None` for a reference to nothing or a reference cycle; a reference to another document is followed once the graph is loaded.
     pub(crate) fn resolved_schema(&self, schema: &'doc Value) -> Option<&'doc Value> {
-        let mut schema = schema;
-        let mut seen = BTreeSet::new();
-        while let Some(Value::String(reference)) = schema.get("$ref") {
-            let (pointer, target) = self.local_reference(reference)?;
-            if !seen.insert(pointer) {
-                return None;
-            }
-            schema = target;
-        }
-        Some(schema)
+        super::graph_pass::follow(self.root, self.external, schema).map(|chain| chain.end.node)
     }
 
     /// Reports an effective list that is not a list of strings, or each entry that is not a string; the parser never reads `consumes` or `produces`, so nothing else would.

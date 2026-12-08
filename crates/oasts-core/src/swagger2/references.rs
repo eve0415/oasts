@@ -275,21 +275,26 @@ pub(super) fn missing_target(root: &Map<String, Value>, reference: &str) -> Opti
 }
 
 /// A same-document reference's decoded pointer and the node it names in the 2.0 document.
-fn local_node<'doc>(
+pub(super) fn local_node<'doc>(
     root: &'doc Map<String, Value>,
     reference: &str,
 ) -> Option<(String, &'doc Value)> {
     let pointer = percent_decode(reference.strip_prefix('#')?).ok()?;
+    let node = node_in(root, &pointer)?;
+    Some((pointer, node))
+}
+
+/// The node an escaped, percent-decoded pointer names in a 2.0 document, or `None` for the whole document and for nothing.
+pub(super) fn node_in<'doc>(root: &'doc Map<String, Value>, pointer: &str) -> Option<&'doc Value> {
     let tokens = pointer.strip_prefix('/')?;
     let (first, rest) = tokens
         .find('/')
         .map_or((tokens, ""), |end| (&tokens[..end], &tokens[end..]));
-    let node = evaluate_pointer(
+    evaluate_pointer(
         root.get(unescape_pointer_token_borrowed(first).ok()?.as_ref())?,
         rest,
     )
-    .ok()?;
-    Some((pointer, node))
+    .ok()
 }
 
 /// How the loader reads a node of the converted document, translated back onto the 2.0 node it is built from.
@@ -335,7 +340,7 @@ pub(super) struct Target<'doc> {
 }
 
 /// Whether a `$ref` names this document: a fragment, or the empty reference, which RFC 3986 section 4.4 resolves to the document itself.
-fn names_this_document(reference: &str) -> bool {
+pub(super) fn names_this_document(reference: &str) -> bool {
     reference.is_empty() || reference.starts_with('#')
 }
 
@@ -365,6 +370,8 @@ pub(super) struct Scanned<'doc> {
     pub(super) targets: Vec<Target<'doc>>,
     /// Every `$ref` to another document the converter refuses, each holder once, in the order the scan reached them.
     pub(super) refusals: Vec<Refusal<'doc>>,
+    /// Whether a `$ref` to another document stands where Swagger 2.0 allows one, so the document reads another document the loader follows.
+    pub(super) external: bool,
 }
 
 /// Why a `$ref` to another document read at `position` is refused, or `None` where Swagger 2.0 allows one: a schema, an element of a `parameters` list or a root parameter, and a response (`2.0#reference-object`).
@@ -391,6 +398,7 @@ pub(super) fn scan_references(root: &Map<String, Value>) -> Scanned<'_> {
         targets: Vec::new(),
         refusals: Vec::new(),
         seen: BTreeSet::new(),
+        external: false,
     };
     let mut pointer = String::new();
     scan.object(root, Position::Document, &mut pointer);
@@ -409,6 +417,7 @@ pub(super) fn scan_references(root: &Map<String, Value>) -> Scanned<'_> {
     Scanned {
         targets: scan.targets,
         refusals: scan.refusals,
+        external: scan.external,
     }
 }
 
@@ -427,6 +436,52 @@ pub(super) fn without_refused(
         pruned.shift_remove("$ref");
     }
     pruned
+}
+
+/// Rewrites every `$ref` in a copy of a node read at `position` where Swagger 2.0 allows a reference and the loader follows it, so the copy names the same nodes from the document it is placed in.
+///
+/// A `$ref` where Swagger 2.0 allows none is left as written, so the conversion of the copy refuses it in the words its own document's conversion does.
+pub(super) fn rebase_references(
+    value: &mut Value,
+    position: Position,
+    rebase: &dyn Fn(&str) -> String,
+) {
+    match value {
+        Value::Object(object) => {
+            let reads_references = !matches!(
+                position,
+                Position::SchemaMap
+                    | Position::SchemaArray
+                    | Position::CopiedSchemaMap
+                    | Position::CopiedSchemaArray
+            );
+            if reads_references
+                && refusal_kind(position).is_none()
+                && let Some(Value::String(reference)) = object.get_mut("$ref")
+            {
+                *reference = rebase(reference);
+            }
+            for (name, child) in object.iter_mut() {
+                if reads_references && matches!(name.as_str(), "$ref" | "$id") {
+                    continue;
+                }
+                if let Some(child_position) = member_position(position, name, child) {
+                    rebase_references(child, child_position, rebase);
+                }
+            }
+        }
+        Value::Array(elements) => {
+            // Nothing in an array the loader reads no element of is rebased.
+            let children = element_position(position)
+                .map(|element| elements.iter_mut().map(move |child| (element, child)))
+                .into_iter()
+                .flatten();
+            for (element, child) in children {
+                rebase_references(child, element, rebase);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+    }
 }
 
 fn pruned_object(
@@ -485,6 +540,7 @@ struct Scan<'doc> {
     refusals: Vec<Refusal<'doc>>,
     /// Target pointers already queued per position, so a reference cycle ends.
     seen: BTreeSet<(String, Position)>,
+    external: bool,
 }
 
 impl<'doc> Scan<'doc> {
@@ -538,6 +594,8 @@ impl<'doc> Scan<'doc> {
                     if !pointer.is_empty() {
                         return;
                     }
+                } else {
+                    self.external = true;
                 }
             } else if position != Position::SchemaMap
                 && let Some((target, node)) = local_node(self.root, reference)
@@ -928,7 +986,7 @@ mod tests {
     #[test]
     fn a_definitions_reference_is_rewritten_with_its_tail_kept_as_written() {
         let root = petstore();
-        let converter = Converter::new(&root, "workspace/openapi.yaml");
+        let converter = Converter::new(&root, "workspace/openapi.yaml", None);
 
         for (reference, rewritten) in [
             ("#/definitions/Pet", "#/components/schemas/Pet"),
@@ -962,7 +1020,7 @@ mod tests {
     #[test]
     fn a_reference_whose_target_is_missing_is_kept_as_written() {
         let root = petstore();
-        let converter = Converter::new(&root, "workspace/openapi.yaml");
+        let converter = Converter::new(&root, "workspace/openapi.yaml", None);
 
         for reference in [
             "#/definitions/Missing",
@@ -977,7 +1035,7 @@ mod tests {
     #[test]
     fn a_reference_outside_every_moved_prefix_is_kept_as_written() {
         let root = petstore();
-        let converter = Converter::new(&root, "workspace/openapi.yaml");
+        let converter = Converter::new(&root, "workspace/openapi.yaml", None);
 
         for reference in [
             "#/parameters/limit",
@@ -996,7 +1054,7 @@ mod tests {
         let root = root(json!({
             "parameters": { "body": { "in": "body", "name": "body", "schema": { "properties": { "a": {} } } } }
         }));
-        let mut converter = Converter::new(&root, "workspace/openapi.yaml");
+        let mut converter = Converter::new(&root, "workspace/openapi.yaml", None);
         converter.reference_prefixes.insert(
             "/parameters".to_owned(),
             "/components/parameters".to_owned(),
@@ -1023,7 +1081,7 @@ mod tests {
     #[test]
     fn a_local_target_is_the_node_the_loader_would_resolve() {
         let root = petstore();
-        let converter = Converter::new(&root, "workspace/openapi.yaml");
+        let converter = Converter::new(&root, "workspace/openapi.yaml", None);
 
         assert_eq!(
             converter.local_target("#/tags/0"),

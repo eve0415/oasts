@@ -25,6 +25,7 @@ use crate::diag::{Diagnostic, Severity};
 use crate::loader::append_pointer;
 use crate::parse::{CODE_VERSION, written_version};
 use forward_map::ForwardMap;
+use graph_pass::External;
 use pointer_map::{Mode, PointerMap};
 use schema::FileFormat;
 
@@ -105,14 +106,25 @@ pub(crate) struct Conversion {
     pub(crate) anchors: Vec<Vec<String>>,
     pub(crate) reverse: PointerMap,
     pub(crate) forward: ForwardMap,
+    /// Whether the document holds a `$ref` to another document that the conversion kept for the loader to follow.
+    pub(crate) external: bool,
 }
 
 /// Converts the root object of a Swagger 2.0 document.
 ///
 /// A `$ref` to another document where Swagger 2.0 allows none is reported, and the object holding it is removed before anything is converted, so the loader never follows it; one in a schema, a `parameters` list, a root parameter or a response is left as written for the loader to follow.
 /// Every problem is a diagnostic in the returned [`Conversion`], and conversion goes on.
-pub(crate) fn convert(root: &Map<String, Value>, source_id: &str) -> Conversion {
-    let references::Scanned { targets, refusals } = references::scan_references(root);
+/// With `external`, a schema `$ref` to another document is followed into it where the conversion reads what a schema is, as a same-document one is.
+pub(crate) fn convert<'doc>(
+    root: &'doc Map<String, Value>,
+    source_id: &'doc str,
+    external: Option<External<'doc>>,
+) -> Conversion {
+    let references::Scanned {
+        targets,
+        refusals,
+        external: holds_external,
+    } = references::scan_references(root);
     let pruned;
     let (root, targets) = if refusals.is_empty() {
         (root, targets)
@@ -120,7 +132,7 @@ pub(crate) fn convert(root: &Map<String, Value>, source_id: &str) -> Conversion 
         pruned = references::without_refused(root, &refusals);
         (&pruned, references::scan_references(&pruned).targets)
     };
-    let mut converter = Converter::new(root, source_id);
+    let mut converter = Converter::new(root, source_id, external);
     converter.report_refusals(&refusals);
     let mut value = converter.document();
     converter.convert_targets(&targets, &mut value);
@@ -134,6 +146,7 @@ pub(crate) fn convert(root: &Map<String, Value>, source_id: &str) -> Conversion 
         anchors,
         reverse: converter.reverse,
         forward: converter.forward,
+        external: holds_external,
     }
 }
 
@@ -179,6 +192,8 @@ pub(crate) struct Converter<'doc> {
     anchors: Vec<Vec<String>>,
     /// The 2.0 pointer of the top-level construct being converted, which anchors every diagnostic raised meanwhile.
     construct: Option<String>,
+    /// Where `$ref`s to other documents lead, when the graph is loaded.
+    pub(crate) external: Option<External<'doc>>,
     /// Same-document reference targets that moved, as escaped 2.0 pointer prefixes to the escaped 3.0 prefixes that replace them.
     pub(crate) reference_prefixes: BTreeMap<String, String>,
     /// The escaped 2.0 pointers of body parameter schemas that no operation keeps, so nothing in the 3.0 tree stands for them.
@@ -194,7 +209,11 @@ pub(crate) struct Converter<'doc> {
 }
 
 impl<'doc> Converter<'doc> {
-    fn new(root: &'doc Map<String, Value>, source_id: &'doc str) -> Self {
+    fn new(
+        root: &'doc Map<String, Value>,
+        source_id: &'doc str,
+        external: Option<External<'doc>>,
+    ) -> Self {
         let mut converter = Self {
             root,
             source_id,
@@ -202,6 +221,7 @@ impl<'doc> Converter<'doc> {
             diagnostics: Vec::new(),
             anchors: Vec::new(),
             construct: None,
+            external,
             reference_prefixes: BTreeMap::from([(
                 "/definitions".to_owned(),
                 "/components/schemas".to_owned(),
@@ -442,7 +462,7 @@ mod tests {
 
     pub(super) fn converted(document: Value) -> Conversion {
         let root = document.as_object().expect("a test document is an object");
-        convert(root, SOURCE)
+        convert(root, SOURCE, None)
     }
 
     #[test]
