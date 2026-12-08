@@ -276,6 +276,27 @@ fn the_media_rule_omits_xml_and_retypes_text_beside_structured_media() {
             )],
         ),
         (
+            json!([" application/xml", "application/json"]),
+            format!(r#"{{"application/json":{object}}}"#),
+            vec![xml_omitted(
+                " application/xml",
+                "/paths/~1p/post/consumes/0",
+            )],
+        ),
+        (
+            json!(["text/vnd.x+json", "application/json"]),
+            format!(r#"{{"text/vnd.x+json":{object},"application/json":{object}}}"#),
+            vec![],
+        ),
+        (
+            json!(["application/json", "text/plain; charset"]),
+            format!(r#"{{"application/json":{object},"text/plain; charset":{string}}}"#),
+            vec![text_retyped(
+                "text/plain; charset",
+                "/paths/~1p/post/consumes/1",
+            )],
+        ),
+        (
             json!(["text/plain", "application/xml", "application/json"]),
             format!(r#"{{"text/plain":{string},"application/json":{object}}}"#),
             vec![
@@ -689,6 +710,11 @@ fn form_media_come_from_consumes_or_from_whether_a_field_is_a_file() {
             Some(json!(["application/json", "Multipart/Form-Data"])),
             file.clone(),
             r#""Multipart/Form-Data":{"schema":{"type":"object","properties":{"f":{"type":"string","format":"binary"}}}}"#.to_owned(),
+        ),
+        (
+            Some(json!([" application/x-www-form-urlencoded"])),
+            string.clone(),
+            r#"" application/x-www-form-urlencoded":{"schema":{"type":"object","properties":{"n":{"type":"string"}}}}"#.to_owned(),
         ),
     ];
 

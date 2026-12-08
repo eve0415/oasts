@@ -17,7 +17,7 @@ use super::{
 };
 use crate::diag::Severity;
 use crate::loader::{append_pointer, append_pointer_index, push_pointer_token};
-use crate::media::{canonical_content_key, is_xml, media_essence};
+use crate::media::{canonical_content_key, is_json, is_xml, media_essence};
 use crate::parse::CODE_SHAPE;
 
 const JSON: &str = "application/json";
@@ -85,11 +85,21 @@ enum MediaClass {
     Other,
 }
 
-/// Classifies a media by its essence, case-insensitively as the parser reads `content` keys.
+/// The essence of a media as the parser reads a `content` key: trimmed and lowercased, or, for a key the parser cannot read, its text before any parameter, lowercased.
+pub(crate) fn canonical_essence(media: &str) -> String {
+    canonical_content_key(media).map_or_else(
+        |()| media_essence(media).trim_start().to_ascii_lowercase(),
+        |key| key.essence,
+    )
+}
+
+/// Classifies a media by its canonical essence, as the parser reads `content` keys; a JSON-family media is never text, whatever its top-level type.
 fn classify(media: &str, direction: Direction) -> MediaClass {
-    let essence = media_essence(media).to_ascii_lowercase();
+    let essence = canonical_essence(media);
     if is_xml(&essence) {
         MediaClass::Xml
+    } else if is_json(&essence) {
+        MediaClass::Other
     } else if (essence.starts_with("text/") && essence != "text/event-stream")
         || (direction == Direction::Response && essence == URLENCODED)
     {
@@ -187,7 +197,7 @@ enum FormMedia {
 }
 
 fn form_media(media: &str) -> Option<FormMedia> {
-    match media_essence(media).to_ascii_lowercase().as_str() {
+    match canonical_essence(media).as_str() {
         MULTIPART => Some(FormMedia::Multipart),
         URLENCODED => Some(FormMedia::Urlencoded),
         _ => None,
