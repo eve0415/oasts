@@ -19,10 +19,10 @@ use super::schema::{FileFormat, single_type};
 use super::{CODE_SWAGGER_COLLECTION_FORMAT, Converter};
 use crate::diag::Severity;
 use crate::loader::{append_pointer, push_pointer_token};
-use crate::media::{is_json, is_xml};
+use crate::media::is_json;
 
 const JSON: &str = "application/json";
-/// The media of a file response whose `produces` names no media but JSON-family and XML ones (D5).
+/// The media of a file response whose `produces` names no media but JSON-family ones (D5).
 const OCTET_STREAM: &str = "application/octet-stream";
 
 /// The response a reference chain ends at: the last reference, as written, the escaped 2.0 pointer it names, and the Response Object there.
@@ -387,9 +387,9 @@ impl<'doc> Converter<'doc> {
             == Some("file")
     }
 
-    /// The media of a file response (M31): every effective `produces` media that is neither JSON-family nor XML, since a client decodes JSON and Oasts has no XML codec, or `application/octet-stream` alone when none is left.
+    /// The media of a file response (M31): every effective `produces` media that is not JSON-family, since a client decodes JSON, or `application/octet-stream` alone when none is left.
     ///
-    /// An XML media is reported as omitted only beside a media that keeps the file; otherwise the file takes a media the list does not name, and the XML is simply not used.
+    /// An XML media keeps the binary schema too, which the 3.0 client reads as binary, as it reads any XML media whose schema needs no structural mapping.
     fn file_media(
         &mut self,
         produces: Option<&MediaList<'doc>>,
@@ -398,33 +398,21 @@ impl<'doc> Converter<'doc> {
         if warnings == MediaWarnings::Report {
             self.check_media_list(produces, Direction::Response);
         }
-        let mut placements = Vec::new();
-        let mut binary = false;
-        for (media, pointer) in media_entries(produces) {
-            let essence = canonical_essence(media);
-            let placement = if is_xml(&essence) {
-                Placement::Omitted
-            } else if is_json(&essence) {
-                continue;
-            } else {
-                binary = true;
-                Placement::Shared
-            };
-            placements.push(MediaPlacement {
+        let placements = media_entries(produces)
+            .into_iter()
+            .filter(|(media, _)| !is_json(&canonical_essence(media)))
+            .map(|(media, pointer)| MediaPlacement {
                 media,
                 pointer,
-                placement,
-            });
-        }
-        if !binary {
+                placement: Placement::Shared,
+            })
+            .collect::<Vec<_>>();
+        if placements.is_empty() {
             return vec![MediaPlacement {
                 media: OCTET_STREAM,
                 pointer: String::new(),
                 placement: Placement::Shared,
             }];
-        }
-        if warnings == MediaWarnings::Report {
-            self.report_placements(&placements, Direction::Response);
         }
         placements
     }

@@ -202,22 +202,19 @@ fn examples_that_are_not_a_map_are_dropped() {
 }
 
 #[test]
-fn a_file_response_without_binary_produces_is_application_octet_stream() {
+fn a_file_response_with_only_json_family_produces_is_application_octet_stream() {
     let file = json!({ "200": { "description": "a file", "schema": { "type": "file", "format": "png" } } });
     let absent = get(None, file.clone());
     let empty = get(Some(json!([])), file.clone());
     let json_only = get(
         Some(json!(["application/json", "Application/Problem+JSON"])),
-        file.clone(),
+        file,
     );
-    let xml_and_json = get(Some(json!(["application/xml", "application/json"])), file);
 
     let octet_stream = r#"{"200":{"description":"a file","content":{"application/octet-stream":{"schema":{"type":"string","format":"binary"}}}}}"#;
     assert_eq!(responses(&absent), octet_stream);
     assert_eq!(responses(&empty), octet_stream);
     assert_eq!(responses(&json_only), octet_stream);
-    assert_eq!(responses(&xml_and_json), octet_stream);
-    assert!(xml_and_json.diagnostics.is_empty());
     assert_eq!(
         absent
             .reverse
@@ -228,7 +225,7 @@ fn a_file_response_without_binary_produces_is_application_octet_stream() {
 }
 
 #[test]
-fn a_file_response_gives_each_media_but_json_and_xml_the_binary_schema() {
+fn a_file_response_gives_each_media_but_json_family_ones_the_binary_schema() {
     let conversion = get(
         Some(json!([
             "image/png",
@@ -238,24 +235,26 @@ fn a_file_response_gives_each_media_but_json_and_xml_the_binary_schema() {
         ])),
         json!({ "200": { "description": "a file", "schema": { "type": "file" } } }),
     );
+    let xml_only = get(
+        Some(json!(["application/json", "text/xml"])),
+        json!({ "200": { "description": "a file", "schema": { "type": "file" } } }),
+    );
 
     assert_eq!(
         responses(&conversion),
         concat!(
             r#"{"200":{"description":"a file","content":{"#,
             r#""image/png":{"schema":{"type":"string","format":"binary"}},"#,
-            r#""text/plain":{"schema":{"type":"string","format":"binary"}}}}}"#
+            r#""text/plain":{"schema":{"type":"string","format":"binary"}},"#,
+            r#""application/xml":{"schema":{"type":"string","format":"binary"}}}}}"#
         )
     );
     assert_eq!(
-        diagnostics(&conversion),
-        vec![(
-            "OASTS2321",
-            Severity::Warning,
-            "Swagger 2.0 response media 'application/xml' is XML, which Oasts does not support; it is omitted and the operation keeps its other media".to_owned(),
-            "/paths/~1p/get/produces/3"
-        )]
+        responses(&xml_only),
+        r#"{"200":{"description":"a file","content":{"text/xml":{"schema":{"type":"string","format":"binary"}}}}}"#
     );
+    assert!(conversion.diagnostics.is_empty());
+    assert!(xml_only.diagnostics.is_empty());
 }
 
 #[test]
@@ -263,7 +262,7 @@ fn a_file_schema_behind_a_reference_chain_is_a_file_response() {
     let conversion = converted(json!({
         "swagger": "2.0",
         "paths": { "/p": { "get": {
-            "produces": ["application/xml", "application/json"],
+            "produces": ["application/problem+json", "application/json"],
             "responses": {
                 "200": { "description": "a file", "schema": { "$ref": "#/definitions/Alias" } }
             }
@@ -815,13 +814,18 @@ fn references_into_a_response_schema_follow_it_to_the_first_media_that_keeps_it(
         text(&conversion.value["components"]["schemas"]),
         concat!(
             r##"{"FromRoot":{"$ref":"#/components/responses/Pet/content/application~1json/schema/properties/a"},"##,
-            r##""FromFile":{"$ref":"#/components/responses/File/content/application~1octet-stream/schema"},"##,
+            r##""FromFile":{"$ref":"#/components/responses/File/content/application~1xml/schema"},"##,
             r##""FromJsonFile":{"$ref":"#/paths/~1f/get/responses/200/content/application~1octet-stream/schema"},"##,
             r##""FromOperation":{"$ref":"#/paths/~1p/get/responses/200/content/application~1json/schema"},"##,
             r##""ThroughReference":{},"##,
             r##""Extension":{"$ref":"#/paths/~1p/get/responses/x-ext/schema"},"##,
             r##""Alias":{}}"##
         )
+    );
+    // The root file response keeps the binary schema under its XML media, which the reference follows.
+    assert_eq!(
+        text(&conversion.value["components"]["responses"]["File"]),
+        r#"{"description":"a file","content":{"application/xml":{"schema":{"type":"string","format":"binary"}}}}"#
     );
 }
 

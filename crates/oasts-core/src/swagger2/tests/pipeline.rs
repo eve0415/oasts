@@ -437,3 +437,34 @@ definitions:
         ]
     );
 }
+
+#[test]
+fn a_file_response_under_an_xml_media_compiles_as_binary() {
+    let compilation = compile(
+        "swagger: '2.0'
+info: {title: t, version: '1'}
+paths:
+  /photo:
+    get:
+      operationId: getPhoto
+      produces: [application/json, text/xml]
+      responses: {'200': {description: a file, schema: {type: file}}}
+",
+        with_client(),
+    )
+    .expect("a binary schema under an XML media compiles");
+
+    // The 3.0 client reads XML whose schema needs no structural mapping as binary, so OASTS5201 does not apply.
+    assert_eq!(reported(&compilation.diagnostics), []);
+    let operation = file(&compilation, "client/operations/getphoto.ts");
+    assert_eq!(
+        operation
+            .lines()
+            .filter(|line| line.contains("accept:") || line.contains("media: ["))
+            .collect::<Vec<_>>(),
+        [
+            r#"  accept: "text/xml","#,
+            r#"    { match: "200", kind: "exact", status: 200, bodyless: false, media: [["text/xml", "binary"]], hasContentTypeDiscriminant: false },"#,
+        ]
+    );
+}
