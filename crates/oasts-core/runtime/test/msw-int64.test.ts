@@ -10,6 +10,7 @@ import {
   type MultipartFieldDescriptor,
   type ProjectionContext,
   type RequestBodyDescriptor,
+  type UrlencodedFieldDescriptor,
 } from "../msw-project.ts";
 import {
   OastsHandlerError,
@@ -192,6 +193,51 @@ describe("MSW request JSON under the bigint integer representation", () => {
     );
     assert.equal(error.code, "body-decode");
     assert.deepEqual(skipped, []);
+  });
+
+  test("a urlencoded JSON field converts through its decoder while a text field reads its int64 by its digits", async () => {
+    const fields = [
+      {
+        name: "counter",
+        required: true,
+        sourcePointer: MEDIA_SOURCE,
+        decoder: "json",
+        json: EXACT,
+      },
+      { name: "plain", required: true, sourcePointer: MEDIA_SOURCE, decoder: "json" },
+      {
+        name: "count",
+        required: true,
+        sourcePointer: MEDIA_SOURCE,
+        decoder: "text",
+        shape: { kind: "int64" },
+      },
+    ] as const satisfies readonly UrlencodedFieldDescriptor[];
+    const request = new Request("https://api.test/counts", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: `counter=${encodeURIComponent(COUNTER_TEXT)}&plain=${encodeURIComponent(COUNTER_TEXT)}&count=9007199254740993`,
+    });
+    assert.deepEqual(
+      await projectRequestBody(request, {
+        required: true,
+        discriminated: false,
+        sourcePointer: SOURCE,
+        media: [
+          {
+            media: "application/x-www-form-urlencoded",
+            kind: "urlencoded",
+            sourcePointer: MEDIA_SOURCE,
+            fields,
+          },
+        ],
+      }),
+      {
+        counter: COUNTER,
+        plain: { n: 9007199254740992, x: 12345678901234567000 },
+        count: 9007199254740993n,
+      },
+    );
   });
 
   test("a JSON part converts through its decoder while a text part reads its int64 by its scalar", async () => {

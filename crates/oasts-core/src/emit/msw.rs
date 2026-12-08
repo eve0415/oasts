@@ -294,7 +294,7 @@ impl<'plan> RequestCodecPlanner<'_, '_, 'plan, '_> {
                     self.items += 1;
                 }
             }
-            BodyPlan::Multipart { fields, .. } => {
+            BodyPlan::Multipart { fields, .. } | BodyPlan::FormUrlencoded { fields, .. } => {
                 for field in fields {
                     self.part(field);
                 }
@@ -309,8 +309,7 @@ impl<'plan> RequestCodecPlanner<'_, '_, 'plan, '_> {
             BodyPlan::Json { schema: None, .. }
             | BodyPlan::TopLevelText { .. }
             | BodyPlan::TopLevelBinary { .. }
-            | BodyPlan::TopLevelStream { .. }
-            | BodyPlan::FormUrlencoded { .. } => {}
+            | BodyPlan::TopLevelStream { .. } => {}
         }
     }
 
@@ -320,7 +319,7 @@ impl<'plan> RequestCodecPlanner<'_, '_, 'plan, '_> {
         }
     }
 
-    /// A part's own parts where it nests a multipart body, and otherwise its value where the kernel can decode it as JSON; a text payload reads its int64 by its scalar kind instead.
+    /// A part's own parts where it nests a multipart body, and otherwise the value of a part or a urlencoded field where the kernel can decode it as JSON; a text payload reads its int64 by its scalar kind instead.
     fn part(&mut self, field: &'plan FormFieldPlan) {
         match &field.nested {
             Some(NestedPartsPlan::Positional(parts)) => return self.positional(parts),
@@ -1498,7 +1497,7 @@ fn plan_projected_querystring(
             return Err(diagnostics);
         }
         descriptor.push_str("        fields: [\n");
-        write_urlencoded_field_list(&mut descriptor, model, &fields, "          ")
+        write_urlencoded_field_list(&mut descriptor, model, &fields, "          ", &[])
             .map_err(|(source, reason)| vec![refuse(&source, &reason)])?;
         descriptor.push_str("        ],\n        credentialNames: [");
         descriptor.push_str(&render_name_list(operation_api_key_names(
@@ -1995,7 +1994,7 @@ fn write_request_body_media_descriptor(
     write_source_pointer_literal(output, source);
     if let BodyPlan::FormUrlencoded { fields, .. } = plan {
         output.push_str(", fields: [\n");
-        write_urlencoded_field_list(output, model, fields, "      ")?;
+        write_urlencoded_field_list(output, model, fields, "      ", codecs)?;
         output.push_str("    ]");
     } else if let BodyPlan::Multipart { fields, .. } = plan {
         output.push_str(", fields: [\n");
@@ -2112,16 +2111,17 @@ fn write_nested_parts_descriptor(
     Ok(())
 }
 
-/// One indented line per field, the list a urlencoded request body and a urlencoded querystring descriptor both carry.
+/// One indented line per field, the list a urlencoded request body and a urlencoded querystring descriptor both carry; a querystring refuses a JSON field, so it has no codecs.
 fn write_urlencoded_field_list(
     output: &mut String,
     model: &EmissionModel<'_>,
     fields: &[FormFieldPlan],
     indent: &str,
+    codecs: &[RequestCodec<'_>],
 ) -> Result<(), (SourceRef, String)> {
     for field in fields {
         output.push_str(indent);
-        write_urlencoded_field_descriptor(output, model, field)?;
+        write_urlencoded_field_descriptor(output, model, field, codecs)?;
         output.push_str(",\n");
     }
     Ok(())
@@ -2131,6 +2131,7 @@ fn write_urlencoded_field_descriptor(
     output: &mut String,
     model: &EmissionModel<'_>,
     field: &FormFieldPlan,
+    codecs: &[RequestCodec<'_>],
 ) -> Result<(), (SourceRef, String)> {
     output.push_str("{ name: ");
     output.push_str(&render_ts_string(&field.name));
@@ -2172,7 +2173,10 @@ fn write_urlencoded_field_descriptor(
                 .payloads
                 .first()
             {
-                Some(PayloadKind::Json) => output.push_str(", decoder: \"json\""),
+                Some(PayloadKind::Json) => {
+                    output.push_str(", decoder: \"json\"");
+                    write_json_decoder(output, part_codec(codecs, field));
+                }
                 Some(PayloadKind::Text) => {
                     output.push_str(", decoder: \"text\", shape: ");
                     output.push_str(&render_body_field_shape(model, field, false)?);
@@ -7394,6 +7398,55 @@ paths:
     }
 
     #[test]
+    fn a_urlencoded_json_field_decodes_through_a_handler_codec_and_a_text_field_by_its_digits() {
+        let document = r#"
+openapi: 3.1.0
+info: { title: Form, version: 1.0.0 }
+paths:
+  /form:
+    post:
+      operationId: sendForm
+      requestBody:
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              properties:
+                meta:
+                  type: object
+                  properties:
+                    n: { type: integer, format: int64 }
+                    x: { type: number }
+                plain:
+                  type: object
+                  properties: { x: { type: number } }
+                id: { type: integer, format: int64 }
+            encoding:
+              meta: { contentType: application/json }
+              plain: { contentType: application/json }
+      responses: { "204": { description: ok } }
+"#;
+        let (files, diagnostics) = generate_with_config(document, |config| {
+            config.types.integer = IntegerRepresentation::Bigint;
+        });
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        let handler = generated(&files, "msw/handlers/sendform.ts");
+        let field = |name: &str| {
+            handler
+                .lines()
+                .find(|line| line.contains(&format!("{{ name: \"{name}\"")))
+                .expect("every field has a descriptor line")
+                .to_owned()
+        };
+        assert!(field("meta").ends_with("decoder: \"json\", json: { lossless: $losslessInt64Reviver, revive: reviveSendFormBodyPart0, decode: decodeSendFormBodyPart0 } },"));
+        assert!(field("plain").ends_with("decoder: \"json\" },"));
+        assert!(field("id").contains("decoder: \"text\", shape: { kind: \"int64\" }"));
+        let codecs = generated(&files, "msw/transform/sendform.ts");
+        assert!(codecs.contains("export function decodeSendFormBodyPart0("));
+        assert!(!codecs.contains("BodyPart1"));
+    }
+
+    #[test]
     fn a_handler_codec_module_aliases_a_component_codec_named_like_its_own_codec() {
         // `SendBody0` is the component, and `decodeSendBody0` is also the codec the `send` handler emits for its body; a component named `Int64` takes the name of a kernel codec instead.
         let document = r#"
@@ -7827,11 +7880,13 @@ paths:
         assert_eq!(diagnostics.len(), 2);
 
         let mut output = String::new();
-        assert!(write_urlencoded_field_descriptor(&mut output, &model, &style_field).is_err());
+        assert!(write_urlencoded_field_descriptor(&mut output, &model, &style_field, &[]).is_err());
         output.clear();
-        assert!(write_urlencoded_field_descriptor(&mut output, &model, &binary_field).is_err());
+        assert!(
+            write_urlencoded_field_descriptor(&mut output, &model, &binary_field, &[]).is_err()
+        );
         output.clear();
-        assert!(write_urlencoded_field_descriptor(&mut output, &model, &empty_field).is_err());
+        assert!(write_urlencoded_field_descriptor(&mut output, &model, &empty_field, &[]).is_err());
         output.clear();
         assert!(write_multipart_field_descriptor(&mut output, &model, &empty_field, &[]).is_err());
 

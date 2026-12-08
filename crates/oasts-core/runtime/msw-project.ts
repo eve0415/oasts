@@ -248,7 +248,7 @@ export type UrlencodedFieldDescriptor = BodyFieldDescriptor &
         readonly helper: Extract<ParameterHelper, `query-${string}`>;
         readonly shape: ParameterShape;
       }
-    | { readonly decoder: "json" }
+    | { readonly decoder: "json"; readonly json?: JsonValueDecoder }
     | { readonly decoder: "text"; readonly shape: ParameterShape }
   );
 
@@ -1422,7 +1422,7 @@ function decodeUrlencodedField(
 ): unknown {
   if (field.decoder === "json") {
     const raw = singleQueryValue(pairs, field.name, "query parameter");
-    return raw === MISSING ? MISSING : JSON.parse(decodeComponent(raw));
+    return raw === MISSING ? MISSING : decodedJson(decodeComponent(raw), field.json);
   }
   const descriptor: ParameterDescriptor = {
     location: "query",
