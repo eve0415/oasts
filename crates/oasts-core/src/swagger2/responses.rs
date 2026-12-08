@@ -7,7 +7,9 @@ use serde_json::{Map, Value};
 use super::body::{
     Direction, MediaPlacement, Placement, first_shared, place_shared_schema, push_content_schema,
 };
-use super::parameters::{CollectionFormat, CollectionOwner, is_method, moves_into_schema};
+use super::parameters::{
+    CollectionFormat, CollectionOwner, is_method, moves_into_schema, reference_object,
+};
 use super::paths::MediaList;
 use super::pointer_map::Mode;
 use super::schema::FileFormat;
@@ -160,30 +162,38 @@ impl<'doc> Converter<'doc> {
         let Some(Value::String(reference)) = object.get("$ref") else {
             return self.response(object, from, to, produces, warnings);
         };
+        // A 2.0 reference has no field beside `$ref`, so nothing else is kept.
         match self.resolve_response(reference) {
-            Some((target, response)) if response.contains_key("schema") => {
+            Some((_, target, response)) if response.contains_key("schema") => {
                 self.reverse
                     .insert(to.to_owned(), target.clone(), Mode::Prefix);
                 self.response(response, &target, to, produces, warnings)
             }
-            _ => {
-                let mut entry = entry.clone();
-                if let Some(rewritten) = self.response_reference(reference) {
-                    entry["$ref"] = Value::String(rewritten);
-                }
-                entry
-            }
+            // A chain through other nodes is shortened to its last reference, which the converted tree still resolves.
+            Some((last, _, _)) => reference_object(
+                self.response_reference(last)
+                    .unwrap_or_else(|| last.to_owned()),
+            ),
+            None => reference_object(
+                self.response_reference(reference)
+                    .unwrap_or_else(|| reference.clone()),
+            ),
         }
     }
 
-    /// The response a same-document reference names past every further `$ref`, with its escaped 2.0 pointer; `None` for a reference to nothing, to a value that is not an object, or a reference cycle.
-    fn resolve_response(&self, reference: &str) -> Option<(String, &'doc Map<String, Value>)> {
+    /// The response a same-document reference names past every further `$ref`, with the last reference and the escaped 2.0 pointer it names; `None` for a reference to nothing, to a value that is not an object, or a reference cycle.
+    fn resolve_response(
+        &self,
+        reference: &'doc str,
+    ) -> Option<(&'doc str, String, &'doc Map<String, Value>)> {
         let mut seen = BTreeSet::new();
+        let mut last = reference;
         let (mut pointer, mut node) = self.local_reference(reference)?;
         while seen.insert(pointer.clone()) {
             let Some(Value::String(next)) = node.get("$ref") else {
-                return node.as_object().map(|response| (pointer, response));
+                return node.as_object().map(|response| (last, pointer, response));
             };
+            last = next;
             (pointer, node) = self.local_reference(next)?;
         }
         None

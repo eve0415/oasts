@@ -1424,3 +1424,23 @@ fn media_the_parser_reads_as_one_content_key_are_kept_once_at_their_first_entry(
         )
     );
 }
+
+#[test]
+fn a_reference_restored_as_written_stays_with_the_form_field_that_wrote_it() {
+    let conversion = converted(json!({
+        "swagger": "2.0",
+        "definitions": { "N": { "type": "string", "x-nullable": true } },
+        "paths": { "/p": { "post": { "parameters": [
+            { "name": "f", "in": "formData", "type": "array", "items": { "$ref": "#/definitions/N/x-nullable" } },
+            { "name": "f", "in": "formData", "type": "array", "items": { "type": "string" } }
+        ], "responses": {} } } }
+    }));
+
+    assert_eq!(
+        request_body(&conversion),
+        concat!(
+            r#"{"content":{"application/x-www-form-urlencoded":{"schema":{"type":"object","properties":{"#,
+            r#""f":{"type":"array","items":{"type":"string"}}}},"encoding":{"f":{"style":"form","explode":false}}}}}"#
+        )
+    );
+}

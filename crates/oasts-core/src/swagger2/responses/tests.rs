@@ -604,7 +604,7 @@ fn a_root_response_without_schema_becomes_a_component_its_references_name() {
             r#""NotFound":{"description":"missing","headers":{"X-Trace":{"schema":{"type":"string"}}}},"#,
             r##""Alias":{"$ref":"#/components/responses/NotFound"}}},"##,
             r##""paths":{"/p":{"get":{"responses":{"404":{"$ref":"#/components/responses/NotFound"},"##,
-            r##""410":{"$ref":"#/components/responses/Alias"},"500":{"$ref":"#/responses/Missing"}}}}}}"##
+            r##""410":{"$ref":"#/components/responses/NotFound"},"500":{"$ref":"#/responses/Missing"}}}}}}"##
         )
     );
     let origin = |pointer: &str| conversion.reverse.origin(pointer).into_owned();
@@ -833,5 +833,27 @@ fn a_response_schema_of_any_value_or_string_enum_keeps_its_text_media() {
             "Swagger 2.0 response media 'text/plain' cannot carry the shared schema; it is typed as a string".to_owned(),
             "/paths/~1p/get/produces/1"
         )]
+    );
+}
+
+#[test]
+fn a_kept_response_reference_holds_only_its_ref() {
+    let conversion = converted(json!({
+        "swagger": "2.0",
+        "responses": { "E": { "description": "d" } },
+        "x-alias": { "$ref": "#/responses/E" },
+        "paths": { "/p": { "get": { "responses": {
+            "200": { "$ref": "#/responses/E", "description": "beside" },
+            "201": { "$ref": "#/x-alias" },
+            "202": { "$ref": "#/missing", "description": "beside" }
+        } } } }
+    }));
+
+    assert_eq!(
+        responses(&conversion),
+        concat!(
+            r##"{"200":{"$ref":"#/components/responses/E"},"201":{"$ref":"#/components/responses/E"},"##,
+            r##""202":{"$ref":"#/missing"}}"##
+        )
     );
 }

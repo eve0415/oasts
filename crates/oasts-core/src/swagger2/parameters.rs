@@ -447,9 +447,7 @@ impl<'doc> Converter<'doc> {
             {
                 self.convert_parameter(parameter, location, &target.pointer, to)
             }
-            (Kind::Converted(..) | Kind::Unknown, Some(target)) => {
-                self.reference_element(element, target)
-            }
+            (Kind::Converted(..) | Kind::Unknown, Some(target)) => self.reference_element(target),
             (Kind::Converted(location, parameter), None) => {
                 self.convert_parameter(parameter, location, from, to)
             }
@@ -536,19 +534,12 @@ impl<'doc> Converter<'doc> {
             })
     }
 
-    /// A reference element naming the parameter its chain of `$ref`s ends at, where the 3.0 tree holds it: a chain through other nodes is shortened to its last reference, which the converted tree still resolves.
-    fn reference_element(&self, element: &Value, target: &ParameterTarget<'_>) -> Value {
-        let mut element = element.clone();
+    /// A Reference Object naming the parameter its chain of `$ref`s ends at, where the 3.0 tree holds it: a chain through other nodes is shortened to its last reference, which the converted tree still resolves, and nothing beside `$ref` is kept, since a 2.0 reference has no other field.
+    fn reference_element(&self, target: &ParameterTarget<'_>) -> Value {
         let rewritten = self
             .parameter_reference(target.reference, &target.pointer)
             .unwrap_or_else(|| target.reference.to_owned());
-        if let Value::Object(object) = &mut element
-            && let Some(Value::String(reference)) = object.get_mut("$ref")
-            && *reference != rewritten
-        {
-            *reference = rewritten;
-        }
-        element
+        reference_object(rewritten)
     }
 
     /// The rewritten form of a parameter reference whose target stays a parameter, or `None` when its target did not move.
@@ -888,6 +879,13 @@ struct ParameterTarget<'doc> {
     pointer: String,
     /// The last `$ref` of the chain, as written.
     reference: &'doc str,
+}
+
+/// A Reference Object holding only `$ref`.
+pub(super) fn reference_object(reference: String) -> Value {
+    let mut object = Map::with_capacity(1);
+    object.insert("$ref".to_owned(), Value::String(reference));
+    Value::Object(object)
 }
 
 /// The unescaped tokens of a pointer that resolved already, so every token unescapes.
@@ -1783,7 +1781,7 @@ mod tests {
                 r#""paths":{"/p":{"get":{"parameters":["#,
                 r##"{"$ref":"#/components/parameters/limit"},"##,
                 r##"{"$ref":"#/parameters/Missing"},"##,
-                r##"{"$ref":"#/components/parameters/a%20b~1c","description":"sibling"},"##,
+                r##"{"$ref":"#/components/parameters/a%20b~1c"},"##,
                 r##"{"$ref":"#/components/parameters/limit"}],"##,
                 r#""requestBody":{"content":{"application/json":{"schema":{"type":"object"}}}}}}}}"#
             )
