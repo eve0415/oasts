@@ -237,7 +237,7 @@ pub struct Swagger2Origin {
 impl DocumentOrigin {
     /// Rewrites the pointer of a diagnostic raised inside this document to the node the user wrote.
     ///
-    /// A pointer that does not resolve is left as it is: the converter reports and drops every schema, parameter, response and path item reference whose target the 2.0 document lacks, so one the loader cannot resolve was written by the user inside a node copied in its 2.0 shape, and is already in the document's own terms.
+    /// A pointer that does not resolve is left as it is, because it is always one the user wrote: the converter rewrites a reference only when its 2.0 target exists, restores it as written when the conversion removed that target, and reports and drops one whose 2.0 target is missing itself.
     fn translate(&self, diagnostic: &mut Diagnostic) {
         if let Self::Swagger2(origin) = self
             && diagnostic.code != CODE_POINTER
