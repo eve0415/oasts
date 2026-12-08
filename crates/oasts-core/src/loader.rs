@@ -30,6 +30,7 @@ use crate::source::{
     DocumentSource, FetchPolicy, FetchStep, FetcherHandle, RemoteFetcher, SourceHandle, is_rooted,
 };
 use crate::swagger2::forward_map::ForwardMap;
+use crate::swagger2::graph_pass::{self, Admitted};
 use crate::swagger2::pointer_map::PointerMap;
 use crate::swagger2::{self, OriginPointers};
 use crate::yaml::parse_yaml_document_value;
@@ -63,7 +64,7 @@ pub(crate) const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
 
 /// Stable index of a document within one graph.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct DocId(usize);
+pub struct DocId(pub(crate) usize);
 
 impl DocId {
     /// The entry document, which is always the first one admitted.
@@ -947,8 +948,8 @@ struct GraphBuilder<'a> {
     total_bytes: u64,
     visited: HashSet<VisitKey>,
     warnings: Vec<Diagnostic>,
-    /// What converting a Swagger 2.0 document reported, already at 2.0 pointers.
-    conversion_diagnostics: Vec<Diagnostic>,
+    /// What converting each Swagger 2.0 document reported, already at 2.0 pointers.
+    swagger2: Vec<Admitted>,
     /// URI-shaped security requirement keys that named no document when they were read, which a document read later may name by its `$self`.
     pending_security_keys: Vec<PendingSecurityKey>,
 }
@@ -1011,7 +1012,7 @@ impl<'a> GraphBuilder<'a> {
             total_bytes: 0,
             visited: HashSet::new(),
             warnings: Vec::new(),
-            conversion_diagnostics: Vec::new(),
+            swagger2: Vec::new(),
             pending_security_keys: Vec::new(),
         })
     }
@@ -1019,12 +1020,17 @@ impl<'a> GraphBuilder<'a> {
     /// Loads the graph, reporting every diagnostic inside a converted document at the 2.0 node it came from.
     ///
     /// The conversion's own diagnostics carry 2.0 pointers already, so they are reported first, untranslated, whether the load succeeds or stops.
+    /// Once the walk succeeds, a referenced Swagger 2.0 document reports only what lies where the graph reads it.
     fn build(mut self, sink: &mut DiagnosticSink) -> Option<DocumentGraph> {
         let entry_id = match self.load_and_walk() {
             Ok(entry_id) => entry_id,
             Err(mut diagnostic) => {
                 self.translate_to_origin(&mut diagnostic);
-                sink.extend(self.conversion_diagnostics);
+                sink.extend(
+                    self.swagger2
+                        .into_iter()
+                        .flat_map(|admitted| admitted.diagnostics),
+                );
                 sink.push(diagnostic);
                 return None;
             }
@@ -1034,8 +1040,6 @@ impl<'a> GraphBuilder<'a> {
         for warning in &mut warnings {
             self.translate_to_origin(warning);
         }
-        sink.extend(std::mem::take(&mut self.conversion_diagnostics));
-        sink.extend(warnings);
         let documents = self
             .documents
             .into_iter()
@@ -1044,7 +1048,19 @@ impl<'a> GraphBuilder<'a> {
                 // graph construction takes ownership here.
                 Rc::try_unwrap(document).expect("document handles do not escape graph traversal")
             })
-            .collect();
+            .collect::<Vec<_>>();
+        let mut visited = self
+            .visited
+            .iter()
+            .map(|key| (key.location.doc_id, key.location.json_pointer.as_ref()));
+        sink.extend(graph_pass::run(
+            &documents,
+            std::mem::take(&mut self.swagger2),
+            &self.edges,
+            &mut visited,
+            entry_id,
+        ));
+        sink.extend(warnings);
         Some(DocumentGraph {
             source: self.source,
             documents,
@@ -1446,7 +1462,11 @@ impl<'a> GraphBuilder<'a> {
         };
         let conversion = swagger2::convert(root, source_id);
         *value = conversion.value;
-        self.conversion_diagnostics.extend(conversion.diagnostics);
+        self.swagger2.push(Admitted {
+            document: DocId(self.documents.len()),
+            diagnostics: conversion.diagnostics,
+            anchors: conversion.anchors,
+        });
         Ok(DocumentOrigin::Swagger2(Box::new(Swagger2Origin {
             reverse: Arc::new(conversion.reverse),
             forward: conversion.forward,

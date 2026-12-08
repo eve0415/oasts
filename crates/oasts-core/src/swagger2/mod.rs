@@ -5,6 +5,7 @@
 
 mod body;
 pub(crate) mod forward_map;
+pub(crate) mod graph_pass;
 mod parameters;
 mod paths;
 pub(crate) mod pointer_map;
@@ -20,7 +21,7 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value};
 
-use crate::diag::{Diagnostic, Severity, keep_first_of_each};
+use crate::diag::{Diagnostic, Severity};
 use crate::loader::append_pointer;
 use crate::parse::{CODE_VERSION, written_version};
 use forward_map::ForwardMap;
@@ -100,6 +101,8 @@ pub(crate) fn translate(diagnostic: &mut Diagnostic, reverse: &PointerMap) {
 pub(crate) struct Conversion {
     pub(crate) value: Value,
     pub(crate) diagnostics: Vec<Diagnostic>,
+    /// For each diagnostic, the 2.0 pointers of the top-level constructs, such as `/definitions/X` or `/paths/<p>`, whose conversion raised it.
+    pub(crate) anchors: Vec<Vec<String>>,
     pub(crate) reverse: PointerMap,
     pub(crate) forward: ForwardMap,
 }
@@ -123,15 +126,45 @@ pub(crate) fn convert(root: &Map<String, Value>, source_id: &str) -> Conversion 
     converter.convert_targets(&targets, &mut value);
     converter.revert_unresolved(&mut value);
     converter.complete_forward_map();
-    let mut diagnostics = converter.diagnostics;
     // One 2.0 node converted at several 3.0 positions, such as a schema shared by several media or a path-level body pushed into several operations, reports the same problem once.
-    keep_first_of_each(&mut diagnostics, 0);
+    let (diagnostics, anchors) = merged_repeats(converter.diagnostics, converter.anchors);
     Conversion {
         value,
         diagnostics,
+        anchors,
         reverse: converter.reverse,
         forward: converter.forward,
     }
+}
+
+/// Keeps the first of each diagnostic raised more than once, with the anchors of every repeat.
+fn merged_repeats(
+    diagnostics: Vec<Diagnostic>,
+    anchors: Vec<Vec<String>>,
+) -> (Vec<Diagnostic>, Vec<Vec<String>>) {
+    let mut first = BTreeMap::new();
+    let mut kept: Vec<(Diagnostic, Vec<String>)> = Vec::with_capacity(diagnostics.len());
+    for (diagnostic, anchors) in diagnostics.into_iter().zip(anchors) {
+        // The fields of `Diagnostic::identity`, owned, since the diagnostic moves on.
+        let identity = (
+            diagnostic.code,
+            diagnostic.source_id.clone(),
+            diagnostic.json_pointer.clone(),
+            diagnostic.message.clone(),
+        );
+        if let Some(&index) = first.get(&identity) {
+            let (_, merged): &mut (Diagnostic, Vec<String>) = &mut kept[index];
+            for anchor in anchors {
+                if !merged.contains(&anchor) {
+                    merged.push(anchor);
+                }
+            }
+        } else {
+            first.insert(identity, kept.len());
+            kept.push((diagnostic, anchors));
+        }
+    }
+    kept.into_iter().unzip()
 }
 
 /// The state one conversion builds while it reads the 2.0 tree.
@@ -142,6 +175,10 @@ pub(crate) struct Converter<'doc> {
     /// Rows from 3.0 pointer prefixes to the 2.0 nodes they came from.
     pub(crate) reverse: PointerMap,
     diagnostics: Vec<Diagnostic>,
+    /// The anchors of each diagnostic, in the same order.
+    anchors: Vec<Vec<String>>,
+    /// The 2.0 pointer of the top-level construct being converted, which anchors every diagnostic raised meanwhile.
+    construct: Option<String>,
     /// Same-document reference targets that moved, as escaped 2.0 pointer prefixes to the escaped 3.0 prefixes that replace them.
     pub(crate) reference_prefixes: BTreeMap<String, String>,
     /// The escaped 2.0 pointers of body parameter schemas that no operation keeps, so nothing in the 3.0 tree stands for them.
@@ -163,6 +200,8 @@ impl<'doc> Converter<'doc> {
             source_id,
             reverse: PointerMap::default(),
             diagnostics: Vec::new(),
+            anchors: Vec::new(),
+            construct: None,
             reference_prefixes: BTreeMap::from([(
                 "/definitions".to_owned(),
                 "/components/schemas".to_owned(),
@@ -192,6 +231,21 @@ impl<'doc> Converter<'doc> {
             .with_json_pointer(pointer);
         diagnostic.severity = severity;
         self.diagnostics.push(diagnostic);
+        self.anchors.push(vec![
+            self.construct.clone().unwrap_or_else(|| pointer.to_owned()),
+        ]);
+    }
+
+    /// Runs `convert` with `construct` as the anchor of every diagnostic it raises.
+    pub(crate) fn within<T>(
+        &mut self,
+        construct: String,
+        convert: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let outer = self.construct.replace(construct);
+        let converted = convert(self);
+        self.construct = outer;
+        converted
     }
 
     /// Builds the 3.0 root, keeping the 2.0 key order: a key the converter synthesizes takes the position of the first 2.0 key it is built from.
@@ -358,7 +412,9 @@ impl<'doc> Converter<'doc> {
             let (from_length, to_length) = (from.len(), to.len());
             crate::loader::push_pointer_token(&mut from, name);
             crate::loader::push_pointer_token(&mut to, name);
-            let converted = self.walk_schema(schema, &mut from, &mut to, FileFormat::Binary);
+            let converted = self.within(from.clone(), |converter| {
+                converter.walk_schema(schema, &mut from, &mut to, FileFormat::Binary)
+            });
             schemas.insert(name.clone(), converted);
             from.truncate(from_length);
             to.truncate(to_length);
@@ -372,6 +428,7 @@ mod tests {
     mod equivalence;
     mod every_construct;
     mod fixtures;
+    mod graph_pass;
     mod loading;
     mod petstore;
     mod pipeline;

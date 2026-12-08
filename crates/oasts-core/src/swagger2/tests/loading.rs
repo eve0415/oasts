@@ -14,16 +14,18 @@ use crate::loader::{DocumentGraph, DocumentOrigin, load_graph};
 use crate::pipeline::compile;
 use crate::source::FetcherHandle;
 
-const ENTRY: &str = "workspace/entry.yaml";
+pub(super) const ENTRY: &str = "workspace/entry.yaml";
 
 /// Loads the first of `files` as the entry from a workspace holding them all, returning the graph and every diagnostic in the order the loader reported them.
-fn load(files: &[(&str, &str)]) -> (Option<DocumentGraph>, Vec<Diagnostic>) {
+pub(super) fn load(files: &[(&str, &str)]) -> (Option<DocumentGraph>, Vec<Diagnostic>) {
     let (_, graph, diagnostics) = load_in_workspace(files);
     (graph, diagnostics)
 }
 
 /// Loads as [`load`] does, keeping the workspace, so the graph can still resolve a reference to a file in it.
-fn load_in_workspace(files: &[(&str, &str)]) -> (TempDir, Option<DocumentGraph>, Vec<Diagnostic>) {
+pub(super) fn load_in_workspace(
+    files: &[(&str, &str)],
+) -> (TempDir, Option<DocumentGraph>, Vec<Diagnostic>) {
     let directory = TempDir::new().expect("a temporary directory");
     let workspace = directory.path().join("workspace");
     fs::create_dir_all(&workspace).expect("the workspace directory");
@@ -46,9 +48,9 @@ fn load_in_workspace(files: &[(&str, &str)]) -> (TempDir, Option<DocumentGraph>,
 }
 
 /// A diagnostic as code, severity, message, source and pointer.
-type Reported<'a> = (&'a str, Severity, &'a str, Option<&'a str>, Option<&'a str>);
+pub(super) type Reported<'a> = (&'a str, Severity, &'a str, Option<&'a str>, Option<&'a str>);
 
-fn reported(diagnostics: &[Diagnostic]) -> Vec<Reported<'_>> {
+pub(super) fn reported(diagnostics: &[Diagnostic]) -> Vec<Reported<'_>> {
     diagnostics
         .iter()
         .map(|diagnostic| {

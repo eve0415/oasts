@@ -578,24 +578,26 @@ impl<'doc> Converter<'doc> {
             if !is_direct_body(entry) {
                 continue;
             }
-            // Read by no operation when every use of the root bodies is inlined with its own media.
-            self.check_media_list(consumes.as_ref(), Direction::Request);
-            let schema = parameter.get("schema");
-            let placements = place_shared_schema(
-                consumes.as_ref(),
-                Direction::Request,
-                JSON,
-                schema.is_none_or(|schema| self.string_projecting(schema)),
-            );
             let origin = append_pointer("/parameters", name);
-            let to = append_pointer("/components/requestBodies", name);
-            let body = RequestBodyParameter {
-                location: BodyLocation::Body,
-                parameter,
-                pointer: origin.clone(),
-                origin,
-            };
-            let converted = self.body_request_body(&body, &placements, &to);
+            let converted = self.within(origin.clone(), |converter| {
+                // Read by no operation when every use of the root bodies is inlined with its own media.
+                converter.check_media_list(consumes.as_ref(), Direction::Request);
+                let schema = parameter.get("schema");
+                let placements = place_shared_schema(
+                    consumes.as_ref(),
+                    Direction::Request,
+                    JSON,
+                    schema.is_none_or(|schema| converter.string_projecting(schema)),
+                );
+                let to = append_pointer("/components/requestBodies", name);
+                let body = RequestBodyParameter {
+                    location: BodyLocation::Body,
+                    parameter,
+                    pointer: origin.clone(),
+                    origin,
+                };
+                converter.body_request_body(&body, &placements, &to)
+            });
             bodies.insert(name.clone(), converted);
         }
         (!bodies.is_empty()).then_some(Value::Object(bodies))

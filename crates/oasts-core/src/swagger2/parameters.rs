@@ -377,7 +377,9 @@ impl<'doc> Converter<'doc> {
             let (from_length, to_length) = (from.len(), to.len());
             push_pointer_token(&mut from, name);
             push_pointer_token(&mut to, name);
-            match self.parameter_element(entry, &from, &to) {
+            match self.within(from.clone(), |converter| {
+                converter.parameter_element(entry, &from, &to)
+            }) {
                 Outcome::Keep(parameter) => {
                     converted.insert(name.clone(), parameter);
                     self.forward.insert(from.clone(), Some(to.clone()));

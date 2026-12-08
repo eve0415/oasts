@@ -40,7 +40,9 @@ impl<'doc> Converter<'doc> {
             } else {
                 let length = pointer.len();
                 push_pointer_token(&mut pointer, template);
-                let item = self.path_item(item, &pointer);
+                let item = self.within(pointer.clone(), |converter| {
+                    converter.path_item(item, &pointer)
+                });
                 pointer.truncate(length);
                 item
             };

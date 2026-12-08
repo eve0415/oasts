@@ -104,7 +104,10 @@ impl Converter<'_> {
             .unwrap_or_else(|| target.reference.to_owned());
         let at = local_pointer(&reference)?;
         let node = document.pointer_mut(&at)?;
-        *node = self.schema(target.node, &target.pointer, &at, FileFormat::Binary);
+        // Converted under an extension, outside every construct, so it anchors its own diagnostics.
+        *node = self.within(target.pointer.clone(), |converter| {
+            converter.schema(target.node, &target.pointer, &at, FileFormat::Binary)
+        });
         self.reverse
             .insert(at, target.pointer.clone(), Mode::Prefix);
         Some(())
