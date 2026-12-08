@@ -12653,6 +12653,7 @@ mod tests {
             json_pointer: "/located".to_owned(),
             line: Some(7),
             col: Some(9),
+            origin_pointer: None,
         };
         let diagnostic = source_diagnostic("OASTS5004", "located", &located, Severity::Error);
         assert_eq!((diagnostic.line, diagnostic.col), (Some(7), Some(9)));

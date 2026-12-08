@@ -3938,7 +3938,7 @@ fn emit_component(
                 model,
                 *position,
                 export_name,
-                schema.schema.meta().source.display(),
+                schema.schema.meta().source.identity(),
             );
             body.gen_root_schema(&schema.schema, "value", "path", "issues");
             let (helpers, body) = body.finish();
@@ -3972,7 +3972,7 @@ fn emit_component(
             model,
             TypePosition::Neutral,
             name,
-            schema.schema.meta().source.display(),
+            schema.schema.meta().source.identity(),
         );
         body.gen_root_schema(&schema.schema, "value", "path", "issues");
         let (helpers, body) = body.finish();
@@ -4188,7 +4188,7 @@ fn emit_operation_file(
             model,
             *position,
             export_type,
-            schema.meta().source.display(),
+            schema.meta().source.identity(),
         );
         body.gen_root_schema(schema, "value", "path", "issues");
         let (helpers, body) = body.finish();
@@ -4207,7 +4207,7 @@ fn emit_operation_file(
             model,
             TypePosition::Response,
             export_type,
-            response.source.display(),
+            response.source.identity(),
         );
         body.gen_response_headers(
             response,

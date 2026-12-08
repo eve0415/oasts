@@ -1,0 +1,536 @@
+x-showcase: every Swagger 2.0 construct Oasts converts in one document
+swagger: "2.0"
+info:
+  title: Swagger 2.0 showcase
+  version: 1.0.0
+  description: Pets, photos and searches, written in Swagger 2.0.
+  termsOfService: Use it kindly
+  contact:
+    name: API team
+    email: team@example.com
+    url: https://example.com
+  license:
+    name: MIT
+    url: https://opensource.org/licenses/MIT
+  x-audience: internal
+host: api.example.com
+basePath: /v2/
+schemes:
+  - https
+  - http
+consumes:
+  - application/json
+produces:
+  - application/json
+tags:
+  - name: pets
+    description: Everything about pets
+    externalDocs:
+      url: https://example.com/docs/pets
+  - name: search
+externalDocs:
+  description: The guide
+  url: https://example.com/docs
+securityDefinitions:
+  basicAuth:
+    type: basic
+    description: Username and password
+    x-realm: pets
+  keyAuth:
+    type: apiKey
+    name: X-API-Key
+    in: header
+  petsAuth:
+    type: oauth2
+    flow: accessCode
+    authorizationUrl: https://auth.example.com/authorize
+    tokenUrl: https://auth.example.com/token
+    scopes:
+      read:pets: Read pets
+      write:pets: Change pets
+      x-scope-note: not a scope
+  implicitAuth:
+    type: oauth2
+    flow: implicit
+    authorizationUrl: https://auth.example.com/authorize
+    scopes:
+      read:pets: Read pets
+  passwordAuth:
+    type: oauth2
+    flow: password
+    tokenUrl: https://auth.example.com/token
+    scopes: {}
+  serviceAuth:
+    type: oauth2
+    flow: application
+    tokenUrl: https://auth.example.com/token
+security:
+  - petsAuth:
+      - read:pets
+  - keyAuth: []
+parameters:
+  limitParam:
+    name: limit
+    in: query
+    description: How many pets to return
+    required: false
+    type: integer
+    format: int32
+    minimum: 1
+    maximum: 100
+    default: 20
+  petBody:
+    name: pet
+    in: body
+    description: The pet to store
+    required: true
+    schema:
+      $ref: '#/definitions/Pet'
+    x-body-note: moves to the request body
+  noteField:
+    name: note
+    in: formData
+    description: A note about the photo
+    type: string
+    maxLength: 200
+responses:
+  NotFound:
+    description: The pet does not exist
+  Problem:
+    description: Something went wrong
+    schema:
+      $ref: '#/definitions/Error'
+paths:
+  x-paths-note: extensions on the Paths Object are kept
+  /pets:
+    parameters:
+      - name: X-Request-Id
+        in: header
+        description: Correlates a request with its logs
+        type: string
+        format: uuid
+      - name: verbose
+        in: query
+        type: boolean
+    get:
+      summary: List pets
+      description: Lists every pet, filtered by the query.
+      operationId: listPets
+      tags:
+        - pets
+      externalDocs:
+        url: https://example.com/docs/list
+      x-operation-note: copied
+      produces:
+        - application/json
+        - application/xml
+        - text/plain
+      parameters:
+        - $ref: '#/parameters/limitParam'
+        - name: verbose
+          in: query
+          description: The operation's own verbose flag wins over the path item's
+          required: true
+          type: boolean
+        - name: tags
+          in: query
+          type: array
+          items:
+            type: string
+          collectionFormat: multi
+        - name: ids
+          in: query
+          type: array
+          items:
+            type: integer
+            format: int32
+            x-item-note: kept on the item schema
+          collectionFormat: ssv
+          maxItems: 10
+          uniqueItems: true
+        - name: kinds
+          in: query
+          type: array
+          items:
+            type: string
+            enum:
+              - cat
+              - dog
+          collectionFormat: pipes
+        - name: sort
+          in: query
+          type: array
+          items:
+            type: string
+        - name: colors
+          in: query
+          type: array
+          items:
+            type: string
+          collectionFormat: tsv
+        - name: grid
+          in: query
+          type: array
+          items:
+            type: array
+            items:
+              type: integer
+              format: int32
+            collectionFormat: pipes
+        - name: name
+          in: query
+          type: string
+          minLength: 1
+          maxLength: 40
+          pattern: '^[A-Za-z ]+$'
+          allowEmptyValue: true
+          x-example: Rex
+        - name: weight
+          in: query
+          type: number
+          minimum: 0
+          exclusiveMinimum: true
+          maximum: 500
+          exclusiveMaximum: true
+          multipleOf: 0.5
+          collectionFormat: csv
+        - name: nickname
+          in: query
+          type: string
+          x-nullable: true
+      responses:
+        x-responses-note: extensions on the Responses Object are kept
+        "200":
+          description: The pets
+          headers:
+            X-Rate-Limit:
+              description: Calls left this hour
+              type: integer
+              format: int32
+            X-Page-Tags:
+              description: The tags on this page
+              type: array
+              items:
+                type: string
+              collectionFormat: ssv
+          schema:
+            type: array
+            items:
+              $ref: '#/definitions/Pet'
+          examples:
+            application/json:
+              - id: 1
+                name: Rex
+                kind: dog
+            application/xml: <pets/>
+        default:
+          $ref: '#/responses/Problem'
+    post:
+      summary: Add a pet
+      operationId: createPet
+      tags:
+        - pets
+      security:
+        - petsAuth:
+            - write:pets
+      parameters:
+        - $ref: '#/parameters/petBody'
+      responses:
+        "201":
+          description: Stored
+          schema:
+            $ref: '#/definitions/Pet'
+        default:
+          $ref: '#/responses/Problem'
+  /pets/{petId}:
+    parameters:
+      - name: petId
+        in: path
+        description: The pet's id
+        required: true
+        type: string
+    get:
+      summary: Find a pet
+      operationId: getPet
+      tags:
+        - pets
+      schemes:
+        - https
+      parameters:
+        - name: fields
+          in: header
+          type: array
+          items:
+            type: string
+          collectionFormat: csv
+      responses:
+        "200":
+          description: The pet
+          schema:
+            $ref: '#/definitions/Pet'
+        "404":
+          $ref: '#/responses/NotFound'
+    delete:
+      summary: Remove a pet, giving a reason
+      operationId: deletePet
+      deprecated: true
+      tags:
+        - pets
+      security: []
+      parameters:
+        - name: reason
+          in: body
+          required: false
+          schema:
+            $ref: '#/definitions/DeleteReason'
+      responses:
+        "204":
+          description: Removed
+  /pets/{petId}/photo:
+    post:
+      summary: Upload a photo
+      operationId: uploadPhoto
+      tags:
+        - pets
+      consumes:
+        - multipart/form-data
+      produces:
+        - image/png
+      security:
+        - basicAuth: []
+      parameters:
+        - name: petId
+          in: path
+          required: true
+          type: string
+        - name: file
+          in: formData
+          description: The photo
+          required: true
+          type: file
+        - name: labels
+          in: formData
+          type: array
+          items:
+            type: string
+          collectionFormat: multi
+        - name: sizes
+          in: formData
+          type: array
+          items:
+            type: integer
+            format: int32
+          collectionFormat: ssv
+        - $ref: '#/parameters/noteField'
+      responses:
+        "200":
+          description: The stored photo
+          schema:
+            type: file
+  /pets/{petId}/raw:
+    put:
+      summary: Replace the raw photo
+      operationId: putRawPhoto
+      consumes:
+        - application/octet-stream
+      produces: []
+      parameters:
+        - name: petId
+          in: path
+          required: true
+          type: string
+        - name: photo
+          in: body
+          required: true
+          schema:
+            type: file
+      responses:
+        "200":
+          description: The pet
+          schema:
+            $ref: '#/definitions/Pet'
+  /searches:
+    post:
+      summary: Search with a form
+      operationId: searchPets
+      tags:
+        - search
+      consumes:
+        - application/x-www-form-urlencoded
+      parameters:
+        - name: csvTerms
+          in: formData
+          required: true
+          type: array
+          items:
+            type: string
+        - name: multiTerms
+          in: formData
+          type: array
+          items:
+            type: string
+          collectionFormat: multi
+        - name: ssvTerms
+          in: formData
+          type: array
+          items:
+            type: string
+          collectionFormat: ssv
+        - name: pipesTerms
+          in: formData
+          type: array
+          items:
+            type: string
+          collectionFormat: pipes
+        - name: tsvTerms
+          in: formData
+          type: array
+          items:
+            type: string
+          collectionFormat: tsv
+        - name: attachment
+          in: formData
+          type: file
+        - name: strict
+          in: formData
+          type: boolean
+          allowEmptyValue: true
+          x-example: true
+      responses:
+        "200":
+          description: The matching pets
+          schema:
+            type: array
+            items:
+              $ref: '#/definitions/Pet'
+  /cats:
+    get:
+      summary: List cats
+      operationId: listCats
+      tags:
+        - pets
+      responses:
+        "200":
+          description: The cats
+          schema:
+            type: array
+            items:
+              $ref: '#/definitions/Cat'
+  /reports:
+    get:
+      summary: Download a report
+      operationId: getReport
+      produces:
+        - application/json
+        - text/csv
+      responses:
+        "200":
+          description: The report as JSON or CSV
+          schema:
+            $ref: '#/definitions/Report'
+definitions:
+  Pet:
+    title: Pet
+    description: A pet, whatever its kind
+    type: object
+    discriminator: kind
+    required:
+      - name
+      - kind
+    properties:
+      id:
+        type: integer
+        format: int32
+        readOnly: true
+      name:
+        type: string
+        minLength: 1
+        example: Rex
+      kind:
+        type: string
+      nickname:
+        type: string
+        x-nullable: true
+      age:
+        type:
+          - integer
+          - "null"
+        minimum: 0
+      owner:
+        $ref: '#/definitions/Owner'
+        description: Who looks after the pet
+        x-nullable: true
+      tags:
+        type: array
+        items:
+          type: string
+        maxItems: 5
+      extra:
+        type:
+          - object
+          - "null"
+          - array
+      position:
+        type: array
+        items:
+          - type: number
+          - type: number
+      notes:
+        type: array
+      attributes:
+        type: object
+        additionalProperties:
+          type: string
+        maxProperties: 10
+        minProperties: 1
+    xml:
+      name: pet
+    externalDocs:
+      url: https://example.com/docs/pet
+  Cat:
+    description: A cat
+    allOf:
+      - $ref: '#/definitions/Pet'
+      - type: object
+        properties:
+          indoor:
+            type: boolean
+            default: true
+  Owner:
+    type: object
+    properties:
+      name:
+        type: string
+      avatar:
+        $ref: '#/definitions/Photo'
+  DeleteReason:
+    type: object
+    properties:
+      reason:
+        type: string
+        enum:
+          - adopted
+          - lost
+  Photo:
+    type: file
+  Report:
+    type: object
+    properties:
+      total:
+        type: integer
+        format: int32
+        minimum: 0
+        maximum: 1000000
+        multipleOf: 10
+        default: 0
+  Error:
+    type: object
+    required:
+      - code
+      - message
+    properties:
+      code:
+        type: integer
+        format: int32
+      message:
+        type: string

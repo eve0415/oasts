@@ -7326,6 +7326,7 @@ mod tests {
             json_pointer: pointer.to_owned(),
             line: Some(3),
             col: Some(5),
+            origin_pointer: None,
         }
     }
 
@@ -13468,7 +13469,12 @@ mod tests {
     #[test]
     fn official_fixtures_emit_deterministically() {
         let fixture_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
-        for name in ["petstore-3.0", "tictactoe-3.1", "petstore-3.2"] {
+        for name in [
+            "petstore-3.0",
+            "tictactoe-3.1",
+            "petstore-3.2",
+            "petstore-2.0",
+        ] {
             let directory = fixture_root.join(name);
             let config = load_single(Some(&directory.join("oasts.yaml")), &directory)
                 .expect("fixture config");

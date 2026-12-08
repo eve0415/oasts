@@ -28,7 +28,9 @@
 //! are never emitted.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::swagger2::{OriginPointers, translate};
 
 /// The severity of a diagnostic.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -208,6 +210,20 @@ impl PartialOrd for Diagnostic {
     }
 }
 
+/// Keeps the first of each set of identical diagnostics from index `from` on, in order, and every diagnostic before it.
+pub(crate) fn keep_first_of_each(diagnostics: &mut Vec<Diagnostic>, from: usize) {
+    let first = {
+        let mut seen = BTreeSet::new();
+        diagnostics
+            .iter()
+            .skip(from)
+            .map(|diagnostic| seen.insert(diagnostic.identity()))
+            .collect::<Vec<_>>()
+    };
+    let mut first = std::iter::repeat_n(true, from).chain(first);
+    diagnostics.retain(|_| first.next().unwrap_or(true));
+}
+
 /// An accumulating diagnostic collection.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct DiagnosticSink {
@@ -228,6 +244,31 @@ impl DiagnosticSink {
 
     pub fn extend(&mut self, diagnostics: impl IntoIterator<Item = Diagnostic>) {
         self.diagnostics.extend(diagnostics);
+    }
+
+    /// How many diagnostics the sink holds, so a later step can tell the ones pushed after it.
+    pub(crate) const fn len(&self) -> usize {
+        self.diagnostics.len()
+    }
+
+    /// Rewrites the pointer of every diagnostic from index `loaded` on that names a converted document to the 2.0 node it came from, then drops the repeats among them.
+    ///
+    /// One 2.0 node can have several 3.0 images, such as a response schema copied under each media, and each reports the same problem at the same 2.0 pointer once translated. Diagnostics before `loaded` are left alone: the loader translated its own already, and the converter's carry 2.0 pointers from the start.
+    pub(crate) fn translate_since(&mut self, loaded: usize, origins: &OriginPointers) {
+        if origins.is_empty() {
+            return;
+        }
+        for diagnostic in self.diagnostics.iter_mut().skip(loaded) {
+            let Some(reverse) = diagnostic
+                .source_id
+                .as_deref()
+                .and_then(|source_id| origins.get(source_id))
+            else {
+                continue;
+            };
+            translate(diagnostic, reverse);
+        }
+        keep_first_of_each(&mut self.diagnostics, loaded);
     }
 
     #[must_use]

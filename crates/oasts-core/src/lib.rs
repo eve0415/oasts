@@ -20,6 +20,7 @@ pub mod pipeline;
 mod response_media;
 pub mod semantic;
 pub mod source;
+mod swagger2;
 pub mod transform;
 mod tsconfig;
 pub mod writer;

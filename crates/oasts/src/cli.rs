@@ -332,6 +332,9 @@ mod tests {
             "scalar-parts-3.0",
             "scalar-parts-3.1",
             "scalar-parts-3.2",
+            "petstore-2.0",
+            "petstore-equivalence-2.0",
+            "swagger2-showcase-2.0",
         ] {
             let temp = copy_fixture(fixture);
             let output = temp.path().join("generated");

@@ -2741,7 +2741,7 @@ fn write_pointer_constants(content: &mut String, pointers: &[SourceRef], bodies:
         content.push_str(&format!(
             "const {name} = {{ logicalSourceId: {}, jsonPointer: {} }};\n",
             render_ts_string(&pointer.source_id),
-            render_ts_string(&pointer.json_pointer)
+            render_ts_string(pointer.display_pointer())
         ));
     }
 }

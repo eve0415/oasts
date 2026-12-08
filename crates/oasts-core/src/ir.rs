@@ -25,6 +25,8 @@ pub struct SourceRef {
     pub json_pointer: String,
     pub line: Option<u32>,
     pub col: Option<u32>,
+    /// The pointer into the document as the user wrote it, when that differs from `json_pointer`: a Swagger 2.0 document is read as the OpenAPI 3.0 tree it converts to, and this names the 2.0 node a converted node came from.
+    pub origin_pointer: Option<Box<str>>,
 }
 
 impl SourceRef {
@@ -35,11 +37,27 @@ impl SourceRef {
             json_pointer: json_pointer.into(),
             line: None,
             col: None,
+            origin_pointer: None,
         }
     }
 
+    /// The pointer shown to users: into the document as written.
+    #[must_use]
+    pub fn display_pointer(&self) -> &str {
+        self.origin_pointer
+            .as_deref()
+            .unwrap_or(self.json_pointer.as_str())
+    }
+
+    /// The location shown to users: the pointer into the document as written.
     #[must_use]
     pub fn display(&self) -> String {
+        format!("{}#{}", self.source_id, self.display_pointer())
+    }
+
+    /// The location of the node in the tree the compiler reads, unique per node even where several nodes came from one node of a converted document.
+    #[must_use]
+    pub fn identity(&self) -> String {
         format!("{}#{}", self.source_id, self.json_pointer)
     }
 }
@@ -1249,6 +1267,32 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn display_shows_the_pointer_as_written_while_identity_keeps_the_read_one() {
+        let read_as_written = SourceRef::new("workspace/openapi.yaml", "/components/schemas/Pet");
+        assert_eq!(
+            read_as_written.display(),
+            "workspace/openapi.yaml#/components/schemas/Pet"
+        );
+        assert_eq!(
+            read_as_written.identity(),
+            "workspace/openapi.yaml#/components/schemas/Pet"
+        );
+
+        let converted = SourceRef {
+            origin_pointer: Some("/definitions/Pet".into()),
+            ..read_as_written
+        };
+        assert_eq!(
+            converted.display(),
+            "workspace/openapi.yaml#/definitions/Pet"
+        );
+        assert_eq!(
+            converted.identity(),
+            "workspace/openapi.yaml#/components/schemas/Pet"
+        );
+    }
+
     fn encoding(
         pointer: &str,
         by_name: Vec<(&str, EncodingObject)>,
@@ -1456,8 +1500,8 @@ mod tests {
         // Guards the T3.9 layout win: boxing the six sparse constraint/extension groups (and
         // `OneOf`'s discriminator) keeps `SchemaNode` far below its former 992 bytes. A regression
         // here means a large field was added inline again, re-inflating every stored node.
-        assert_eq!(size_of::<SchemaNode>(), 496);
-        assert_eq!(size_of::<SchemaMeta>(), 368);
+        assert_eq!(size_of::<SchemaNode>(), 512);
+        assert_eq!(size_of::<SchemaMeta>(), 384);
         assert_eq!(size_of::<PropMeta>(), 3);
 
         // The boxed groups must each be an 8-byte null-optimized pointer inline.
@@ -1474,8 +1518,8 @@ mod tests {
         assert_eq!(size_of::<SchemaDocs>(), 200);
         assert_eq!(size_of::<EnumExtensionData>(), 288);
         assert_eq!(size_of::<NumericConstraints>(), 120);
-        assert_eq!(size_of::<Discriminator>(), 192);
-        assert_eq!(size_of::<SourceRef>(), 64);
+        assert_eq!(size_of::<Discriminator>(), 208);
+        assert_eq!(size_of::<SourceRef>(), 80);
     }
 
     #[test]

@@ -6596,6 +6596,7 @@ mod tests {
             json_pointer: "/value".to_owned(),
             line: Some(3),
             col: Some(5),
+            origin_pointer: None,
         };
         let diagnostic = source_diagnostic("TEST", "message", &located);
         assert_eq!((diagnostic.line, diagnostic.col), (Some(3), Some(5)));
