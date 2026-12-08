@@ -3,6 +3,7 @@
 //! The converter reads the original 2.0 tree and builds a new 3.0 tree beside it, recording in a [`PointerMap`] where every moved or synthesized node came from.
 //! Its diagnostics carry 2.0 pointers into the user's document already.
 
+mod body;
 mod parameters;
 mod paths;
 pub(crate) mod pointer_map;
@@ -21,6 +22,16 @@ use schema::FileFormat;
 pub(crate) const CODE_SWAGGER_CROSS_DOCUMENT: &str = "OASTS9202";
 /// A `collectionFormat` OpenAPI 3.0 has no style for, which becomes a string the caller serializes.
 pub(crate) const CODE_SWAGGER_COLLECTION_FORMAT: &str = "OASTS2311";
+/// Body and formData parameters in one operation, which Swagger 2.0 forbids; the body is kept.
+pub(crate) const CODE_SWAGGER_BODY_AND_FORM: &str = "OASTS2301";
+/// A body parameter after the first, which Swagger 2.0 forbids; it is ignored.
+pub(crate) const CODE_SWAGGER_SECOND_BODY: &str = "OASTS2302";
+/// formData parameters whose effective `consumes` lists no form media.
+pub(crate) const CODE_SWAGGER_FORM_MEDIA: &str = "OASTS2303";
+/// An XML media beside other media of one shared schema, omitted because Oasts has no XML codec.
+pub(crate) const CODE_SWAGGER_XML_MEDIA: &str = "OASTS2321";
+/// A text media beside JSON-family or binary media of one structured shared schema, typed as a string.
+pub(crate) const CODE_SWAGGER_TEXT_MEDIA: &str = "OASTS2322";
 /// A schema `type` list other than one type and `"null"`.
 pub(crate) const CODE_SWAGGER_TYPE_LIST: &str = "OASTS2331";
 /// A schema whose `items` is a list of schemas.
@@ -76,7 +87,7 @@ pub(crate) struct Converter<'doc> {
 
 impl<'doc> Converter<'doc> {
     fn new(root: &'doc Map<String, Value>, source_id: &'doc str) -> Self {
-        Self {
+        let mut converter = Self {
             root,
             source_id,
             reverse: PointerMap::default(),
@@ -85,10 +96,12 @@ impl<'doc> Converter<'doc> {
                 "/definitions".to_owned(),
                 "/components/schemas".to_owned(),
             )]),
-        }
+        };
+        converter.register_request_body_references();
+        converter
     }
 
-    /// Records a diagnostic at a 2.0 pointer into the user's document.
+    /// Records a diagnostic at a 2.0 pointer into the user's document, once: a 2.0 node converted at several 3.0 positions, such as a schema shared by several media or a path-level body pushed into several operations, reports the same problem once.
     pub(crate) fn push_swagger_diagnostic(
         &mut self,
         code: &'static str,
@@ -100,7 +113,13 @@ impl<'doc> Converter<'doc> {
             .with_source(self.source_id)
             .with_json_pointer(pointer);
         diagnostic.severity = severity;
-        self.diagnostics.push(diagnostic);
+        if !self
+            .diagnostics
+            .iter()
+            .any(|recorded| recorded.identity() == diagnostic.identity())
+        {
+            self.diagnostics.push(diagnostic);
+        }
     }
 
     /// Builds the 3.0 root, keeping the 2.0 key order: a key the converter synthesizes takes the position of the first 2.0 key it is built from.
@@ -142,7 +161,18 @@ impl<'doc> Converter<'doc> {
                             Mode::Prefix,
                         );
                     }
+                    if let Some(bodies) = self.root_request_bodies(value) {
+                        let (_, section) = components.get_or_insert_with(|| (position, Map::new()));
+                        section.insert("requestBodies".to_owned(), bodies);
+                        self.reverse.insert(
+                            "/components/requestBodies".to_owned(),
+                            "/parameters".to_owned(),
+                            Mode::Prefix,
+                        );
+                    }
                 }
+                // Read by each operation that has a request body (M5); not a 3.0 field.
+                "consumes" => {}
                 "paths" => {
                     let paths = self.paths(value);
                     document.insert(key.clone(), paths);

@@ -277,7 +277,7 @@ impl Converter<'_> {
 }
 
 /// The one type a `type` value declares: a string, or the non-null member of a `[T, "null"]` pair in either order.
-fn single_type(value: &Value) -> Option<&str> {
+pub(super) fn single_type(value: &Value) -> Option<&str> {
     match value {
         Value::String(declared) => Some(declared),
         Value::Array(types) => nullable_pair(types),

@@ -192,7 +192,7 @@ pub(crate) fn moves_into_schema(key: &str) -> bool {
 }
 
 /// The Items Object chain with every nested `collectionFormat` removed, since a 3.0 Schema Object has no such keyword.
-fn without_collection_formats(items: &Value) -> Value {
+pub(super) fn without_collection_formats(items: &Value) -> Value {
     let Value::Object(items) = items else {
         return items.clone();
     };
@@ -339,6 +339,32 @@ impl<'doc> Converter<'doc> {
             target = Some(pointer);
         }
         Some((target, parameter))
+    }
+
+    /// The body and formData entries of a `parameters` list at the 2.0 pointer `pointer`, in list order, read without converting anything.
+    pub(crate) fn request_body_entries(
+        &self,
+        list: &'doc Value,
+        pointer: &str,
+    ) -> Vec<RequestBodyParameter<'doc>> {
+        list.as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .filter_map(|(index, element)| {
+                let (target, parameter) = self.resolve_parameter(element)?;
+                let Kind::RequestBody(location, parameter) = kind(parameter) else {
+                    return None;
+                };
+                let pointer = append_pointer_index(pointer, index);
+                Some(RequestBodyParameter {
+                    location,
+                    parameter,
+                    origin: target.unwrap_or_else(|| pointer.clone()),
+                    pointer,
+                })
+            })
+            .collect()
     }
 
     /// Whether an element stays in its converted list, which decides the 3.0 index of every element after it.
@@ -1305,7 +1331,7 @@ mod tests {
         assert_eq!(
             text(&conversion.value["paths"]),
             concat!(
-                r#"{"/emptied":{"post":{"summary":"s","responses":{}}},"#,
+                r#"{"/emptied":{"post":{"summary":"s","requestBody":{"content":{"application/json":{"schema":{}}}},"responses":{}}},"#,
                 r#""/empty":{"parameters":[],"get":{"parameters":[],"responses":{}}},"#,
                 r#""/scalar":{"parameters":"not a list","get":{"parameters":7}}}"#
             )
@@ -1340,9 +1366,11 @@ mod tests {
         assert_eq!(
             text(&conversion.value["paths"]["/p"]),
             concat!(
-                r#"{"get":{"parameters":[{"name":"h","in":"header","schema":{"type":"string"}}]},"#,
+                r#"{"get":{"parameters":[{"name":"h","in":"header","schema":{"type":"string"}}],"#,
+                r#""requestBody":{"content":{"application/json":{"schema":{}}}}},"#,
                 r#""parameters":[{"name":"q","in":"query","schema":{"type":"string"}},{"name":"z","in":"query","schema":{"type":"boolean"}}],"#,
-                r#""post":{},"put":{}}"#
+                r#""post":{"requestBody":{"content":{"application/json":{"schema":{}}}}},"#,
+                r#""put":{"requestBody":{"content":{"application/json":{"schema":{}}}}}}"#
             )
         );
         let origin = |pointer: &str| conversion.reverse.origin(pointer).into_owned();
@@ -1430,23 +1458,34 @@ mod tests {
                 r#""limit":{"name":"limit","in":"query","schema":{"type":"integer","maximum":50}},"#,
                 r#""upload":{"name":"upload","in":"formData","type":"string","default":"none"},"#,
                 r#""a b/c":{"name":"odd","in":"header","schema":{"type":"string"}}},"#,
+                r#""requestBodies":{"payload":{"content":{"application/json":{"schema":{"type":"object"}}}}},"#,
                 r#""schemas":{"A":{"type":"string"}}},"#,
                 r#""paths":{"/p":{"get":{"parameters":["#,
                 r##"{"$ref":"#/components/parameters/limit"},"##,
                 r##"{"$ref":"#/parameters/Missing"},"##,
                 r##"{"$ref":"#/components/parameters/a%20b~1c","description":"sibling"},"##,
-                r##"{"$ref":"#/components/parameters/limit"}]}}}}"##
+                r##"{"$ref":"#/components/parameters/limit"}],"##,
+                r#""requestBody":{"content":{"application/json":{"schema":{"type":"object"}}}}}}}}"#
             )
         );
         assert_eq!(
             diagnostics(&conversion),
-            vec![(
-                "OASTS2102",
-                Severity::Error,
-                "parameter.type 'file' is allowed only on formData parameters; the parameter is ignored",
-                SOURCE,
-                "/parameters/bad/type"
-            )]
+            vec![
+                (
+                    "OASTS2102",
+                    Severity::Error,
+                    "parameter.type 'file' is allowed only on formData parameters; the parameter is ignored",
+                    SOURCE,
+                    "/parameters/bad/type"
+                ),
+                (
+                    "OASTS2301",
+                    Severity::Error,
+                    "body and form parameters cannot exist together for the same operation; the formData parameters are ignored",
+                    SOURCE,
+                    "/paths/~1p/get/parameters/2"
+                )
+            ]
         );
         let origin = |pointer: &str| conversion.reverse.origin(pointer).into_owned();
         assert_eq!(
@@ -1468,7 +1507,7 @@ mod tests {
     }
 
     #[test]
-    fn root_parameters_that_all_move_leave_no_section_and_a_non_map_is_copied() {
+    fn root_parameters_that_are_all_bodies_leave_no_parameters_section_and_a_non_map_is_copied() {
         let moved = converted(json!({
             "swagger": "2.0",
             "parameters": { "payload": { "name": "payload", "in": "body", "schema": {} } },
@@ -1477,7 +1516,10 @@ mod tests {
         let empty = converted(json!({ "swagger": "2.0", "parameters": {} }));
         let listed = converted(json!({ "swagger": "2.0", "parameters": [1] }));
 
-        assert_eq!(text(&moved.value), r#"{"openapi":"3.0.4","paths":{}}"#);
+        assert_eq!(
+            text(&moved.value),
+            r#"{"openapi":"3.0.4","components":{"requestBodies":{"payload":{"content":{"application/json":{"schema":{}}}}}},"paths":{}}"#
+        );
         assert_eq!(
             text(&empty.value),
             r#"{"openapi":"3.0.4","components":{"parameters":{}}}"#
@@ -1675,8 +1717,9 @@ mod tests {
         for (owner, message) in cases {
             let mut converter = Converter::new(root, SOURCE);
             let accepts_multi = matches!(owner, CollectionOwner::Query | CollectionOwner::FormData);
-            let read = ["csv", "ssv", "tsv", "pipes", "multi", "pipe"]
-                .map(|format| converter.collection_format(object(&written(format)), "/o", owner));
+            let read = ["csv", "ssv", "tsv", "pipes", "multi", "pipe"].map(|format| {
+                converter.collection_format(object(&written(format)), &format!("/{format}"), owner)
+            });
 
             assert_eq!(
                 read,
@@ -1705,11 +1748,14 @@ mod tests {
                     )
                 })
                 .collect::<Vec<_>>();
-            let once = ("OASTS2102", message, Some("/o/collectionFormat"));
+            let pipe = ("OASTS2102", message, Some("/pipe/collectionFormat"));
             let expected = if accepts_multi {
-                vec![once]
+                vec![pipe]
             } else {
-                vec![once, once]
+                vec![
+                    ("OASTS2102", message, Some("/multi/collectionFormat")),
+                    pipe,
+                ]
             };
             assert_eq!(reported, expected, "{owner:?}");
         }

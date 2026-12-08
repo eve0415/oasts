@@ -89,22 +89,34 @@ impl<'doc> Converter<'doc> {
         let Value::Object(operation) = operation else {
             return operation.clone();
         };
-        let OperationParameters { mut parameters, .. } =
-            self.operation_parameters(operation, pointer, path_request_body);
-        let mut converted = Map::with_capacity(operation.len());
+        let OperationParameters {
+            mut parameters,
+            request_body,
+        } = self.operation_parameters(operation, pointer, path_request_body);
+        let mut request_body = self.request_body(operation, pointer, &request_body);
+        let mut converted = Map::with_capacity(operation.len() + 1);
         for (key, value) in operation {
             match key.as_str() {
+                // `requestBody` follows `parameters`, which it is built from; it stands where they did when none stay.
                 "parameters" => {
                     if let Some(parameters) = parameters.take() {
                         converted.insert(key.clone(), parameters);
                     }
+                    if let Some(request_body) = request_body.take() {
+                        converted.insert("requestBody".to_owned(), request_body);
+                    }
                 }
                 // Not 3.0 Operation fields: the media lists become request body and response `content` keys, and `schemes` become `servers`.
-                "consumes" | "produces" | "schemes" => {}
+                // A written `requestBody` is not a 2.0 field either, and the converter writes its own.
+                "consumes" | "produces" | "schemes" | "requestBody" => {}
                 _ => {
                     converted.insert(key.clone(), value.clone());
                 }
             }
+        }
+        // A body pushed down from the path item has no source key in the operation, so it goes last.
+        if let Some(request_body) = request_body {
+            converted.insert("requestBody".to_owned(), request_body);
         }
         Value::Object(converted)
     }
