@@ -1,4 +1,4 @@
-//! `$ref`s in a Swagger 2.0 document: rewriting the same-document ones whose target moved, and finding the first one to another document.
+//! `$ref`s in a Swagger 2.0 document: rewriting the same-document ones whose target moved, and finding the ones to another document that stand where Swagger 2.0 allows no reference.
 
 use std::collections::BTreeSet;
 
@@ -336,20 +336,61 @@ fn names_this_document(reference: &str) -> bool {
     reference.is_empty() || reference.starts_with('#')
 }
 
-/// Scans the 2.0 document for the first `$ref` member whose value names another document, at a position where the loader follows the converted reference, and returns its 2.0 pointer as the error; otherwise returns every same-document target, each once per position, in the order the scan reached them.
+/// Where a refused `$ref` to another document stands.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum RefusalKind {
+    /// A path item, whose request body, form fields and media depend on the `consumes` and `produces` of the document that holds it (OASTS2341).
+    PathItem,
+    /// Any other position where Swagger 2.0 defines no Reference Object (OASTS2343).
+    Position,
+}
+
+/// A `$ref` to another document where Swagger 2.0 allows no reference, whose holder the converter removes before it converts anything, so the loader never follows it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct Refusal<'doc> {
+    pub(super) kind: RefusalKind,
+    /// The escaped 2.0 pointer of the object holding the `$ref`.
+    pub(super) holder: String,
+    /// The reference as written.
+    pub(super) reference: &'doc str,
+}
+
+/// What the reference scan found in a 2.0 document.
+#[derive(Debug)]
+pub(super) struct Scanned<'doc> {
+    /// Every same-document target, each once per position, in the order the scan reached them.
+    pub(super) targets: Vec<Target<'doc>>,
+    /// Every `$ref` to another document the converter refuses, each holder once, in the order the scan reached them.
+    pub(super) refusals: Vec<Refusal<'doc>>,
+}
+
+/// Why a `$ref` to another document read at `position` is refused, or `None` where Swagger 2.0 allows one: a schema, an element of a `parameters` list or a root parameter, and a response (`2.0#reference-object`).
+///
+/// Anywhere else, such as `definitions` itself, `paths`, an operation, a `responses` map, a security scheme or a header, Swagger 2.0 defines no Reference Object (`2.0#definitionsObject`, `2.0#parametersDefinitionsObject`, `2.0#responsesDefinitionsObject`).
+fn refusal_kind(position: Position) -> Option<RefusalKind> {
+    match position {
+        Position::Schema | Position::CopiedSchema | Position::Parameter | Position::Response => {
+            None
+        }
+        Position::PathItem => Some(RefusalKind::PathItem),
+        _ => Some(RefusalKind::Position),
+    }
+}
+
+/// Scans the 2.0 document for every same-document target and every `$ref` to another document the converter refuses, at the positions where the loader follows the converted reference.
 ///
 /// A string under an `x-` field, an example, a converted parameter's or header's `default` or `enum`, or a field the converter drops is data, and a tuple `items` is replaced, so none of them is a reference.
-/// The loader walks a same-document target where the reference stands, so each target is scanned too, with the referring position, after the document itself: a reference found in document order wins over one found only through a target.
-pub(super) fn scan_references(root: &Map<String, Value>) -> Result<Vec<Target<'_>>, String> {
+/// The loader walks a same-document target where the reference stands, so each target is scanned too, with the referring position, after the document itself, and what it holds is reported after everything found in document order.
+/// A `$ref` to another document where Swagger 2.0 allows one is left as written for the loader to follow.
+pub(super) fn scan_references(root: &Map<String, Value>) -> Scanned<'_> {
     let mut scan = Scan {
         root,
         targets: Vec::new(),
+        refusals: Vec::new(),
         seen: BTreeSet::new(),
     };
     let mut pointer = String::new();
-    if scan.object(root, Position::Document, &mut pointer) {
-        return Err(pointer);
-    }
+    scan.object(root, Position::Document, &mut pointer);
     let mut next = 0;
     while let Some(Target {
         pointer: target,
@@ -360,40 +401,105 @@ pub(super) fn scan_references(root: &Map<String, Value>) -> Result<Vec<Target<'_
     {
         next += 1;
         let mut pointer = target;
-        if scan.value(node, position, &mut pointer) {
-            return Err(pointer);
-        }
+        scan.value(node, position, &mut pointer);
     }
-    Ok(scan.targets)
+    Scanned {
+        targets: scan.targets,
+        refusals: scan.refusals,
+    }
+}
+
+/// The 2.0 root without the object holding each refused `$ref`, which is removed from its parent; a `$ref` on the root itself is removed alone.
+pub(super) fn without_refused(
+    root: &Map<String, Value>,
+    refusals: &[Refusal<'_>],
+) -> Map<String, Value> {
+    let holders = refusals
+        .iter()
+        .map(|refusal| refusal.holder.as_str())
+        .collect::<BTreeSet<&str>>();
+    let mut pointer = String::new();
+    let mut pruned = pruned_object(root, &holders, &mut pointer);
+    if holders.contains("") {
+        pruned.shift_remove("$ref");
+    }
+    pruned
+}
+
+fn pruned_object(
+    object: &Map<String, Value>,
+    holders: &BTreeSet<&str>,
+    pointer: &mut String,
+) -> Map<String, Value> {
+    object
+        .iter()
+        .filter_map(|(name, child)| {
+            let length = pointer.len();
+            push_pointer_token(pointer, name);
+            let kept = (!holders.contains(pointer.as_str()))
+                .then(|| (name.clone(), pruned_value(child, holders, pointer)));
+            pointer.truncate(length);
+            kept
+        })
+        .collect()
+}
+
+/// A copy of `value` at `pointer` without the holders under it; a subtree that holds none is cloned as it is.
+fn pruned_value(value: &Value, holders: &BTreeSet<&str>, pointer: &mut String) -> Value {
+    let holds = |pointer: &str| {
+        holders.iter().any(|holder| {
+            holder
+                .strip_prefix(pointer)
+                .is_some_and(|tail| tail.starts_with('/'))
+        })
+    };
+    match value {
+        Value::Object(object) if holds(pointer) => {
+            Value::Object(pruned_object(object, holders, pointer))
+        }
+        Value::Array(elements) if holds(pointer) => Value::Array(
+            elements
+                .iter()
+                .enumerate()
+                .filter_map(|(index, element)| {
+                    let length = pointer.len();
+                    push_pointer_index(pointer, index);
+                    let kept = (!holders.contains(pointer.as_str()))
+                        .then(|| pruned_value(element, holders, pointer));
+                    pointer.truncate(length);
+                    kept
+                })
+                .collect(),
+        ),
+        _ => value.clone(),
+    }
 }
 
 struct Scan<'doc> {
     root: &'doc Map<String, Value>,
     /// Same-document targets to scan, each with the position its reference stands in.
     targets: Vec<Target<'doc>>,
+    refusals: Vec<Refusal<'doc>>,
     /// Target pointers already queued per position, so a reference cycle ends.
     seen: BTreeSet<(String, Position)>,
 }
 
 impl<'doc> Scan<'doc> {
-    fn value(&mut self, value: &'doc Value, position: Position, pointer: &mut String) -> bool {
+    fn value(&mut self, value: &'doc Value, position: Position, pointer: &mut String) {
         match value {
             Value::Object(object) => self.object(object, position, pointer),
             Value::Array(elements) => {
                 let Some(element) = element_position(position) else {
-                    return false;
+                    return;
                 };
                 for (index, child) in elements.iter().enumerate() {
                     let length = pointer.len();
                     push_pointer_index(pointer, index);
-                    if self.value(child, element, pointer) {
-                        return true;
-                    }
+                    self.value(child, element, pointer);
                     pointer.truncate(length);
                 }
-                false
             }
-            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => false,
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
         }
     }
 
@@ -402,7 +508,7 @@ impl<'doc> Scan<'doc> {
         object: &'doc Map<String, Value>,
         position: Position,
         pointer: &mut String,
-    ) -> bool {
+    ) {
         // A schema map never holds a reference for the loader, but a root `definitions` written as `{$ref: …}` is a split document, which this refusal names better than a schema called `$ref`.
         let reads_references = match position {
             Position::SchemaMap => pointer == "/definitions",
@@ -413,10 +519,24 @@ impl<'doc> Scan<'doc> {
         };
         if reads_references && let Some(Value::String(reference)) = object.get("$ref") {
             if !names_this_document(reference) {
-                push_pointer_token(pointer, "$ref");
-                return true;
-            }
-            if position != Position::SchemaMap
+                // The holder is removed, so nothing in it is read, except the root, which loses its `$ref` alone; one reached again through a target is reported once.
+                if let Some(kind) = refusal_kind(position) {
+                    if !self
+                        .refusals
+                        .iter()
+                        .any(|refusal| refusal.holder == *pointer)
+                    {
+                        self.refusals.push(Refusal {
+                            kind,
+                            holder: pointer.clone(),
+                            reference,
+                        });
+                    }
+                    if !pointer.is_empty() {
+                        return;
+                    }
+                }
+            } else if position != Position::SchemaMap
                 && let Some((target, node)) = local_node(self.root, reference)
                 && let Some(position) = target_position(self.root, position, &target, node)
                 && self.seen.insert((target.clone(), position))
@@ -430,7 +550,7 @@ impl<'doc> Scan<'doc> {
             }
             // A Reference Object stands for its target alone: the converter drops what it holds beside `$ref`.
             if matches!(position, Position::Parameter | Position::Response) {
-                return false;
+                return;
             }
         }
         for (name, child) in object {
@@ -442,12 +562,9 @@ impl<'doc> Scan<'doc> {
             };
             let length = pointer.len();
             push_pointer_token(pointer, name);
-            if self.value(child, child_position, pointer) {
-                return true;
-            }
+            self.value(child, child_position, pointer);
             pointer.truncate(length);
         }
-        false
     }
 }
 
@@ -614,12 +731,24 @@ fn written_member(name: &str, child: &Value, schema: Position) -> Option<Positio
 mod tests {
     use serde_json::{Map, Value, json};
 
-    use super::{missing_target, scan_references};
+    use super::{RefusalKind, missing_target, scan_references, without_refused};
     use crate::swagger2::Converter;
     use crate::swagger2::tests::converted;
 
-    fn first_cross_document_reference(root: &Map<String, Value>) -> Option<String> {
-        scan_references(root).err()
+    const POSITION: RefusalKind = RefusalKind::Position;
+    const PATH_ITEM: RefusalKind = RefusalKind::PathItem;
+
+    /// Every refused `$ref` to another document, as its kind and the pointer of the `$ref` member, in the order the scan reports them.
+    fn refusals(root: &Map<String, Value>) -> Vec<(RefusalKind, String)> {
+        scan_references(root)
+            .refusals
+            .into_iter()
+            .map(|refusal| (refusal.kind, format!("{}/$ref", refusal.holder)))
+            .collect()
+    }
+
+    fn refused(kind: RefusalKind, pointer: &str) -> Vec<(RefusalKind, String)> {
+        vec![(kind, pointer.to_owned())]
     }
 
     fn root(document: Value) -> Map<String, Value> {
@@ -915,92 +1044,97 @@ mod tests {
     }
 
     #[test]
-    fn every_position_the_loader_reads_a_reference_from_is_scanned() {
+    fn a_reference_to_another_document_is_refused_wherever_swagger_2_0_allows_none() {
         let cases = [
-            (json!({ "$ref": "root.yaml" }), "/$ref"),
-            (json!({ "paths": { "$ref": "paths.yaml" } }), "/paths/$ref"),
+            (json!({ "$ref": "root.yaml" }), refused(POSITION, "/$ref")),
+            (
+                json!({ "paths": { "$ref": "paths.yaml" } }),
+                refused(POSITION, "/paths/$ref"),
+            ),
             (
                 json!({ "definitions": { "$ref": "definitions.yaml" } }),
-                "/definitions/$ref",
+                refused(POSITION, "/definitions/$ref"),
             ),
-            (json!({ "info": { "$ref": "info.yaml" } }), "/info/$ref"),
+            (
+                json!({ "info": { "$ref": "info.yaml" } }),
+                refused(POSITION, "/info/$ref"),
+            ),
             (
                 json!({ "tags": [{ "name": "a" }, { "$ref": "tag.yaml" }] }),
-                "/tags/1/$ref",
+                refused(POSITION, "/tags/1/$ref"),
             ),
             (
                 json!({ "paths": { "/a": { "$ref": "paths.yaml#/a" } } }),
-                "/paths/~1a/$ref",
+                refused(PATH_ITEM, "/paths/~1a/$ref"),
             ),
             (
                 json!({ "paths": { "/a": [{ "$ref": "paths.yaml#/a" }] } }),
-                "/paths/~1a/0/$ref",
+                refused(POSITION, "/paths/~1a/0/$ref"),
             ),
             (
                 json!({ "paths": { "x-shared": { "$ref": "paths.yaml#/a" } } }),
-                "/paths/x-shared/$ref",
+                refused(POSITION, "/paths/x-shared/$ref"),
             ),
             (
                 json!({ "paths": { "/a": { "get": { "responses": { "default": { "$ref": "r.yaml#/err" } } } } } }),
-                "/paths/~1a/get/responses/default/$ref",
+                Vec::new(),
             ),
             (
                 json!({ "paths": { "/a": { "get": { "responses": { "200": { "description": "d", "schema": { "not": { "$ref": "s.yaml" } } } } } } } }),
-                "/paths/~1a/get/responses/200/schema/not/$ref",
+                Vec::new(),
             ),
             (
                 json!({ "paths": { "/a": { "get": { "responses": { "200": { "description": "d", "headers": { "X-Rate": { "type": "array", "items": { "$ref": "h.yaml" } } } } } } } } }),
-                "/paths/~1a/get/responses/200/headers/X-Rate/items/$ref",
+                Vec::new(),
             ),
             (
                 json!({ "parameters": { "body": { "in": "body", "name": "b", "schema": { "$ref": "b.yaml" } } } }),
-                "/parameters/body/schema/$ref",
+                Vec::new(),
             ),
             (
                 json!({ "securityDefinitions": { "example": { "$ref": "auth.yaml" } } }),
-                "/securityDefinitions/example/$ref",
+                refused(POSITION, "/securityDefinitions/example/$ref"),
             ),
             (
                 json!({ "definitions": { "x-a": { "$ref": "s.yaml" } } }),
-                "/definitions/x-a/$ref",
+                Vec::new(),
             ),
             (
                 json!({ "definitions": { "A": { "patternProperties": { "^a": { "$ref": "s.yaml" } } } } }),
-                "/definitions/A/patternProperties/^a/$ref",
+                Vec::new(),
             ),
             (
                 json!({ "definitions": { "A": { "allOf": [{}, { "$ref": "s.yaml" }] } } }),
-                "/definitions/A/allOf/1/$ref",
+                Vec::new(),
             ),
             (
                 json!({ "definitions": { "A": { "allOf": { "b": { "$ref": "s.yaml" } } } } }),
-                "/definitions/A/allOf/b/$ref",
+                Vec::new(),
             ),
             (
                 json!({ "definitions": { "A": { "not": [{ "$ref": "s.yaml" }] } } }),
-                "/definitions/A/not/0/$ref",
+                Vec::new(),
             ),
             (
                 json!({ "definitions": { "A": { "$ref": "#/definitions/B", "properties": { "b": { "$ref": "s.yaml" } } } } }),
-                "/definitions/A/properties/b/$ref",
+                Vec::new(),
             ),
             (
                 json!({ "paths": { "x-group": { "get": { "callbacks": { "onEvent": { "x-hidden": { "$ref": "other.yaml" } } } } } } }),
-                "/paths/x-group/get/callbacks/onEvent/x-hidden/$ref",
+                refused(
+                    POSITION,
+                    "/paths/x-group/get/callbacks/onEvent/x-hidden/$ref",
+                ),
             ),
             (
                 json!({ "info": { "examples": { "e": { "x-a": 1, "value": {}, "summary": { "$ref": "e.yaml" } } } } }),
-                "/info/examples/e/summary/$ref",
+                refused(POSITION, "/info/examples/e/summary/$ref"),
             ),
         ];
 
-        for (document, pointer) in cases {
+        for (document, expected) in cases {
             let root = root(document);
-            assert_eq!(
-                first_cross_document_reference(&root).as_deref(),
-                Some(pointer),
-                "{pointer}"
-            );
+            assert_eq!(refusals(&root), expected, "{root:?}");
         }
     }
 
@@ -1044,11 +1178,7 @@ mod tests {
 
         for (document, pointer) in cases {
             let root = root(document);
-            assert_eq!(
-                first_cross_document_reference(&root).as_deref(),
-                Some(pointer),
-                "{pointer}"
-            );
+            assert_eq!(refusals(&root), refused(POSITION, pointer), "{pointer}");
         }
     }
 
@@ -1085,70 +1215,67 @@ mod tests {
 
         for document in cases {
             let root = root(document);
-            assert_eq!(first_cross_document_reference(&root), None, "{root:?}");
+            assert_eq!(refusals(&root), [], "{root:?}");
         }
     }
 
     #[test]
-    fn a_target_kept_in_its_2_0_shape_and_a_copied_schema_are_scanned_as_the_loader_walks_them() {
+    fn a_target_kept_in_its_2_0_shape_is_scanned_as_the_loader_walks_it_and_a_copied_schema_keeps_its_references()
+     {
         let reference = json!({ "$ref": "other.yaml#/A" });
         let cases = [
             (
                 json!({ "paths": { "x-group": { "schema": { "items": [reference.clone()] } } } }),
-                "/paths/x-group/schema/items/0/$ref",
+                Vec::new(),
             ),
             (
                 json!({ "paths": { "/a": { "get": { "responses": { "x-r": { "schema": { "items": [reference.clone()] } } } } } } }),
-                "/paths/~1a/get/responses/x-r/schema/items/0/$ref",
+                Vec::new(),
             ),
             (
                 json!({ "definitions": { "A": { "$ref": "#/definitions/D/example" }, "D": { "example": { "items": [reference.clone()] } } } }),
-                "/definitions/D/example/items/0/$ref",
+                Vec::new(),
             ),
             (
                 json!({
                     "paths": { "/a": { "get": { "responses": { "200": { "$ref": "#/x-r/ok" } } } } },
                     "x-r": { "ok": { "description": "d", "examples": { "application/json": reference.clone() } } }
                 }),
-                "/x-r/ok/examples/application~1json/$ref",
+                refused(POSITION, "/x-r/ok/examples/application~1json/$ref"),
             ),
             (
                 json!({
                     "paths": { "/a": { "get": { "responses": { "200": { "$ref": "#/x-r/ok" } } } } },
                     "x-r": { "ok": { "description": "d", "headers": { "X": { "type": "string", "default": reference.clone() } } } }
                 }),
-                "/x-r/ok/headers/X/default/$ref",
+                refused(POSITION, "/x-r/ok/headers/X/default/$ref"),
             ),
             (
                 json!({
                     "paths": { "$ref": "#/x-paths" },
                     "x-paths": { "/a": { "get": { "callbacks": { "c": reference.clone() } } } }
                 }),
-                "/x-paths/~1a/get/callbacks/c/$ref",
+                refused(POSITION, "/x-paths/~1a/get/callbacks/c/$ref"),
             ),
             (
                 json!({
                     "paths": { "/a": { "get": { "responses": { "200": { "description": "d", "headers": { "X": { "$ref": "#/x-h" } } } } } } },
                     "x-h": { "type": "string", "default": reference.clone() }
                 }),
-                "/x-h/default/$ref",
+                refused(POSITION, "/x-h/default/$ref"),
             ),
             (
                 json!({
                     "paths": { "/a": { "get": { "responses": { "$ref": "#/x-responses" } } } },
                     "x-responses": { "200": { "description": "d", "examples": { "application/json": reference.clone() } } }
                 }),
-                "/x-responses/200/examples/application~1json/$ref",
+                refused(POSITION, "/x-responses/200/examples/application~1json/$ref"),
             ),
         ];
 
-        for (document, pointer) in cases {
+        for (document, expected) in cases {
             let root = root(document);
-            assert_eq!(
-                first_cross_document_reference(&root).as_deref(),
-                Some(pointer),
-                "{pointer}"
-            );
+            assert_eq!(refusals(&root), expected, "{root:?}");
         }
     }
 
@@ -1188,7 +1315,7 @@ mod tests {
 
         for document in cases {
             let root = root(document);
-            assert_eq!(first_cross_document_reference(&root), None, "{root:?}");
+            assert_eq!(refusals(&root), [], "{root:?}");
         }
     }
 
@@ -1208,20 +1335,26 @@ mod tests {
 
         for document in cases {
             let root = root(document);
-            assert_eq!(first_cross_document_reference(&root), None, "{root:?}");
+            assert_eq!(refusals(&root), [], "{root:?}");
         }
     }
 
     #[test]
-    fn the_first_reference_in_document_order_is_the_one_reported() {
+    fn every_refused_reference_is_reported_in_document_order_and_a_kept_one_is_not() {
         let root = root(json!({
-            "definitions": { "A": { "properties": { "z": { "$ref": "late.yaml" }, "a": { "$ref": "early.yaml" } } } },
-            "paths": { "/a": { "$ref": "later.yaml" } }
+            "definitions": { "A": { "properties": { "z": { "$ref": "kept.yaml" } } } },
+            "info": { "$ref": "info.yaml" },
+            "tags": [{ "name": "a" }, { "$ref": "tag.yaml" }],
+            "paths": { "/a": { "$ref": "item.yaml" } }
         }));
 
         assert_eq!(
-            first_cross_document_reference(&root).as_deref(),
-            Some("/definitions/A/properties/z/$ref")
+            refusals(&root),
+            [
+                (POSITION, "/info/$ref".to_owned()),
+                (POSITION, "/tags/1/$ref".to_owned()),
+                (PATH_ITEM, "/paths/~1a/$ref".to_owned()),
+            ]
         );
     }
 
@@ -1230,41 +1363,71 @@ mod tests {
         let cases = [
             (
                 json!({
-                    "definitions": { "A": { "$ref": "#/x-shared/B" } },
-                    "x-shared": { "B": { "properties": { "d": { "$ref": "other.yaml#/D" } } } }
+                    "paths": { "/a": { "get": { "responses": { "200": { "$ref": "#/x-r/ok" } } } } },
+                    "x-r": { "ok": { "description": "d", "headers": { "X": { "$ref": "other.yaml#/X" } } } }
                 }),
-                "/x-shared/B/properties/d/$ref",
+                "/x-r/ok/headers/X/$ref",
             ),
             (
                 json!({
-                    "definitions": { "A": { "$ref": "#/x-s%20b/c~1d" } },
-                    "x-s b": { "c/d": { "$ref": "encoded.yaml" } }
+                    "paths": { "/a": { "get": { "responses": { "200": { "$ref": "#/x-s%20b/c~1d" } } } } },
+                    "x-s b": { "c/d": { "description": "d", "headers": { "X": { "$ref": "encoded.yaml" } } } }
                 }),
-                "/x-s b/c~1d/$ref",
+                "/x-s b/c~1d/headers/X/$ref",
             ),
         ];
 
         for (document, pointer) in cases {
             let root = root(document);
-            assert_eq!(
-                first_cross_document_reference(&root).as_deref(),
-                Some(pointer),
-                "{pointer}"
-            );
+            assert_eq!(refusals(&root), refused(POSITION, pointer), "{pointer}");
         }
     }
 
     #[test]
-    fn a_reference_in_document_order_wins_over_one_found_through_a_target() {
+    fn a_reference_found_in_document_order_comes_before_one_found_through_a_target_and_each_holder_once()
+     {
         let root = root(json!({
-            "definitions": { "A": { "$ref": "#/x-first" } },
-            "x-first": { "$ref": "through-a-target.yaml" },
-            "paths": { "/a": { "$ref": "in-document-order.yaml" } }
+            "x-first": { "description": "d", "headers": { "H": { "$ref": "through-a-target.yaml" } } },
+            "paths": {
+                "/a": { "get": { "responses": { "200": { "$ref": "#/x-first" } } } },
+                "/b": { "$ref": "#/paths/~1c" },
+                "/c": { "get": { "responses": { "$ref": "responses.yaml" } } }
+            },
+            "info": { "$ref": "in-document-order.yaml" }
         }));
 
         assert_eq!(
-            first_cross_document_reference(&root).as_deref(),
-            Some("/paths/~1a/$ref")
+            refusals(&root),
+            [
+                (POSITION, "/paths/~1c/get/responses/$ref".to_owned()),
+                (POSITION, "/info/$ref".to_owned()),
+                (POSITION, "/x-first/headers/H/$ref".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_object_holding_each_refused_reference_is_removed_from_its_parent() {
+        let root = root(json!({
+            "$ref": "root.yaml",
+            "swagger": "2.0",
+            "tags": [{ "$ref": "tag.yaml" }, { "name": "kept" }, { "$ref": "tag.yaml" }],
+            "paths": {
+                "/a": { "$ref": "item.yaml", "get": {} },
+                "/b": { "get": { "responses": { "200": { "description": "d", "headers": { "X": { "$ref": "h.yaml" }, "Y": { "type": "string" } } } } } }
+            },
+            "definitions": { "A": { "$ref": "kept.yaml" } },
+            "securityDefinitions": { "$ref": "security.yaml" }
+        }));
+        let scanned = scan_references(&root);
+
+        assert_eq!(
+            serde_json::to_string(&without_refused(&root, &scanned.refusals)).expect("serializes"),
+            concat!(
+                r#"{"swagger":"2.0","tags":[{"name":"kept"}],"#,
+                r#""paths":{"/b":{"get":{"responses":{"200":{"description":"d","headers":{"Y":{"type":"string"}}}}}}},"#,
+                r#""definitions":{"A":{"$ref":"kept.yaml"}}}"#
+            )
         );
     }
 
@@ -1300,7 +1463,7 @@ mod tests {
 
         for document in cases {
             let root = root(document);
-            assert_eq!(first_cross_document_reference(&root), None, "{root:?}");
+            assert_eq!(refusals(&root), [], "{root:?}");
         }
     }
 

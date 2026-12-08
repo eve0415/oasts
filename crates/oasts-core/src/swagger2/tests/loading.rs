@@ -425,33 +425,117 @@ fn a_converted_document_under_a_later_entry_line_is_named_as_swagger_2_0() {
 }
 
 #[test]
-fn a_reference_to_another_document_stops_the_load_with_only_that_error() {
-    let (graph, diagnostics) = load(&[(
-        "entry.yaml",
-        "swagger: '2.0'
+fn a_swagger_2_0_entry_loads_the_documents_its_schemas_parameters_and_responses_name() {
+    let entry = "swagger: '2.0'
 info: {title: t, version: '1'}
 paths:
   /a:
     get:
       parameters:
+        - $ref: 'parameters.yaml#/limit'
         - {name: q, in: query, type: array, items: {type: string}, collectionFormat: tsv}
-      responses: {'200': {description: ok}}
+      responses:
+        '200': {description: ok, schema: {$ref: 'other.yaml#/definitions/A'}}
+        default: {$ref: 'other.yaml#/responses/Error'}
+parameters:
+  Shared: {$ref: 'parameters.yaml#/offset'}
+responses:
+  Failed: {$ref: 'other.yaml#/responses/Failed'}
 definitions:
   A: {$ref: 'other.yaml#/definitions/A'}
-",
-    )]);
+  Self: {$ref: 'entry.yaml#/definitions/A'}
+";
+    let other = "swagger: '2.0'
+info: {title: o, version: '1'}
+paths: {}
+definitions:
+  A: {type: string}
+responses:
+  Error: {description: failed}
+  Failed: {description: failed}
+";
+    let parameters = "limit: {name: limit, in: query, type: integer}\noffset: {name: offset, in: query, type: integer}\n";
 
-    assert!(graph.is_none());
+    let (graph, diagnostics) = load(&[
+        ("entry.yaml", entry),
+        ("other.yaml", other),
+        ("parameters.yaml", parameters),
+    ]);
+
     assert_eq!(
         reported(&diagnostics),
         [(
-            "OASTS9202",
-            Severity::Error,
-            "a $ref from a Swagger 2.0 document to another document is not supported yet; bundle the description into one document",
+            "OASTS2311",
+            Severity::Warning,
+            "parameter 'q' uses collectionFormat 'tsv', which OpenAPI 3.0 cannot express on a query parameter; it becomes a string the caller serializes",
             Some(ENTRY),
-            Some("/definitions/A/$ref"),
+            Some("/paths/~1a/get/parameters/1/collectionFormat"),
         )]
     );
+    let graph = graph.expect("every referenced document loads");
+    assert_eq!(
+        graph
+            .documents()
+            .iter()
+            .map(|document| (
+                document.source_id.as_str(),
+                matches!(document.origin, DocumentOrigin::Swagger2(_))
+            ))
+            .collect::<Vec<_>>(),
+        [
+            (ENTRY, true),
+            ("workspace/parameters.yaml", false),
+            (OTHER, true)
+        ]
+    );
+    assert_eq!(
+        [
+            "parameters.yaml#/limit",
+            "parameters.yaml#/offset",
+            "other.yaml#/definitions/A",
+            "other.yaml#/responses/Error",
+            "other.yaml#/responses/Failed",
+            "entry.yaml#/definitions/A",
+        ]
+        .map(|reference| edge_target(&graph, reference)),
+        [
+            ("workspace/parameters.yaml", "/limit"),
+            ("workspace/parameters.yaml", "/offset"),
+            (OTHER, "/components/schemas/A"),
+            (OTHER, "/components/responses/Error"),
+            (OTHER, "/components/responses/Failed"),
+            // A document naming itself by file name is read in 2.0 vocabulary too.
+            (ENTRY, "/components/schemas/A"),
+        ]
+    );
+}
+
+#[test]
+fn an_openapi_document_under_a_converted_entry_is_named_against_swagger_2_0() {
+    let entry = "swagger: '2.0'\ninfo: {title: t, version: '1'}\npaths: {}\ndefinitions:\n  A: {$ref: 'later.yaml#/components/schemas/X'}\n  B: {$ref: 'same.yaml#/components/schemas/X'}\n  C: {$ref: 'converted.yaml#/definitions/X'}\n";
+    let later = "openapi: 3.1.0\ninfo: {title: l, version: '1'}\npaths: {}\ncomponents:\n  schemas:\n    X: {type: string}\n";
+    let same = "openapi: 3.0.3\ninfo: {title: s, version: '1'}\npaths: {}\ncomponents:\n  schemas:\n    X: {type: string}\n";
+    let converted = "swagger: '2.0'\ninfo: {title: c, version: '1'}\npaths: {}\ndefinitions:\n  X: {type: string}\n";
+
+    let (graph, diagnostics) = load(&[
+        ("entry.yaml", entry),
+        ("later.yaml", later),
+        ("same.yaml", same),
+        ("converted.yaml", converted),
+    ]);
+
+    // A 3.0 document and a converted one under a converted entry read on the same line.
+    assert_eq!(
+        reported(&diagnostics),
+        [(
+            "OASTS2108",
+            Severity::Warning,
+            "document declares OpenAPI 3.1 but the entry document declares Swagger 2.0; it is interpreted under OpenAPI 3.0",
+            Some("workspace/later.yaml"),
+            Some("/openapi"),
+        )]
+    );
+    assert!(graph.is_some());
 }
 
 #[test]
@@ -713,7 +797,7 @@ definitions:
 }
 
 #[test]
-fn a_reference_to_another_document_inside_a_copied_callback_stops_the_load() {
+fn a_reference_to_another_document_inside_a_copied_callback_is_refused_and_never_followed() {
     let (graph, diagnostics) = load(&[
         (
             "entry.yaml",
@@ -733,16 +817,21 @@ paths:
         ),
     ]);
 
-    assert!(graph.is_none());
     assert_eq!(
         reported(&diagnostics),
         [(
-            "OASTS9202",
+            "OASTS2343",
             Severity::Error,
-            "a $ref from a Swagger 2.0 document to another document is not supported yet; bundle the description into one document",
+            "$ref 'other.yaml' to another document stands where Swagger 2.0 allows no reference, since only a schema, a parameter, a response or a path item may be one; the object holding it is ignored",
             Some(ENTRY),
             Some("/paths/x-group/get/callbacks/onEvent/x-hidden/$ref"),
         )]
+    );
+    let graph = graph.expect("the entry loads without the refused reference");
+    assert_eq!(graph.documents().len(), 1);
+    assert_eq!(
+        serde_json::to_string(&graph.entry().value["paths"]).expect("serializes"),
+        r#"{"x-group":{"get":{"callbacks":{"onEvent":{}}}}}"#
     );
 }
 

@@ -1444,7 +1444,7 @@ impl<'a> GraphBuilder<'a> {
         let Some(root) = swagger2::detect(value, source_id)? else {
             return Ok(DocumentOrigin::OpenApi);
         };
-        let conversion = swagger2::convert(root, source_id)?;
+        let conversion = swagger2::convert(root, source_id);
         *value = conversion.value;
         self.conversion_diagnostics.extend(conversion.diagnostics);
         Ok(DocumentOrigin::Swagger2(Box::new(Swagger2Origin {

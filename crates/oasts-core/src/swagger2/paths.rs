@@ -209,8 +209,8 @@ mod tests {
 
     use super::MediaList;
     use crate::diag::Severity;
+    use crate::swagger2::Converter;
     use crate::swagger2::tests::converted;
-    use crate::swagger2::{Converter, convert};
 
     const SOURCE: &str = "workspace/openapi.yaml";
 
@@ -406,29 +406,55 @@ mod tests {
     }
 
     #[test]
-    fn a_path_item_reference_to_another_document_refuses_the_conversion() {
-        let document = json!({
+    fn a_path_item_reference_to_another_document_is_refused_and_the_path_item_dropped() {
+        let conversion = converted(json!({
             "swagger": "2.0",
-            "paths": { "/a": { "$ref": "shared.yaml#/paths/~1a" } }
-        });
-        let diagnostic = convert(object(&document), SOURCE)
-            .expect_err("the document holds a cross-document reference");
+            "paths": {
+                "/a": { "$ref": "shared.yaml#/paths/~1a", "get": { "responses": { "200": { "description": "ok" } } } },
+                "/b": { "$ref": "openapi.yaml#/paths/~1c" },
+                "/c": { "get": { "responses": { "200": { "description": "ok" } } } },
+                "/d": { "$ref": "#/paths/~1a" }
+            }
+        }));
 
         assert_eq!(
+            text(&conversion.value["paths"]),
+            r#"{"/c":{"get":{"responses":{"200":{"description":"ok"}}}},"/d":{}}"#
+        );
+        let refused = |pointer: &str| {
             (
-                diagnostic.code,
-                diagnostic.severity,
-                diagnostic.message.as_str(),
-                diagnostic.source_id.as_deref(),
-                diagnostic.json_pointer.as_deref(),
-            ),
-            (
-                "OASTS9202",
+                "OASTS2341".to_owned(),
                 Severity::Error,
-                "a $ref from a Swagger 2.0 document to another document is not supported yet; bundle the description into one document",
-                Some(SOURCE),
-                Some("/paths/~1a/$ref")
+                "path item reference from a Swagger 2.0 document to another document cannot be converted, because its body, form and media types depend on the referencing document's consumes and produces; move the path item into this document".to_owned(),
+                Some(SOURCE.to_owned()),
+                Some(pointer.to_owned()),
             )
+        };
+        assert_eq!(
+            conversion
+                .diagnostics
+                .iter()
+                .map(|diagnostic| (
+                    diagnostic.code.to_owned(),
+                    diagnostic.severity,
+                    diagnostic.message.clone(),
+                    diagnostic.source_id.as_deref().map(str::to_owned),
+                    diagnostic.json_pointer.as_deref().map(str::to_owned),
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                refused("/paths/~1a/$ref"),
+                // A path item naming its own document by file name is refused alike.
+                refused("/paths/~1b/$ref"),
+                // A reference to the dropped path item names nothing.
+                (
+                    "OASTS2005".to_owned(),
+                    Severity::Error,
+                    "JSON Pointer '/paths/~1a' does not resolve".to_owned(),
+                    Some(SOURCE.to_owned()),
+                    Some("/paths/~1a".to_owned()),
+                ),
+            ]
         );
     }
 
