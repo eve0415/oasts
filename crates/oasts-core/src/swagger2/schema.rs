@@ -135,6 +135,8 @@ impl Converter<'_> {
                 "type" => self.convert_type(&mut converted, value, from, to, file),
                 // `type: file` writes the format that carries its meaning.
                 "format" if declared_type == Some("file") => {}
+                // Swagger 2.0 defines no `$id` (`2.0#schema-object`), and the loader would resolve every reference inside the schema against it.
+                "$id" => {}
                 // 2.0 names only the property (`2.0#schemaDiscriminator`); no `oneOf` is synthesized.
                 "discriminator" if value.is_string() => {
                     let mut discriminator = Map::with_capacity(1);
@@ -383,6 +385,20 @@ mod tests {
         assert_eq!(
             conversion.reverse.origin("/components/schemas/S/nullable"),
             "/definitions/S/x-nullable"
+        );
+        assert!(conversion.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn an_id_is_dropped_wherever_a_schema_is_converted() {
+        let (text, conversion) = schemas(json!({
+            "A": { "$id": "sub/other.yaml", "properties": { "b": { "$id": "b.yaml", "$ref": "#/definitions/B" } } },
+            "B": { "type": "string" }
+        }));
+
+        assert_eq!(
+            text,
+            r##"{"A":{"properties":{"b":{"$ref":"#/components/schemas/B"}}},"B":{"type":"string"}}"##
         );
         assert!(conversion.diagnostics.is_empty());
     }

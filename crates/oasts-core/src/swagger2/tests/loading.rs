@@ -428,3 +428,20 @@ paths:
         )]
     );
 }
+
+#[test]
+fn a_schema_id_does_not_move_the_base_of_the_references_inside_it() {
+    let (graph, diagnostics) = load(&[(
+        "entry.yaml",
+        "swagger: '2.0'
+info: {title: t, version: '1'}
+paths: {}
+definitions:
+  A: {$id: sub/other.yaml, properties: {b: {$ref: '#/definitions/B'}}}
+  B: {type: string}
+",
+    )]);
+
+    assert!(graph.is_some());
+    assert_eq!(reported(&diagnostics), []);
+}
