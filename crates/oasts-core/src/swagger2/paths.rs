@@ -71,6 +71,8 @@ impl<'doc> Converter<'doc> {
                         self.operation(value, &append_pointer(pointer, method), &request_body);
                     converted.insert(key.clone(), operation);
                 }
+                // OpenAPI 3.0 Path Item fields that 2.0 does not define (`2.0#path-item-object`), which the parser would read as an operation and as servers.
+                "trace" | "servers" => {}
                 // A same-document `$ref` (M53), `x-` keys (M57), and keys 2.0 does not define, for the parser to read as written.
                 _ => {
                     converted.insert(key.clone(), value.clone());
@@ -122,8 +124,8 @@ impl<'doc> Converter<'doc> {
                     }
                 }
                 // Not 3.0 Operation fields: the media lists become request body and response `content` keys.
-                // A written `requestBody` or `servers` is not a 2.0 field either, and the converter writes its own.
-                "consumes" | "produces" | "requestBody" | "servers" => {}
+                // A written `requestBody`, `servers` or `callbacks` is not a 2.0 field either: the converter writes its own request body and servers, and 2.0 has no callbacks.
+                "consumes" | "produces" | "requestBody" | "servers" | "callbacks" => {}
                 _ => {
                     converted.insert(key.clone(), value.clone());
                 }
@@ -203,7 +205,7 @@ mod tests {
                 "x-group": { "get": { "parameters": [{ "name": "q", "in": "query", "type": "string" }] } },
                 "/pets/{petId}": {},
                 "/files/{name}.{ext}": "not a path item",
-                "/a b": { "x-owner": "team", "$ref": "#/paths/~1pets~1%7BpetId%7D", "trace": { "consumes": [] } }
+                "/a b": { "x-owner": "team", "$ref": "#/paths/~1pets~1%7BpetId%7D", "summary": "s" }
             }
         }));
 
@@ -212,8 +214,33 @@ mod tests {
             concat!(
                 r#"{"x-group":{"get":{"parameters":[{"name":"q","in":"query","type":"string"}]}},"#,
                 r#""/pets/{petId}":{},"/files/{name}.{ext}":"not a path item","#,
-                r##""/a b":{"x-owner":"team","$ref":"#/paths/~1pets~1%7BpetId%7D","trace":{"consumes":[]}}}"##
+                r##""/a b":{"x-owner":"team","$ref":"#/paths/~1pets~1%7BpetId%7D","summary":"s"}}"##
             )
+        );
+        assert!(conversion.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn fields_only_openapi_3_0_defines_are_dropped_from_path_items_and_operations() {
+        let conversion = converted(json!({
+            "swagger": "2.0",
+            "paths": { "/pets": {
+                "trace": { "responses": { "200": { "description": "ok" } } },
+                "servers": [{ "url": "https://path.example.com" }],
+                "get": {
+                    "operationId": "listPets",
+                    "requestBody": { "content": {} },
+                    "servers": [{ "url": "https://operation.example.com" }],
+                    "callbacks": { "onEvent": {} },
+                    "responses": { "200": { "description": "ok" } }
+                },
+                "x-trace": true
+            } }
+        }));
+
+        assert_eq!(
+            text(&conversion.value["paths"]["/pets"]),
+            r#"{"get":{"operationId":"listPets","responses":{"200":{"description":"ok"}}},"x-trace":true}"#
         );
         assert!(conversion.diagnostics.is_empty());
     }
