@@ -87,7 +87,7 @@ impl<'doc> Converter<'doc> {
                         CODE_SHAPE,
                         Severity::Error,
                         format!(
-                            "path item $ref '{}' names a path item outside 'paths', which cannot be converted; move it under 'paths'",
+                            "path item $ref '{}' does not name a path item under 'paths', the only place a Swagger 2.0 path item is converted; the reference is dropped",
                             value.as_str().unwrap_or_default()
                         ),
                         &append_pointer(pointer, "$ref"),
@@ -266,7 +266,7 @@ mod tests {
     }
 
     #[test]
-    fn a_path_item_reference_outside_paths_is_refused_and_dropped() {
+    fn a_path_item_reference_to_anything_but_a_path_item_under_paths_is_refused_and_dropped() {
         let conversion = converted(json!({
             "swagger": "2.0",
             "x-paths": { "shared": { "get": { "responses": { "200": { "description": "ok" } } } } },
@@ -276,6 +276,8 @@ mod tests {
                 "/c": { "get": { "responses": { "200": { "description": "ok" } } } },
                 "/d": { "$ref": "#/paths/x-group" },
                 "/e": { "$ref": "#/x-missing" },
+                "/f": { "$ref": "#/paths/~1c/get" },
+                "/g": { "$ref": "#/paths/~1c/get/responses" },
                 "x-group": {}
             }
         }));
@@ -285,7 +287,7 @@ mod tests {
             concat!(
                 r#"{"/a":{"summary":"s"},"#,
                 r##""/b":{"$ref":"#/paths/~1c"},"/c":{"get":{"responses":{"200":{"description":"ok"}}}},"##,
-                r##""/d":{},"/e":{"$ref":"#/x-missing"},"x-group":{}}"##
+                r##""/d":{},"/e":{"$ref":"#/x-missing"},"/f":{},"/g":{},"x-group":{}}"##
             )
         );
         let refused = |reference: &str, pointer: &str| {
@@ -293,7 +295,7 @@ mod tests {
                 "OASTS2102".to_owned(),
                 Severity::Error,
                 format!(
-                    "path item $ref '{reference}' names a path item outside 'paths', which cannot be converted; move it under 'paths'"
+                    "path item $ref '{reference}' does not name a path item under 'paths', the only place a Swagger 2.0 path item is converted; the reference is dropped"
                 ),
                 Some(SOURCE.to_owned()),
                 Some(pointer.to_owned()),
@@ -314,6 +316,8 @@ mod tests {
             vec![
                 refused("#/x-paths/shared", "/paths/~1a/$ref"),
                 refused("#/paths/x-group", "/paths/~1d/$ref"),
+                refused("#/paths/~1c/get", "/paths/~1f/$ref"),
+                refused("#/paths/~1c/get/responses", "/paths/~1g/$ref"),
             ]
         );
     }
