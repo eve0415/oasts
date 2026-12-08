@@ -462,10 +462,8 @@ impl<'doc> Converter<'doc> {
     ) -> bool {
         let format = self.collection_format(header, from, CollectionOwner::ResponseHeader);
         let nested = self.nested_collection_format(header, from);
-        let own = (format != CollectionFormat::Csv)
-            .then(|| (append_pointer(from, "collectionFormat"), format));
-        let mut caller_serialized = false;
-        for (pointer, format) in own.into_iter().chain(nested) {
+        let own = format != CollectionFormat::Csv;
+        if own {
             self.push_swagger_diagnostic(
                 CODE_SWAGGER_COLLECTION_FORMAT,
                 Severity::Warning,
@@ -473,11 +471,20 @@ impl<'doc> Converter<'doc> {
                     "response header '{name}' uses collectionFormat '{}', which OpenAPI 3.0 cannot express; it is read as a string",
                     format.name()
                 ),
-                &pointer,
+                &append_pointer(from, "collectionFormat"),
             );
-            caller_serialized = true;
         }
-        caller_serialized
+        if let Some((pointer, _)) = &nested {
+            self.push_swagger_diagnostic(
+                CODE_SWAGGER_COLLECTION_FORMAT,
+                Severity::Warning,
+                format!(
+                    "response header '{name}' nests a collectionFormat inside items, which OpenAPI 3.0 cannot express; it is read as a string"
+                ),
+                pointer,
+            );
+        }
+        own || nested.is_some()
     }
 }
 

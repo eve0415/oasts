@@ -488,9 +488,10 @@ fn an_array_header_another_collection_format_would_split_is_read_as_a_string() {
                 "tsv",
                 "/paths/~1p/get/responses/200/headers/X-Tsv/collectionFormat"
             ),
-            header_format(
-                "X-Nested",
-                "pipes",
+            (
+                "OASTS2311",
+                Severity::Warning,
+                "response header 'X-Nested' nests a collectionFormat inside items, which OpenAPI 3.0 cannot express; it is read as a string".to_owned(),
                 "/paths/~1p/get/responses/200/headers/X-Nested/items/collectionFormat"
             ),
         ]
