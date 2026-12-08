@@ -1606,3 +1606,71 @@ fn a_load_that_succeeds_reports_a_referenced_document_only_where_the_graph_reads
         ]
     );
 }
+
+const REFERENCED_OBJECTS: &str =
+    "q: {name: q, in: query, type: string}\nok: {description: ok, schema: {type: string}}\n";
+
+/// The diagnostics, as code, message and pointer, and the converted entry of a load of `entry` beside `frag.yaml`, which defines [`REFERENCED_OBJECTS`].
+fn loaded_with_fragment(entry: &str) -> (Vec<[String; 3]>, Option<String>) {
+    let (graph, diagnostics) = load(&[("entry.yaml", entry), ("frag.yaml", REFERENCED_OBJECTS)]);
+    (
+        diagnostics
+            .iter()
+            .map(|diagnostic| {
+                [
+                    diagnostic.code.to_owned(),
+                    diagnostic.message.clone(),
+                    diagnostic
+                        .json_pointer
+                        .as_deref()
+                        .unwrap_or_default()
+                        .to_owned(),
+                ]
+            })
+            .collect(),
+        graph.map(|graph| entry_node(&graph, "")),
+    )
+}
+
+#[test]
+fn members_beside_a_reference_to_another_documents_parameter_or_response_are_never_read() {
+    let beside = ", description: beside, schema: {$ref: 'missing2.yaml'}";
+    let head = "swagger: '2.0'\ninfo: {title: t, version: '1'}\npaths:\n  /a:\n    get:\n";
+    let sites = [
+        (
+            "a parameters list element",
+            "      parameters: [{$ref: 'frag.yaml#/q'BESIDE}]\n      responses: {'200': {description: ok}}\n",
+            r#"{"openapi":"3.0.4","info":{"title":"t","version":"1"},"paths":{"/a":{"get":{"parameters":[{"name":"q","in":"query","schema":{"type":"string"}}],"responses":{"200":{"description":"ok"}}}}}}"#,
+        ),
+        (
+            "an operation response",
+            "      responses: {'200': {$ref: 'frag.yaml#/ok'BESIDE}}\n",
+            r#"{"openapi":"3.0.4","info":{"title":"t","version":"1"},"paths":{"/a":{"get":{"responses":{"200":{"description":"ok","content":{"application/json":{"schema":{"$ref":"frag.yaml#/ok/schema"}}}}}}}}}"#,
+        ),
+        (
+            "a root parameter",
+            "      parameters: [{$ref: '#/parameters/Q'}]\n      responses: {'200': {description: ok}}\nparameters:\n  Q: {$ref: 'frag.yaml#/q'BESIDE}\n",
+            r##"{"openapi":"3.0.4","info":{"title":"t","version":"1"},"paths":{"/a":{"get":{"parameters":[{"$ref":"#/components/parameters/Q"}],"responses":{"200":{"description":"ok"}}}}},"components":{"parameters":{"Q":{"name":"q","in":"query","schema":{"type":"string"}}}}}"##,
+        ),
+        (
+            "a root response",
+            "      responses: {'200': {$ref: '#/responses/Ok'}}\nresponses:\n  Ok: {$ref: 'frag.yaml#/ok'BESIDE}\n",
+            r#"{"openapi":"3.0.4","info":{"title":"t","version":"1"},"paths":{"/a":{"get":{"responses":{"200":{"description":"ok","content":{"application/json":{"schema":{"$ref":"frag.yaml#/ok/schema"}}}}}}}},"components":{"responses":{"Ok":{"description":"ok","content":{"application/json":{"schema":{"$ref":"frag.yaml#/ok/schema"}}}}}}}"#,
+        ),
+    ];
+
+    let outcomes = sites.map(|(site, written, _)| {
+        let load = |members: &str| {
+            loaded_with_fragment(&format!("{head}{}", written.replace("BESIDE", members)))
+        };
+        (site, load(beside), load(""))
+    });
+
+    assert_eq!(
+        outcomes,
+        sites.map(|(site, _, expected)| {
+            let outcome = (Vec::new(), Some(expected.to_owned()));
+            (site, outcome.clone(), outcome)
+        })
+    );
+}

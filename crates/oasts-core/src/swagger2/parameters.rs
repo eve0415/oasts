@@ -418,7 +418,7 @@ impl<'doc> Converter<'doc> {
                 self.report_missing_target(reference);
                 return Outcome::Drop;
             }
-            Err(Unresolved::Other) => return self.unresolved_element(element, from, to),
+            Err(Unresolved::Other(written)) => return self.unresolved_element(written, from, to),
         };
         // A parameter the converter writes elsewhere is reported there; any other is reported once, where it is written.
         let reported = match &target {
@@ -481,17 +481,17 @@ impl<'doc> Converter<'doc> {
         Outcome::Keep(converted)
     }
 
-    /// Keeps an element whose chain the loader fails on in its own terms, as a cycle or a fragment that is no JSON Pointer.
+    /// Keeps an element whose chain the converter cannot resolve within this document, from `written`, the element's own `$ref`: a reference to another document, a cycle, or a fragment that is no JSON Pointer.
     ///
-    /// A chain that fails past its first hop keeps that hop, naming where its target now stands, so the target reports its own failure and a cycle stays a cycle; otherwise the element keeps the reference the user wrote, for the loader to report.
-    fn unresolved_element(&mut self, element: &'doc Value, from: &str, to: &str) -> Outcome<'doc> {
+    /// A chain that fails past its first hop keeps that hop, naming where its target now stands, so the target reports its own failure and a cycle stays a cycle; otherwise the element keeps the reference the user wrote, for the loader to follow or report.
+    /// Nothing beside `$ref` is kept, since a 2.0 reference stands for its target alone and the loader would otherwise follow the references beside it.
+    fn unresolved_element(&mut self, written: &'doc str, from: &str, to: &str) -> Outcome<'doc> {
         self.reverse
             .insert(to.to_owned(), from.to_owned(), Mode::Prefix);
-        let first_hop = element
-            .get("$ref")
-            .and_then(Value::as_str)
-            .and_then(|reference| self.first_hop(reference));
-        Outcome::Keep(first_hop.unwrap_or_else(|| element.clone()))
+        Outcome::Keep(
+            self.first_hop(written)
+                .unwrap_or_else(|| reference_object(written.to_owned())),
+        )
     }
 
     /// The parameter an element describes, past every same-document `$ref`, with the last reference and the escaped 2.0 pointer it names when there was one.
@@ -502,16 +502,18 @@ impl<'doc> Converter<'doc> {
         let mut parameter = element;
         let mut target = None;
         let mut seen = BTreeSet::new();
+        let mut own = None;
         while let Some(Value::String(reference)) = parameter.get("$ref") {
+            let written = *own.get_or_insert(reference.as_str());
             let Some((pointer, next)) = self.local_reference(reference) else {
                 return Err(if missing_target(self.root, reference).is_some() {
                     Unresolved::Missing(reference)
                 } else {
-                    Unresolved::Other
+                    Unresolved::Other(written)
                 });
             };
             if !seen.insert(pointer.clone()) {
-                return Err(Unresolved::Other);
+                return Err(Unresolved::Other(written));
             }
             parameter = next;
             target = Some(ParameterTarget { pointer, reference });
@@ -580,7 +582,7 @@ impl<'doc> Converter<'doc> {
         match self.resolve_parameter(element) {
             Ok((_, parameter)) => matches!(kind(parameter), Kind::Converted(..) | Kind::Unknown),
             Err(Unresolved::Missing(_)) => false,
-            Err(Unresolved::Other) => true,
+            Err(Unresolved::Other(_)) => true,
         }
     }
 
@@ -944,8 +946,8 @@ pub(super) fn schema_keywords(object: &Map<String, Value>) -> impl Iterator<Item
 enum Unresolved<'doc> {
     /// A reference, as written, whose target the 2.0 document lacks.
     Missing(&'doc str),
-    /// A reference cycle, or a reference that is not a JSON Pointer into this document.
-    Other,
+    /// A reference cycle, or a reference that is not a JSON Pointer into this document, with the element's own `$ref` as written.
+    Other(&'doc str),
 }
 
 /// The node a parameter list element's `$ref` chain ends at.
@@ -2242,6 +2244,29 @@ mod tests {
             concat!(
                 r##"[{"$ref":"#/parameters/~2"},{"$ref":"#anchor"},"##,
                 r##"{"name":"q","in":"query","schema":{"type":"string"}},{"$ref":"#/paths/~1p/get/parameters/2"}]"##
+            )
+        );
+        assert!(conversion.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn an_element_naming_another_document_keeps_only_its_reference() {
+        let element = json!({ "$ref": "frag.yaml#/q", "schema": { "$ref": "missing2.yaml" } });
+        let conversion = converted(json!({
+            "swagger": "2.0",
+            "paths": { "/p": { "get": {
+                "parameters": [element],
+                "responses": { "200": { "description": "ok" } }
+            } } },
+            "parameters": { "Q": element }
+        }));
+
+        assert_eq!(
+            text(&conversion.value),
+            concat!(
+                r#"{"openapi":"3.0.4","paths":{"/p":{"get":{"parameters":[{"$ref":"frag.yaml#/q"}],"#,
+                r#""responses":{"200":{"description":"ok"}}}}},"#,
+                r#""components":{"parameters":{"Q":{"$ref":"frag.yaml#/q"}}}}"#
             )
         );
         assert!(conversion.diagnostics.is_empty());
