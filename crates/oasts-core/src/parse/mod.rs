@@ -4003,7 +4003,7 @@ impl<'graph, 'sink> Parser<'graph, 'sink> {
         };
         // Checked before any dispatch below, since the `$ref`, `allOf`, dynamic-reference, tuple and
         // typed paths all return without reading the discriminator.
-        if object.contains_key("discriminator")
+        if object.get("discriminator").is_some_and(Value::is_object)
             && !object.contains_key("oneOf")
             && !object.contains_key("anyOf")
         {
@@ -12773,6 +12773,26 @@ mod tests {
                     warnings(version, json!({ "Pet": shape })),
                     warned(pet_pointer),
                     "{version} {shape}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_discriminator_that_is_not_an_object_without_a_union_does_not_warn() {
+        for version in ["3.0.3", "3.1.0", "3.2.0"] {
+            for discriminator in [json!("kind"), Value::Null] {
+                let (_temp, _ir, sink) = parse_value(&json!({
+                    "openapi": version,
+                    "paths": {},
+                    "components": { "schemas": {
+                        "Pet": { "type": "object", "discriminator": discriminator }
+                    } }
+                }));
+                assert!(
+                    sink.as_slice().is_empty(),
+                    "{version} {discriminator}: {:?}",
+                    sink.as_slice()
                 );
             }
         }
