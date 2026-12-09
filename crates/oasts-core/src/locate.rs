@@ -385,6 +385,10 @@ impl<'t> Walk<'t, '_> {
                 }
                 Ok(())
             }
+            Event::Scalar(_, TScalarStyle::Literal | TScalarStyle::Folded, ..) => {
+                self.arrive(candidates, depth, text.block_scalar_start(mark));
+                Ok(())
+            }
             _ => {
                 self.arrive(candidates, depth, yaml_position(mark));
                 Ok(())
@@ -443,6 +447,32 @@ impl YamlText<'_> {
             };
         let dash = (!own).then(|| self.dash_before(at, mark)).flatten();
         dash.unwrap_or_else(|| yaml_position(mark))
+    }
+
+    /// Where a block scalar starts: at its `|` or `>` indicator, while yaml-rust2 marks it at its first line of content, or at the next token when it has none.
+    fn block_scalar_start(&mut self, mark: Marker) -> Position {
+        let at = self.byte_at(mark);
+        let header = self.text[..at].trim_end();
+        let crossed = self.text[header.len()..at].matches('\n').count();
+        let row = &header[header.rfind('\n').map_or(0, |newline| newline + 1)..];
+        // The indicator is the first `|` or `>` followed only by indentation and chomping indicators, then blanks and an optional comment.
+        let indicator = row
+            .match_indices(['|', '>'])
+            .find(|&(index, _)| {
+                let rest = row[index + 1..].trim_start_matches([
+                    '+', '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
+                ]);
+                let comment = rest.trim_start();
+                rest.is_empty()
+                    || rest.starts_with([' ', '\t'])
+                        && (comment.is_empty() || comment.starts_with('#'))
+            })
+            .map_or(row.len(), |(index, _)| index);
+        let line = yaml_position(mark)
+            .0
+            .saturating_sub(u32::try_from(crossed).unwrap_or(u32::MAX));
+        let col = row[..indicator].chars().count().saturating_add(1);
+        (line, u32::try_from(col).unwrap_or(u32::MAX))
     }
 
     /// The position of the dash a block sequence item at byte `at` follows, looking back across blanks, comments and line breaks.
@@ -843,6 +873,37 @@ s:
                 Some((15, 3)),
             ]
         );
+    }
+
+    #[test]
+    fn a_block_scalar_starts_at_its_indicator() {
+        let yaml = "\
+x: |
+  hi
+y: >-
+
+  folded
+  text
+z:
+  - |+2
+      kept
+w: |  # a | comment
+  a
+e: |
+f: 1
+";
+        assert_eq!(
+            resolve(yaml, &["/x", "/y", "/z/0", "/w", "/e", "/f"]),
+            [
+                Some((1, 4)),
+                Some((3, 4)),
+                Some((8, 5)),
+                Some((10, 4)),
+                Some((12, 4)),
+                Some((13, 4)),
+            ]
+        );
+        assert_eq!(resolve(">\n  text\n", &[""]), [Some((1, 1))]);
     }
 
     #[test]
