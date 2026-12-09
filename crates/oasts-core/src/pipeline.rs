@@ -2818,6 +2818,35 @@ Origin:
     }
 
     #[test]
+    fn a_load_that_stops_is_located_in_the_documents_it_had_read() {
+        let entry = "\
+openapi: 3.1.0
+info: {title: t, version: '1'}
+paths:
+  /me:
+    get:
+      operationId: me
+      parameters:
+        - $ref: 'missing.yaml#/Origin'
+      responses:
+        '204': {description: ok}
+";
+        let diagnostics = client_diagnostics(&[("openapi.yaml", entry)]);
+        assert_eq!(
+            placed(&diagnostics)
+                .into_iter()
+                .map(|(_, source, pointer, line, col)| (source, pointer, line, col))
+                .collect::<Vec<_>>(),
+            [(
+                Some("workspace/openapi.yaml"),
+                Some("/paths/~1me/get/parameters/0/$ref"),
+                Some(8),
+                Some(17),
+            )]
+        );
+    }
+
+    #[test]
     fn a_swagger_2_document_is_located_at_the_node_the_user_wrote() {
         let swagger = "\
 swagger: '2.0'
