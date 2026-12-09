@@ -372,7 +372,7 @@ Repeat step 2 whenever you intend to take a new version of the document: the pin
 
 ### Pinning
 
-`integrity` maps each retrievable URI to the digest of the bytes it must serve, written as `sha256:` and 64 lowercase hex digits — the same rendering as the `Source digest` in every emitted file. There is no unpinned mode, and the two ways it can fail are different situations:
+`integrity` maps each retrievable URI to the digest of the document it must serve, taken after a gzip `Content-Encoding` is decoded, written as `sha256:` and 64 lowercase hex digits — the same rendering as the `Source digest` in every emitted file. There is no unpinned mode, and the two ways it can fail are different situations:
 
 - **`OASTS2022` — not pinned.** The document was retrieved, hashed, and refused, and the message hands you the entry to record. This is the setup step above, and it is the only place the digest comes from.
 - **`OASTS2023` — pinned, but something else was served.** The bytes at that URI are not the bytes you recorded. Either the document moved on without you, or the response was not the one you pinned. The message prints both digests. This one is worth looking into rather than pasting over.
@@ -389,7 +389,7 @@ Pinning is per URI, not per host, and it is the half of the boundary that says *
 
 A retrieved document keeps the URI that was **requested** as its identity, not the one a redirect landed on. Relative `$ref`s inside it therefore resolve against the URI you wrote, which is what makes the compile a function of the URI plus its pinned digest rather than of wherever a redirect points today.
 
-`timeoutMs` defaults to `30000` and bounds each request; a retrieval that follows redirects makes one request per hop, and each hop gets the whole budget. Anything the network does wrong — refused connection, DNS failure, timeout, a non-`200` status, a body over `limits.maxDocumentBytes` — is an `OASTS2024` naming the URI and what went wrong.
+`timeoutMs` defaults to `30000` and bounds each request; a retrieval that follows redirects makes one request per hop, and each hop gets the whole budget. Anything the network does wrong — refused connection, DNS failure, timeout, a non-`200` status, a body over `limits.maxDocumentBytes` once decoded — is an `OASTS2024` naming the URI and what went wrong.
 
 There is **no cache**. Every build retrieves, which is the honest behaviour when the bytes are pinned: the pin is what makes the result reproducible, not a copy on disk that could quietly age. A build with no network fails, loudly, naming what it could not retrieve — it never falls back to something stale.
 

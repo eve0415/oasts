@@ -11,7 +11,7 @@ categories.workspace = true
 
 [dependencies]
 oasts-core = { path = "../oasts-core" }
-ureq = { version = "=3.5.2", default-features = false, features = ["rustls"] }
+ureq = "=3.6.0"
 
 [lints]
 workspace = true

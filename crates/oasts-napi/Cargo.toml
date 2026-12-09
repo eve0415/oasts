@@ -13,11 +13,11 @@ categories.workspace = true
 crate-type = ["cdylib"]
 
 [dependencies]
-napi = { version = "=3.16.3", features = ["napi9"] }
-napi-derive = "=3.7.2"
+napi = { version = "=3.17.0", features = ["napi9"] }
+napi-derive = "=3.8.0"
 oasts-core = { path = "../oasts-core" }
 oasts-fetch = { path = "../oasts-fetch" }
-serde_json = { version = "=1.0.154", features = ["arbitrary_precision", "preserve_order"] }
+serde_json = { version = "=1.0.157", features = ["arbitrary_precision", "preserve_order"] }
 
 [build-dependencies]
 napi-build = "=2.7.0"

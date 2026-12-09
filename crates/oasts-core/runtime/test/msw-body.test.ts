@@ -485,14 +485,14 @@ describe("MSW request body projection round trips", () => {
       media: [
         { media: "application/*", kind: "text", sourcePointer: MEDIA_SOURCE },
         {
-          media: 'application/json;charset=utf-8;profile="a;b\\\"c"',
+          media: 'application/json;charset=utf-8;profile="a;b\\"c"',
           kind: "json",
           sourcePointer: MEDIA_SOURCE,
         },
       ],
     } satisfies RequestBodyDescriptor & { readonly required: true };
     const request = bodyRequest(
-      'Application/JSON; profile="a;b\\\"c"; Charset="UTF-8"',
+      'Application/JSON; profile="a;b\\"c"; Charset="UTF-8"',
       '{"ok":true}',
     );
     assert.deepEqual(
@@ -501,7 +501,7 @@ describe("MSW request body projection round trips", () => {
         descriptor,
       ),
       {
-        contentType: 'application/json;charset=utf-8;profile="a;b\\\"c"',
+        contentType: 'application/json;charset=utf-8;profile="a;b\\"c"',
         body: { ok: true },
       },
     );
@@ -977,9 +977,9 @@ describe("MSW malformed request bodies", () => {
       sourcePointer: BODY_SOURCE,
       media: [{ media: "application/*", kind: "text", sourcePointer: MEDIA_SOURCE }],
     } satisfies RequestBodyDescriptor & { readonly required: true };
-    const request = bodyRequest('application/custom; aa=z; profile="a b\\\"c"; a=z', "value");
+    const request = bodyRequest('application/custom; aa=z; profile="a b\\"c"; a=z', "value");
     assert.deepEqual(await projectRequestBody(request, descriptor), {
-      contentType: 'application/custom;a=z;aa=z;profile="a b\\\"c"',
+      contentType: 'application/custom;a=z;aa=z;profile="a b\\"c"',
       body: "value",
     });
   });

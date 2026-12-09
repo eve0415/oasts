@@ -207,6 +207,36 @@ mod tests {
     }
 
     #[test]
+    fn a_gzip_encoded_body_is_answered_decoded() {
+        let (url, server) = serving(
+            b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 35\r\n\r\n\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\xcb\x2f\x48\xcd\x4b\x2c\xc8\xb4\x52\x30\xd6\x33\xd4\x33\xe4\x02\x00\xd5\x93\x05\x15\x0f\x00\x00\x00",
+            1,
+        );
+
+        assert_eq!(
+            HttpFetcher.fetch_once(&url, &policy(1 << 20)),
+            Ok(FetchStep::Body(b"openapi: 3.1.1\n".to_vec()))
+        );
+        server.join().expect("the server thread finishes");
+    }
+
+    #[test]
+    fn the_cap_counts_decoded_bytes_not_bytes_on_the_wire() {
+        // 40 bytes on the wire that decode to 4096, against a cap between the two.
+        let (url, server) = serving(
+            b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 40\r\n\r\n\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\xed\xc1\x01\x0d\x00\x00\x00\xc2\xa0\xac\xef\x5f\xc2\x1e\x0e\x28\x00\x00\x00\xe0\xdd\x00\x73\xdc\x99\x9c\x00\x10\x00\x00",
+            1,
+        );
+
+        let error = HttpFetcher
+            .fetch_once(&url, &policy(100))
+            .expect_err("a body that decodes past the cap");
+
+        assert!(error.contains("body could not be read"), "{error}");
+        server.join().expect("the server thread finishes");
+    }
+
+    #[test]
     fn a_refused_connection_is_reported_as_a_failed_request() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("an ephemeral loopback port");
         let address = listener.local_addr().expect("the bound address");
