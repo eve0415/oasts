@@ -436,9 +436,9 @@ pub struct DocumentGraph {
 }
 
 impl DocumentGraph {
-    /// Where to read each local document again to find the positions its diagnostics name, kept past the graph itself.
-    pub(crate) fn locator(&self) -> Locator {
-        Locator::new(&mut self.documents.iter())
+    /// Releases the graph, keeping only where to read each local document again to find the positions its diagnostics name.
+    pub(crate) fn into_locator(self) -> Locator {
+        Locator::new(&mut self.documents.into_iter())
     }
 
     /// The reverse map of every converted document, by source id; empty when nothing was converted.
@@ -1085,8 +1085,13 @@ impl<'a> GraphBuilder<'a> {
                     ));
                 }
                 sink.push(diagnostic);
-                Locator::new(&mut self.documents.iter().map(Rc::as_ref))
-                    .locate(&self.source, sink.since_mut(stopped));
+                Locator::new(
+                    &mut self
+                        .documents
+                        .drain(..)
+                        .filter_map(|document| Rc::try_unwrap(document).ok()),
+                )
+                .locate(&self.source, sink.since_mut(stopped));
                 return None;
             }
         };

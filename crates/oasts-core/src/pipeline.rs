@@ -13,6 +13,7 @@ use crate::diag::{Diagnostic, DiagnosticSink};
 use crate::emit::{GeneratedFile, emit_artifacts};
 use crate::inputs::InputRecorder;
 use crate::loader::{DocumentGraph, load_graph_with_host};
+use crate::locate::Locator;
 use crate::parse::parse;
 use crate::semantic::analyze;
 use crate::source::{FetcherHandle, MemorySource, SourceHandle};
@@ -54,8 +55,7 @@ pub fn compile_from(
     // Every later stage reads a converted Swagger 2.0 document as its OpenAPI 3.0 tree, so what they report is moved back to the node the user wrote. The load's own diagnostics are already there.
     let loaded = sink.len();
     let origins = graph.origin_pointers();
-    let locator = graph.locator();
-    let files = compile_graph(graph, config, should_emit, inputs, sink);
+    let (files, locator) = compile_graph(graph, config, should_emit, inputs, sink);
     sink.translate_since(loaded, &origins);
     // Positioned last, so each diagnostic is found at the pointer it is shown with.
     locator.locate(&source, sink.since_mut(start));
@@ -68,19 +68,22 @@ fn compile_graph(
     should_emit: bool,
     inputs: &mut InputRecorder,
     sink: &mut DiagnosticSink,
-) -> Option<Vec<GeneratedFile>> {
-    let ir = parse(&graph, sink)?;
+) -> (Option<Vec<GeneratedFile>>, Locator) {
+    let Some(ir) = parse(&graph, sink) else {
+        return (None, graph.into_locator());
+    };
     // Filtering and pruning run before analysis so name allocation, collision detection and path
     // registration see only survivors, and a filter diagnostic short-circuits here rather than
     // cascading into downstream naming errors.
     let ir = crate::filter::apply(ir, config.filters.as_ref(), &config.config_path, sink);
     if sink.has_errors() {
-        return None;
+        return (None, graph.into_locator());
     }
-    // Parsing owns every downstream value in the IR. Keep only the source digest inputs so the
-    // JSON document tree is released before analysis or emitted-file buffers can overlap with it.
+    // Parsing owns every downstream value in the IR. Keep only the source digest inputs, and where
+    // to read each document again, so the JSON document tree is released before analysis or
+    // emitted-file buffers can overlap with it.
     let source_tuples = graph.source_tuples();
-    drop(graph);
+    let locator = graph.into_locator();
     let analyzed = analyze(ir, config, sink);
     let client_model = config
         .artifacts
@@ -88,7 +91,7 @@ fn compile_graph(
         .enabled
         .then(|| build_client_model(&analyzed, config, sink));
     if sink.has_errors() {
-        return None;
+        return (None, locator);
     }
     let files = emit_artifacts(
         &analyzed,
@@ -99,9 +102,9 @@ fn compile_graph(
         sink,
     );
     if sink.has_errors() {
-        return None;
+        return (None, locator);
     }
-    should_emit.then_some(files)
+    (should_emit.then_some(files), locator)
 }
 
 /// One in-memory compilation: the files, and every diagnostic the run produced.

@@ -34,20 +34,22 @@ pub(crate) struct Locator {
 
 #[derive(Debug)]
 struct LocatedDocument {
-    source_id: Box<str>,
+    source_id: String,
     path: PathBuf,
     byte_len: u64,
     sha256: [u8; 32],
 }
 
 impl Locator {
+    /// Keeps each local document's source id and path, moved out of the documents rather than copied, and drops the rest of them.
+    ///
     /// Takes the documents as a trait object, so every caller shares one copy of this function.
-    pub(crate) fn new(documents: &mut dyn Iterator<Item = &Document>) -> Self {
+    pub(crate) fn new(documents: &mut dyn Iterator<Item = Document>) -> Self {
         let documents = documents
-            .filter_map(|document| match &document.location {
+            .filter_map(|document| match document.location {
                 DocumentLocation::File(path) => Some(LocatedDocument {
-                    source_id: document.source_id.as_str().into(),
-                    path: path.clone(),
+                    source_id: document.source_id,
+                    path,
                     byte_len: document.byte_len,
                     sha256: document.sha256,
                 }),
@@ -59,24 +61,26 @@ impl Locator {
 
     /// Fills the line and column of every diagnostic that names a node of a known document by pointer and has no position yet, reading the documents from `source` again.
     pub(crate) fn locate(&self, source: &SourceHandle, diagnostics: &mut [Diagnostic]) {
-        let by_source = self
-            .documents
-            .iter()
-            .enumerate()
-            .map(|(index, document)| (&*document.source_id, index))
-            .collect::<HashMap<_, _>>();
-        let mut wanted = vec![Vec::new(); self.documents.len()];
+        // Grouped by the source ids that have such a diagnostic, so a compile with none builds nothing here.
+        let mut wanted = HashMap::<Box<str>, Vec<usize>>::new();
         for (index, diagnostic) in diagnostics.iter().enumerate() {
-            if let Some(&document) =
-                unlocated_source(diagnostic).and_then(|source_id| by_source.get(source_id))
-            {
-                wanted[document].push(index);
+            let Some(source_id) = unlocated_source(diagnostic) else {
+                continue;
+            };
+            match wanted.get_mut(source_id) {
+                Some(group) => group.push(index),
+                None => {
+                    wanted.insert(source_id.into(), vec![index]);
+                }
             }
         }
-        for (document, wanted) in self.documents.iter().zip(wanted) {
-            if wanted.is_empty() {
+        if wanted.is_empty() {
+            return;
+        }
+        for document in &self.documents {
+            let Some(wanted) = wanted.get(document.source_id.as_str()) else {
                 continue;
-            }
+            };
             // The loader's own gates again: only a regular file of the length that was loaded is read, so a file swapped for a pipe or for a larger one is never opened or buffered.
             let unchanged = source.is_document(&document.path)
                 && document_byte_len(source, &document.path, &document.source_id)
@@ -85,7 +89,7 @@ impl Locator {
                 .then(|| source.read(&document.path).ok())
                 .flatten();
             if let Some(raw) = raw.filter(|raw| Sha256::digest(raw).as_slice() == document.sha256) {
-                resolve(&raw, diagnostics, &wanted);
+                resolve(&raw, diagnostics, wanted);
             }
         }
     }
@@ -1063,7 +1067,7 @@ m:
                 "b: 2\n",
             ),
         ];
-        let locator = Locator::new(&mut documents.iter());
+        let locator = Locator::new(&mut documents.into_iter());
         assert_eq!(
             locator
                 .documents
@@ -1112,7 +1116,7 @@ m:
             DocumentLocation::File(path.clone()),
             "a: 1\n",
         )];
-        let locator = Locator::new(&mut documents.iter());
+        let locator = Locator::new(&mut documents.into_iter());
         std::fs::remove_file(&path).expect("document removed");
         let status = std::process::Command::new("mkfifo")
             .arg(&path)
@@ -1129,7 +1133,7 @@ m:
         let count = 60_000;
         let documents = (0..count)
             .map(|index| LocatedDocument {
-                source_id: format!("workspace/{index}.yaml").into(),
+                source_id: format!("workspace/{index}.yaml"),
                 path: format!("/workspace/{index}.yaml").into(),
                 byte_len: 0,
                 sha256: [0; 32],
