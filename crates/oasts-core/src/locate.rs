@@ -295,12 +295,12 @@ impl<'t> Walk<'t, '_> {
                         mark,
                         empty_at: None,
                     };
-                    let mut rows = Rows {
+                    let mut text = YamlText {
                         text,
-                        line: 1,
-                        start: 0,
+                        byte: 0,
+                        chars: 0,
                     };
-                    return self.yaml_node(&mut rows, &mut parser, node, candidates, 0);
+                    return self.yaml_node(&mut text, &mut parser, node, candidates, 0);
                 }
             }
         }
@@ -308,7 +308,7 @@ impl<'t> Walk<'t, '_> {
 
     fn yaml_node(
         &mut self,
-        rows: &mut Rows<'_>,
+        text: &mut YamlText<'_>,
         parser: &mut Parser<std::str::Chars<'_>>,
         node: YamlNode,
         candidates: &[usize],
@@ -346,7 +346,7 @@ impl<'t> Walk<'t, '_> {
                             mark: value_mark,
                             empty_at: Some(yaml_position(key_mark)),
                         };
-                        self.yaml_node(rows, parser, node, next, depth + 1)?;
+                        self.yaml_node(text, parser, node, next, depth + 1)?;
                     } else {
                         skip_yaml(parser, &value)?;
                     }
@@ -354,7 +354,7 @@ impl<'t> Walk<'t, '_> {
                 }
             }
             Event::SequenceStart(..) => {
-                let deeper = self.arrive(candidates, depth, rows.sequence_start(mark));
+                let deeper = self.arrive(candidates, depth, text.sequence_start(mark));
                 let children = self.children(&deeper, depth);
                 // An element is named by its index in decimal with no leading zero, the only form RFC 6901 allows, so a token in any other form names nothing.
                 let mut buffer = NumBuffer::new();
@@ -369,7 +369,7 @@ impl<'t> Walk<'t, '_> {
                             mark: item_mark,
                             empty_at: None,
                         };
-                        self.yaml_node(rows, parser, node, next, depth + 1)?;
+                        self.yaml_node(text, parser, node, next, depth + 1)?;
                     } else {
                         skip_yaml(parser, &item)?;
                     }
@@ -405,42 +405,41 @@ fn yaml_position(mark: Marker) -> Position {
     (line, col.saturating_add(1))
 }
 
-/// A cursor over the lines of a YAML text, moved forward as the events it is asked about are, so finding a line never rescans the text before it.
-struct Rows<'a> {
+/// A YAML text, with a cursor from yaml-rust2's marker offsets, which count characters, to byte offsets.
+///
+/// Markers are asked about in document order, the order the parser reports nodes in, so the cursor only moves forward and the whole walk steps over each character of the text once, however long its lines are.
+struct YamlText<'a> {
     text: &'a str,
-    line: usize,
-    start: usize,
+    byte: usize,
+    chars: usize,
 }
 
-impl Rows<'_> {
-    /// The text of one-based line `line`, up to its line feed.
-    ///
-    /// Lines are asked for in document order, the order the parser reports sequences in, so the cursor never moves back.
-    fn row(&mut self, line: usize) -> &str {
-        while self.line < line
-            && let Some(end) = self.text[self.start..].find('\n')
-        {
-            self.start += end + 1;
-            self.line += 1;
-        }
-        let rest = &self.text[self.start..];
-        rest.find('\n').map_or(rest, |end| &rest[..end])
+impl YamlText<'_> {
+    /// The byte offset of the character `mark` is at.
+    fn byte_at(&mut self, mark: Marker) -> usize {
+        let (bytes, chars) = self.text[self.byte..]
+            .chars()
+            .take(mark.index().saturating_sub(self.chars))
+            .fold((0, 0), |(bytes, chars), char| {
+                (bytes + char.len_utf8(), chars + 1)
+            });
+        self.byte += bytes;
+        self.chars += chars;
+        self.byte
     }
 
     /// Where a block sequence starts: yaml-rust2 marks one at its first dash, except one written at its key's own indentation, which it marks at the first item after the dash.
     fn sequence_start(&mut self, mark: Marker) -> Position {
-        let (line, col) = yaml_position(mark);
-        let row = self.row(mark.line());
-        let at = row
-            .char_indices()
-            .nth(mark.col())
-            .map_or(row.len(), |(index, _)| index);
-        let before = row[..at].trim_end_matches(' ');
-        if before.ends_with('-') && !row[at..].starts_with(['-', '[']) {
-            let dash = before.chars().count();
-            return (line, u32::try_from(dash).unwrap_or(u32::MAX));
+        let at = self.byte_at(mark);
+        let before = self.text[..at].trim_end_matches(' ');
+        if before.ends_with('-') && !self.text[at..].starts_with(['-', '[']) {
+            let dash = mark.col() - (at - before.len());
+            return (
+                yaml_position(mark).0,
+                u32::try_from(dash).unwrap_or(u32::MAX),
+            );
         }
-        (line, col)
+        yaml_position(mark)
     }
 }
 
@@ -798,6 +797,33 @@ s:
                 None,
                 Some((15, 3)),
             ]
+        );
+    }
+
+    #[test]
+    fn sequences_on_one_long_line_are_placed_in_linear_time() {
+        let count = 10_000;
+        let mut yaml = String::from("{paths: {");
+        for index in 0..count {
+            yaml.push_str(&format!(
+                "/p{index}: {{get: {{parameters: [{{name: Origin, in: header}}]}}}}, "
+            ));
+        }
+        yaml.push_str("}}\n");
+        let pointers = (0..count)
+            .map(|index| format!("/paths/~1p{index}/get/parameters/0"))
+            .collect::<Vec<_>>();
+        let started = std::time::Instant::now();
+        let found = positions(&yaml, pointers.iter().map(String::as_str));
+        let elapsed = started.elapsed();
+        assert_eq!(
+            (found[0], found[count - 1], found.iter().flatten().count()),
+            (Some((1, 35)), Some((1, 588_869)), count)
+        );
+        // Linear work takes well under a second here, and rescanning the line for every sequence takes minutes.
+        assert!(
+            elapsed < std::time::Duration::from_secs(20),
+            "took {elapsed:?}"
         );
     }
 
