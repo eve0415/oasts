@@ -162,4 +162,38 @@ describe("respondWith: declared response headers", () => {
       message: /X-Meta/u,
     });
   });
+
+  test("refuses a text with a space or a tab at either end, which Headers would trim", () => {
+    for (const value of [" a", "a ", "\ta", "a\t"]) {
+      assert.throws(() => json(200, { "X-Rate": value }), {
+        name: "TypeError",
+        message: /X-Rate cannot start or end/u,
+      });
+    }
+    assert.equal(json(200, { "X-Rate": "a b\tc" }).headers.get("X-Rate"), "a b\tc");
+  });
+
+  test("refuses a text carrying CR, LF, NUL or a character past U+00FF, which no header byte spells", () => {
+    for (const value of ["a\rb", "a\nb", "a\u0000b", "\u0100", "日本", "\u{1f600}"]) {
+      assert.throws(() => json(200, { "X-Rate": value }), {
+        name: "TypeError",
+        message: /X-Rate must not carry/u,
+      });
+    }
+    assert.equal(json(200, { "X-Rate": "caf\u00e9" }).headers.get("X-Rate"), "caf\u00e9");
+  });
+
+  test("escapes every code unit past ~ in a JSON header, which JSON.parse reads back as it was", () => {
+    const meta = { owner: "日本 caf\u00e9 \u007f \u{1f600}", id: "~" };
+    const text = json(200, { "X-Rate": 1, "X-Meta": meta }).headers.get("X-Meta");
+    assert.equal(text, '{"owner":"\\u65e5\\u672c caf\\u00e9 \\u007f \\ud83d\\ude00","id":"~"}');
+    assert.deepEqual(JSON.parse(text ?? ""), meta);
+  });
+
+  test("reports an undeclared content type before any header it carries", () => {
+    assert.throws(
+      () => respondWith(200, "text/csv", "a", PAYLOADS, undefined, 200, HEADERS, "not an object"),
+      { name: "TypeError", message: /content type text\/csv is not declared/u },
+    );
+  });
 });
