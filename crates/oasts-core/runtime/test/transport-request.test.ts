@@ -13,6 +13,7 @@ import {
   textBody,
   urlencodedBody,
   type ExecutionResult,
+  type MultipartFieldPlan,
   type OperationDescriptor,
   type ParamPlan,
 } from "../transport.ts";
@@ -947,6 +948,150 @@ describe("request serialization and fetch contract", () => {
     await execute(transport, operation({ method: "GET" }), {});
     assert.ok(requests[2]?.signal instanceof AbortSignal);
     assert.equal(requests[2]?.signal.aborted, false);
+  });
+});
+
+// The Content-Disposition lines of the request the plan and input produce, one per part.
+async function dispositions(plan: MultipartFieldPlan, input: unknown): Promise<string[]> {
+  let captured: Request | undefined;
+  const transport = createTransport({
+    fetch: async (request) => {
+      captured = request;
+      return new Response();
+    },
+  });
+  await execute(transport, operation({ method: "POST", body: multipartBody([plan]) }), {
+    body: input,
+  });
+  assert.ok(captured);
+  return (await captured.text())
+    .split("\r\n")
+    .filter((line) => line.startsWith("Content-Disposition:"));
+}
+
+describe("multipart upload filename", () => {
+  const UPLOAD = {
+    name: "file",
+    required: true,
+    repeated: false,
+    wrapper: false,
+    payload: "binary",
+    contentType: { kind: "fixed", value: "application/octet-stream" },
+    filename: true,
+  } as const satisfies MultipartFieldPlan;
+  const WRAPPED_UPLOAD = {
+    ...UPLOAD,
+    wrapper: true,
+  } as const satisfies MultipartFieldPlan;
+  const NOTE = {
+    name: "note",
+    required: true,
+    repeated: false,
+    wrapper: false,
+    payload: "text",
+    contentType: { kind: "fixed", value: "text/plain" },
+    filename: true,
+  } as const satisfies MultipartFieldPlan;
+
+  test("names a bare Blob part blob, so a server files it as an upload", async () => {
+    assert.deepEqual(await dispositions(UPLOAD, { file: new Blob(["bytes"]) }), [
+      'Content-Disposition: form-data; name="file"; filename="blob"',
+    ]);
+  });
+
+  test("names a bare Blob item of a repeated upload blob and keeps a File item's name", async () => {
+    assert.deepEqual(
+      await dispositions(
+        { ...UPLOAD, repeated: true },
+        { file: [new Blob(["a"]), new File(["b"], "b.bin")] },
+      ),
+      [
+        'Content-Disposition: form-data; name="file"; filename="blob"',
+        'Content-Disposition: form-data; name="file"; filename="b.bin"',
+      ],
+    );
+  });
+
+  test("names Uint8Array bytes of an upload blob", async () => {
+    assert.deepEqual(await dispositions(UPLOAD, { file: Uint8Array.of(1, 2) }), [
+      'Content-Disposition: form-data; name="file"; filename="blob"',
+    ]);
+  });
+
+  test("keeps a File's own name", async () => {
+    assert.deepEqual(await dispositions(UPLOAD, { file: new File(["bytes"], "photo.png") }), [
+      'Content-Disposition: form-data; name="file"; filename="photo.png"',
+    ]);
+  });
+
+  test("gives a wrapper's filename precedence over a File's name and over the blob default", async () => {
+    assert.deepEqual(
+      await dispositions(WRAPPED_UPLOAD, {
+        file: {
+          body: new File(["bytes"], "photo.png"),
+          contentType: "application/octet-stream",
+          filename: "wrapped.png",
+        },
+      }),
+      ['Content-Disposition: form-data; name="file"; filename="wrapped.png"'],
+    );
+    assert.deepEqual(
+      await dispositions(WRAPPED_UPLOAD, {
+        file: {
+          body: new Blob(["bytes"]),
+          contentType: "application/octet-stream",
+          filename: "wrapped.bin",
+        },
+      }),
+      ['Content-Disposition: form-data; name="file"; filename="wrapped.bin"'],
+    );
+    assert.deepEqual(
+      await dispositions(WRAPPED_UPLOAD, {
+        file: {
+          body: Uint8Array.of(1),
+          contentType: "application/octet-stream",
+          filename: "wrapped.bin",
+        },
+      }),
+      ['Content-Disposition: form-data; name="file"; filename="wrapped.bin"'],
+    );
+  });
+
+  test("sends no filename for a text payload of a part that may carry one", async () => {
+    assert.deepEqual(await dispositions(NOTE, { note: "hello" }), [
+      'Content-Disposition: form-data; name="note"',
+    ]);
+  });
+
+  test("sends no filename for a string under the text media of a part that also takes bytes, and blob for bytes under its byte media", async () => {
+    const mixed = {
+      name: "attachment",
+      required: true,
+      repeated: false,
+      wrapper: true,
+      payload: "text",
+      payloads: ["text", "binary"],
+      contentType: { kind: "selected", admitted: ["text/plain", "image/png"] },
+      filename: true,
+    } as const satisfies MultipartFieldPlan;
+
+    assert.deepEqual(
+      await dispositions(mixed, { attachment: { body: "hello", contentType: "text/plain" } }),
+      ['Content-Disposition: form-data; name="attachment"'],
+    );
+    assert.deepEqual(
+      await dispositions(mixed, {
+        attachment: { body: new Blob(["png"]), contentType: "image/png" },
+      }),
+      ['Content-Disposition: form-data; name="attachment"; filename="blob"'],
+    );
+  });
+
+  test("sends no filename for an upload of a part that takes none", async () => {
+    assert.deepEqual(
+      await dispositions({ ...UPLOAD, filename: false }, { file: new Blob(["bytes"]) }),
+      ['Content-Disposition: form-data; name="file"'],
+    );
   });
 });
 

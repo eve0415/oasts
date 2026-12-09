@@ -623,7 +623,7 @@ describe("array-modelled multipart/form-data request body", () => {
     );
   });
 
-  test("sends a wrapper's filename and selected media, and no filename for bytes that carry none", async () => {
+  test("sends a wrapper's filename and selected media, and blob for bytes that carry no name", async () => {
     const wrapped: PositionalMultipartPlan = {
       prefix: [
         {
@@ -655,9 +655,19 @@ describe("array-modelled multipart/form-data request body", () => {
     ]);
     assert.equal(
       unnamed.text,
-      '--oxb-e419b368f161c3e0637337d9\r\nContent-Disposition: form-data; name="photo"\r\nContent-Type: image/jpeg\r\n\r\n\u0001\u0002\r\n' +
+      '--oxb-e419b368f161c3e0637337d9\r\nContent-Disposition: form-data; name="photo"; filename="blob"\r\nContent-Type: image/jpeg\r\n\r\n\u0001\u0002\r\n' +
         '--oxb-e419b368f161c3e0637337d9\r\nContent-Disposition: form-data; name="note"\r\nContent-Type: text/plain\r\n\r\nn\r\n--oxb-e419b368f161c3e0637337d9--',
     );
+    const blobbed = await sent(body, [
+      { photo: { body: new Blob(["ab"]), contentType: "image/jpeg" } },
+      { note: "n" },
+    ]);
+    assert.match(blobbed.text, /name="photo"; filename="blob"\r\n/u);
+    const file = await sent(body, [
+      { photo: { body: new File(["ab"], "p.jpg"), contentType: "image/jpeg" } },
+      { note: "n" },
+    ]);
+    assert.match(file.text, /name="photo"; filename="p\.jpg"\r\n/u);
     assert.equal(
       await encodeFailure(body, [
         { photo: { body: Uint8Array.of(1), contentType: "image/png", filename: 7 } },

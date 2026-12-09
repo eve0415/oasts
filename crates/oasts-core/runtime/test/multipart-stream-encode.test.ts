@@ -649,6 +649,13 @@ describe("a streamed multipart/form-data request body", () => {
     );
   });
 
+  test("names a bare Blob file part `blob`", async () => {
+    assert.equal(
+      await sentText(FILE_PART, [{ file: new Blob(["PNG"]) }]),
+      '--frame\r\nContent-Disposition: form-data; name="file"; filename="blob"\r\nContent-Type: image/png\r\n\r\nPNG\r\n--frame--',
+    );
+  });
+
   test("matches the buffered encoder of array-modelled form data, part for part", async () => {
     const parts = [{ note: "a" }, { note: "b" }];
     const buffered = await positionalMultipartBody(
