@@ -186,13 +186,11 @@ impl<'t> Walk<'t, '_> {
     fn children(&self, deeper: &[usize], depth: usize) -> Children<'t> {
         let tokens = self.tokens;
         let mut children = Children::new();
-        for &index in deeper {
-            if let Some(token) = tokens[index]
-                .as_deref()
-                .and_then(|tokens| tokens.get(depth))
-            {
-                children.entry(token.as_ref()).or_default().push(index);
-            }
+        let named = deeper
+            .iter()
+            .filter_map(|&index| Some((tokens[index].as_deref()?.get(depth)?, index)));
+        for (token, index) in named {
+            children.entry(token.as_ref()).or_default().push(index);
         }
         children
     }
