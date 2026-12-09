@@ -518,8 +518,15 @@ fn unwritten_header_reason(
     }
 }
 
-/// The response headers a resolver supplies, index-aligned with the operation's responses, and the codecs their JSON values go through; empty without allocating when no response declares a header.
-/// A required header left out gets `OASTS6211`, because the client still requires it.
+/// A declared response header the kernel never writes, and why (`unwritten_header_reason`).
+struct UnwrittenHeader<'op> {
+    status: &'op ResponseStatus,
+    name: &'op str,
+    header: &'op crate::ir::ResponseHeader,
+    reason: &'static str,
+}
+
+/// The response headers of an operation as a resolver supplies them: the ones written, index-aligned with the operation's responses, the codecs their JSON values go through, and the ones left out; all empty without allocating when no response declares a header.
 /// Left out are a name that is not an HTTP field name token (RFC 9110 §5.6.2), which `Headers` refuses, Content-Encoding, Content-Length and Transfer-Encoding, whose framing the kernel owns, and a schema-style header whose schema admits no value but `null`; a JSON `content` header's `null` is the JSON text the client parses back.
 fn response_headers<'op>(
     model: &EmissionModel<'_>,
@@ -529,96 +536,115 @@ fn response_headers<'op>(
 ) -> (
     Vec<Vec<HandlerResponseHeader<'op>>>,
     Vec<PlannedCodec>,
-    Vec<Diagnostic>,
+    Vec<UnwrittenHeader<'op>>,
 ) {
     let mut codecs = Vec::new();
-    let mut diagnostics = Vec::new();
+    let mut unwritten = Vec::new();
     if operation
         .responses
         .iter()
         .all(|response| response.headers.is_empty())
     {
-        return (Vec::new(), codecs, diagnostics);
+        return (Vec::new(), codecs, unwritten);
     }
-    let facts = model.transform_facts();
-    let bigint = |schema: &SchemaNode| facts.reaches_kind(schema, TransformKind::IntegerBigInt);
     let planned = operation
         .responses
         .iter()
         .map(|response| {
-            response
-                .headers
-                .iter()
-                .filter(|(name, header)| {
-                    let Some(reason) = unwritten_header_reason(name, header, projector) else {
-                        return true;
-                    };
-                    if header.required {
-                        diagnostics.push(warning_diagnostic(
-                            CODE_UNWRITABLE_REQUIRED_HEADER,
-                            format!(
-                                "response '{}' requires header '{name}', which the handler never writes because {reason}, so a client validating responses refuses every response the handler returns under it; the handler is still emitted",
-                                response_status_key(&response.status)
-                            ),
-                            &header.source,
-                        ));
-                    }
-                    false
-                })
-                .map(|(name, header)| {
-                    let schema = &header.schema;
-                    let mut codec = None;
-                    let value = if crate::client_model::response_header_is_opaque_string(header) {
-                        HeaderValue::Text
-                    } else if header.content_media_type.is_some() {
-                        if facts.enabled() && bigint(schema) {
-                            let name = format!("{stem}ResponseHeader{}", codecs.len());
-                            codecs.push(PlannedCodec {
-                                name: name.clone(),
-                                schema: schema.clone(),
-                                source: header.source.clone(),
-                            });
-                            codec = Some(name);
-                        }
-                        HeaderValue::Json(schema)
-                    } else {
-                        let items = projector.header_list_item_schema(schema);
-                        let nullable = |schema| {
-                            if projector.admits_null(schema) {
-                                Nullable::Admitted
-                            } else {
-                                Nullable::Excluded
-                            }
-                        };
-                        match items {
-                            Some(items) if !projector.may_admit_collection(items) => {
-                                HeaderValue::List(
-                                    schema,
-                                    part_header_axis(model, schema),
-                                    nullable(items),
-                                )
-                            }
-                            None if !projector.may_admit_collection(schema) => {
-                                HeaderValue::Scalar(
-                                    schema,
-                                    part_header_axis(model, schema),
-                                    nullable(schema),
-                                )
-                            }
-                            _ => HeaderValue::Text,
-                        }
-                    };
-                    HandlerResponseHeader {
+            let mut written = Vec::new();
+            for (name, header) in &response.headers {
+                match unwritten_header_reason(name, header, projector) {
+                    Some(reason) => unwritten.push(UnwrittenHeader {
+                        status: &response.status,
                         name,
-                        required: header.required,
-                        value,
-                        codec,
-                    }
-                })
-                .collect()
+                        header,
+                        reason,
+                    }),
+                    None => written.push(plan_response_header(
+                        model,
+                        projector,
+                        stem,
+                        &mut codecs,
+                        name,
+                        header,
+                    )),
+                }
+            }
+            written
         })
         .collect();
-    (planned, codecs, diagnostics)
+    (planned, codecs, unwritten)
+}
+
+/// How the resolver supplies one written response header, typed by the way the client reads it back; a JSON header an int64 reaches under the bigint representation adds its codec to `codecs`.
+fn plan_response_header<'op>(
+    model: &EmissionModel<'_>,
+    projector: &PrimitiveDomainProjector<'_>,
+    stem: &str,
+    codecs: &mut Vec<PlannedCodec>,
+    name: &'op str,
+    header: &'op crate::ir::ResponseHeader,
+) -> HandlerResponseHeader<'op> {
+    let schema = &header.schema;
+    let mut codec = None;
+    let value = if crate::client_model::response_header_is_opaque_string(header) {
+        HeaderValue::Text
+    } else if header.content_media_type.is_some() {
+        let facts = model.transform_facts();
+        if facts.enabled() && facts.reaches_kind(schema, TransformKind::IntegerBigInt) {
+            let name = format!("{stem}ResponseHeader{}", codecs.len());
+            codecs.push(PlannedCodec {
+                name: name.clone(),
+                schema: schema.clone(),
+                source: header.source.clone(),
+            });
+            codec = Some(name);
+        }
+        HeaderValue::Json(schema)
+    } else {
+        let nullable = |schema| {
+            if projector.admits_null(schema) {
+                Nullable::Admitted
+            } else {
+                Nullable::Excluded
+            }
+        };
+        match projector.header_list_item_schema(schema) {
+            Some(items) if !projector.may_admit_collection(items) => {
+                HeaderValue::List(schema, part_header_axis(model, schema), nullable(items))
+            }
+            None if !projector.may_admit_collection(schema) => {
+                HeaderValue::Scalar(schema, part_header_axis(model, schema), nullable(schema))
+            }
+            _ => HeaderValue::Text,
+        }
+    };
+    HandlerResponseHeader {
+        name,
+        required: header.required,
+        value,
+        codec,
+    }
+}
+
+/// `OASTS6211` for each required header left out, because the client still requires it; an optional one left out costs nothing.
+fn unwritten_header_diagnostics(unwritten: &[UnwrittenHeader<'_>]) -> Vec<Diagnostic> {
+    unwritten
+        .iter()
+        .filter(|unwritten| unwritten.header.required)
+        .map(|unwritten| {
+            warning_diagnostic(
+                CODE_UNWRITABLE_REQUIRED_HEADER,
+                format!(
+                    "response '{}' requires header '{}', which the handler never writes because {}, so a client validating responses refuses every response the handler returns under it; the handler is still emitted",
+                    response_status_key(unwritten.status),
+                    unwritten.name,
+                    unwritten.reason
+                ),
+                &unwritten.header.source,
+            )
+        })
+        .collect()
 }
 
 /// The `; headers: { … }` member a response's arms carry, required when some header is, or nothing when the response has no header to supply.
@@ -1206,7 +1232,7 @@ fn emit_operation(
             return;
         }
     }
-    let (response_headers, header_codecs, header_diagnostics) =
+    let (response_headers, header_codecs, unwritten_headers) =
         response_headers(model, operation, projector, &stem);
     if !header_codecs.is_empty() {
         let renderer = factory.worker();
@@ -1231,7 +1257,9 @@ fn emit_operation(
             return;
         }
     }
-    emission.diagnostics.extend(header_diagnostics);
+    emission
+        .diagnostics
+        .extend(unwritten_header_diagnostics(&unwritten_headers));
     let has_response_headers = response_headers.iter().any(|headers| !headers.is_empty());
     let request_codecs = projected_body
         .as_ref()
