@@ -372,7 +372,7 @@ Repeat step 2 whenever you intend to take a new version of the document: the pin
 
 ### Pinning
 
-`integrity` maps each retrievable URI to the digest of the bytes it must serve, written as `sha256:` and 64 lowercase hex digits — the same rendering as the `Source digest` in every emitted file. There is no unpinned mode, and the two ways it can fail are different situations:
+`integrity` maps each retrievable URI to the digest of the document it must serve, taken after a gzip `Content-Encoding` is decoded, written as `sha256:` and 64 lowercase hex digits — the same rendering as the `Source digest` in every emitted file. There is no unpinned mode, and the two ways it can fail are different situations:
 
 - **`OASTS2022` — not pinned.** The document was retrieved, hashed, and refused, and the message hands you the entry to record. This is the setup step above, and it is the only place the digest comes from.
 - **`OASTS2023` — pinned, but something else was served.** The bytes at that URI are not the bytes you recorded. Either the document moved on without you, or the response was not the one you pinned. The message prints both digests. This one is worth looking into rather than pasting over.
