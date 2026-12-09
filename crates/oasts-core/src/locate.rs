@@ -7,9 +7,12 @@
 //! Lines and columns are 1-based, and a column counts Unicode scalar values.
 //! A pointer that names nothing in the text, or one that passes through a YAML alias, gets no position.
 
+use core::fmt::NumBuffer;
+
 use std::borrow::Cow;
 use std::path::PathBuf;
 
+use foldhash::{HashMap, HashMapExt};
 use sha2::{Digest, Sha256};
 use yaml_rust2::parser::{Event, Parser};
 use yaml_rust2::scanner::{Marker, ScanError, TScalarStyle};
@@ -155,45 +158,43 @@ fn pointer_tokens(pointer: &str) -> Option<Vec<Cow<'_, str>>> {
     )
 }
 
-/// Whether `token` is the array index `index` as RFC 6901 spells it, with no leading zero.
-fn names_index(token: &str, index: usize) -> bool {
-    (token == "0" || !token.starts_with('0')) && token.parse::<usize>() == Ok(index)
-}
-
 struct Walk<'t, 'p> {
     tokens: &'t [Option<Vec<Cow<'p, str>>>],
     found: Vec<Option<Position>>,
 }
 
-impl Walk<'_, '_> {
+/// The candidates that go below one container, keyed by the token that names their next step, so each member or element finds its own in one lookup however many pointers pass through.
+type Children<'t> = HashMap<&'t str, Vec<usize>>;
+
+impl<'t> Walk<'t, '_> {
     /// Records `position` for the candidates that end at `depth` and returns the ones that go deeper.
+    ///
+    /// Candidates are only ever pointers whose tokens parsed.
     fn arrive(&mut self, candidates: &[usize], depth: usize, position: Position) -> Vec<usize> {
         let mut deeper = Vec::new();
         for &index in candidates {
-            match self.tokens[index].as_deref() {
-                Some(tokens) if tokens.len() == depth => self.found[index] = Some(position),
-                Some(_) => deeper.push(index),
-                None => {}
+            if self.tokens[index].as_deref().map_or(0, <[_]>::len) == depth {
+                self.found[index] = Some(position);
+            } else {
+                deeper.push(index);
             }
         }
         deeper
     }
 
-    /// The candidates whose token at `depth` matches the member or element `step` names.
-    fn step(&self, candidates: &[usize], depth: usize, step: Step<'_>) -> Vec<usize> {
-        candidates
-            .iter()
-            .copied()
-            .filter(|&index| {
-                self.tokens[index]
-                    .as_deref()
-                    .and_then(|tokens| tokens.get(depth))
-                    .is_some_and(|token| match step {
-                        Step::Key(key) => &**token == key,
-                        Step::Index(position) => names_index(token, position),
-                    })
-            })
-            .collect()
+    /// Groups the candidates that go below a container by their token at `depth`.
+    fn children(&self, deeper: &[usize], depth: usize) -> Children<'t> {
+        let tokens = self.tokens;
+        let mut children = Children::new();
+        for &index in deeper {
+            if let Some(token) = tokens[index]
+                .as_deref()
+                .and_then(|tokens| tokens.get(depth))
+            {
+                children.entry(token.as_ref()).or_default().push(index);
+            }
+        }
+        children
     }
 
     fn json(&mut self, text: &str, candidates: &[usize]) -> Option<()> {
@@ -203,6 +204,8 @@ impl Walk<'_, '_> {
             at: 0,
             line: 1,
             line_start: 0,
+            counted_to: 0,
+            counted: 0,
         };
         self.json_value(&mut scanner, candidates, 0)
     }
@@ -218,6 +221,7 @@ impl Walk<'_, '_> {
         if deeper.is_empty() {
             return scanner.skip_value();
         }
+        let children = self.children(&deeper, depth);
         match scanner.peek()? {
             b'{' => {
                 scanner.at += 1;
@@ -231,12 +235,11 @@ impl Walk<'_, '_> {
                     let key = scanner.key()?;
                     scanner.whitespace();
                     scanner.expect(b':')?;
-                    let next = self.step(&deeper, depth, Step::Key(&key));
-                    if next.is_empty() {
+                    if let Some(next) = children.get(&*key) {
+                        self.json_value(scanner, next, depth + 1)?;
+                    } else {
                         scanner.whitespace();
                         scanner.skip_value()?;
-                    } else {
-                        self.json_value(scanner, &next, depth + 1)?;
                     }
                     scanner.whitespace();
                     match scanner.peek()? {
@@ -256,13 +259,14 @@ impl Walk<'_, '_> {
                     scanner.at += 1;
                     return Some(());
                 }
-                for index in 0.. {
-                    let next = self.step(&deeper, depth, Step::Index(index));
-                    if next.is_empty() {
+                let mut buffer = NumBuffer::new();
+                let mut index = 0_usize;
+                loop {
+                    if let Some(next) = children.get(index.format_into(&mut buffer)) {
+                        self.json_value(scanner, next, depth + 1)?;
+                    } else {
                         scanner.whitespace();
                         scanner.skip_value()?;
-                    } else {
-                        self.json_value(scanner, &next, depth + 1)?;
                     }
                     scanner.whitespace();
                     match scanner.peek()? {
@@ -273,8 +277,8 @@ impl Walk<'_, '_> {
                         }
                         _ => return None,
                     }
+                    index += 1;
                 }
-                None
             }
             _ => scanner.skip_value(),
         }
@@ -293,7 +297,12 @@ impl Walk<'_, '_> {
                         mark,
                         empty_at: None,
                     };
-                    return self.yaml_node(text, &mut parser, node, candidates, 0);
+                    let mut rows = Rows {
+                        text,
+                        line: 1,
+                        start: 0,
+                    };
+                    return self.yaml_node(&mut rows, &mut parser, node, candidates, 0);
                 }
             }
         }
@@ -301,7 +310,7 @@ impl Walk<'_, '_> {
 
     fn yaml_node(
         &mut self,
-        text: &str,
+        rows: &mut Rows<'_>,
         parser: &mut Parser<std::str::Chars<'_>>,
         node: YamlNode,
         candidates: &[usize],
@@ -322,48 +331,49 @@ impl Walk<'_, '_> {
                     mark
                 };
                 let deeper = self.arrive(candidates, depth, yaml_position(start));
+                let children = self.children(&deeper, depth);
                 loop {
                     let next = match &key {
                         Event::MappingEnd => return Ok(()),
-                        Event::Scalar(name, ..) => {
-                            self.step(&deeper, depth, Step::Key(name.as_str()))
-                        }
+                        Event::Scalar(name, ..) => children.get(name.as_str()),
                         other => {
                             skip_yaml(parser, other)?;
-                            Vec::new()
+                            None
                         }
                     };
                     let (value, value_mark) = parser.next_token()?;
-                    if next.is_empty() {
-                        skip_yaml(parser, &value)?;
-                    } else {
+                    if let Some(next) = next {
                         let node = YamlNode {
                             event: value,
                             mark: value_mark,
                             empty_at: Some(yaml_position(key_mark)),
                         };
-                        self.yaml_node(text, parser, node, &next, depth + 1)?;
+                        self.yaml_node(rows, parser, node, next, depth + 1)?;
+                    } else {
+                        skip_yaml(parser, &value)?;
                     }
                     (key, key_mark) = parser.next_token()?;
                 }
             }
             Event::SequenceStart(..) => {
-                let deeper = self.arrive(candidates, depth, sequence_start(text, mark));
-                for index in 0.. {
+                let deeper = self.arrive(candidates, depth, rows.sequence_start(mark));
+                let children = self.children(&deeper, depth);
+                // An element is named by its index in decimal with no leading zero, the only form RFC 6901 allows, so a token in any other form names nothing.
+                let mut buffer = NumBuffer::new();
+                for index in 0_usize.. {
                     let (item, item_mark) = parser.next_token()?;
                     if item == Event::SequenceEnd {
                         break;
                     }
-                    let next = self.step(&deeper, depth, Step::Index(index));
-                    if next.is_empty() {
-                        skip_yaml(parser, &item)?;
-                    } else {
+                    if let Some(next) = children.get(index.format_into(&mut buffer)) {
                         let node = YamlNode {
                             event: item,
                             mark: item_mark,
                             empty_at: None,
                         };
-                        self.yaml_node(text, parser, node, &next, depth + 1)?;
+                        self.yaml_node(rows, parser, node, next, depth + 1)?;
+                    } else {
+                        skip_yaml(parser, &item)?;
                     }
                 }
                 Ok(())
@@ -390,12 +400,6 @@ struct YamlNode {
     empty_at: Option<Position>,
 }
 
-#[derive(Clone, Copy)]
-enum Step<'a> {
-    Key(&'a str),
-    Index(usize),
-}
-
 /// A yaml-rust2 marker as a one-based position: its lines count from 1 and its columns from 0, both in characters.
 fn yaml_position(mark: Marker) -> Position {
     let line = u32::try_from(mark.line()).unwrap_or(u32::MAX);
@@ -403,23 +407,43 @@ fn yaml_position(mark: Marker) -> Position {
     (line, col.saturating_add(1))
 }
 
-/// Where a block sequence starts: yaml-rust2 marks one at its first dash, except one written at its key's own indentation, which it marks at the first item after the dash.
-fn sequence_start(text: &str, mark: Marker) -> Position {
-    let (line, col) = yaml_position(mark);
-    let row = text
-        .lines()
-        .nth(mark.line().saturating_sub(1))
-        .unwrap_or_default();
-    let at = row
-        .char_indices()
-        .nth(mark.col())
-        .map_or(row.len(), |(index, _)| index);
-    let before = row[..at].trim_end_matches(' ');
-    if before.ends_with('-') && !row[at..].starts_with(['-', '[']) {
-        let dash = before.chars().count();
-        return (line, u32::try_from(dash).unwrap_or(u32::MAX));
+/// A cursor over the lines of a YAML text, moved forward as the events it is asked about are, so finding a line never rescans the text before it.
+struct Rows<'a> {
+    text: &'a str,
+    line: usize,
+    start: usize,
+}
+
+impl Rows<'_> {
+    /// The text of one-based line `line`, up to its line feed.
+    ///
+    /// Lines are asked for in document order, the order the parser reports sequences in, so the cursor never moves back.
+    fn row(&mut self, line: usize) -> &str {
+        while self.line < line
+            && let Some(end) = self.text[self.start..].find('\n')
+        {
+            self.start += end + 1;
+            self.line += 1;
+        }
+        let rest = &self.text[self.start..];
+        rest.find('\n').map_or(rest, |end| &rest[..end])
     }
-    (line, col)
+
+    /// Where a block sequence starts: yaml-rust2 marks one at its first dash, except one written at its key's own indentation, which it marks at the first item after the dash.
+    fn sequence_start(&mut self, mark: Marker) -> Position {
+        let (line, col) = yaml_position(mark);
+        let row = self.row(mark.line());
+        let at = row
+            .char_indices()
+            .nth(mark.col())
+            .map_or(row.len(), |(index, _)| index);
+        let before = row[..at].trim_end_matches(' ');
+        if before.ends_with('-') && !row[at..].starts_with(['-', '[']) {
+            let dash = before.chars().count();
+            return (line, u32::try_from(dash).unwrap_or(u32::MAX));
+        }
+        (line, col)
+    }
 }
 
 /// Consumes the rest of the node `event` opened.
@@ -445,6 +469,9 @@ struct JsonScanner<'a> {
     at: usize,
     line: u32,
     line_start: usize,
+    /// The byte offset in the current line up to which `counted` characters have been counted, so a long line such as a minified document's only one is counted once rather than from its start at every node.
+    counted_to: usize,
+    counted: usize,
 }
 
 impl<'a> JsonScanner<'a> {
@@ -474,14 +501,21 @@ impl<'a> JsonScanner<'a> {
         }
     }
 
-    fn position(&self) -> Position {
-        let col = self
+    fn position(&mut self) -> Position {
+        if self.counted_to < self.line_start {
+            self.counted_to = self.line_start;
+            self.counted = 0;
+        }
+        self.counted += self
             .text
-            .get(self.line_start..self.at)
-            .map_or(0, |line| line.chars().count());
+            .get(self.counted_to..self.at)
+            .map_or(0, |run| run.chars().count());
+        self.counted_to = self.at;
         (
             self.line,
-            u32::try_from(col).unwrap_or(u32::MAX).saturating_add(1),
+            u32::try_from(self.counted)
+                .unwrap_or(u32::MAX)
+                .saturating_add(1),
         )
     }
 
@@ -685,6 +719,7 @@ paths:
             ]
         );
         assert_eq!(resolve("\"text\"", &["", "/0"]), [Some((1, 1)), None]);
+        assert_eq!(resolve("{\"a\": 1}", &["/a/0"]), [None]);
         // yaml-rust2 refuses a tab after a colon, which JSON allows.
         assert_eq!(resolve("{\"a\":\t1}", &["/a"]), [Some((1, 7))]);
     }
