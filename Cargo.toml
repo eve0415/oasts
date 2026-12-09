@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/oasts-core", "crates/oasts", "crates/oasts-fetch", "crates/oasts-napi", "crates/oasts-wasm", "crates/oasts-gen", "crates/oasts-bench"]
 
 [workspace.package]
-version = "0.0.8"
+version = "0.0.9"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
