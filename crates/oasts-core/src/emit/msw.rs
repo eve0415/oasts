@@ -509,10 +509,7 @@ fn unwritten_header_reason(
 ) -> Option<&'static str> {
     if name.is_empty() || !name.bytes().all(crate::media::is_tchar) {
         Some("its name is not an HTTP field name token (RFC 9110 §5.6.2)")
-    } else if ["content-encoding", "content-length", "transfer-encoding"]
-        .iter()
-        .any(|framing| name.eq_ignore_ascii_case(framing))
-    {
+    } else if crate::headers::mocked_response_framing_header_name(name) {
         Some("it frames the response body, which the kernel and Fetch write themselves")
     } else if header.content_media_type.is_none() && !projector.admits_non_null(&header.schema) {
         Some("its schema admits no value but null, which no header text reads as")
