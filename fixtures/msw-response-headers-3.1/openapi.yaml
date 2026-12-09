@@ -1,0 +1,117 @@
+openapi: 3.1.0
+info:
+  title: MSW response headers
+  version: '1'
+# Each response header kind a handler's resolver supplies, read back by the generated client with response validation on: a scalar and a list the client reads by their text grammar, an int64 under the bigint representation, a date-time under the date representation, raw text, and JSON content whose int64 goes through the handler's codec.
+servers:
+  - url: https://headers.example.test
+paths:
+  /reports/{id}:
+    get:
+      operationId: getReport
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The report.
+          headers:
+            X-Rate-Limit:
+              required: true
+              schema:
+                type: integer
+                minimum: 0
+            X-Next:
+              schema:
+                type:
+                  - string
+                  - 'null'
+            X-Tags:
+              schema:
+                type: array
+                items:
+                  type: string
+                  minLength: 1
+            X-Total:
+              schema:
+                type: integer
+                format: int64
+            X-Generated-At:
+              schema:
+                type: string
+                format: date-time
+            X-Signature:
+              content:
+                text/plain:
+                  schema:
+                    type: string
+            X-Meta:
+              content:
+                application/json:
+                  schema:
+                    $ref: '#/components/schemas/Meta'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Report'
+        4XX:
+          description: A client error.
+          headers:
+            X-Reason:
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+    delete:
+      operationId: deleteReport
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '204':
+          description: The report was deleted.
+          headers:
+            X-Request-Id:
+              required: true
+              schema:
+                type: string
+  /health:
+    get:
+      operationId: getHealth
+      responses:
+        '204':
+          description: The service is up.
+components:
+  schemas:
+    Report:
+      type: object
+      required:
+        - id
+      properties:
+        id:
+          type: string
+    Meta:
+      type: object
+      required:
+        - revision
+      properties:
+        revision:
+          type: integer
+          format: int64
+        owner:
+          type: string
+    Problem:
+      type: object
+      required:
+        - title
+      properties:
+        title:
+          type: string
