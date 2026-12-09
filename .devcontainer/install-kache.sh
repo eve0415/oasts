@@ -5,11 +5,11 @@ bin_dir=$(dirname "${RUSTC_WRAPPER:?set by containerEnv in devcontainer.json}")
 runtime_dir=${KACHE_RUNTIME_DIR:?set by containerEnv in devcontainer.json}
 cache_dir=${KACHE_CACHE_DIR:?set by containerEnv in devcontainer.json}
 
-version=2.4.0
+version=2.5.1
 arch=$(uname -m)
 case "$arch" in
-  aarch64) sha256=061e02232ba1b5f64a0bb3b8e1cdb97cd2dff12932a1522666e32671f8182aae ;;
-  x86_64) sha256=6dc5feb2fdcc982538869bc0d0f63ad0da2c8f1a2c22649e7707ff4eb4dbaab7 ;;
+  aarch64) sha256=183f6c69006fe37741bd0c2deb56747815349f7760695262dbca71b1bb83de93 ;;
+  x86_64) sha256=af8c4f205bde66cf650efd35d9d912f9d631e3a19cbe410850600186cb9d00f1 ;;
   *)
     echo "install-kache: no kache release for $arch" >&2
     exit 1
