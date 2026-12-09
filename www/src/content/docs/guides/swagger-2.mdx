@@ -180,9 +180,9 @@ The schema is copied to every media type, except where a media type could not ca
 
 ```text
 warning[OASTS2321]: Swagger 2.0 response media 'application/xml' is XML, which Oasts does not support; it is omitted and the operation keeps its other media
-  --> workspace/openapi.yaml:1:1 /paths/~1pets/get/produces/1
+  --> workspace/openapi.yaml:11:11 /paths/~1pets/get/produces/1
 warning[OASTS2322]: Swagger 2.0 response media 'text/plain' cannot carry the shared schema; it is typed as a string
-  --> workspace/openapi.yaml:1:1 /paths/~1pets/get/produces/2
+  --> workspace/openapi.yaml:12:11 /paths/~1pets/get/produces/2
 ```
 
 ```ts title="generated/client/operations/listpets.ts"

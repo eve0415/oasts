@@ -9,16 +9,18 @@ Every message oasts prints carries a stable code, a severity, and a pointer into
 
 ```text
 error[OASTS0262]: filters.paths.include pattern '/^\/pets/' matches no operation; a regex pattern must match the whole subject, so add `.*` to match a prefix or a substring
-  --> /home/you/project/oasts.yaml:1:1 /filters/paths/include/0
+  --> /home/you/project/oasts.yaml /filters/paths/include/0
 ```
 
 ```text
 warning[OASTS5204]: response key '200' is statically bodyless but declares media 'text/event-stream'
-  --> workspace/openapi.yaml:1:1 /paths/~1probe/head/responses/200/content/text~1event-stream
+  --> workspace/openapi.yaml:14:15 /paths/~1probe/head/responses/200/content/text~1event-stream
 ```
 
 The message is one line however long it runs — nothing wraps it.
 The trailing path is a **JSON Pointer** into the document or config file: the exact node the diagnostic is about, with `/` in a key escaped as `~1`.
+In a document, the `line:column` after the source name is where that node starts in the file: the start of a member's value rather than its key, or the first key of a block mapping, with the column counted in characters from 1.
+No position is printed where none can be found: for a config pointer, a document retrieved by URL, or a pointer naming something the file does not contain, such as a missing field.
 
 The two source names are not the same kind of thing.
 A config diagnostic names the config file by its normalized absolute path, because that is what oasts resolved it to before reading it.

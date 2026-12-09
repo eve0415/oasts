@@ -13,6 +13,7 @@ use crate::diag::{Diagnostic, DiagnosticSink};
 use crate::emit::{GeneratedFile, emit_artifacts};
 use crate::inputs::InputRecorder;
 use crate::loader::{DocumentGraph, load_graph_with_host};
+use crate::locate::Locator;
 use crate::parse::parse;
 use crate::semantic::analyze;
 use crate::source::{FetcherHandle, MemorySource, SourceHandle};
@@ -47,14 +48,17 @@ pub fn compile_from(
     inputs: &mut InputRecorder,
     sink: &mut DiagnosticSink,
 ) -> Option<Vec<GeneratedFile>> {
+    let start = sink.len();
     // The loader records each document as it opens it, so a load that fails part way still reports
     // what it had reached and the path it choked on.
-    let graph = load_graph_with_host(config, source, fetcher, inputs, sink)?;
+    let graph = load_graph_with_host(config, source.clone(), fetcher, inputs, sink)?;
     // Every later stage reads a converted Swagger 2.0 document as its OpenAPI 3.0 tree, so what they report is moved back to the node the user wrote. The load's own diagnostics are already there.
     let loaded = sink.len();
     let origins = graph.origin_pointers();
-    let files = compile_graph(graph, config, should_emit, inputs, sink);
+    let (files, locator) = compile_graph(graph, config, should_emit, inputs, sink);
     sink.translate_since(loaded, &origins);
+    // Positioned last, so each diagnostic is found at the pointer it is shown with.
+    locator.locate(&source, sink.since_mut(start));
     files
 }
 
@@ -64,19 +68,22 @@ fn compile_graph(
     should_emit: bool,
     inputs: &mut InputRecorder,
     sink: &mut DiagnosticSink,
-) -> Option<Vec<GeneratedFile>> {
-    let ir = parse(&graph, sink)?;
+) -> (Option<Vec<GeneratedFile>>, Locator) {
+    let Some(ir) = parse(&graph, sink) else {
+        return (None, graph.into_locator());
+    };
     // Filtering and pruning run before analysis so name allocation, collision detection and path
     // registration see only survivors, and a filter diagnostic short-circuits here rather than
     // cascading into downstream naming errors.
     let ir = crate::filter::apply(ir, config.filters.as_ref(), &config.config_path, sink);
     if sink.has_errors() {
-        return None;
+        return (None, graph.into_locator());
     }
-    // Parsing owns every downstream value in the IR. Keep only the source digest inputs so the
-    // JSON document tree is released before analysis or emitted-file buffers can overlap with it.
+    // Parsing owns every downstream value in the IR. Keep only the source digest inputs, and where
+    // to read each document again, so the JSON document tree is released before analysis or
+    // emitted-file buffers can overlap with it.
     let source_tuples = graph.source_tuples();
-    drop(graph);
+    let locator = graph.into_locator();
     let analyzed = analyze(ir, config, sink);
     let client_model = config
         .artifacts
@@ -84,7 +91,7 @@ fn compile_graph(
         .enabled
         .then(|| build_client_model(&analyzed, config, sink));
     if sink.has_errors() {
-        return None;
+        return (None, locator);
     }
     let files = emit_artifacts(
         &analyzed,
@@ -95,9 +102,9 @@ fn compile_graph(
         sink,
     );
     if sink.has_errors() {
-        return None;
+        return (None, locator);
     }
-    should_emit.then_some(files)
+    (should_emit.then_some(files), locator)
 }
 
 /// One in-memory compilation: the files, and every diagnostic the run produced.
@@ -838,7 +845,7 @@ components:
         );
         let rendered = crate::diag::render_to_string(sink.into_sorted_vec());
         assert!(rendered.contains(&format!(
-            "  --> {}:1:1 /naming/overrides/schemas/Missing\n",
+            "  --> {} /naming/overrides/schemas/Missing\n",
             config.config_path.display()
         )));
         assert!(!rendered.contains("<config>"));
@@ -2668,6 +2675,298 @@ components:
                 ("OASTS4204", crate::diag::Severity::Warning, pointer.clone()),
                 ("OASTS4208", crate::diag::Severity::Error, pointer)
             ]
+        );
+    }
+
+    /// Compiles the documents `files` with the client artifact on, entry `files[0]`, and returns every diagnostic.
+    fn client_diagnostics(files: &[(&str, &str)]) -> Vec<Diagnostic> {
+        let temp = tempfile::tempdir().expect("tempdir");
+        for (name, text) in files {
+            fs::write(temp.path().join(name), text).expect("document");
+        }
+        let raw = json!({
+            "schemaVersion": 1,
+            "input": { "path": files[0].0 },
+            "output": "generated",
+            "validation": { "engine": "off", "unchecked": "allow" },
+            "artifacts": { "client": { "enabled": true } }
+        });
+        let config = load_single_from_json(
+            &temp.path().join("oasts.json"),
+            &serde_json::to_vec(&raw).expect("config JSON"),
+        )
+        .expect("resolved config");
+        let mut sink = DiagnosticSink::new();
+        compile(
+            &config,
+            FetcherHandle::None,
+            false,
+            &mut InputRecorder::off(),
+            &mut sink,
+        );
+        sink.into_sorted_vec()
+    }
+
+    /// A diagnostic's code, source, pointer, line and column.
+    type Placed<'a> = (
+        &'a str,
+        Option<&'a str>,
+        Option<&'a str>,
+        Option<u32>,
+        Option<u32>,
+    );
+
+    /// The code, source, pointer and position of every diagnostic.
+    fn placed(diagnostics: &[Diagnostic]) -> Vec<Placed<'_>> {
+        diagnostics
+            .iter()
+            .map(|diagnostic| {
+                (
+                    diagnostic.code,
+                    diagnostic.source_id.as_deref(),
+                    diagnostic.json_pointer.as_deref(),
+                    diagnostic.line,
+                    diagnostic.col,
+                )
+            })
+            .collect()
+    }
+
+    const ORIGIN_YAML: &str = "\
+openapi: 3.1.0
+info:
+  title: t
+  version: '1'
+paths:
+  /api/v1/users/me:
+    get:
+      operationId: me
+      parameters:
+        - name: Origin
+          in: header
+          schema:
+            type: string
+      responses:
+        '204':
+          description: ok
+";
+
+    #[test]
+    fn a_dropped_forbidden_header_is_reported_where_the_parameter_is_written() {
+        let diagnostics = client_diagnostics(&[("openapi.yaml", ORIGIN_YAML)]);
+        assert_eq!(
+            placed(&diagnostics),
+            [(
+                "OASTS5001",
+                Some("workspace/openapi.yaml"),
+                Some("/paths/~1api~1v1~1users~1me/get/parameters/0"),
+                Some(10),
+                Some(11),
+            )]
+        );
+        assert!(crate::diag::render_to_string(diagnostics).contains(
+            "\n  --> workspace/openapi.yaml:10:11 /paths/~1api~1v1~1users~1me/get/parameters/0\n"
+        ));
+    }
+
+    #[test]
+    fn a_json_document_is_located_by_the_same_pointer() {
+        let json = "{\"openapi\": \"3.1.0\", \"info\": {\"title\": \"t\", \"version\": \"1\"},\n \"paths\": {\"/me\": {\"get\": {\"operationId\": \"me\",\n  \"parameters\": [\n   {\"name\": \"Content-Length\", \"in\": \"header\", \"schema\": {\"type\": \"integer\"}}],\n  \"responses\": {\"204\": {\"description\": \"ok\"}}}}}}\n";
+        assert_eq!(
+            placed(&client_diagnostics(&[("openapi.json", json)])),
+            [(
+                "OASTS5001",
+                Some("workspace/openapi.json"),
+                Some("/paths/~1me/get/parameters/0"),
+                Some(4),
+                Some(4),
+            )]
+        );
+    }
+
+    #[test]
+    fn a_parameter_in_another_document_is_located_in_that_document() {
+        let entry = "\
+openapi: 3.1.0
+info: {title: t, version: '1'}
+paths:
+  /me:
+    get:
+      operationId: me
+      parameters:
+        - $ref: 'params.yaml#/Origin'
+      responses:
+        '204': {description: ok}
+";
+        let params = "\
+# Shared parameters.
+Origin:
+  name: Origin
+  in: header
+  schema: {type: string}
+";
+        assert_eq!(
+            placed(&client_diagnostics(&[
+                ("openapi.yaml", entry),
+                ("params.yaml", params)
+            ])),
+            [(
+                "OASTS5001",
+                Some("workspace/params.yaml"),
+                Some("/Origin"),
+                Some(3),
+                Some(3),
+            )]
+        );
+    }
+
+    #[test]
+    fn a_load_that_stops_is_located_in_the_documents_it_had_read() {
+        let entry = "\
+openapi: 3.1.0
+info: {title: t, version: '1'}
+paths:
+  /me:
+    get:
+      operationId: me
+      parameters:
+        - $ref: 'missing.yaml#/Origin'
+      responses:
+        '204': {description: ok}
+";
+        let diagnostics = client_diagnostics(&[("openapi.yaml", entry)]);
+        assert_eq!(
+            placed(&diagnostics)
+                .into_iter()
+                .map(|(_, source, pointer, line, col)| (source, pointer, line, col))
+                .collect::<Vec<_>>(),
+            [(
+                Some("workspace/openapi.yaml"),
+                Some("/paths/~1me/get/parameters/0/$ref"),
+                Some(8),
+                Some(17),
+            )]
+        );
+    }
+
+    #[test]
+    fn a_swagger_2_document_is_located_at_the_node_the_user_wrote() {
+        let swagger = "\
+swagger: '2.0'
+info: {title: t, version: '1'}
+paths:
+  /me:
+    get:
+      operationId: me
+      parameters:
+        - in: header
+          name: Origin
+          type: string
+      responses:
+        '204': {description: ok}
+definitions:
+  Pet:
+    type: object
+    required: [name]
+    properties:
+      id: {type: string}
+";
+        assert_eq!(
+            placed(&client_diagnostics(&[("openapi.yaml", swagger)])),
+            [
+                (
+                    "OASTS5001",
+                    Some("workspace/openapi.yaml"),
+                    Some("/paths/~1me/get/parameters/0"),
+                    Some(8),
+                    Some(11),
+                ),
+                (
+                    "OASTS2203",
+                    Some("workspace/openapi.yaml"),
+                    Some("/definitions/Pet/required"),
+                    Some(16),
+                    Some(15),
+                ),
+            ]
+        );
+    }
+
+    /// A document the loader refuses while admitting it, for a `$self` that carries a fragment.
+    const REFUSED_SELF: &str = "openapi: 3.2.0\ninfo: {title: t, version: '1'}\n$self: 'https://a.test/x#frag'\npaths: {}\n";
+
+    #[test]
+    fn a_refused_document_is_located_although_it_never_joins_the_graph() {
+        let diagnostics = client_diagnostics(&[("openapi.yaml", REFUSED_SELF)]);
+        assert_eq!(
+            placed(&diagnostics)
+                .into_iter()
+                .map(|(_, source, pointer, line, col)| (source, pointer, line, col))
+                .collect::<Vec<_>>(),
+            [(
+                Some("workspace/openapi.yaml"),
+                Some("/$self"),
+                Some(3),
+                Some(8)
+            )]
+        );
+    }
+
+    #[test]
+    fn a_refused_retrieved_document_gets_no_position() {
+        const URI: &str = "https://specs.example.test/openapi.yaml";
+        let document = REFUSED_SELF;
+        let digest =
+            crate::emit::lower_hex(&<sha2::Sha256 as sha2::Digest>::digest(document.as_bytes()));
+        let temp = tempfile::tempdir().expect("tempdir");
+        fs::write(
+            temp.path().join("oasts.yaml"),
+            format!(
+                "schemaVersion: 1\ninput: {{ url: \"{URI}\" }}\noutput: generated\ntypescript: {{ tsconfig: \"off\" }}\nremote:\n  allowHosts: [specs.example.test]\n  integrity:\n    \"{URI}\": \"{}{digest}\"\n",
+                crate::config::INTEGRITY_PREFIX
+            ),
+        )
+        .expect("config");
+        let config = load_single(Some(&temp.path().join("oasts.yaml")), temp.path())
+            .expect("a pinned retrieval config resolves");
+        let fetcher = FetcherHandle::from(Arc::new(OneDocument {
+            uri: URI.to_owned(),
+            document: document.as_bytes().to_vec(),
+        }) as Arc<dyn crate::source::RemoteFetcher>);
+        let mut sink = DiagnosticSink::new();
+        compile_from(
+            &config,
+            SourceHandle::Fs,
+            fetcher,
+            false,
+            &mut InputRecorder::off(),
+            &mut sink,
+        );
+        assert_eq!(
+            placed(sink.as_slice())
+                .into_iter()
+                .map(|(_, source, pointer, line, col)| (source, pointer, line, col))
+                .collect::<Vec<_>>(),
+            [(Some(URI), Some("/$self"), None, None)]
+        );
+    }
+
+    #[test]
+    fn a_pointer_that_names_nothing_in_the_text_renders_no_position() {
+        let diagnostics = client_diagnostics(&[(
+            "openapi.yaml",
+            "info: {title: t, version: '1'}\npaths: {}\n",
+        )]);
+        assert_eq!(
+            placed(&diagnostics)
+                .into_iter()
+                .map(|(_, source, pointer, line, col)| (source, pointer, line, col))
+                .collect::<Vec<_>>(),
+            [(Some("workspace/openapi.yaml"), Some("/openapi"), None, None)]
+        );
+        assert!(
+            crate::diag::render_to_string(diagnostics)
+                .ends_with("\n  --> workspace/openapi.yaml /openapi\n")
         );
     }
 }

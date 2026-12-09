@@ -251,6 +251,11 @@ impl DiagnosticSink {
         self.diagnostics.len()
     }
 
+    /// The diagnostics from index `from` on, for a step that annotates the ones a stage pushed.
+    pub(crate) fn since_mut(&mut self, from: usize) -> &mut [Diagnostic] {
+        self.diagnostics.get_mut(from..).unwrap_or_default()
+    }
+
     /// Rewrites the pointer of every diagnostic from index `loaded` on that names a converted document to the 2.0 node it came from, then drops the repeats among them.
     ///
     /// One 2.0 node can have several 3.0 images, such as a response schema copied under each media, and each reports the same problem at the same 2.0 pointer once translated. Diagnostics before `loaded` are left alone: the loader translated its own already, and the converter's carry 2.0 pointers from the start.
@@ -348,9 +353,10 @@ pub fn render_to_string(mut diagnostics: Vec<Diagnostic>) -> String {
             diagnostic.code, diagnostic.message
         ));
         if let Some(source_id) = diagnostic.source_id {
-            let line = diagnostic.line.unwrap_or(1);
-            let col = diagnostic.col.unwrap_or(1);
-            rendered.push_str(&format!("  --> {source_id}:{line}:{col}"));
+            rendered.push_str(&format!("  --> {source_id}"));
+            if let (Some(line), Some(col)) = (diagnostic.line, diagnostic.col) {
+                rendered.push_str(&format!(":{line}:{col}"));
+            }
             if let Some(pointer) = diagnostic.json_pointer {
                 rendered.push_str(&format!(" {pointer}"));
             }
@@ -410,7 +416,7 @@ mod tests {
         let pointer_only = Diagnostic::config("OASTS9902", "config").with_json_pointer("/config");
         let rendered = render_to_string(vec![warning, pointer_only]);
         assert!(rendered.contains("warning[OASTS9906]"));
-        assert!(rendered.contains("source.yaml:1:1"));
+        assert!(rendered.contains("\n  --> source.yaml\n"));
         assert!(!rendered.contains("<config>"));
         assert!(!rendered.contains("/config"));
     }
@@ -462,8 +468,8 @@ mod tests {
         assert_eq!(
             rendered,
             "error[OASTS0011]: no spec\n\
-             error[OASTS2101]: spec 'billing': first\n  --> openapi.yaml:1:1\n\
-             error[OASTS2101]: spec 'users': second\n  --> openapi.yaml:1:1\n"
+             error[OASTS2101]: spec 'billing': first\n  --> openapi.yaml\n\
+             error[OASTS2101]: spec 'users': second\n  --> openapi.yaml\n"
         );
     }
 

@@ -22,6 +22,7 @@ use crate::config::{INTEGRITY_PREFIX, ResolvedConfig, without_credentials};
 use crate::diag::{Diagnostic, DiagnosticSink, Severity};
 use crate::inputs::InputRecorder;
 use crate::ir::{FIXED_METHODS, OasVersion, QUERY_METHOD};
+use crate::locate::{Locator, locate_in};
 use crate::parse::{
     ConvertedSide, detect_version, looks_like_uri_reference, self_requires_v3_2,
     unsupported_version, version_mismatch,
@@ -212,6 +213,8 @@ pub struct Document {
     /// Digest of the source bytes, taken at load; the bytes themselves are not
     /// retained — everything downstream needs only the parsed value and this hash.
     pub sha256: [u8; 32],
+    /// Length of the source bytes, taken at load beside the digest, so a later re-read can refuse a file that changed before opening it.
+    pub byte_len: u64,
     /// The OpenAPI line the root declares. `None` when the root is not an OpenAPI Object, and for an entry document whose `openapi` field is missing, not a string or unsupported, which the parser reports. A converted Swagger 2.0 document declares `3.0.4`, so it reads as 3.0.
     pub oas_version: Option<OasVersion>,
     /// The URI an OpenAPI 3.2 root's `$self` assigns the document, resolved against its retrieval URI. It replaces the retrieval URI as the base for every relative reference in the document, and names the document as a resource.
@@ -433,6 +436,11 @@ pub struct DocumentGraph {
 }
 
 impl DocumentGraph {
+    /// Releases the graph, keeping only where to read each local document again to find the positions its diagnostics name.
+    pub(crate) fn into_locator(self) -> Locator {
+        Locator::new(&mut self.documents.into_iter())
+    }
+
     /// The reverse map of every converted document, by source id; empty when nothing was converted.
     pub(crate) fn origin_pointers(&self) -> OriginPointers {
         self.documents
@@ -1056,6 +1064,7 @@ impl<'a> GraphBuilder<'a> {
         let entry_id = match self.load_and_walk() {
             Ok(entry_id) => entry_id,
             Err(mut diagnostic) => {
+                let stopped = sink.len();
                 self.translate_to_origin(&mut diagnostic);
                 // The entry is the first document admitted, so a load that stops before it admitted nothing.
                 if let Some(entry) = self.documents.first().map(|document| document.id) {
@@ -1076,6 +1085,13 @@ impl<'a> GraphBuilder<'a> {
                     ));
                 }
                 sink.push(diagnostic);
+                Locator::new(
+                    &mut self
+                        .documents
+                        .drain(..)
+                        .filter_map(|document| Rc::try_unwrap(document).ok()),
+                )
+                .locate(&self.source, sink.since_mut(stopped));
                 return None;
             }
         };
@@ -1471,14 +1487,24 @@ impl<'a> GraphBuilder<'a> {
             self.warnings.push(warning);
         }
         // Every document is converted: a reference from another document into one names its 2.0 nodes, which the converted document's forward map moves onto its 3.0 tree.
-        let origin = self.convert_swagger2(&mut value, &source_id)?;
+        // A document refused here never joins the graph, so its bytes are the only place left to find the position of what refused it. Only a local document is given one, as only a local document is located after a compile.
+        let local = matches!(location, DocumentLocation::File(_));
+        let located = |mut diagnostic: Diagnostic| {
+            if local {
+                locate_in(raw, &source_id, std::slice::from_mut(&mut diagnostic));
+            }
+            diagnostic
+        };
+        let origin = self
+            .convert_swagger2(&mut value, &source_id)
+            .map_err(located)?;
         // The digest is of the bytes as written, whatever tree they were read as.
         let sha256 = Sha256::digest(raw).into();
         let (oas_version, self_uri) = self
             .seat(&value, &location, &source_id, contains_anchor, &origin)
             .map_err(|mut diagnostic| {
                 origin.translate(&mut diagnostic);
-                diagnostic
+                located(diagnostic)
             })?;
         let id = DocId(self.documents.len());
         self.documents.push(Rc::new(Document {
@@ -1487,6 +1513,7 @@ impl<'a> GraphBuilder<'a> {
             source_id,
             value,
             sha256,
+            byte_len: u64::try_from(raw.len()).unwrap_or(u64::MAX),
             oas_version,
             self_uri,
             origin,
@@ -2779,7 +2806,7 @@ fn resource_base_uri(url: &Url) -> String {
     resource.into()
 }
 
-fn document_byte_len(
+pub(crate) fn document_byte_len(
     source: &dyn DocumentSource,
     path: &Path,
     source_id: &str,
@@ -6813,6 +6840,7 @@ mod tests {
                 "components": { "schemas": { "Pet": { "type": "string" } } }
             }),
             sha256: [0; 32],
+            byte_len: 0,
             oas_version: Some(OasVersion::V3_0),
             self_uri: None,
             origin,
@@ -6933,6 +6961,7 @@ mod tests {
             source_id: "workspace/relative.yaml".to_owned(),
             value: json!({}),
             sha256: [0; 32],
+            byte_len: 0,
             oas_version: None,
             self_uri: None,
             origin: DocumentOrigin::OpenApi,
