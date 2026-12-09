@@ -137,6 +137,17 @@ export type ResponseHeaderDescriptors = Readonly<
   Record<string, readonly ResponseHeaderDescriptor[]>
 >;
 
+// JSON text is ASCII outside its strings, so escaping each code unit past `~` inside them keeps the value `JSON.parse` reads back while every character becomes a byte a header value can carry.
+const NON_ASCII_JSON = /[\u{7f}-\u{10ffff}]/gu;
+
+function asciiEscaped(character: string): string {
+  let escaped = "";
+  for (let index = 0; index < character.length; index += 1) {
+    escaped += `\\u${character.charCodeAt(index).toString(16).padStart(4, "0")}`;
+  }
+  return escaped;
+}
+
 // An item the client splits back out of the list text must be non-empty and carry no comma, because the reader drops empty items; surrounding whitespace is refused for every text already.
 const UNLISTABLE_HEADER_ITEM = /^$|,/u;
 
@@ -181,7 +192,7 @@ function responseHeaderText(header: ResponseHeaderDescriptor, value: unknown): s
     return jsonText(
       encodedValue(value, header.encode),
       `response header ${header.name} is not JSON-serializable`,
-    );
+    ).replace(NON_ASCII_JSON, (character) => asciiEscaped(character));
   }
   if (header.kind === "text") {
     return scalarHeaderText(header.name, value);
