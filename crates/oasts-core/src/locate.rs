@@ -26,10 +26,9 @@ type Position = (u32, u32);
 
 /// Where to read each local document of a graph again, and the length and digest its bytes had when it was loaded.
 ///
-/// Holding the path rather than the bytes keeps a compile that reports nothing at the memory it had; a document whose bytes changed since it was loaded, or one that was retrieved over the network, gets no positions.
+/// It holds paths, not bytes, and no document source either: the compile passes in the source it read from when it locates, so keeping a locator holds on to nothing the graph would have released. A document whose bytes changed since it was loaded, or one that was retrieved over the network, gets no positions.
 #[derive(Debug)]
 pub(crate) struct Locator {
-    source: SourceHandle,
     documents: Vec<LocatedDocument>,
 }
 
@@ -43,10 +42,7 @@ struct LocatedDocument {
 
 impl Locator {
     /// Takes the documents as a trait object, so every caller shares one copy of this function.
-    pub(crate) fn new(
-        source: &SourceHandle,
-        documents: &mut dyn Iterator<Item = &Document>,
-    ) -> Self {
+    pub(crate) fn new(documents: &mut dyn Iterator<Item = &Document>) -> Self {
         let documents = documents
             .filter_map(|document| match &document.location {
                 DocumentLocation::File(path) => Some(LocatedDocument {
@@ -58,14 +54,11 @@ impl Locator {
                 DocumentLocation::Remote(_) => None,
             })
             .collect();
-        Self {
-            source: source.clone(),
-            documents,
-        }
+        Self { documents }
     }
 
-    /// Fills the line and column of every diagnostic that names a node of a known document by pointer and has no position yet.
-    pub(crate) fn locate(&self, diagnostics: &mut [Diagnostic]) {
+    /// Fills the line and column of every diagnostic that names a node of a known document by pointer and has no position yet, reading the documents from `source` again.
+    pub(crate) fn locate(&self, source: &SourceHandle, diagnostics: &mut [Diagnostic]) {
         let by_source = self
             .documents
             .iter()
@@ -85,11 +78,11 @@ impl Locator {
                 continue;
             }
             // The loader's own gates again: only a regular file of the length that was loaded is read, so a file swapped for a pipe or for a larger one is never opened or buffered.
-            let unchanged = self.source.is_document(&document.path)
-                && document_byte_len(&self.source, &document.path, &document.source_id)
+            let unchanged = source.is_document(&document.path)
+                && document_byte_len(source, &document.path, &document.source_id)
                     .is_ok_and(|byte_len| byte_len == document.byte_len);
             let raw = unchanged
-                .then(|| self.source.read(&document.path).ok())
+                .then(|| source.read(&document.path).ok())
                 .flatten();
             if let Some(raw) = raw.filter(|raw| Sha256::digest(raw).as_slice() == document.sha256) {
                 resolve(&raw, diagnostics, &wanted);
@@ -1070,10 +1063,7 @@ m:
                 "b: 2\n",
             ),
         ];
-        let locator = Locator::new(
-            &SourceHandle::Shared(Arc::new(source)),
-            &mut documents.iter(),
-        );
+        let locator = Locator::new(&mut documents.iter());
         assert_eq!(
             locator
                 .documents
@@ -1097,7 +1087,7 @@ m:
             unlocated("workspace/gone.yaml", "/b"),
             unlocated("remote.yaml", "/b"),
         ];
-        locator.locate(&mut diagnostics);
+        locator.locate(&SourceHandle::Shared(Arc::new(source)), &mut diagnostics);
         assert_eq!(
             lines_and_cols(&diagnostics),
             [
@@ -1122,7 +1112,7 @@ m:
             DocumentLocation::File(path.clone()),
             "a: 1\n",
         )];
-        let locator = Locator::new(&SourceHandle::Fs, &mut documents.iter());
+        let locator = Locator::new(&mut documents.iter());
         std::fs::remove_file(&path).expect("document removed");
         let status = std::process::Command::new("mkfifo")
             .arg(&path)
@@ -1130,7 +1120,7 @@ m:
             .expect("mkfifo runs");
         assert!(status.success());
         let mut diagnostics = [unlocated("workspace/openapi.yaml", "/a")];
-        locator.locate(&mut diagnostics);
+        locator.locate(&SourceHandle::Fs, &mut diagnostics);
         assert_eq!(lines_and_cols(&diagnostics), [(None, None)]);
     }
 
@@ -1145,15 +1135,13 @@ m:
                 sha256: [0; 32],
             })
             .collect();
-        let locator = Locator {
-            source: SourceHandle::Shared(Arc::new(MemorySource::new("/workspace"))),
-            documents,
-        };
+        let locator = Locator { documents };
+        let source = SourceHandle::Shared(Arc::new(MemorySource::new("/workspace")));
         let mut diagnostics = (0..count)
             .map(|index| unlocated(&format!("workspace/{index}.yaml"), "/a"))
             .collect::<Vec<_>>();
         let started = std::time::Instant::now();
-        locator.locate(&mut diagnostics);
+        locator.locate(&source, &mut diagnostics);
         let elapsed = started.elapsed();
         assert_eq!(lines_and_cols(&diagnostics), vec![(None, None); count]);
         // Matching by source id takes milliseconds here, and checking every diagnostic against every document takes many seconds.

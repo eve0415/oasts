@@ -50,7 +50,7 @@ pub fn compile_from(
     let start = sink.len();
     // The loader records each document as it opens it, so a load that fails part way still reports
     // what it had reached and the path it choked on.
-    let graph = load_graph_with_host(config, source, fetcher, inputs, sink)?;
+    let graph = load_graph_with_host(config, source.clone(), fetcher, inputs, sink)?;
     // Every later stage reads a converted Swagger 2.0 document as its OpenAPI 3.0 tree, so what they report is moved back to the node the user wrote. The load's own diagnostics are already there.
     let loaded = sink.len();
     let origins = graph.origin_pointers();
@@ -58,7 +58,7 @@ pub fn compile_from(
     let files = compile_graph(graph, config, should_emit, inputs, sink);
     sink.translate_since(loaded, &origins);
     // Positioned last, so each diagnostic is found at the pointer it is shown with.
-    locator.locate(sink.since_mut(start));
+    locator.locate(&source, sink.since_mut(start));
     files
 }
 
