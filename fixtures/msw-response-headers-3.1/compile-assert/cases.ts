@@ -64,6 +64,34 @@ getReportHandler(({ respond }) =>
   }),
 );
 
+getReportHandler(({ respond }) =>
+  respond({
+    match: 200,
+    status: 200,
+    contentType: "application/json",
+    body: { id: "r-1" },
+    headers: {
+      "X-Rate-Limit": 1,
+      // @ts-expect-error an int64 under the bigint representation takes a bigint, never a number
+      "X-Total": 7,
+    },
+  }),
+);
+
+getReportHandler(({ respond }) =>
+  respond({
+    match: 200,
+    status: 200,
+    contentType: "application/json",
+    body: { id: "r-1" },
+    headers: {
+      "X-Rate-Limit": 1,
+      // @ts-expect-error a non-JSON content header is the string it is, never a number
+      "X-Signature": 7,
+    },
+  }),
+);
+
 // A range response's headers are all optional, so its arm takes `headers` or leaves it out.
 getReportHandler(({ respond }) =>
   respond({ match: "4XX", status: 404, contentType: "application/json", body: { title: "missing" } }),
