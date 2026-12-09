@@ -2,7 +2,7 @@
   "$schema": "node_modules/wrangler/config-schema.json",
 
   "name": "oasts",
-  "compatibility_date": "2026-08-18",
+  "compatibility_date": "2026-12-03",
 
   "placement": {
     "mode": "smart"
