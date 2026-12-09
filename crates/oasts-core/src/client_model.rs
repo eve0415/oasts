@@ -8078,17 +8078,17 @@ impl PrimitiveDomainProjector<'_> {
         schema: &SchemaNode,
         bigint: &dyn Fn(&SchemaNode) -> bool,
     ) -> Option<HeaderText> {
-        if let Some(items) = self.header_list_items(schema) {
-            // A list of lists has no `simple` spelling, so its text stays the string it is.
-            if self.header_list_items(items).is_some() {
-                return None;
-            }
+        if let Some(items) = self.header_list_item_schema(schema) {
             return Some(HeaderText {
                 items: Some(Box::new(
                     self.header_text(items, bigint).unwrap_or_default(),
                 )),
                 ..HeaderText::default()
             });
+        }
+        // A list of lists has no `simple` spelling, so its text stays the string it is.
+        if self.header_list_items(schema).is_some() {
+            return None;
         }
         let kind = scalar_text_kind(schema, self)?;
         let (number, boolean) = (kind.admits_number(), kind.admits_boolean());
@@ -8107,11 +8107,17 @@ impl PrimitiveDomainProjector<'_> {
         })
     }
 
-    /// The items schema of an array schema reached through `$ref`s and single-branch compositions, or `None` for anything else, a tuple included.
-    pub(crate) fn header_list_items<'a>(
+    /// The items schema of a schema-style header the client reads as the `simple` style's comma-separated list, which a list of lists is not.
+    pub(crate) fn header_list_item_schema<'a>(
         &'a self,
         schema: &'a SchemaNode,
     ) -> Option<&'a SchemaNode> {
+        self.header_list_items(schema)
+            .filter(|items| self.header_list_items(items).is_none())
+    }
+
+    /// The items schema of an array schema reached through `$ref`s and single-branch compositions, or `None` for anything else, a tuple included.
+    fn header_list_items<'a>(&'a self, schema: &'a SchemaNode) -> Option<&'a SchemaNode> {
         let mut current = schema;
         let mut seen = Vec::new();
         loop {

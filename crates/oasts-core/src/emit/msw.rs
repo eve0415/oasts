@@ -591,11 +591,7 @@ fn response_headers<'op>(
                         } else {
                             TypeAxis::Application
                         };
-                        let items = projector
-                            .header_text(schema, &bigint)
-                            .is_some_and(|text| text.items.is_some())
-                            .then(|| projector.header_list_items(schema))
-                            .flatten();
+                        let items = projector.header_list_item_schema(schema);
                         let nullable = |schema| {
                             if projector.admits_null(schema) {
                                 Nullable::Admitted
