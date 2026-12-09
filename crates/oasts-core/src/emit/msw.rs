@@ -649,13 +649,15 @@ fn render_response_headers_member(
                 HeaderValue::Scalar(schema, axis, nullable) => {
                     without_null(rendered(schema, *axis), *nullable)
                 }
-                HeaderValue::List(schema, axis, nullable) => format!(
-                    "readonly {}[]",
-                    parenthesize_slot(without_null(
-                        repeated_item_type(schema, |schema| rendered(schema, *axis)),
-                        *nullable
-                    ))
-                ),
+                HeaderValue::List(schema, axis, nullable) => {
+                    let item = repeated_item_type(schema, |schema| rendered(schema, *axis));
+                    // `NonNullable<…>` is one type already; only a bare union or intersection needs parentheses before `[]`.
+                    let item = match nullable {
+                        Nullable::Admitted => without_null(item, *nullable),
+                        Nullable::Excluded => parenthesize_slot(item),
+                    };
+                    format!("readonly {item}[]")
+                }
                 HeaderValue::Json(schema) => rendered(schema, TypeAxis::Application),
             };
             format!(
