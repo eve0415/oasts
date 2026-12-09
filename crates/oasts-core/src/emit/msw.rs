@@ -443,6 +443,212 @@ fn render_response_encoders(codecs: &[ResponseCodec]) -> String {
     format!("{{ {entries} }}")
 }
 
+/// One declared response header a resolver supplies and the kernel writes (`ResponseHeaderDescriptor` in the runtime).
+struct HandlerResponseHeader<'op> {
+    name: &'op str,
+    required: bool,
+    value: HeaderValue<'op>,
+    /// `encode{name}` converts a JSON header's int64 before `JSON.stringify` writes it.
+    codec: Option<String>,
+}
+
+/// What a resolver supplies for a response header, decided by the way the client reads it back.
+enum HeaderValue<'op> {
+    /// Raw text, written as given: an opaque `content` header, and a schema-style header whose schema may admit an object or an array, whose text no scalar or list reading covers.
+    Text,
+    /// A scalar the client reads by its text grammar (`headerText`), written by `String`.
+    Scalar(&'op SchemaNode, TypeAxis),
+    /// A list the client splits on commas, each item written by `String`.
+    List(&'op SchemaNode, TypeAxis),
+    /// A JSON-family `content` header, written by `JSON.stringify`.
+    Json(&'op SchemaNode),
+}
+
+impl HeaderValue<'_> {
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Text | Self::Scalar(..) => "text",
+            Self::List(..) => "list",
+            Self::Json(_) => "json",
+        }
+    }
+
+    /// The schema the type renders from and the axis it renders on, which is also what the module imports for it.
+    fn rendered(&self) -> Option<(&SchemaNode, TypeAxis)> {
+        match self {
+            Self::Text => None,
+            Self::Scalar(schema, axis) | Self::List(schema, axis) => Some((schema, *axis)),
+            Self::Json(schema) => Some((schema, TypeAxis::Application)),
+        }
+    }
+
+    fn excludes_null(&self) -> bool {
+        matches!(self, Self::Scalar(..) | Self::List(..))
+    }
+}
+
+/// The response headers a resolver supplies, index-aligned with the operation's responses, and the codecs their JSON values go through; empty without allocating when no response declares a header.
+/// Left out are a name that is not an HTTP field name token (RFC 9110 §5.6.2), which `Headers` refuses, Content-Encoding, Content-Length and Transfer-Encoding, whose framing the kernel owns, and a header whose schema admits no value but `null`.
+fn response_headers<'op>(
+    model: &EmissionModel<'_>,
+    operation: &'op Operation,
+    projector: &PrimitiveDomainProjector<'_>,
+    stem: &str,
+) -> (Vec<Vec<HandlerResponseHeader<'op>>>, Vec<PlannedCodec>) {
+    let mut codecs = Vec::new();
+    if operation
+        .responses
+        .iter()
+        .all(|response| response.headers.is_empty())
+    {
+        return (Vec::new(), codecs);
+    }
+    let facts = model.transform_facts();
+    let bigint = |schema: &SchemaNode| facts.reaches_kind(schema, TransformKind::IntegerBigInt);
+    let planned = operation
+        .responses
+        .iter()
+        .map(|response| {
+            response
+                .headers
+                .iter()
+                .filter(|(name, header)| {
+                    !name.is_empty()
+                        && name.bytes().all(crate::media::is_tchar)
+                        && !["content-encoding", "content-length", "transfer-encoding"]
+                            .iter()
+                            .any(|framing| name.eq_ignore_ascii_case(framing))
+                        && projector.admits_non_null(&header.schema)
+                })
+                .map(|(name, header)| {
+                    let schema = &header.schema;
+                    let mut codec = None;
+                    let value = if crate::client_model::response_header_is_opaque_string(header) {
+                        HeaderValue::Text
+                    } else if header.content_media_type.is_some() {
+                        if facts.enabled() && bigint(schema) {
+                            let name = format!("{stem}ResponseHeader{}", codecs.len());
+                            codecs.push(PlannedCodec {
+                                name: name.clone(),
+                                schema: schema.clone(),
+                                source: header.source.clone(),
+                            });
+                            codec = Some(name);
+                        }
+                        HeaderValue::Json(schema)
+                    } else {
+                        // A part header's rule: `String` writes a bigint's digits, but a date/time transform's object would not be its wire text.
+                        let axis = if super::client::reaches_non_integer_transform(model, schema) {
+                            TypeAxis::Wire
+                        } else {
+                            TypeAxis::Application
+                        };
+                        let items = projector
+                            .header_text(schema, &bigint)
+                            .is_some_and(|text| text.items.is_some())
+                            .then(|| projector.header_list_items(schema))
+                            .flatten();
+                        match items {
+                            Some(items) if !projector.may_admit_collection(items) => {
+                                HeaderValue::List(schema, axis)
+                            }
+                            None if !projector.may_admit_collection(schema) => {
+                                HeaderValue::Scalar(schema, axis)
+                            }
+                            _ => HeaderValue::Text,
+                        }
+                    };
+                    HandlerResponseHeader {
+                        name,
+                        required: header.required,
+                        value,
+                        codec,
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    (planned, codecs)
+}
+
+/// The `; headers: { … }` member a response's arms carry, required when some header is, or nothing when the response has no header to supply.
+fn render_response_headers_member(
+    renderer: &TypesEmitter<'_, '_>,
+    headers: &[HandlerResponseHeader<'_>],
+) -> String {
+    if headers.is_empty() {
+        return String::new();
+    }
+    let members = headers
+        .iter()
+        .map(|header| {
+            let rendered = |schema: &SchemaNode, axis| {
+                renderer.render_type(schema, TypePosition::Response, axis, 4)
+            };
+            let value = match &header.value {
+                HeaderValue::Text => "string".to_owned(),
+                HeaderValue::Scalar(schema, axis) => {
+                    format!("{NULL_EXCLUDING_GENERIC}<{}>", rendered(schema, *axis))
+                }
+                HeaderValue::List(schema, axis) => format!(
+                    "readonly {NULL_EXCLUDING_GENERIC}<{}>[]",
+                    repeated_item_type(schema, |schema| rendered(schema, *axis))
+                ),
+                HeaderValue::Json(schema) => rendered(schema, TypeAxis::Application),
+            };
+            format!(
+                "{}{}: {value}",
+                render_property_key(header.name),
+                if header.required { "" } else { "?" }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    let optional = if headers.iter().any(|header| header.required) {
+        ""
+    } else {
+        "?"
+    };
+    format!("; headers{optional}: {{ {members} }}")
+}
+
+/// The `responseHeaders` a handler hands `respondWith`, by declared response key, for the responses that have a header to write, on one line.
+fn render_response_header_descriptors(
+    operation: &Operation,
+    headers: &[Vec<HandlerResponseHeader<'_>>],
+) -> String {
+    let entries = operation
+        .responses
+        .iter()
+        .zip(headers)
+        .filter(|(_, headers)| !headers.is_empty())
+        .map(|(response, headers)| {
+            let descriptors = headers
+                .iter()
+                .map(|header| {
+                    let encode = header
+                        .codec
+                        .as_ref()
+                        .map_or_else(String::new, |codec| format!(", encode: encode{codec}"));
+                    format!(
+                        "{{ name: {}, required: {}, kind: {}{encode} }}",
+                        render_ts_string(header.name),
+                        header.required,
+                        render_ts_string(header.value.kind())
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "[{}]: [{descriptors}]",
+                render_ts_string(response_status_key(&response.status))
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{{ {entries} }}")
+}
+
 /// A descriptor's `json` member, naming the codec that converts the value the kernel parses, where one does.
 fn write_json_decoder(output: &mut String, codec: Option<&RequestCodec<'_>>) {
     if let Some(codec) = codec {
@@ -941,10 +1147,36 @@ fn emit_operation(
             return;
         }
     }
+    let (response_headers, header_codecs) = response_headers(model, operation, projector, &stem);
+    if !header_codecs.is_empty() {
+        let renderer = factory.worker();
+        let untyped = header_codecs
+            .iter()
+            .filter_map(|codec| {
+                untyped_handler_conversion(&renderer, &codec.schema, HandlerCodecDirection::Encode)
+                    .map(|untyped| {
+                        warning_diagnostic(
+                            CODE_BODY_PROJECTION,
+                            format!(
+                                "response header cannot be encoded from its declared type, so no handler is emitted: {}",
+                                untyped.reason()
+                            ),
+                            &codec.source,
+                        )
+                    })
+            })
+            .collect::<Vec<_>>();
+        if !untyped.is_empty() {
+            emission.diagnostics.extend(untyped);
+            return;
+        }
+    }
+    let has_response_headers = response_headers.iter().any(|headers| !headers.is_empty());
     let request_codecs = projected_body
         .as_ref()
         .map_or(&[][..], |body| body.codecs.as_slice());
-    let has_codecs = !request_codecs.is_empty() || !response_codecs.is_empty();
+    let has_codecs =
+        !request_codecs.is_empty() || !response_codecs.is_empty() || !header_codecs.is_empty();
     // A JSON value an int64 reaches is parsed a second time with the reviver: a body, item or part through its codec, and a JSON-content parameter or JSON querystring through its shape.
     let uses_lossless_reviver = !request_codecs.is_empty()
         || projected_parameters
@@ -964,6 +1196,18 @@ fn emit_operation(
             for media in &response.media_types {
                 collect_response_body_imports(&renderer, media, projector, &mut component_imports);
             }
+        }
+        for (schema, axis) in response_headers
+            .iter()
+            .flatten()
+            .filter_map(|header| header.value.rendered())
+        {
+            renderer.collect_operation_imports(
+                schema,
+                TypePosition::Response,
+                axis,
+                &mut component_imports,
+            );
         }
         for schema in operation.parameter_schemas() {
             renderer.collect_operation_imports(
@@ -985,6 +1229,16 @@ fn emit_operation(
         reserved.extend(["Record", "requestBody"]);
         if !response_codecs.is_empty() {
             reserved.extend(["ResponseEncoders", "responseEncoders"]);
+        }
+        if has_response_headers {
+            reserved.insert("responseHeaders");
+        }
+        if response_headers
+            .iter()
+            .flatten()
+            .any(|header| header.value.excludes_null())
+        {
+            reserved.insert(NULL_EXCLUDING_GENERIC);
         }
         if responses_name_sse_event(operation, projector) {
             reserved.insert(SSE_EVENT_BINDING);
@@ -1022,7 +1276,13 @@ fn emit_operation(
             response_body_name.push_str("Value");
         }
         (
-            render_response_type(&renderer, operation, &response_name, projector),
+            render_response_type(
+                &renderer,
+                operation,
+                &response_name,
+                projector,
+                &response_headers,
+            ),
             aliases,
             diagnostics,
             response_body_name,
@@ -1109,6 +1369,9 @@ fn emit_operation(
         }
         for codec in &response_codecs {
             codec_names.insert(format!("encode{}", codec.codec.name));
+        }
+        for codec in &header_codecs {
+            codec_names.insert(format!("encode{}", codec.name));
         }
         output.push_str("import { ");
         output.push_str(&codec_names.into_iter().collect::<Vec<_>>().join(", "));
@@ -1228,6 +1491,14 @@ fn emit_operation(
     output.push_str(";\n  const responsePayloads = ");
     output.push_str(&response_payload_map(model, operation, projector));
     output.push_str(" as const;\n");
+    if has_response_headers {
+        output.push_str("  const responseHeaders = ");
+        output.push_str(&render_response_header_descriptors(
+            operation,
+            &response_headers,
+        ));
+        output.push_str(" as const;\n");
+    }
     if !response_codecs.is_empty() {
         output.push_str("  const responseEncoders: ResponseEncoders = ");
         output.push_str(&render_response_encoders(&response_codecs));
@@ -1310,9 +1581,20 @@ fn emit_operation(
     } else {
         "      cookies: rawCookies,\n"
     });
-    output.push_str("      respond: (response) => {\n        const ownsContentType = Object.hasOwn(response, \"contentType\");\n        const ownsBody = Object.hasOwn(response, \"body\");\n        const contentType =\n          ownsContentType &&\n          \"contentType\" in response &&\n          typeof response.contentType === \"string\"\n            ? response.contentType\n            : null;\n        const body =\n          contentType === null && (ownsContentType || ownsBody)\n            ? response\n            : ownsBody && \"body\" in response\n              ? response.body\n              : null;\n        return respondWith(response.status, contentType, body, responsePayloads");
+    output.push_str("      respond: (response) => {\n        const ownsContentType = Object.hasOwn(response, \"contentType\");\n        const ownsBody = Object.hasOwn(response, \"body\");\n        const contentType =\n          ownsContentType &&\n          \"contentType\" in response &&\n          typeof response.contentType === \"string\"\n            ? response.contentType\n            : null;\n        const body =\n          contentType === null && (ownsContentType || ownsBody)\n            ? response\n            : ownsBody && \"body\" in response\n              ? response.body\n              : null;\n");
+    if has_response_headers {
+        output.push_str("        const headers =\n          Object.hasOwn(response, \"headers\") && \"headers\" in response ? response.headers : undefined;\n");
+    }
+    output.push_str(
+        "        return respondWith(response.status, contentType, body, responsePayloads",
+    );
     if !response_codecs.is_empty() {
         output.push_str(", responseEncoders, response.match");
+    } else if has_response_headers {
+        output.push_str(", undefined, response.match");
+    }
+    if has_response_headers {
+        output.push_str(", responseHeaders, headers");
     }
     output.push_str(");\n      },\n    });\n  });\n}\n");
 
@@ -1329,6 +1611,11 @@ fn emit_operation(
                 response_codecs
                     .iter()
                     .map(|codec| (&codec.codec, HandlerCodecDirection::Encode)),
+            )
+            .chain(
+                header_codecs
+                    .iter()
+                    .map(|codec| (codec, HandlerCodecDirection::Encode)),
             )
             .map(|(codec, direction)| HandlerCodec {
                 name: codec.name.clone(),
@@ -3452,19 +3739,27 @@ fn render_response_type(
     operation: &Operation,
     response_name: &str,
     projector: &PrimitiveDomainProjector<'_>,
+    response_headers: &[Vec<HandlerResponseHeader<'_>>],
 ) -> String {
     let mut arms = Vec::new();
-    for response in &operation.responses {
+    for (index, response) in operation.responses.iter().enumerate() {
         let match_key = response_match_literal(&response.status);
         let status = response_status_literal(&response.status);
+        let headers = response_headers
+            .get(index)
+            .map_or_else(String::new, |headers| {
+                render_response_headers_member(renderer, headers)
+            });
         if response.media_types.is_empty() {
-            arms.push(format!("{{ match: {match_key}; status: {status} }}"));
+            arms.push(format!(
+                "{{ match: {match_key}; status: {status}{headers} }}"
+            ));
             continue;
         }
         for media in &response.media_types {
             let body = response_body_type(renderer, media, projector);
             arms.push(format!(
-                "{{ match: {match_key}; status: {status}; contentType: {}; body: {body} }}",
+                "{{ match: {match_key}; status: {status}; contentType: {}; body: {body}{headers} }}",
                 render_ts_string(&media.full)
             ));
         }

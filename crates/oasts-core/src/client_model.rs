@@ -8108,7 +8108,10 @@ impl PrimitiveDomainProjector<'_> {
     }
 
     /// The items schema of an array schema reached through `$ref`s and single-branch compositions, or `None` for anything else, a tuple included.
-    fn header_list_items<'a>(&'a self, schema: &'a SchemaNode) -> Option<&'a SchemaNode> {
+    pub(crate) fn header_list_items<'a>(
+        &'a self,
+        schema: &'a SchemaNode,
+    ) -> Option<&'a SchemaNode> {
         let mut current = schema;
         let mut seen = Vec::new();
         loop {
@@ -8697,6 +8700,11 @@ impl<'ir> PrimitiveDomainProjector<'ir> {
             Projection::Known(domain)
                 if !domain.contains(Domain::ARRAY) && !domain.contains(Domain::OBJECT)
         )
+    }
+
+    /// Whether the value may be something other than `null`, by the projection alone: a schema the projection cannot read counts as one that may.
+    pub(crate) fn admits_non_null(&self, schema: &SchemaNode) -> bool {
+        projected_admits(schema, self) == PartAdmits::Value
     }
 
     pub(crate) fn admits_collection(&self, schema: &SchemaNode) -> bool {
