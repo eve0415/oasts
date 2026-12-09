@@ -17,7 +17,7 @@ oasts-core = { path = "../oasts-core" }
 oasts-fetch = { path = "../oasts-fetch" }
 
 [dev-dependencies]
-serde_json = { version = "=1.0.154", features = ["arbitrary_precision", "preserve_order"] }
+serde_json = { version = "=1.0.157", features = ["arbitrary_precision", "preserve_order"] }
 sha2 = "=0.11.2"
 tempfile = "=3.27.0"
 
