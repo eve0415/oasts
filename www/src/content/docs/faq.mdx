@@ -10,7 +10,7 @@ sidebar:
 oasts is built and gated against **TypeScript 7.0.2**, and the generated output is typechecked on every change under `--target es2022 --module esnext --moduleResolution bundler`.
 
 The gate is not just `--strict`.
-Because your project is probably stricter than that, generated output is compiled under the five consumer flags that are *not* part of `strict` — `noUncheckedIndexedAccess`, `noUnusedLocals`, `noUnusedParameters`, `noImplicitOverride` and `exactOptionalPropertyTypes` — with `exactOptionalPropertyTypes` both off and on.
+Because your project is probably stricter than that, generated output is compiled under the ten consumer flags that are *not* part of `strict` — `noUncheckedIndexedAccess`, `noUnusedLocals`, `noUnusedParameters`, `noImplicitOverride`, `noPropertyAccessFromIndexSignature`, `noImplicitReturns`, `noFallthroughCasesInSwitch`, `allowUnusedLabels: false`, `allowUnreachableCode: false` and `exactOptionalPropertyTypes` — with `exactOptionalPropertyTypes` both off and on.
 
 The point is that the output has to compile in your project, not in ours.
 
