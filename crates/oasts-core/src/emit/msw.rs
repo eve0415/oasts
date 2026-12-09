@@ -12396,4 +12396,212 @@ components:
             assert!(!module.contains("Item"), "{module}");
         }
     }
+
+    const RESPONSE_HEADERS: &str =
+        include_str!("../../../../fixtures/msw-response-headers-3.1/openapi.yaml");
+
+    fn generate_response_headers(document: &str) -> Vec<GeneratedFile> {
+        let (files, diagnostics) = generate_with_config(document, |config| {
+            config.types.integer = IntegerRepresentation::Bigint;
+            config.types.date_time = DateTimeRepresentation::Date;
+        });
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        files
+    }
+
+    #[test]
+    fn a_response_arm_types_each_declared_header_by_the_way_the_client_reads_it_back() {
+        // An int64 takes its bigint because `String` writes its digits, a date-time its wire text because a `Date` written by `String` is not one, a nullable scalar no `null`, and JSON content its schema's application type.
+        let files = generate_response_headers(RESPONSE_HEADERS);
+        let report = generated(&files, "msw/handlers/getreport.ts");
+        assert!(
+            report.contains(concat!(
+                "export type GetReportResponse =\n",
+                "  | { match: 200; status: 200; contentType: \"application/json\"; body: Report; headers: { \"X-Rate-Limit\": NonNullable<number>; \"X-Next\"?: NonNullable<string | null>; \"X-Tags\"?: readonly NonNullable<string>[]; \"X-Total\"?: NonNullable<bigint>; \"X-Generated-At\"?: NonNullable<string>; \"X-Signature\"?: string; \"X-Meta\"?: Meta } }\n",
+                "  | { match: \"4XX\"; status: number; contentType: \"application/json\"; body: Problem; headers?: { \"X-Reason\"?: NonNullable<string> } };\n",
+            )),
+            "{report}"
+        );
+        assert!(
+            report.contains("import type { Meta } from \"../../types/components/meta.js\";\n"),
+            "{report}"
+        );
+        let deleted = generated(&files, "msw/handlers/deletereport.ts");
+        assert!(
+            deleted.contains("export type DeleteReportResponse =\n  | { match: 204; status: 204; headers: { \"X-Request-Id\": NonNullable<string> } };\n"),
+            "{deleted}"
+        );
+    }
+
+    #[test]
+    fn a_handler_hands_the_kernel_each_response_s_header_descriptors_and_the_resolver_s_headers() {
+        let files = generate_response_headers(RESPONSE_HEADERS);
+        let report = generated(&files, "msw/handlers/getreport.ts");
+        assert!(
+            report.contains("  const responseHeaders = { [\"200\"]: [{ name: \"X-Rate-Limit\", required: true, kind: \"text\" }, { name: \"X-Next\", required: false, kind: \"text\" }, { name: \"X-Tags\", required: false, kind: \"list\" }, { name: \"X-Total\", required: false, kind: \"text\" }, { name: \"X-Generated-At\", required: false, kind: \"text\" }, { name: \"X-Signature\", required: false, kind: \"text\" }, { name: \"X-Meta\", required: false, kind: \"json\", encode: encodeGetReportResponseHeader0 }], [\"4XX\"]: [{ name: \"X-Reason\", required: false, kind: \"text\" }] } as const;\n"),
+            "{report}"
+        );
+        assert!(
+            report.contains("        const headers =\n          Object.hasOwn(response, \"headers\") && \"headers\" in response ? response.headers : undefined;\n        return respondWith(response.status, contentType, body, responsePayloads, undefined, response.match, responseHeaders, headers);\n"),
+            "{report}"
+        );
+        assert!(
+            report.contains(
+                "import { encodeGetReportResponseHeader0 } from \"../transform/getreport.js\";\n"
+            ),
+            "{report}"
+        );
+        assert!(!report.contains("responseEncoders"), "{report}");
+        let codecs = generated(&files, "msw/transform/getreport.ts");
+        assert!(
+            codecs.contains("export function encodeGetReportResponseHeader0(value: Meta, path: ApplicationPath = []): MetaWire {\n"),
+            "{codecs}"
+        );
+    }
+
+    #[test]
+    fn an_operation_without_a_header_to_write_keeps_the_header_less_handler() {
+        let files = generate_response_headers(RESPONSE_HEADERS);
+        let health = generated(&files, "msw/handlers/gethealth.ts");
+        assert!(
+            health.contains("export type GetHealthResponse =\n  | { match: 204; status: 204 };\n"),
+            "{health}"
+        );
+        assert!(
+            health.contains(
+                "              : null;\n        return respondWith(response.status, contentType, body, responsePayloads);\n"
+            ),
+            "{health}"
+        );
+        assert!(!health.contains("responseHeaders"), "{health}");
+    }
+
+    const LEFT_OUT_HEADERS: &str = r#"
+openapi: 3.1.0
+info: { title: Left-out headers, version: 1.0.0 }
+paths:
+  /left-out:
+    get:
+      operationId: leftOut
+      responses:
+        "200":
+          description: ok
+          headers:
+            "": { schema: { type: string } }
+            X Spaced: { schema: { type: string } }
+            Content-Length: { schema: { type: integer } }
+            content-encoding: { schema: { type: string } }
+            Transfer-Encoding: { schema: { type: string } }
+            X-Never: { schema: false }
+            X-Null: { schema: { type: "null" } }
+            X-Object: { schema: { type: object, properties: { a: { type: string } } } }
+            X-Rows: { schema: { type: array, items: { type: object } } }
+            X-Grid: { schema: { type: array, items: { type: array, items: { type: number } } } }
+            X-Labels: { content: { application/json: { schema: { type: string } } } }
+            X-Kept: { schema: { type: string } }
+          content:
+            application/json:
+              schema: { type: object, properties: { n: { type: integer, format: int64 } } }
+  /nothing-left:
+    get:
+      operationId: nothingLeft
+      responses:
+        "204":
+          description: ok
+          headers:
+            Content-Length: { schema: { type: integer } }
+"#;
+
+    #[test]
+    fn a_header_the_kernel_cannot_or_must_not_write_is_left_out_and_raw_text_covers_what_no_reading_does()
+     {
+        // A name `Headers` refuses, the framing headers the kernel owns, and a header that admits nothing but `null` get no member and no descriptor; an object, a list of objects and a list of lists have no text reading, so the resolver writes their text.
+        let files = generate_response_headers(LEFT_OUT_HEADERS);
+        let left = generated(&files, "msw/handlers/leftout.ts");
+        assert!(
+            left.contains("; headers?: { \"X-Object\"?: string; \"X-Rows\"?: string; \"X-Grid\"?: string; \"X-Labels\"?: string; \"X-Kept\"?: NonNullable<string> } }"),
+            "{left}"
+        );
+        assert!(
+            left.contains("  const responseHeaders = { [\"200\"]: [{ name: \"X-Object\", required: false, kind: \"text\" }, { name: \"X-Rows\", required: false, kind: \"text\" }, { name: \"X-Grid\", required: false, kind: \"text\" }, { name: \"X-Labels\", required: false, kind: \"json\" }, { name: \"X-Kept\", required: false, kind: \"text\" }] } as const;\n"),
+            "{left}"
+        );
+        assert!(
+            left.contains("return respondWith(response.status, contentType, body, responsePayloads, responseEncoders, response.match, responseHeaders, headers);"),
+            "{left}"
+        );
+        let nothing = generated(&files, "msw/handlers/nothingleft.ts");
+        assert!(
+            nothing.contains("  | { match: 204; status: 204 };\n")
+                && nothing.contains(
+                    "return respondWith(response.status, contentType, body, responsePayloads);"
+                )
+                && !nothing.contains("responseHeaders"),
+            "{nothing}"
+        );
+    }
+
+    #[test]
+    fn a_json_header_converts_its_int64_only_under_the_bigint_representation() {
+        let files = generate(RESPONSE_HEADERS, MSW_CONFIG);
+        let report = generated(&files, "msw/handlers/getreport.ts");
+        assert!(
+            report.contains("{ name: \"X-Meta\", required: false, kind: \"json\" }")
+                && report.contains("\"X-Total\"?: NonNullable<number>;")
+                && report.contains("\"X-Generated-At\"?: NonNullable<string>;"),
+            "{report}"
+        );
+        assert!(
+            files
+                .iter()
+                .all(|file| !file.relative_path.starts_with("msw/transform/")),
+            "no handler codec without the bigint representation"
+        );
+    }
+
+    #[test]
+    fn a_json_header_whose_codec_cannot_type_its_tuple_refuses_the_operation() {
+        let document = r#"
+openapi: 3.1.0
+info: { title: Tuple header, version: 1.0.0 }
+paths:
+  /tuple:
+    get:
+      operationId: tupleHeader
+      responses:
+        "204":
+          description: ok
+          headers:
+            X-Pair:
+              content:
+                application/json:
+                  schema: { type: array, prefixItems: [{ type: integer, format: int64 }], items: { type: number } }
+"#;
+        let (files, diagnostics) = generate_with_config(document, |config| {
+            config.types.integer = IntegerRepresentation::Bigint;
+        });
+        let refused = diagnostics
+            .iter()
+            .map(|diagnostic| {
+                (
+                    diagnostic.code,
+                    diagnostic.json_pointer.as_deref(),
+                    diagnostic.message.as_str(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            refused,
+            [(
+                CODE_BODY_PROJECTION,
+                Some("/paths/~1tuple/get/responses/204/headers/X-Pair"),
+                "response header cannot be encoded from its declared type, so no handler is emitted: the application type applies an int64 transform inside a tuple whose prefix and rest items differ in type, and a handler's codec does not type the rest it slices off the tuple",
+            )]
+        );
+        assert!(
+            files
+                .iter()
+                .all(|file| file.relative_path != "msw/handlers/tupleheader.ts")
+        );
+    }
 }
