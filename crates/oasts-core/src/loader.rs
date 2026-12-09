@@ -22,6 +22,7 @@ use crate::config::{INTEGRITY_PREFIX, ResolvedConfig, without_credentials};
 use crate::diag::{Diagnostic, DiagnosticSink, Severity};
 use crate::inputs::InputRecorder;
 use crate::ir::{FIXED_METHODS, OasVersion, QUERY_METHOD};
+use crate::locate::{Locator, locate_in};
 use crate::parse::{
     ConvertedSide, detect_version, looks_like_uri_reference, self_requires_v3_2,
     unsupported_version, version_mismatch,
@@ -433,6 +434,11 @@ pub struct DocumentGraph {
 }
 
 impl DocumentGraph {
+    /// Where to read each local document again to find the positions its diagnostics name, kept past the graph itself.
+    pub(crate) fn locator(&self) -> Locator {
+        Locator::new(&self.source, &self.documents)
+    }
+
     /// The reverse map of every converted document, by source id; empty when nothing was converted.
     pub(crate) fn origin_pointers(&self) -> OriginPointers {
         self.documents
@@ -1056,6 +1062,7 @@ impl<'a> GraphBuilder<'a> {
         let entry_id = match self.load_and_walk() {
             Ok(entry_id) => entry_id,
             Err(mut diagnostic) => {
+                let stopped = sink.len();
                 self.translate_to_origin(&mut diagnostic);
                 // The entry is the first document admitted, so a load that stops before it admitted nothing.
                 if let Some(entry) = self.documents.first().map(|document| document.id) {
@@ -1076,6 +1083,8 @@ impl<'a> GraphBuilder<'a> {
                     ));
                 }
                 sink.push(diagnostic);
+                Locator::new(&self.source, self.documents.iter().map(Rc::as_ref))
+                    .locate(sink.since_mut(stopped));
                 return None;
             }
         };
@@ -1471,14 +1480,21 @@ impl<'a> GraphBuilder<'a> {
             self.warnings.push(warning);
         }
         // Every document is converted: a reference from another document into one names its 2.0 nodes, which the converted document's forward map moves onto its 3.0 tree.
-        let origin = self.convert_swagger2(&mut value, &source_id)?;
+        // A document refused here never joins the graph, so its bytes are the only place left to find the position of what refused it.
+        let located = |mut diagnostic: Diagnostic| {
+            locate_in(raw, &source_id, std::slice::from_mut(&mut diagnostic));
+            diagnostic
+        };
+        let origin = self
+            .convert_swagger2(&mut value, &source_id)
+            .map_err(located)?;
         // The digest is of the bytes as written, whatever tree they were read as.
         let sha256 = Sha256::digest(raw).into();
         let (oas_version, self_uri) = self
             .seat(&value, &location, &source_id, contains_anchor, &origin)
             .map_err(|mut diagnostic| {
                 origin.translate(&mut diagnostic);
-                diagnostic
+                located(diagnostic)
             })?;
         let id = DocId(self.documents.len());
         self.documents.push(Rc::new(Document {

@@ -10,6 +10,7 @@ mod headers;
 pub mod inputs;
 pub mod ir;
 pub mod loader;
+mod locate;
 mod media;
 pub mod msw_peer;
 pub mod num;

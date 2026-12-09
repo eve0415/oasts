@@ -251,6 +251,11 @@ impl DiagnosticSink {
         self.diagnostics.len()
     }
 
+    /// The diagnostics from index `from` on, for a step that annotates the ones a stage pushed.
+    pub(crate) fn since_mut(&mut self, from: usize) -> &mut [Diagnostic] {
+        self.diagnostics.get_mut(from..).unwrap_or_default()
+    }
+
     /// Rewrites the pointer of every diagnostic from index `loaded` on that names a converted document to the 2.0 node it came from, then drops the repeats among them.
     ///
     /// One 2.0 node can have several 3.0 images, such as a response schema copied under each media, and each reports the same problem at the same 2.0 pointer once translated. Diagnostics before `loaded` are left alone: the loader translated its own already, and the converter's carry 2.0 pointers from the start.

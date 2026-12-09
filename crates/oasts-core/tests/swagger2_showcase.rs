@@ -15,17 +15,10 @@ mod common;
 
 use common::workspace_root;
 
-/// The warnings the showcase draws under every config, in reporting order.
+/// The warnings the showcase draws under every config, in reporting order, which is the order of the nodes in the file.
 const CONVERSION_WARNINGS: [(&str, &str); 11] = [
-    ("OASTS2222", "/definitions/Pet/discriminator"),
-    (
-        "OASTS2311",
-        "/paths/~1pets~1{petId}~1photo/post/parameters/3/collectionFormat",
-    ),
-    (
-        "OASTS2311",
-        "/paths/~1searches/post/parameters/4/collectionFormat",
-    ),
+    ("OASTS2321", "/paths/~1pets/get/produces/1"),
+    ("OASTS2322", "/paths/~1pets/get/produces/2"),
     (
         "OASTS2311",
         "/paths/~1pets/get/parameters/6/collectionFormat",
@@ -38,9 +31,16 @@ const CONVERSION_WARNINGS: [(&str, &str); 11] = [
         "OASTS2311",
         "/paths/~1pets/get/responses/200/headers/X-Page-Tags/collectionFormat",
     ),
-    ("OASTS2321", "/paths/~1pets/get/produces/1"),
+    (
+        "OASTS2311",
+        "/paths/~1pets~1{petId}~1photo/post/parameters/3/collectionFormat",
+    ),
+    (
+        "OASTS2311",
+        "/paths/~1searches/post/parameters/4/collectionFormat",
+    ),
     ("OASTS2322", "/paths/~1reports/get/produces/1"),
-    ("OASTS2322", "/paths/~1pets/get/produces/2"),
+    ("OASTS2222", "/definitions/Pet/discriminator"),
     ("OASTS2331", "/definitions/Pet/properties/extra/type"),
     ("OASTS2332", "/definitions/Pet/properties/position/items"),
 ];
@@ -116,8 +116,10 @@ fn the_client_config_adds_one_caller_serialized_warning_per_converted_parameter(
     let (files, diagnostics) = compile_with("oasts-client.yaml");
 
     assert!(!files.is_empty());
+    // Each is reported at its parameter, so just before the conversion warning inside that parameter.
     let mut expected = warnings(&CONVERSION_WARNINGS);
-    expected.extend(warnings(&CLIENT_WARNINGS));
+    expected.insert(3, warnings(&CLIENT_WARNINGS)[1]);
+    expected.insert(2, warnings(&CLIENT_WARNINGS)[0]);
     assert_eq!(reported(&diagnostics), expected);
 }
 
