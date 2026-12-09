@@ -64,41 +64,56 @@ impl Locator {
 
     /// Fills the line and column of every diagnostic that names a node of a known document by pointer and has no position yet.
     pub(crate) fn locate(&self, diagnostics: &mut [Diagnostic]) {
-        for document in &self.documents {
-            if !diagnostics
-                .iter()
-                .any(|diagnostic| unlocated_in(diagnostic, &document.source_id))
+        let by_source = self
+            .documents
+            .iter()
+            .enumerate()
+            .map(|(index, document)| (&*document.source_id, index))
+            .collect::<HashMap<_, _>>();
+        let mut wanted = vec![Vec::new(); self.documents.len()];
+        for (index, diagnostic) in diagnostics.iter().enumerate() {
+            if let Some(&document) =
+                unlocated_source(diagnostic).and_then(|source_id| by_source.get(source_id))
             {
+                wanted[document].push(index);
+            }
+        }
+        for (document, wanted) in self.documents.iter().zip(wanted) {
+            if wanted.is_empty() {
                 continue;
             }
-            let Ok(raw) = self.source.read(&document.path) else {
-                continue;
-            };
-            if Sha256::digest(&raw).as_slice() == document.sha256 {
-                locate_in(&raw, &document.source_id, diagnostics);
+            let raw = self.source.read(&document.path).ok();
+            if let Some(raw) = raw.filter(|raw| Sha256::digest(raw).as_slice() == document.sha256) {
+                resolve(&raw, diagnostics, &wanted);
             }
         }
     }
 }
 
-/// Whether `diagnostic` names a node of document `source_id` by pointer and has no position yet.
-fn unlocated_in(diagnostic: &Diagnostic, source_id: &str) -> bool {
-    diagnostic.line.is_none()
-        && diagnostic.json_pointer.is_some()
-        && diagnostic.source_id.as_deref() == Some(source_id)
+/// The document a diagnostic names a node of by pointer, when it has no position yet.
+fn unlocated_source(diagnostic: &Diagnostic) -> Option<&str> {
+    diagnostic
+        .source_id
+        .as_deref()
+        .filter(|_| diagnostic.line.is_none() && diagnostic.json_pointer.is_some())
 }
 
 /// Fills the position of every diagnostic that names a node of document `source_id`, whose bytes are `raw`, by pointer and has none yet.
 pub(crate) fn locate_in(raw: &[u8], source_id: &str, diagnostics: &mut [Diagnostic]) {
-    let Ok(text) = std::str::from_utf8(raw) else {
-        return;
-    };
     let wanted = diagnostics
         .iter()
         .enumerate()
-        .filter(|(_, diagnostic)| unlocated_in(diagnostic, source_id))
+        .filter(|(_, diagnostic)| unlocated_source(diagnostic) == Some(source_id))
         .map(|(index, _)| index)
         .collect::<Vec<_>>();
+    resolve(raw, diagnostics, &wanted);
+}
+
+/// Fills the position of each diagnostic `wanted` names, all of which name a node of the document whose bytes are `raw`.
+fn resolve(raw: &[u8], diagnostics: &mut [Diagnostic], wanted: &[usize]) {
+    let Ok(text) = std::str::from_utf8(raw) else {
+        return;
+    };
     let positions = positions(
         text,
         wanted.iter().map(|&index| {
@@ -108,7 +123,7 @@ pub(crate) fn locate_in(raw: &[u8], source_id: &str, diagnostics: &mut [Diagnost
                 .unwrap_or_default()
         }),
     );
-    for (index, position) in wanted.into_iter().zip(positions) {
+    for (&index, position) in wanted.iter().zip(positions) {
         if let Some((line, col)) = position {
             diagnostics[index].line = Some(line);
             diagnostics[index].col = Some(col);
@@ -1077,6 +1092,34 @@ t:
                 (None, None),
                 (None, None),
             ]
+        );
+    }
+
+    #[test]
+    fn diagnostics_are_matched_to_documents_in_linear_time() {
+        let count = 60_000;
+        let documents = (0..count)
+            .map(|index| LocatedDocument {
+                source_id: format!("workspace/{index}.yaml").into(),
+                path: format!("/workspace/{index}.yaml").into(),
+                sha256: [0; 32],
+            })
+            .collect();
+        let locator = Locator {
+            source: SourceHandle::Shared(Arc::new(MemorySource::new("/workspace"))),
+            documents,
+        };
+        let mut diagnostics = (0..count)
+            .map(|index| unlocated(&format!("workspace/{index}.yaml"), "/a"))
+            .collect::<Vec<_>>();
+        let started = std::time::Instant::now();
+        locator.locate(&mut diagnostics);
+        let elapsed = started.elapsed();
+        assert_eq!(lines_and_cols(&diagnostics), vec![(None, None); count]);
+        // Matching by source id takes milliseconds here, and checking every diagnostic against every document takes many seconds.
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "took {elapsed:?}"
         );
     }
 
