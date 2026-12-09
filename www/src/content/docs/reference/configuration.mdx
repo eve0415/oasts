@@ -389,7 +389,7 @@ Pinning is per URI, not per host, and it is the half of the boundary that says *
 
 A retrieved document keeps the URI that was **requested** as its identity, not the one a redirect landed on. Relative `$ref`s inside it therefore resolve against the URI you wrote, which is what makes the compile a function of the URI plus its pinned digest rather than of wherever a redirect points today.
 
-`timeoutMs` defaults to `30000` and bounds each request; a retrieval that follows redirects makes one request per hop, and each hop gets the whole budget. Anything the network does wrong — refused connection, DNS failure, timeout, a non-`200` status, a body over `limits.maxDocumentBytes` — is an `OASTS2024` naming the URI and what went wrong.
+`timeoutMs` defaults to `30000` and bounds each request; a retrieval that follows redirects makes one request per hop, and each hop gets the whole budget. Anything the network does wrong — refused connection, DNS failure, timeout, a non-`200` status, a body over `limits.maxDocumentBytes` once decoded — is an `OASTS2024` naming the URI and what went wrong.
 
 There is **no cache**. Every build retrieves, which is the honest behaviour when the bytes are pinned: the pin is what makes the result reproducible, not a copy on disk that could quietly age. A build with no network fails, loudly, naming what it could not retrieve — it never falls back to something stale.
 
