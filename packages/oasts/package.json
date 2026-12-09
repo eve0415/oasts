@@ -57,7 +57,7 @@
     "oxfmt": "0.82.0",
     "oxlint": "1.97.0",
     "oxlint-tsgolint": "7.0.2009",
-    "tsdown": "0.23.7",
+    "tsdown": "0.23.8",
     "typescript": "7.0.2"
   },
   "peerDependencies": {
