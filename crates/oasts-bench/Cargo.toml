@@ -16,13 +16,13 @@ categories.workspace = true
 clap = { version = "=4.6.10", features = ["derive"] }
 dhat = { version = "=0.3.3", optional = true }
 libc = "=0.2.191"
-oxc_allocator = "=0.160.0"
-oxc_parser = "=0.160.0"
-oxc_span = "=0.160.0"
+oxc_allocator = "=0.162.0"
+oxc_parser = "=0.162.0"
+oxc_span = "=0.162.0"
 oasts-core = { path = "../oasts-core" }
 pprof = { version = "=0.15.0", default-features = false, features = ["flamegraph"], optional = true }
 serde_json = { version = "=1.0.157", optional = true }
-sha2 = "=0.11.2"
+sha2 = "=0.11.3"
 tempfile = "=3.27.0"
 yaml-rust2 = "=0.13.2"
 rayon = "=1.12.0"
