@@ -275,9 +275,11 @@ export function respondWith(
   if (contentType === undefined || (contentType === null && body !== null)) {
     throw new TypeError("a no-payload response cannot carry contentType or body");
   }
-  const headerLines = responseHeaderLines(headers, match, supplied);
   if (contentType === null) {
-    return new HttpResponse(null, { status, headers: headerLines });
+    return new HttpResponse(null, {
+      status,
+      headers: responseHeaderLines(headers, match, supplied),
+    });
   }
 
   const payload = Object.hasOwn(payloads, contentType) ? payloads[contentType] : undefined;
@@ -286,6 +288,7 @@ export function respondWith(
     // JavaScript can still get here, and guessing would put the wrong bytes on the wire.
     throw new TypeError(`content type ${contentType} is not declared for this response`);
   }
+  const headerLines = responseHeaderLines(headers, match, supplied);
   const encode = responseEncoder(encoders, match, contentType);
   if (typeof payload === "object") {
     const boundary = randomMultipartBoundary();
