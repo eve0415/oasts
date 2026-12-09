@@ -42,12 +42,12 @@ struct LocatedDocument {
 }
 
 impl Locator {
-    pub(crate) fn new<'a>(
+    /// Takes the documents as a trait object, so every caller shares one copy of this function.
+    pub(crate) fn new(
         source: &SourceHandle,
-        documents: impl IntoIterator<Item = &'a Document>,
+        documents: &mut dyn Iterator<Item = &Document>,
     ) -> Self {
         let documents = documents
-            .into_iter()
             .filter_map(|document| match &document.location {
                 DocumentLocation::File(path) => Some(LocatedDocument {
                     source_id: document.source_id.as_str().into(),
@@ -378,7 +378,9 @@ impl<'t> Walk<'t, '_> {
             }
             Event::SequenceStart(..) => {
                 // A block sequence whose first item is itself a sequence shares that item's marker.
-                let wraps = matches!(parser.peek()?, (Event::SequenceStart(..), first) if first.index() == mark.index());
+                let wraps = parser.peek().is_ok_and(|(first, first_mark)| {
+                    matches!(first, Event::SequenceStart(..)) && first_mark.index() == mark.index()
+                });
                 let deeper = self.arrive(candidates, depth, text.sequence_start(mark, wraps));
                 let children = self.children(&deeper, depth);
                 // An element is named by its index in decimal with no leading zero, the only form RFC 6901 allows, so a token in any other form names nothing.
@@ -498,46 +500,27 @@ impl YamlText<'_> {
         (line, u32::try_from(col).unwrap_or(u32::MAX))
     }
 
-    /// The position of the dash a block sequence item at byte `at` follows, looking back across blanks, comments and line breaks.
+    /// The position of the dash a block sequence item at byte `at` follows.
     ///
-    /// Only blanks are crossed on the marker's own line unless the marker ends it, so a long line is never rescanned.
+    /// yaml-rust2 marks such a sequence on its dash's own line, after the dash and its blanks or at the end of a comment that follows the dash, so only that line's text before the marker is read.
     fn dash_before(&self, at: usize, mark: Marker) -> Option<Position> {
-        let line = yaml_position(mark).0;
-        let code = self.text[..at].trim_end_matches([' ', '\t']);
-        let blanks = at - code.len();
-        if code.ends_with('-') && code[..code.len() - 1].ends_with(['\n', ' ', '\t']) || code == "-"
-        {
-            let col = mark.col().saturating_sub(blanks);
-            return Some((line, u32::try_from(col).unwrap_or(u32::MAX)));
-        }
-        let ends_line = matches!(self.text.as_bytes().get(at), None | Some(b'\n' | b'\r'));
-        if !(ends_line || code.is_empty() || code.ends_with('\n')) {
-            return None;
-        }
-        let mut end = at;
-        let mut line = line;
-        loop {
-            let start = self.text[..end]
-                .rfind('\n')
-                .map_or(0, |newline| newline + 1);
-            let row = &self.text[start..end];
-            let comment = row
-                .match_indices('#')
-                .find(|&(hash, _)| hash == 0 || row[..hash].ends_with([' ', '\t']))
-                .map_or(row.len(), |(hash, _)| hash);
-            let code = row[..comment].trim_end();
-            if let Some(before) = code.strip_suffix('-')
-                && (before.is_empty() || before.ends_with([' ', '\t']))
-            {
+        let start = self.text[..at].rfind('\n').map_or(0, |newline| newline + 1);
+        let row = &self.text[start..at];
+        let comment = row
+            .match_indices('#')
+            .find(|&(hash, _)| hash == 0 || row[..hash].ends_with([' ', '\t']))
+            .map_or(row.len(), |(hash, _)| hash);
+        row[..comment]
+            .trim_end()
+            .strip_suffix('-')
+            .filter(|before| before.is_empty() || before.ends_with([' ', '\t']))
+            .map(|before| {
                 let col = before.chars().count().saturating_add(1);
-                return Some((line, u32::try_from(col).unwrap_or(u32::MAX)));
-            }
-            if !code.trim_start().is_empty() || start == 0 {
-                return None;
-            }
-            end = start - 1;
-            line = line.saturating_sub(1);
-        }
+                (
+                    yaml_position(mark).0,
+                    u32::try_from(col).unwrap_or(u32::MAX),
+                )
+            })
     }
 }
 
@@ -947,12 +930,16 @@ s:
   name: z
 t:
   - [b]
+m:
+  args:
+  - --verbose
 ";
         assert_eq!(
             resolve(
                 yaml,
                 &[
                     "/args", "/p", "/p/0", "/q", "/q/0", "/r", "/r/0", "/s", "/s/0", "/t", "/t/0",
+                    "/m/args",
                 ]
             ),
             [
@@ -967,6 +954,7 @@ t:
                 Some((13, 3)),
                 Some((15, 3)),
                 Some((15, 5)),
+                Some((18, 3)),
             ]
         );
     }
@@ -1074,7 +1062,10 @@ t:
                 "b: 2\n",
             ),
         ];
-        let locator = Locator::new(&SourceHandle::Shared(Arc::new(source)), &documents);
+        let locator = Locator::new(
+            &SourceHandle::Shared(Arc::new(source)),
+            &mut documents.iter(),
+        );
         assert_eq!(
             locator
                 .documents
@@ -1123,7 +1114,7 @@ t:
             DocumentLocation::File(path.clone()),
             "a: 1\n",
         )];
-        let locator = Locator::new(&SourceHandle::Fs, &documents);
+        let locator = Locator::new(&SourceHandle::Fs, &mut documents.iter());
         std::fs::remove_file(&path).expect("document removed");
         let status = std::process::Command::new("mkfifo")
             .arg(&path)
