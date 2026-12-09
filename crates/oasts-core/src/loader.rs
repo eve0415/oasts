@@ -1482,9 +1482,12 @@ impl<'a> GraphBuilder<'a> {
             self.warnings.push(warning);
         }
         // Every document is converted: a reference from another document into one names its 2.0 nodes, which the converted document's forward map moves onto its 3.0 tree.
-        // A document refused here never joins the graph, so its bytes are the only place left to find the position of what refused it.
+        // A document refused here never joins the graph, so its bytes are the only place left to find the position of what refused it. Only a local document is given one, as only a local document is located after a compile.
+        let local = matches!(location, DocumentLocation::File(_));
         let located = |mut diagnostic: Diagnostic| {
-            locate_in(raw, &source_id, std::slice::from_mut(&mut diagnostic));
+            if local {
+                locate_in(raw, &source_id, std::slice::from_mut(&mut diagnostic));
+            }
             diagnostic
         };
         let origin = self

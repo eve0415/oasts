@@ -2889,12 +2889,12 @@ definitions:
         );
     }
 
+    /// A document the loader refuses while admitting it, for a `$self` that carries a fragment.
+    const REFUSED_SELF: &str = "openapi: 3.2.0\ninfo: {title: t, version: '1'}\n$self: 'https://a.test/x#frag'\npaths: {}\n";
+
     #[test]
     fn a_refused_document_is_located_although_it_never_joins_the_graph() {
-        let diagnostics = client_diagnostics(&[(
-            "openapi.yaml",
-            "info: {title: t, version: '1'}\nopenapi: 9.0.0\npaths: {}\n",
-        )]);
+        let diagnostics = client_diagnostics(&[("openapi.yaml", REFUSED_SELF)]);
         assert_eq!(
             placed(&diagnostics)
                 .into_iter()
@@ -2902,10 +2902,49 @@ definitions:
                 .collect::<Vec<_>>(),
             [(
                 Some("workspace/openapi.yaml"),
-                Some("/openapi"),
-                Some(2),
-                Some(10)
+                Some("/$self"),
+                Some(3),
+                Some(8)
             )]
+        );
+    }
+
+    #[test]
+    fn a_refused_retrieved_document_gets_no_position() {
+        const URI: &str = "https://specs.example.test/openapi.yaml";
+        let document = REFUSED_SELF;
+        let digest =
+            crate::emit::lower_hex(&<sha2::Sha256 as sha2::Digest>::digest(document.as_bytes()));
+        let temp = tempfile::tempdir().expect("tempdir");
+        fs::write(
+            temp.path().join("oasts.yaml"),
+            format!(
+                "schemaVersion: 1\ninput: {{ url: \"{URI}\" }}\noutput: generated\ntypescript: {{ tsconfig: \"off\" }}\nremote:\n  allowHosts: [specs.example.test]\n  integrity:\n    \"{URI}\": \"{}{digest}\"\n",
+                crate::config::INTEGRITY_PREFIX
+            ),
+        )
+        .expect("config");
+        let config = load_single(Some(&temp.path().join("oasts.yaml")), temp.path())
+            .expect("a pinned retrieval config resolves");
+        let fetcher = FetcherHandle::from(Arc::new(OneDocument {
+            uri: URI.to_owned(),
+            document: document.as_bytes().to_vec(),
+        }) as Arc<dyn crate::source::RemoteFetcher>);
+        let mut sink = DiagnosticSink::new();
+        compile_from(
+            &config,
+            SourceHandle::Fs,
+            fetcher,
+            false,
+            &mut InputRecorder::off(),
+            &mut sink,
+        );
+        assert_eq!(
+            placed(sink.as_slice())
+                .into_iter()
+                .map(|(_, source, pointer, line, col)| (source, pointer, line, col))
+                .collect::<Vec<_>>(),
+            [(Some(URI), Some("/$self"), None, None)]
         );
     }
 
