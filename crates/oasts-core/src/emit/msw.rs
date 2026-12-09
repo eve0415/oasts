@@ -488,7 +488,7 @@ impl HeaderValue<'_> {
 }
 
 /// The response headers a resolver supplies, index-aligned with the operation's responses, and the codecs their JSON values go through; empty without allocating when no response declares a header.
-/// Left out are a name that is not an HTTP field name token (RFC 9110 §5.6.2), which `Headers` refuses, Content-Encoding, Content-Length and Transfer-Encoding, whose framing the kernel owns, and a header whose schema admits no value but `null`.
+/// Left out are a name that is not an HTTP field name token (RFC 9110 §5.6.2), which `Headers` refuses, Content-Encoding, Content-Length and Transfer-Encoding, whose framing the kernel owns, and a schema-style header whose schema admits no value but `null`; a JSON `content` header's `null` is the JSON text the client parses back.
 fn response_headers<'op>(
     model: &EmissionModel<'_>,
     operation: &'op Operation,
@@ -518,7 +518,8 @@ fn response_headers<'op>(
                         && !["content-encoding", "content-length", "transfer-encoding"]
                             .iter()
                             .any(|framing| name.eq_ignore_ascii_case(framing))
-                        && projector.admits_non_null(&header.schema)
+                        && (header.content_media_type.is_some()
+                            || projector.admits_non_null(&header.schema))
                 })
                 .map(|(name, header)| {
                     let schema = &header.schema;
