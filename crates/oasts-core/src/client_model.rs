@@ -3426,20 +3426,16 @@ fn field_plan(
             .iter()
             .all(|payload| *payload == PayloadKind::Text)
     });
-    let value_type = if framing == FieldFraming::PerMedia {
-        match projector.project(schema) {
-            _ if constrains_nothing(schema, projector) => {
-                if text_only {
-                    PartValueType::Text
-                } else {
-                    PartValueType::Schema
-                }
-            }
-            Projection::Known(domain) if domain.contains(Domain::NULL) => {
-                PartValueType::WithoutNull
-            }
-            _ => PartValueType::Schema,
+    let value_type = if framing != FieldFraming::PerMedia {
+        PartValueType::Schema
+    } else if constrains_nothing(schema, projector) {
+        if text_only {
+            PartValueType::Text
+        } else {
+            PartValueType::Schema
         }
+    } else if projector.admits_null(schema) {
+        PartValueType::WithoutNull
     } else {
         PartValueType::Schema
     };
@@ -3508,13 +3504,10 @@ fn text_part_decoded_type(
     part: &SchemaNode,
     projector: &PrimitiveDomainProjector<'_>,
 ) -> PartDecodedType {
-    match projector.project(part) {
-        Projection::Known(domain)
-            if text && domain.contains(Domain::NULL) && !constrains_nothing(part, projector) =>
-        {
-            PartDecodedType::WithoutNull
-        }
-        _ => PartDecodedType::Schema,
+    if text && projector.admits_null(part) && !constrains_nothing(part, projector) {
+        PartDecodedType::WithoutNull
+    } else {
+        PartDecodedType::Schema
     }
 }
 
