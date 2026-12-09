@@ -20,7 +20,7 @@ tempfile = "=3.27.0"
 unicode-general-category = "=1.1.0"
 unicode-normalization = "=0.1.26"
 url = "=2.5.9"
-yaml-rust2 = { version = "=0.13.2", default-features = false }
+yaml-rust2 = "=0.13.2"
 schemars = { version = "=1.2.3", optional = true }
 memchr = "=2.8.4"
 rayon = "=1.12.0"
