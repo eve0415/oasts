@@ -1241,14 +1241,7 @@ fn emit_operation(
             .filter_map(|codec| {
                 untyped_handler_conversion(&renderer, &codec.schema, HandlerCodecDirection::Encode)
                     .map(|untyped| {
-                        warning_diagnostic(
-                            CODE_BODY_PROJECTION,
-                            format!(
-                                "response header cannot be encoded from its declared type, so no handler is emitted: {}",
-                                untyped.reason()
-                            ),
-                            &codec.source,
-                        )
+                        response_header_projection_diagnostic(&codec.source, untyped.reason())
                     })
             })
             .collect::<Vec<_>>();
@@ -2287,6 +2280,16 @@ fn response_body_projection_diagnostic(source: &SourceRef, reason: &str) -> Diag
         CODE_BODY_PROJECTION,
         format!(
             "response body cannot be encoded from its declared type, so no handler is emitted: {reason}"
+        ),
+        source,
+    )
+}
+
+fn response_header_projection_diagnostic(source: &SourceRef, reason: &str) -> Diagnostic {
+    warning_diagnostic(
+        CODE_BODY_PROJECTION,
+        format!(
+            "response header cannot be encoded from its declared type, so no handler is emitted: {reason}"
         ),
         source,
     )
