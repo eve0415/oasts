@@ -649,7 +649,7 @@ describe("a streamed multipart/form-data request body", () => {
     );
   });
 
-  test("names a file part of a bare Blob blob", async () => {
+  test("names a bare Blob file part `blob`", async () => {
     assert.equal(
       await sentText(FILE_PART, [{ file: new Blob(["PNG"]) }]),
       '--frame\r\nContent-Disposition: form-data; name="file"; filename="blob"\r\nContent-Type: image/png\r\n\r\nPNG\r\n--frame--',

@@ -1063,6 +1063,30 @@ describe("multipart upload filename", () => {
     ]);
   });
 
+  test("sends no filename for a string under the text media of a part that also takes bytes, and blob for bytes under its byte media", async () => {
+    const mixed = {
+      name: "attachment",
+      required: true,
+      repeated: false,
+      wrapper: true,
+      payload: "text",
+      payloads: ["text", "binary"],
+      contentType: { kind: "selected", admitted: ["text/plain", "image/png"] },
+      filename: true,
+    } as const satisfies MultipartFieldPlan;
+
+    assert.deepEqual(
+      await dispositions(mixed, { attachment: { body: "hello", contentType: "text/plain" } }),
+      ['Content-Disposition: form-data; name="attachment"'],
+    );
+    assert.deepEqual(
+      await dispositions(mixed, {
+        attachment: { body: new Blob(["png"]), contentType: "image/png" },
+      }),
+      ['Content-Disposition: form-data; name="attachment"; filename="blob"'],
+    );
+  });
+
   test("sends no filename for an upload of a part that takes none", async () => {
     assert.deepEqual(
       await dispositions({ ...UPLOAD, filename: false }, { file: new Blob(["bytes"]) }),

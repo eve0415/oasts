@@ -467,21 +467,45 @@ describe("MSW multipart stream parts of array-modelled form data", () => {
     contentType: { kind: "fixed", value: "text/plain" },
   } as const satisfies MultipartStreamPartDescriptor;
 
-  test("a named part is written under its name, with the filename the item gives or its File's", async () => {
+  test("a named part is written under its name, with the filename the item gives, its File's, or blob for a Blob or bytes", async () => {
     assert.equal(
       await encoded(named, [
         { file: { body: ENCODER.encode("a"), filename: 'a "b"\\é.png' } },
         { file: { body: new File(["c"], "c.png") } },
         { file: { body: ENCODER.encode("d") } },
+        { file: { body: new Blob(["e"]) } },
+        { file: { body: new Blob(["f"]), filename: "f.png" } },
       ]),
       '--frame\r\nContent-Disposition: form-data; name="file"; filename="a %22b%22%5C%C3%A9.png"\r\nContent-Type: image/png\r\n\r\na' +
         '\r\n--frame\r\nContent-Disposition: form-data; name="file"; filename="c.png"\r\nContent-Type: image/png\r\n\r\nc' +
-        '\r\n--frame\r\nContent-Disposition: form-data; name="file"\r\nContent-Type: image/png\r\n\r\nd' +
+        '\r\n--frame\r\nContent-Disposition: form-data; name="file"; filename="blob"\r\nContent-Type: image/png\r\n\r\nd' +
+        '\r\n--frame\r\nContent-Disposition: form-data; name="file"; filename="blob"\r\nContent-Type: image/png\r\n\r\ne' +
+        '\r\n--frame\r\nContent-Disposition: form-data; name="file"; filename="f.png"\r\nContent-Type: image/png\r\n\r\nf' +
         "\r\n--frame--",
     );
     await assert.rejects(
       encoded(named, [{ file: { body: ENCODER.encode("a"), filename: 1 } }]),
       /part 0 filename must be a string/u,
+    );
+  });
+
+  test("a text payload of a part that may carry a filename writes none, and bytes under its byte media write blob", async () => {
+    const mixed = {
+      naming: { kind: "named", name: "attachment" },
+      wrapper: true,
+      filename: true,
+      payload: "text",
+      payloads: ["text", "binary"],
+      contentType: { kind: "selected", admitted: ["text/plain", "image/png"] },
+    } as const satisfies MultipartStreamPartDescriptor;
+    assert.equal(
+      await encoded(mixed, [
+        { attachment: { body: "a", contentType: "text/plain" } },
+        { attachment: { body: new Blob(["b"]), contentType: "image/png" } },
+      ]),
+      '--frame\r\nContent-Disposition: form-data; name="attachment"\r\nContent-Type: text/plain\r\n\r\na' +
+        '\r\n--frame\r\nContent-Disposition: form-data; name="attachment"; filename="blob"\r\nContent-Type: image/png\r\n\r\nb' +
+        "\r\n--frame--",
     );
   });
 

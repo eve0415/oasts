@@ -699,6 +699,14 @@ function isObject(value: unknown): value is Readonly<Record<PropertyKey, unknown
   return typeof value === "object" && value !== null;
 }
 
+// The filename an upload part carries when its item names none, as the client writes it: a `File`'s own name, and `blob` for a `Blob` that is not a `File` or for raw bytes, since receivers file a part as an upload only when its Content-Disposition has a filename.
+function uploadFilename(body: unknown): string | undefined {
+  if (body instanceof File) {
+    return body.name;
+  }
+  return body instanceof Blob || body instanceof Uint8Array ? "blob" : undefined;
+}
+
 // One item as its encapsulated part: the header lines, the blank line and the payload, as the client frames a part of a request body encoded by position.
 async function encapsulatedStreamPart(
   part: MultipartStreamPartDescriptor,
@@ -743,10 +751,7 @@ async function encapsulatedStreamPart(
     media.payload === "json" ? encodedValue(body, encode) : body,
     index,
   );
-  const filename =
-    part.filename === true
-      ? (selectedFilename ?? (body instanceof File ? body.name : undefined))
-      : undefined;
+  const filename = part.filename === true ? (selectedFilename ?? uploadFilename(body)) : undefined;
   const lines: string[] = [];
   if (name !== undefined) {
     let disposition = `Content-Disposition: form-data; name="${dispositionName(name, index)}"`;
