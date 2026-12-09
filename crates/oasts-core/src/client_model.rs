@@ -3426,20 +3426,16 @@ fn field_plan(
             .iter()
             .all(|payload| *payload == PayloadKind::Text)
     });
-    let value_type = if framing == FieldFraming::PerMedia {
-        match projector.project(schema) {
-            _ if constrains_nothing(schema, projector) => {
-                if text_only {
-                    PartValueType::Text
-                } else {
-                    PartValueType::Schema
-                }
-            }
-            Projection::Known(domain) if domain.contains(Domain::NULL) => {
-                PartValueType::WithoutNull
-            }
-            _ => PartValueType::Schema,
+    let value_type = if framing != FieldFraming::PerMedia {
+        PartValueType::Schema
+    } else if constrains_nothing(schema, projector) {
+        if text_only {
+            PartValueType::Text
+        } else {
+            PartValueType::Schema
         }
+    } else if projector.admits_null(schema) {
+        PartValueType::WithoutNull
     } else {
         PartValueType::Schema
     };
@@ -3508,13 +3504,10 @@ fn text_part_decoded_type(
     part: &SchemaNode,
     projector: &PrimitiveDomainProjector<'_>,
 ) -> PartDecodedType {
-    match projector.project(part) {
-        Projection::Known(domain)
-            if text && domain.contains(Domain::NULL) && !constrains_nothing(part, projector) =>
-        {
-            PartDecodedType::WithoutNull
-        }
-        _ => PartDecodedType::Schema,
+    if text && projector.admits_null(part) && !constrains_nothing(part, projector) {
+        PartDecodedType::WithoutNull
+    } else {
+        PartDecodedType::Schema
     }
 }
 
@@ -8078,17 +8071,17 @@ impl PrimitiveDomainProjector<'_> {
         schema: &SchemaNode,
         bigint: &dyn Fn(&SchemaNode) -> bool,
     ) -> Option<HeaderText> {
-        if let Some(items) = self.header_list_items(schema) {
-            // A list of lists has no `simple` spelling, so its text stays the string it is.
-            if self.header_list_items(items).is_some() {
-                return None;
-            }
+        if let Some(items) = self.header_list_item_schema(schema) {
             return Some(HeaderText {
                 items: Some(Box::new(
                     self.header_text(items, bigint).unwrap_or_default(),
                 )),
                 ..HeaderText::default()
             });
+        }
+        // A list of lists has no `simple` spelling, so its text stays the string it is.
+        if self.header_list_items(schema).is_some() {
+            return None;
         }
         let kind = scalar_text_kind(schema, self)?;
         let (number, boolean) = (kind.admits_number(), kind.admits_boolean());
@@ -8105,6 +8098,15 @@ impl PrimitiveDomainProjector<'_> {
                 .collect(),
             items: None,
         })
+    }
+
+    /// The items schema of a schema-style header the client reads as the `simple` style's comma-separated list, which a list of lists is not.
+    pub(crate) fn header_list_item_schema<'a>(
+        &'a self,
+        schema: &'a SchemaNode,
+    ) -> Option<&'a SchemaNode> {
+        self.header_list_items(schema)
+            .filter(|items| self.header_list_items(items).is_none())
     }
 
     /// The items schema of an array schema reached through `$ref`s and single-branch compositions, or `None` for anything else, a tuple included.
@@ -8696,6 +8698,19 @@ impl<'ir> PrimitiveDomainProjector<'ir> {
             self.project(schema),
             Projection::Known(domain)
                 if !domain.contains(Domain::ARRAY) && !domain.contains(Domain::OBJECT)
+        )
+    }
+
+    /// Whether the value may be something other than `null`, by the projection alone: a schema the projection cannot read counts as one that may.
+    pub(crate) fn admits_non_null(&self, schema: &SchemaNode) -> bool {
+        projected_admits(schema, self) == PartAdmits::Value
+    }
+
+    /// Whether the projection proves the value may be `null`; a schema the projection cannot read counts as one that does not, as a part's value type reads it.
+    pub(crate) fn admits_null(&self, schema: &SchemaNode) -> bool {
+        matches!(
+            self.project(schema),
+            Projection::Known(domain) if domain.contains(Domain::NULL)
         )
     }
 

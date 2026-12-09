@@ -28,3 +28,11 @@ pub(crate) fn forbidden_request_header_name(name: &str) -> bool {
                 | "via"
         )
 }
+
+/// Whether a mocked response must not carry this header from a resolver, because it frames the body: the kernel and Fetch write the body's framing themselves, and MSW's fetch interceptor decompresses any mocked body whose `content-encoding` is not empty.
+/// `Set-Cookie` is not among them, because MSW's `HttpResponse` carries it.
+pub(crate) fn mocked_response_framing_header_name(name: &str) -> bool {
+    ["content-encoding", "content-length", "transfer-encoding"]
+        .iter()
+        .any(|framing| name.eq_ignore_ascii_case(framing))
+}

@@ -20,8 +20,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::client::{
     PartSender, collect_positional_part_import, field_payload, parenthesize_slot,
-    part_codec_schema, render_positional_part_input, repeated_item_type, schema_array_items,
-    write_part_headers, write_positional_part,
+    part_codec_schema, part_header_axis, render_positional_part_input, repeated_item_type,
+    schema_array_items, write_part_headers, write_positional_part,
 };
 use super::model::TextEventInt64;
 use super::paths::{TRANSFORM_SUBDIR, relative_import};
@@ -89,6 +89,9 @@ const CODE_CONFLICTING_RESPONSE_FRAMING: &str = "OASTS6209";
 
 /// An OpenAPI 3.2 multipart response streamed by an `itemSchema` that admits no part, or only null, which the handler never sends as a part, so its handler can return no part and a multipart body carries at least one (RFC 2046 §5.1.1). The handler is still emitted.
 const CODE_EMPTY_RESPONSE_STREAM: &str = "OASTS6210";
+
+/// A response requires a header the handler never writes, so a client validating responses refuses every response the handler returns under it. The handler is still emitted.
+const CODE_UNWRITABLE_REQUIRED_HEADER: &str = "OASTS6211";
 
 const MAX_PARAMETER_SHAPE_DEPTH: usize = 10;
 
@@ -437,6 +440,293 @@ fn render_response_encoders(codecs: &[ResponseCodec]) -> String {
                 .collect::<Vec<_>>()
                 .join(", ");
             format!("[{}]: {{ {media} }}", render_ts_string(key))
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{{ {entries} }}")
+}
+
+/// One declared response header a resolver supplies and the kernel writes (`ResponseHeaderDescriptor` in the runtime).
+struct HandlerResponseHeader<'op> {
+    name: &'op str,
+    required: bool,
+    value: HeaderValue<'op>,
+    /// `encode{name}` converts a JSON header's int64 before `JSON.stringify` writes it.
+    codec: Option<String>,
+}
+
+/// What a resolver supplies for a response header, decided by the way the client reads it back.
+enum HeaderValue<'op> {
+    /// Raw text, written as given: an opaque `content` header, and a schema-style header whose schema may admit an object or an array, whose text no scalar or list reading covers.
+    Text,
+    /// A scalar the client reads by its text grammar (`headerText`), written by `String`; typed without `null` where its schema admits it.
+    Scalar(&'op SchemaNode, TypeAxis, Nullable),
+    /// A list the client splits on commas, each item written by `String`; each item typed without `null` where the items schema admits it.
+    List(&'op SchemaNode, TypeAxis, Nullable),
+    /// A JSON-family `content` header, written by `JSON.stringify`.
+    Json(&'op SchemaNode),
+}
+
+/// Whether a header's scalar or list item schema admits `null`, which no header text is, so its type drops it.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Nullable {
+    Admitted,
+    Excluded,
+}
+
+impl HeaderValue<'_> {
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Text | Self::Scalar(..) => "text",
+            Self::List(..) => "list",
+            Self::Json(_) => "json",
+        }
+    }
+
+    /// The schema the type renders from and the axis it renders on, which is also what the module imports for it.
+    fn rendered(&self) -> Option<(&SchemaNode, TypeAxis)> {
+        match self {
+            Self::Text => None,
+            Self::Scalar(schema, axis, _) | Self::List(schema, axis, _) => Some((schema, *axis)),
+            Self::Json(schema) => Some((schema, TypeAxis::Application)),
+        }
+    }
+
+    /// Whether the type names `NonNullable`: a nullable scalar, and a list, whose item type indexes a referenced array through it (`repeated_item_type`).
+    fn names_non_nullable(&self) -> bool {
+        matches!(
+            self,
+            Self::Scalar(_, _, Nullable::Admitted) | Self::List(..)
+        )
+    }
+}
+
+/// Why the kernel never writes a declared response header, or `None` where it does.
+fn unwritten_header_reason(
+    name: &str,
+    header: &crate::ir::ResponseHeader,
+    projector: &PrimitiveDomainProjector<'_>,
+) -> Option<&'static str> {
+    if name.is_empty() || !name.bytes().all(crate::media::is_tchar) {
+        Some("its name is not an HTTP field name token (RFC 9110 §5.6.2)")
+    } else if crate::headers::mocked_response_framing_header_name(name) {
+        Some("it frames the response body, which the kernel and Fetch write themselves")
+    } else if header.content_media_type.is_none() && !projector.admits_non_null(&header.schema) {
+        Some("its schema admits no value but null, which no header text reads as")
+    } else {
+        None
+    }
+}
+
+/// A declared response header the kernel never writes, and why (`unwritten_header_reason`).
+struct UnwrittenHeader<'op> {
+    status: &'op ResponseStatus,
+    name: &'op str,
+    header: &'op crate::ir::ResponseHeader,
+    reason: &'static str,
+}
+
+/// The response headers of an operation as a resolver supplies them: the ones written, index-aligned with the operation's responses, the codecs their JSON values go through, and the ones left out; all empty without allocating when no response declares a header.
+/// Left out are a name that is not an HTTP field name token (RFC 9110 §5.6.2), which `Headers` refuses, Content-Encoding, Content-Length and Transfer-Encoding, whose framing the kernel owns, and a schema-style header whose schema admits no value but `null`; a JSON `content` header's `null` is the JSON text the client parses back.
+fn response_headers<'op>(
+    model: &EmissionModel<'_>,
+    operation: &'op Operation,
+    projector: &PrimitiveDomainProjector<'_>,
+    stem: &str,
+) -> (
+    Vec<Vec<HandlerResponseHeader<'op>>>,
+    Vec<PlannedCodec>,
+    Vec<UnwrittenHeader<'op>>,
+) {
+    let mut codecs = Vec::new();
+    let mut unwritten = Vec::new();
+    if operation
+        .responses
+        .iter()
+        .all(|response| response.headers.is_empty())
+    {
+        return (Vec::new(), codecs, unwritten);
+    }
+    let planned = operation
+        .responses
+        .iter()
+        .map(|response| {
+            let mut written = Vec::new();
+            for (name, header) in &response.headers {
+                match unwritten_header_reason(name, header, projector) {
+                    Some(reason) => unwritten.push(UnwrittenHeader {
+                        status: &response.status,
+                        name,
+                        header,
+                        reason,
+                    }),
+                    None => written.push(plan_response_header(
+                        model,
+                        projector,
+                        stem,
+                        &mut codecs,
+                        name,
+                        header,
+                    )),
+                }
+            }
+            written
+        })
+        .collect();
+    (planned, codecs, unwritten)
+}
+
+/// How the resolver supplies one written response header, typed by the way the client reads it back; a JSON header an int64 reaches under the bigint representation adds its codec to `codecs`.
+fn plan_response_header<'op>(
+    model: &EmissionModel<'_>,
+    projector: &PrimitiveDomainProjector<'_>,
+    stem: &str,
+    codecs: &mut Vec<PlannedCodec>,
+    name: &'op str,
+    header: &'op crate::ir::ResponseHeader,
+) -> HandlerResponseHeader<'op> {
+    let schema = &header.schema;
+    let mut codec = None;
+    let value = if crate::client_model::response_header_is_opaque_string(header) {
+        HeaderValue::Text
+    } else if header.content_media_type.is_some() {
+        let facts = model.transform_facts();
+        if facts.enabled() && facts.reaches_kind(schema, TransformKind::IntegerBigInt) {
+            let name = format!("{stem}ResponseHeader{}", codecs.len());
+            codecs.push(PlannedCodec {
+                name: name.clone(),
+                schema: schema.clone(),
+                source: header.source.clone(),
+            });
+            codec = Some(name);
+        }
+        HeaderValue::Json(schema)
+    } else {
+        let nullable = |schema| {
+            if projector.admits_null(schema) {
+                Nullable::Admitted
+            } else {
+                Nullable::Excluded
+            }
+        };
+        match projector.header_list_item_schema(schema) {
+            Some(items) if !projector.may_admit_collection(items) => {
+                HeaderValue::List(schema, part_header_axis(model, schema), nullable(items))
+            }
+            None if !projector.may_admit_collection(schema) => {
+                HeaderValue::Scalar(schema, part_header_axis(model, schema), nullable(schema))
+            }
+            _ => HeaderValue::Text,
+        }
+    };
+    HandlerResponseHeader {
+        name,
+        required: header.required,
+        value,
+        codec,
+    }
+}
+
+/// `OASTS6211` for each required header left out, because the client still requires it; an optional one left out costs nothing.
+fn unwritten_header_diagnostics(unwritten: &[UnwrittenHeader<'_>]) -> Vec<Diagnostic> {
+    unwritten
+        .iter()
+        .filter(|unwritten| unwritten.header.required)
+        .map(|unwritten| {
+            warning_diagnostic(
+                CODE_UNWRITABLE_REQUIRED_HEADER,
+                format!(
+                    "response '{}' requires header '{}', which the handler never writes because {}, so a client validating responses refuses every response the handler returns under it; the handler is still emitted",
+                    response_status_key(unwritten.status),
+                    unwritten.name,
+                    unwritten.reason
+                ),
+                &unwritten.header.source,
+            )
+        })
+        .collect()
+}
+
+/// The `; headers: { … }` member a response's arms carry, required when some header is, or nothing when the response has no header to supply.
+fn render_response_headers_member(
+    renderer: &TypesEmitter<'_, '_>,
+    headers: &[HandlerResponseHeader<'_>],
+) -> String {
+    if headers.is_empty() {
+        return String::new();
+    }
+    let rendered =
+        |schema: &SchemaNode, axis| renderer.render_type(schema, TypePosition::Response, axis, 4);
+    let without_null = |rendered: String, nullable| match nullable {
+        Nullable::Admitted => format!("{NULL_EXCLUDING_GENERIC}<{rendered}>"),
+        Nullable::Excluded => rendered,
+    };
+    let members = headers
+        .iter()
+        .map(|header| {
+            let value = match &header.value {
+                HeaderValue::Text => "string".to_owned(),
+                HeaderValue::Scalar(schema, axis, nullable) => {
+                    without_null(rendered(schema, *axis), *nullable)
+                }
+                HeaderValue::List(schema, axis, nullable) => {
+                    let item = repeated_item_type(schema, |schema| rendered(schema, *axis));
+                    // `NonNullable<…>` is one type already; only a bare union or intersection needs parentheses before `[]`.
+                    let item = match nullable {
+                        Nullable::Admitted => format!("{NULL_EXCLUDING_GENERIC}<{item}>"),
+                        Nullable::Excluded => parenthesize_slot(item),
+                    };
+                    format!("readonly {item}[]")
+                }
+                HeaderValue::Json(schema) => rendered(schema, TypeAxis::Application),
+            };
+            format!(
+                "{}{}: {value}",
+                render_property_key(header.name),
+                if header.required { "" } else { "?" }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    let optional = if headers.iter().any(|header| header.required) {
+        ""
+    } else {
+        "?"
+    };
+    format!("; headers{optional}: {{ {members} }}")
+}
+
+/// The `responseHeaders` a handler hands `respondWith`, by declared response key, for the responses that have a header to write, on one line.
+fn render_response_header_descriptors(
+    operation: &Operation,
+    headers: &[Vec<HandlerResponseHeader<'_>>],
+) -> String {
+    let entries = operation
+        .responses
+        .iter()
+        .zip(headers)
+        .filter(|(_, headers)| !headers.is_empty())
+        .map(|(response, headers)| {
+            let descriptors = headers
+                .iter()
+                .map(|header| {
+                    let encode = header
+                        .codec
+                        .as_ref()
+                        .map_or_else(String::new, |codec| format!(", encode: encode{codec}"));
+                    format!(
+                        "{{ name: {}, required: {}, kind: {}{encode} }}",
+                        render_ts_string(header.name),
+                        header.required,
+                        render_ts_string(header.value.kind())
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "[{}]: [{descriptors}]",
+                render_ts_string(response_status_key(&response.status))
+            )
         })
         .collect::<Vec<_>>()
         .join(", ");
@@ -941,10 +1231,33 @@ fn emit_operation(
             return;
         }
     }
+    let (response_headers, header_codecs, unwritten_headers) =
+        response_headers(model, operation, projector, &stem);
+    if !header_codecs.is_empty() {
+        let renderer = factory.worker();
+        let untyped = header_codecs
+            .iter()
+            .filter_map(|codec| {
+                untyped_handler_conversion(&renderer, &codec.schema, HandlerCodecDirection::Encode)
+                    .map(|untyped| {
+                        response_header_projection_diagnostic(&codec.source, untyped.reason())
+                    })
+            })
+            .collect::<Vec<_>>();
+        if !untyped.is_empty() {
+            emission.diagnostics.extend(untyped);
+            return;
+        }
+    }
+    emission
+        .diagnostics
+        .extend(unwritten_header_diagnostics(&unwritten_headers));
+    let has_response_headers = response_headers.iter().any(|headers| !headers.is_empty());
     let request_codecs = projected_body
         .as_ref()
         .map_or(&[][..], |body| body.codecs.as_slice());
-    let has_codecs = !request_codecs.is_empty() || !response_codecs.is_empty();
+    let has_codecs =
+        !request_codecs.is_empty() || !response_codecs.is_empty() || !header_codecs.is_empty();
     // A JSON value an int64 reaches is parsed a second time with the reviver: a body, item or part through its codec, and a JSON-content parameter or JSON querystring through its shape.
     let uses_lossless_reviver = !request_codecs.is_empty()
         || projected_parameters
@@ -964,6 +1277,18 @@ fn emit_operation(
             for media in &response.media_types {
                 collect_response_body_imports(&renderer, media, projector, &mut component_imports);
             }
+        }
+        for (schema, axis) in response_headers
+            .iter()
+            .flatten()
+            .filter_map(|header| header.value.rendered())
+        {
+            renderer.collect_operation_imports(
+                schema,
+                TypePosition::Response,
+                axis,
+                &mut component_imports,
+            );
         }
         for schema in operation.parameter_schemas() {
             renderer.collect_operation_imports(
@@ -985,6 +1310,16 @@ fn emit_operation(
         reserved.extend(["Record", "requestBody"]);
         if !response_codecs.is_empty() {
             reserved.extend(["ResponseEncoders", "responseEncoders"]);
+        }
+        if has_response_headers {
+            reserved.insert("responseHeaders");
+        }
+        if response_headers
+            .iter()
+            .flatten()
+            .any(|header| header.value.names_non_nullable())
+        {
+            reserved.insert(NULL_EXCLUDING_GENERIC);
         }
         if responses_name_sse_event(operation, projector) {
             reserved.insert(SSE_EVENT_BINDING);
@@ -1022,7 +1357,13 @@ fn emit_operation(
             response_body_name.push_str("Value");
         }
         (
-            render_response_type(&renderer, operation, &response_name, projector),
+            render_response_type(
+                &renderer,
+                operation,
+                &response_name,
+                projector,
+                &response_headers,
+            ),
             aliases,
             diagnostics,
             response_body_name,
@@ -1109,6 +1450,9 @@ fn emit_operation(
         }
         for codec in &response_codecs {
             codec_names.insert(format!("encode{}", codec.codec.name));
+        }
+        for codec in &header_codecs {
+            codec_names.insert(format!("encode{}", codec.name));
         }
         output.push_str("import { ");
         output.push_str(&codec_names.into_iter().collect::<Vec<_>>().join(", "));
@@ -1228,6 +1572,14 @@ fn emit_operation(
     output.push_str(";\n  const responsePayloads = ");
     output.push_str(&response_payload_map(model, operation, projector));
     output.push_str(" as const;\n");
+    if has_response_headers {
+        output.push_str("  const responseHeaders = ");
+        output.push_str(&render_response_header_descriptors(
+            operation,
+            &response_headers,
+        ));
+        output.push_str(" as const;\n");
+    }
     if !response_codecs.is_empty() {
         output.push_str("  const responseEncoders: ResponseEncoders = ");
         output.push_str(&render_response_encoders(&response_codecs));
@@ -1310,9 +1662,22 @@ fn emit_operation(
     } else {
         "      cookies: rawCookies,\n"
     });
-    output.push_str("      respond: (response) => {\n        const ownsContentType = Object.hasOwn(response, \"contentType\");\n        const ownsBody = Object.hasOwn(response, \"body\");\n        const contentType =\n          ownsContentType &&\n          \"contentType\" in response &&\n          typeof response.contentType === \"string\"\n            ? response.contentType\n            : null;\n        const body =\n          contentType === null && (ownsContentType || ownsBody)\n            ? response\n            : ownsBody && \"body\" in response\n              ? response.body\n              : null;\n        return respondWith(response.status, contentType, body, responsePayloads");
-    if !response_codecs.is_empty() {
-        output.push_str(", responseEncoders, response.match");
+    output.push_str("      respond: (response) => {\n        const ownsContentType = Object.hasOwn(response, \"contentType\");\n        const ownsBody = Object.hasOwn(response, \"body\");\n        const contentType =\n          ownsContentType &&\n          \"contentType\" in response &&\n          typeof response.contentType === \"string\"\n            ? response.contentType\n            : null;\n        const body =\n          contentType === null && (ownsContentType || ownsBody)\n            ? response\n            : ownsBody && \"body\" in response\n              ? response.body\n              : null;\n");
+    if has_response_headers {
+        output.push_str("        const headers =\n          Object.hasOwn(response, \"headers\") && \"headers\" in response ? response.headers : undefined;\n");
+    }
+    output.push_str(
+        "        return respondWith(response.status, contentType, body, responsePayloads",
+    );
+    if !response_codecs.is_empty() || has_response_headers {
+        output.push_str(if response_codecs.is_empty() {
+            ", undefined, response.match"
+        } else {
+            ", responseEncoders, response.match"
+        });
+    }
+    if has_response_headers {
+        output.push_str(", responseHeaders, headers");
     }
     output.push_str(");\n      },\n    });\n  });\n}\n");
 
@@ -1329,6 +1694,11 @@ fn emit_operation(
                 response_codecs
                     .iter()
                     .map(|codec| (&codec.codec, HandlerCodecDirection::Encode)),
+            )
+            .chain(
+                header_codecs
+                    .iter()
+                    .map(|codec| (codec, HandlerCodecDirection::Encode)),
             )
             .map(|(codec, direction)| HandlerCodec {
                 name: codec.name.clone(),
@@ -1911,6 +2281,16 @@ fn response_body_projection_diagnostic(source: &SourceRef, reason: &str) -> Diag
         CODE_BODY_PROJECTION,
         format!(
             "response body cannot be encoded from its declared type, so no handler is emitted: {reason}"
+        ),
+        source,
+    )
+}
+
+fn response_header_projection_diagnostic(source: &SourceRef, reason: &str) -> Diagnostic {
+    warning_diagnostic(
+        CODE_BODY_PROJECTION,
+        format!(
+            "response header cannot be encoded from its declared type, so no handler is emitted: {reason}"
         ),
         source,
     )
@@ -3452,19 +3832,27 @@ fn render_response_type(
     operation: &Operation,
     response_name: &str,
     projector: &PrimitiveDomainProjector<'_>,
+    response_headers: &[Vec<HandlerResponseHeader<'_>>],
 ) -> String {
     let mut arms = Vec::new();
-    for response in &operation.responses {
+    for (index, response) in operation.responses.iter().enumerate() {
         let match_key = response_match_literal(&response.status);
         let status = response_status_literal(&response.status);
+        let headers = response_headers
+            .get(index)
+            .map_or_else(String::new, |headers| {
+                render_response_headers_member(renderer, headers)
+            });
         if response.media_types.is_empty() {
-            arms.push(format!("{{ match: {match_key}; status: {status} }}"));
+            arms.push(format!(
+                "{{ match: {match_key}; status: {status}{headers} }}"
+            ));
             continue;
         }
         for media in &response.media_types {
             let body = response_body_type(renderer, media, projector);
             arms.push(format!(
-                "{{ match: {match_key}; status: {status}; contentType: {}; body: {body} }}",
+                "{{ match: {match_key}; status: {status}; contentType: {}; body: {body}{headers} }}",
                 render_ts_string(&media.full)
             ));
         }
@@ -12100,5 +12488,308 @@ components:
             );
             assert!(!module.contains("Item"), "{module}");
         }
+    }
+
+    const RESPONSE_HEADERS: &str =
+        include_str!("../../../../fixtures/msw-response-headers-3.1/openapi.yaml");
+
+    fn generate_response_headers(document: &str) -> Vec<GeneratedFile> {
+        let (files, diagnostics) = generate_with_config(document, |config| {
+            config.types.integer = IntegerRepresentation::Bigint;
+            config.types.date_time = DateTimeRepresentation::Date;
+        });
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        files
+    }
+
+    #[test]
+    fn a_response_arm_types_each_declared_header_by_the_way_the_client_reads_it_back() {
+        // An int64 takes its bigint because `String` writes its digits, a date-time its wire text because a `Date` written by `String` is not one, a nullable scalar no `null`, and JSON content its schema's application type.
+        let files = generate_response_headers(RESPONSE_HEADERS);
+        let report = generated(&files, "msw/handlers/getreport.ts");
+        assert!(
+            report.contains(concat!(
+                "export type GetReportResponse =\n",
+                "  | { match: 200; status: 200; contentType: \"application/json\"; body: Report; headers: { \"X-Rate-Limit\": number; \"X-Next\"?: NonNullable<string | null>; \"X-Tags\"?: readonly string[]; \"X-Total\"?: bigint; \"X-Generated-At\"?: string; \"X-Signature\"?: string; \"X-Meta\"?: Meta } }\n",
+                "  | { match: \"4XX\"; status: number; contentType: \"application/json\"; body: Problem; headers?: { \"X-Reason\"?: string } };\n",
+            )),
+            "{report}"
+        );
+        assert!(
+            report.contains("import type { Meta } from \"../../types/components/meta.js\";\n"),
+            "{report}"
+        );
+        let deleted = generated(&files, "msw/handlers/deletereport.ts");
+        assert!(
+            deleted.contains("export type DeleteReportResponse =\n  | { match: 204; status: 204; headers: { \"X-Request-Id\": string } };\n"),
+            "{deleted}"
+        );
+    }
+
+    #[test]
+    fn a_handler_hands_the_kernel_each_response_s_header_descriptors_and_the_resolver_s_headers() {
+        let files = generate_response_headers(RESPONSE_HEADERS);
+        let report = generated(&files, "msw/handlers/getreport.ts");
+        assert!(
+            report.contains("  const responseHeaders = { [\"200\"]: [{ name: \"X-Rate-Limit\", required: true, kind: \"text\" }, { name: \"X-Next\", required: false, kind: \"text\" }, { name: \"X-Tags\", required: false, kind: \"list\" }, { name: \"X-Total\", required: false, kind: \"text\" }, { name: \"X-Generated-At\", required: false, kind: \"text\" }, { name: \"X-Signature\", required: false, kind: \"text\" }, { name: \"X-Meta\", required: false, kind: \"json\", encode: encodeGetReportResponseHeader0 }], [\"4XX\"]: [{ name: \"X-Reason\", required: false, kind: \"text\" }] } as const;\n"),
+            "{report}"
+        );
+        assert!(
+            report.contains("        const headers =\n          Object.hasOwn(response, \"headers\") && \"headers\" in response ? response.headers : undefined;\n        return respondWith(response.status, contentType, body, responsePayloads, undefined, response.match, responseHeaders, headers);\n"),
+            "{report}"
+        );
+        assert!(
+            report.contains(
+                "import { encodeGetReportResponseHeader0 } from \"../transform/getreport.js\";\n"
+            ),
+            "{report}"
+        );
+        assert!(!report.contains("responseEncoders"), "{report}");
+        let codecs = generated(&files, "msw/transform/getreport.ts");
+        assert!(
+            codecs.contains("export function encodeGetReportResponseHeader0(value: Meta, path: ApplicationPath = []): MetaWire {\n"),
+            "{codecs}"
+        );
+    }
+
+    #[test]
+    fn an_operation_without_a_header_to_write_keeps_the_header_less_handler() {
+        let files = generate_response_headers(RESPONSE_HEADERS);
+        let health = generated(&files, "msw/handlers/gethealth.ts");
+        assert!(
+            health.contains("export type GetHealthResponse =\n  | { match: 204; status: 204 };\n"),
+            "{health}"
+        );
+        assert!(
+            health.contains(
+                "              : null;\n        return respondWith(response.status, contentType, body, responsePayloads);\n"
+            ),
+            "{health}"
+        );
+        assert!(!health.contains("responseHeaders"), "{health}");
+    }
+
+    const LEFT_OUT_HEADERS: &str = r#"
+openapi: 3.1.0
+info: { title: Left-out headers, version: 1.0.0 }
+paths:
+  /left-out:
+    get:
+      operationId: leftOut
+      responses:
+        "200":
+          description: ok
+          headers:
+            "": { schema: { type: string } }
+            X Spaced: { schema: { type: string } }
+            Content-Length: { schema: { type: integer } }
+            content-encoding: { schema: { type: string } }
+            Transfer-Encoding: { schema: { type: string } }
+            X-Never: { schema: false }
+            X-Null: { schema: { type: "null" } }
+            X-Object: { schema: { type: object, properties: { a: { type: string } } } }
+            X-Rows: { schema: { type: array, items: { type: object } } }
+            X-Grid: { schema: { type: array, items: { type: array, items: { type: number } } } }
+            X-Labels: { content: { application/json: { schema: { type: string } } } }
+            X-Kept: { schema: { type: string } }
+          content:
+            application/json:
+              schema: { type: object, properties: { n: { type: integer, format: int64 } } }
+  /nothing-left:
+    get:
+      operationId: nothingLeft
+      responses:
+        "204":
+          description: ok
+          headers:
+            Content-Length: { schema: { type: integer } }
+"#;
+
+    #[test]
+    fn a_header_the_kernel_cannot_or_must_not_write_is_left_out_and_raw_text_covers_what_no_reading_does()
+     {
+        // A name `Headers` refuses, the framing headers the kernel owns, and a header that admits nothing but `null` get no member and no descriptor; an object, a list of objects and a list of lists have no text reading, so the resolver writes their text.
+        let files = generate_response_headers(LEFT_OUT_HEADERS);
+        let left = generated(&files, "msw/handlers/leftout.ts");
+        assert!(
+            left.contains("; headers?: { \"X-Object\"?: string; \"X-Rows\"?: string; \"X-Grid\"?: string; \"X-Labels\"?: string; \"X-Kept\"?: string } }"),
+            "{left}"
+        );
+        assert!(
+            left.contains("  const responseHeaders = { [\"200\"]: [{ name: \"X-Object\", required: false, kind: \"text\" }, { name: \"X-Rows\", required: false, kind: \"text\" }, { name: \"X-Grid\", required: false, kind: \"text\" }, { name: \"X-Labels\", required: false, kind: \"json\" }, { name: \"X-Kept\", required: false, kind: \"text\" }] } as const;\n"),
+            "{left}"
+        );
+        assert!(
+            left.contains("return respondWith(response.status, contentType, body, responsePayloads, responseEncoders, response.match, responseHeaders, headers);"),
+            "{left}"
+        );
+        let nothing = generated(&files, "msw/handlers/nothingleft.ts");
+        assert!(
+            nothing.contains("  | { match: 204; status: 204 };\n")
+                && nothing.contains(
+                    "return respondWith(response.status, contentType, body, responsePayloads);"
+                )
+                && !nothing.contains("responseHeaders"),
+            "{nothing}"
+        );
+    }
+
+    #[test]
+    fn a_json_header_converts_its_int64_only_under_the_bigint_representation() {
+        let files = generate(RESPONSE_HEADERS, MSW_CONFIG);
+        let report = generated(&files, "msw/handlers/getreport.ts");
+        assert!(
+            report.contains("{ name: \"X-Meta\", required: false, kind: \"json\" }")
+                && report.contains("\"X-Total\"?: number;")
+                && report.contains("\"X-Generated-At\"?: string;"),
+            "{report}"
+        );
+        assert!(
+            files
+                .iter()
+                .all(|file| !file.relative_path.starts_with("msw/transform/")),
+            "no handler codec without the bigint representation"
+        );
+    }
+
+    #[test]
+    fn a_json_header_whose_codec_cannot_type_its_tuple_refuses_the_operation() {
+        let document = r#"
+openapi: 3.1.0
+info: { title: Tuple header, version: 1.0.0 }
+paths:
+  /tuple:
+    get:
+      operationId: tupleHeader
+      responses:
+        "204":
+          description: ok
+          headers:
+            X-Pair:
+              content:
+                application/json:
+                  schema: { type: array, prefixItems: [{ type: integer, format: int64 }], items: { type: number } }
+"#;
+        let (files, diagnostics) = generate_with_config(document, |config| {
+            config.types.integer = IntegerRepresentation::Bigint;
+        });
+        let refused = diagnostics
+            .iter()
+            .map(|diagnostic| {
+                (
+                    diagnostic.code,
+                    diagnostic.json_pointer.as_deref(),
+                    diagnostic.message.as_str(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            refused,
+            [(
+                CODE_BODY_PROJECTION,
+                Some("/paths/~1tuple/get/responses/204/headers/X-Pair"),
+                "response header cannot be encoded from its declared type, so no handler is emitted: the application type applies an int64 transform inside a tuple whose prefix and rest items differ in type, and a handler's codec does not type the rest it slices off the tuple",
+            )]
+        );
+        assert!(
+            files
+                .iter()
+                .all(|file| file.relative_path != "msw/handlers/tupleheader.ts")
+        );
+    }
+
+    #[test]
+    fn a_required_header_the_handler_never_writes_is_named_and_an_optional_one_is_not() {
+        // The client still requires each of these, so every mocked response under that status fails its validation; an optional one left out the same way costs nothing.
+        let document = r#"
+openapi: 3.1.0
+info: { title: Unwritten headers, version: 1.0.0 }
+paths:
+  /unwritten:
+    get:
+      operationId: unwritten
+      responses:
+        "200":
+          description: ok
+          headers:
+            X Spaced: { required: true, schema: { type: string } }
+            Content-Length: { required: true, schema: { type: integer } }
+            X-Null: { required: true, schema: { type: "null" } }
+            Transfer-Encoding: { schema: { type: string } }
+            X-Optional-Null: { schema: { type: "null" } }
+            X-Json-Null: { required: true, content: { application/json: { schema: { type: "null" } } } }
+"#;
+        let (files, diagnostics) = generate_with_config(document, |_| {});
+        let warned = diagnostics
+            .iter()
+            .map(|diagnostic| {
+                (
+                    diagnostic.code,
+                    diagnostic.severity,
+                    diagnostic.json_pointer.as_deref(),
+                    diagnostic.message.as_str(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            warned,
+            [
+                (
+                    CODE_UNWRITABLE_REQUIRED_HEADER,
+                    Severity::Warning,
+                    Some("/paths/~1unwritten/get/responses/200/headers/Content-Length"),
+                    "response '200' requires header 'Content-Length', which the handler never writes because it frames the response body, which the kernel and Fetch write themselves, so a client validating responses refuses every response the handler returns under it; the handler is still emitted",
+                ),
+                (
+                    CODE_UNWRITABLE_REQUIRED_HEADER,
+                    Severity::Warning,
+                    Some("/paths/~1unwritten/get/responses/200/headers/X Spaced"),
+                    "response '200' requires header 'X Spaced', which the handler never writes because its name is not an HTTP field name token (RFC 9110 §5.6.2), so a client validating responses refuses every response the handler returns under it; the handler is still emitted",
+                ),
+                (
+                    CODE_UNWRITABLE_REQUIRED_HEADER,
+                    Severity::Warning,
+                    Some("/paths/~1unwritten/get/responses/200/headers/X-Null"),
+                    "response '200' requires header 'X-Null', which the handler never writes because its schema admits no value but null, which no header text reads as, so a client validating responses refuses every response the handler returns under it; the handler is still emitted",
+                ),
+            ]
+        );
+        // A JSON header's `null` is the JSON text `null`, which the client parses back, so it stays.
+        let handler = generated(&files, "msw/handlers/unwritten.ts");
+        assert!(
+            handler.contains("  | { match: 200; status: 200; headers: { \"X-Json-Null\": null } };\n")
+                && handler.contains("  const responseHeaders = { [\"200\"]: [{ name: \"X-Json-Null\", required: true, kind: \"json\" }] } as const;\n"),
+            "{handler}"
+        );
+    }
+
+    #[test]
+    fn a_header_type_drops_null_only_where_its_schema_admits_it() {
+        let document = r#"
+openapi: 3.1.0
+info: { title: Nullable headers, version: 1.0.0 }
+paths:
+  /nullable:
+    get:
+      operationId: nullable
+      responses:
+        "204":
+          description: ok
+          headers:
+            X-Count: { schema: { type: integer } }
+            X-Maybe: { schema: { type: [integer, "null"] } }
+            X-Words: { schema: { type: array, items: { type: [string, "null"] } } }
+            X-Mixed: { schema: { type: array, items: { type: [string, number] } } }
+            X-Refs: { schema: { $ref: '#/components/schemas/Refs' } }
+components:
+  schemas:
+    Refs: { type: array, items: { type: number } }
+"#;
+        let files = generate(document, MSW_CONFIG);
+        let handler = generated(&files, "msw/handlers/nullable.ts");
+        assert!(
+            handler.contains("  | { match: 204; status: 204; headers?: { \"X-Count\"?: number; \"X-Maybe\"?: NonNullable<number | null>; \"X-Words\"?: readonly NonNullable<string | null>[]; \"X-Mixed\"?: readonly (string | number)[]; \"X-Refs\"?: readonly NonNullable<Refs>[number][] } };\n"),
+            "{handler}"
+        );
     }
 }

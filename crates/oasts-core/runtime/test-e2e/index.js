@@ -11,6 +11,7 @@ import "./media-classification.test.ts";
 import "./media-validation.test.ts";
 import "./msw.test.ts";
 import "./msw-int64.test.ts";
+import "./msw-response-headers.test.ts";
 import "./multipart-response.test.ts";
 import "./positional-validation.test.ts";
 import "./querystring-validation.test.ts";

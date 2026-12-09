@@ -121,6 +121,138 @@ function encodedValue(value: unknown, encode: ValueEncoder | undefined): unknown
 }
 
 /**
+ * How one declared response header the resolver supplies is written, as decided at generation time from the way the client reads it back.
+ *
+ * `text` is written as the string its value spells, `list` as its items' texts joined by commas (the `simple` style, RFC 6570 §3.2.2), and `json` as the JSON text of its value, through `encode` where an int64 reaches it.
+ */
+export type ResponseHeaderDescriptor = {
+  readonly name: string;
+  readonly required: boolean;
+  readonly kind: "text" | "list" | "json";
+  readonly encode?: ValueEncoder;
+};
+
+/** The headers each declared response writes, by the declared response key the resolver names as `match`. */
+export type ResponseHeaderDescriptors = Readonly<
+  Record<string, readonly ResponseHeaderDescriptor[]>
+>;
+
+// JSON text is ASCII outside its strings, so escaping each code unit past `~` inside them keeps the value `JSON.parse` reads back while every character becomes a byte a header value can carry.
+const NON_ASCII_JSON = /[\u007f-\uffff]/g;
+
+function asciiEscaped(unit: string): string {
+  return `\\u${unit.charCodeAt(0).toString(16).padStart(4, "0")}`;
+}
+
+// An item the client splits back out of the list text must be non-empty and carry no comma, because the reader drops empty items; surrounding whitespace is refused for every text already.
+const UNLISTABLE_HEADER_ITEM = /^$|,/;
+
+// `Headers` trims SP and HTAB around a value, so a text with either at an end would reach the client as another text.
+const UNTRIMMED_HEADER_TEXT = /^[ \t]|[ \t]$/;
+
+// A header value is a byte sequence (RFC 9110 §5.5) that `Headers` refuses with CR, LF or NUL in it, and a code unit past U+00FF names no byte.
+const UNWRITABLE_HEADER_TEXT = /[\0\r\n\u0100-\uffff]/;
+
+type DeclaredHeader = { readonly name: string; readonly required: boolean };
+
+// Only the declared names are read, as own members, and in declaration order, so nothing the sender's object carries beyond them reaches the wire; `undefined` is an absent header.
+// `subject` opens every message: the multipart stream part, or the response, the headers belong to.
+function declaredHeaderLines<Header extends DeclaredHeader>(
+  declared: readonly Header[],
+  supplied: unknown,
+  subject: string,
+  text: (header: Header, value: unknown) => string,
+): [string, string][] {
+  if (supplied !== undefined && !isObject(supplied)) {
+    throw new TypeError(`${subject} headers must be an object`);
+  }
+  const values: Readonly<Record<PropertyKey, unknown>> = isObject(supplied) ? supplied : {};
+  const lines: [string, string][] = [];
+  for (const header of declared) {
+    const value = Object.hasOwn(values, header.name) ? values[header.name] : undefined;
+    if (value === undefined) {
+      if (header.required) {
+        throw new TypeError(`${subject} is missing required header ${header.name}`);
+      }
+      continue;
+    }
+    lines.push([header.name, text(header, value)]);
+  }
+  return lines;
+}
+
+// No receiver reads `NaN` or an infinity back as the number it was, so neither is sent.
+function scalarHeaderValue(subject: string, name: string, value: unknown): string {
+  if (
+    typeof value !== "string" &&
+    typeof value !== "number" &&
+    typeof value !== "boolean" &&
+    typeof value !== "bigint"
+  ) {
+    throw new TypeError(`${subject} header ${name} must be a string, number, boolean or bigint`);
+  }
+  if (typeof value === "number" && !Number.isFinite(value)) {
+    throw new TypeError(`${subject} header ${name} must be a finite number`);
+  }
+  return String(value);
+}
+
+function responseHeaderLines(
+  descriptors: ResponseHeaderDescriptors | undefined,
+  match: number | string | undefined,
+  supplied: unknown,
+): [string, string][] {
+  if (descriptors === undefined) {
+    return [];
+  }
+  const key = String(match);
+  const declared = Object.hasOwn(descriptors, key) ? descriptors[key] : undefined;
+  return declared === undefined
+    ? []
+    : declaredHeaderLines(declared, supplied, "response", responseHeaderText);
+}
+
+function responseHeaderText(header: ResponseHeaderDescriptor, value: unknown): string {
+  if (header.kind === "json") {
+    return jsonText(
+      encodedValue(value, header.encode),
+      `response header ${header.name} is not JSON-serializable`,
+    ).replace(NON_ASCII_JSON, asciiEscaped);
+  }
+  if (header.kind === "text") {
+    return scalarHeaderText(header.name, value);
+  }
+  if (!Array.isArray(value)) {
+    throw new TypeError(`response header ${header.name} must be an array`);
+  }
+  const items: readonly unknown[] = value;
+  return items
+    .map((item) => {
+      const text = scalarHeaderText(header.name, item);
+      if (UNLISTABLE_HEADER_ITEM.test(text)) {
+        throw new TypeError(
+          `response header ${header.name} item ${JSON.stringify(text)} cannot be read back from a comma-separated list`,
+        );
+      }
+      return text;
+    })
+    .join(",");
+}
+
+function scalarHeaderText(name: string, value: unknown): string {
+  const text = scalarHeaderValue("response", name, value);
+  if (UNTRIMMED_HEADER_TEXT.test(text)) {
+    throw new TypeError(`response header ${name} cannot start or end with a space or a tab`);
+  }
+  if (UNWRITABLE_HEADER_TEXT.test(text)) {
+    throw new TypeError(
+      `response header ${name} must not carry CR, LF, NUL or a character past U+00FF`,
+    );
+  }
+  return text;
+}
+
+/**
  * Builds the response a resolver asked for.
  *
  * `payloads` maps each of the operation's declared content types onto how it is written. The kernel
@@ -130,6 +262,8 @@ function encodedValue(value: unknown, encode: ValueEncoder | undefined): unknown
  * deleting the copy is the fix, and it holds however the compiler's own rule changes.
  *
  * `encoders`, keyed by `match`, the declared response key the resolver named, converts what the resolver returned where an int64 reaches it, before it is written.
+ *
+ * `headers`, keyed by `match` too, lists the response headers that response declares, which are written from the resolver's `supplied` object beside the Content-Type the kernel sets.
  */
 export function respondWith(
   status: number,
@@ -138,6 +272,8 @@ export function respondWith(
   payloads: Readonly<Record<string, ResponsePayload>>,
   encoders?: ResponseEncoders,
   match?: number | string,
+  headers?: ResponseHeaderDescriptors,
+  supplied?: unknown,
 ): HttpResponse<never>;
 export function respondWith(
   status: number,
@@ -146,12 +282,17 @@ export function respondWith(
   payloads: Readonly<Record<string, ResponsePayload>>,
   encoders?: ResponseEncoders,
   match?: number | string,
+  headers?: ResponseHeaderDescriptors,
+  supplied?: unknown,
 ) {
   if (contentType === undefined || (contentType === null && body !== null)) {
     throw new TypeError("a no-payload response cannot carry contentType or body");
   }
   if (contentType === null) {
-    return new HttpResponse(null, { status });
+    return new HttpResponse(null, {
+      status,
+      headers: responseHeaderLines(headers, match, supplied),
+    });
   }
 
   const payload = Object.hasOwn(payloads, contentType) ? payloads[contentType] : undefined;
@@ -160,12 +301,13 @@ export function respondWith(
     // JavaScript can still get here, and guessing would put the wrong bytes on the wire.
     throw new TypeError(`content type ${contentType} is not declared for this response`);
   }
+  const headerLines = responseHeaderLines(headers, match, supplied);
   const encode = responseEncoder(encoders, match, contentType);
   if (typeof payload === "object") {
     const boundary = randomMultipartBoundary();
     return new HttpResponse(multipartStreamOf(body, payload.part, boundary, encode), {
       status,
-      headers: { "Content-Type": `${payload.media}; boundary=${boundary}` },
+      headers: [["Content-Type", `${payload.media}; boundary=${boundary}`], ...headerLines],
     });
   }
   // A stream is handed to the Response constructor as-is: the resolver owns the framing (the
@@ -183,7 +325,7 @@ export function respondWith(
             : sequenceOf(body, payload, encode);
   return new HttpResponse(responseBody, {
     status,
-    headers: { "Content-Type": contentType },
+    headers: [["Content-Type", contentType], ...headerLines],
   });
 }
 
@@ -861,7 +1003,6 @@ async function streamPartPayload(
   );
 }
 
-// Only the declared names are read, as own members, and in declaration order, so nothing the resolver's object carries beyond them reaches the wire.
 function streamPartHeaders(
   part: MultipartStreamPartDescriptor,
   supplied: unknown,
@@ -871,39 +1012,10 @@ function streamPartHeaders(
   if (declared.length === 0) {
     return [];
   }
-  if (supplied !== undefined && !isObject(supplied)) {
-    throw new TypeError(`multipart stream part ${index} headers must be an object`);
-  }
-  const headers: Readonly<Record<PropertyKey, unknown>> = isObject(supplied) ? supplied : {};
-  const lines: (readonly [string, string])[] = [];
-  for (const header of declared) {
-    const value = Object.hasOwn(headers, header.name) ? headers[header.name] : undefined;
-    if (value === undefined) {
-      if (header.required) {
-        throw new TypeError(
-          `multipart stream part ${index} is missing required header ${header.name}`,
-        );
-      }
-      continue;
-    }
-    if (
-      typeof value !== "string" &&
-      typeof value !== "number" &&
-      typeof value !== "boolean" &&
-      typeof value !== "bigint"
-    ) {
-      throw new TypeError(
-        `multipart stream part ${index} header ${header.name} must be a string, number, boolean or bigint`,
-      );
-    }
-    if (typeof value === "number" && !Number.isFinite(value)) {
-      throw new TypeError(
-        `multipart stream part ${index} header ${header.name} must be a finite number`,
-      );
-    }
-    lines.push([header.name, String(value)]);
-  }
-  return lines;
+  const subject = `multipart stream part ${index}`;
+  return declaredHeaderLines(declared, supplied, subject, (header, value) =>
+    scalarHeaderValue(subject, header.name, value),
+  );
 }
 
 /** A media type's type and subtype, lowercased, and its parameters, sorted by name, with a `charset` value lowercased; RFC 9110 §8.3.1. */

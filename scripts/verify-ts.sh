@@ -594,6 +594,9 @@ generate_and_verify msw-openapi-msw-3.1 oasts-msw.yaml "$work/msw-openapi-msw" m
 # application type and `JSON.stringify` produces the wire the client's codecs parse.
 generate_and_verify transform-msw-3.1 oasts-msw.yaml "$work/transform-msw" msw \
   "transform-msw-3.1" link
+# Declared response headers a resolver supplies, typed by the way the client reads each back, beside the client and validators that read them.
+generate_and_verify msw-response-headers-3.1 oasts-msw.yaml "$work/msw-response-headers" msw \
+  "msw-response-headers-3.1" link
 # The same streaming document under a date/time representation. It is the only row where streaming
 # and the conversion layer are crossed, which is where an event payload rendered on the wrong
 # surface shows up — as a result type the emitted module cannot satisfy.
@@ -795,7 +798,11 @@ for exact_optional in false true; do
     --noUnusedLocals --noUnusedParameters \
     "$work/msw-openapi-msw/compile-assert/cases.ts"
   echo "compile-assert matrix ok: msw-openapi-msw-3.1 (exactOptionalPropertyTypes=$exact_optional)"
-  for tree in msw-showcase msw-unconstrained msw-enum-parameters msw-openapi-msw; do
+  pnpm exec tsc --strict --noEmit --skipLibCheck false --target es2022 --module esnext \
+    --moduleResolution bundler --exactOptionalPropertyTypes "$exact_optional" \
+    "$work/msw-response-headers/compile-assert/cases.ts"
+  echo "compile-assert matrix ok: msw-response-headers-3.1 (exactOptionalPropertyTypes=$exact_optional)"
+  for tree in msw-showcase msw-unconstrained msw-enum-parameters msw-openapi-msw msw-response-headers; do
     pnpm exec tsc --strict --noEmit --skipLibCheck false --target es2022 --module esnext \
       --moduleResolution bundler --exactOptionalPropertyTypes "$exact_optional" \
       --noUnusedLocals --noUnusedParameters \

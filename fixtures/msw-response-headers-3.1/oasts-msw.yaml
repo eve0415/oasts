@@ -1,0 +1,20 @@
+schemaVersion: 1
+input:
+  path: ./openapi.yaml
+output: ./generated-msw
+artifacts:
+  types: true
+  client: true
+  validators: true
+  msw: true
+client:
+  baseUrl:
+    source: runtime
+types:
+  integer: bigint
+  dateTime: date
+validation:
+  engine: generated
+  request: true
+  response: true
+  unchecked: allow

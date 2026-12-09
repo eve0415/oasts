@@ -37,7 +37,15 @@ const server = setupServer(
 Responding `404` from an operation that documents no `4XX`, or handing a `text/plain` arm a JSON object, is a compile error rather than a mock that quietly lies.
 A number in a `text/plain` body is written as `String(value)` writes it, and a `NaN`, `Infinity` or `-Infinity` there makes `respond` throw, since no receiver reads it back as a number; a JSON body writes them as `null`, as `JSON.stringify` does.
 
-A response the document declares with no content takes `respond({ match, status })` and nothing else — passing even `body: undefined` is rejected, under `exactOptionalPropertyTypes` either way.
+A response the document declares with no content takes `respond({ match, status })`, plus `headers` where it declares any, and nothing else — passing even `body: undefined` is rejected, under `exactOptionalPropertyTypes` either way.
+
+A response that declares headers takes them as `headers`, required when one of them is, and `respond` writes each one beside the Content-Type it sets.
+Each header is typed and written by the way the client reads it back: a number, a boolean or an int64 under `types.integer: bigint` as `String(value)` writes it, an array as its items joined by commas, a JSON `content` header as `JSON.stringify` writes it with each int64 as its digits and each character past `~` escaped as `\uXXXX`, which `JSON.parse` reads back unchanged, and any other header, such as a non-JSON `content` one or one whose schema admits an object, as the string you give.
+A scalar or array header is typed without `null` where its schema admits it, while a JSON `content` header keeps it, written as the text `null`, and a header whose schema reaches a date/time conversion takes its wire text, such as `2026-01-02T03:04:05Z`, rather than a `Date`.
+A header whose name is not an HTTP field name token, `Content-Encoding`, `Content-Length`, `Transfer-Encoding` and a schema-style header whose schema admits nothing but `null` are left out of `headers`, and a name the response does not declare is never written.
+A required header left out that way gets an `OASTS6211` warning, because the client still requires it, so a client validating responses refuses every response the handler returns under that status.
+`respond` throws a `TypeError` for a missing required header, a `headers` that is not an object, a `NaN`, `Infinity` or `-Infinity`, a value other than a string, number, boolean or bigint where a scalar is expected, a text with a space or a tab at either end, which `Headers` would trim, a text carrying CR, LF, NUL or a character past U+00FF, which no header byte spells, and an array item that is empty or carries a comma, since the client could not split it back out.
+Two kinds of header never pass the client's response validation, whatever is written: a JSON `content` header carrying an int64 past the safe range, which the client's `JSON.parse` rounds, and an object, tuple, array of arrays or of objects, or array composed of several schemas, which the client's header reader does not decode.
 
 ## Request values arrive decoded
 
