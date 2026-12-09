@@ -1608,11 +1608,12 @@ function multipartWrapper(value: unknown): MultipartWrapper {
   };
 }
 
+// A `File` names itself; a `Blob` or raw bytes are named `blob`, as `FormData` names a `Blob` that is not a `File` (WHATWG XHR, creating an entry), because receivers file a part as an upload only when its Content-Disposition carries a filename (RFC 7578 §4.2).
 function blobFilename(value: unknown): string | undefined {
-  if (value instanceof Blob && 'name' in value && typeof value.name === 'string') {
-    return value.name;
+  if (value instanceof Blob) {
+    return 'name' in value && typeof value.name === 'string' ? value.name : 'blob';
   }
-  return undefined;
+  return value instanceof Uint8Array ? 'blob' : undefined;
 }
 
 async function multipartPayload(kind: MultipartValueContent['payload'], value: unknown): Promise<Uint8Array> {

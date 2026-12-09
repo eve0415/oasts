@@ -446,7 +446,8 @@ describe("multipart descriptor boundary", () => {
     );
 
     assert.equal(result.outcome, "unmatched");
-    assert.match(body, /filename="upload.bin"/u);
+    assert.match(body, /name="files"; filename="blob"\r\n/u);
+    assert.match(body, /name="files"; filename="upload.bin"\r\n/u);
     assert.match(body, /\{"ok":true\}/u);
   });
 
