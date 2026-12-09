@@ -910,6 +910,14 @@ f: 1
             ]
         );
         assert_eq!(resolve(">\n  text\n", &[""]), [Some((1, 1))]);
+        // An empty block scalar is marked at the next token, past any comment lines that come first.
+        assert_eq!(
+            resolve(
+                "e: |\n# note\nf: 1\ng: >\n\n# one\n  # two\nh: 1\n",
+                &["/e", "/g"]
+            ),
+            [Some((1, 4)), Some((4, 4))]
+        );
     }
 
     #[test]
