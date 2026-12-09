@@ -354,7 +354,9 @@ impl<'t> Walk<'t, '_> {
                 }
             }
             Event::SequenceStart(..) => {
-                let deeper = self.arrive(candidates, depth, text.sequence_start(mark));
+                // A block sequence whose first item is itself a sequence shares that item's marker.
+                let wraps = matches!(parser.peek()?, (Event::SequenceStart(..), first) if first.index() == mark.index());
+                let deeper = self.arrive(candidates, depth, text.sequence_start(mark, wraps));
                 let children = self.children(&deeper, depth);
                 // An element is named by its index in decimal with no leading zero, the only form RFC 6901 allows, so a token in any other form names nothing.
                 let mut buffer = NumBuffer::new();
@@ -428,18 +430,61 @@ impl YamlText<'_> {
         self.byte
     }
 
-    /// Where a block sequence starts: yaml-rust2 marks one at its first dash, except one written at its key's own indentation, which it marks at the first item after the dash.
-    fn sequence_start(&mut self, mark: Marker) -> Position {
+    /// Where a sequence starts.
+    ///
+    /// yaml-rust2 marks a flow sequence at its bracket and an indented block sequence at its first dash, but a block sequence written at its key's own indentation at its first item, after the dash and any comment or line break that follows it, and at the same marker as that item when the item is a sequence too (`wraps`).
+    fn sequence_start(&mut self, mark: Marker, wraps: bool) -> Position {
         let at = self.byte_at(mark);
-        let before = self.text[..at].trim_end_matches(' ');
-        if before.ends_with('-') && !self.text[at..].starts_with(['-', '[']) {
-            let dash = mark.col() - (at - before.len());
-            return (
-                yaml_position(mark).0,
-                u32::try_from(dash).unwrap_or(u32::MAX),
-            );
+        let own = !wraps
+            && match &self.text.as_bytes()[at..] {
+                [b'[', ..] | [b'-'] => true,
+                [b'-', next, ..] => next.is_ascii_whitespace(),
+                _ => false,
+            };
+        let dash = (!own).then(|| self.dash_before(at, mark)).flatten();
+        dash.unwrap_or_else(|| yaml_position(mark))
+    }
+
+    /// The position of the dash a block sequence item at byte `at` follows, looking back across blanks, comments and line breaks.
+    ///
+    /// Only blanks are crossed on the marker's own line unless the marker ends it, so a long line is never rescanned.
+    fn dash_before(&self, at: usize, mark: Marker) -> Option<Position> {
+        let line = yaml_position(mark).0;
+        let code = self.text[..at].trim_end_matches([' ', '\t']);
+        let blanks = at - code.len();
+        if code.ends_with('-') && code[..code.len() - 1].ends_with(['\n', ' ', '\t']) || code == "-"
+        {
+            let col = mark.col().saturating_sub(blanks);
+            return Some((line, u32::try_from(col).unwrap_or(u32::MAX)));
         }
-        yaml_position(mark)
+        let ends_line = matches!(self.text.as_bytes().get(at), None | Some(b'\n' | b'\r'));
+        if !(ends_line || code.is_empty() || code.ends_with('\n')) {
+            return None;
+        }
+        let mut end = at;
+        let mut line = line;
+        loop {
+            let start = self.text[..end]
+                .rfind('\n')
+                .map_or(0, |newline| newline + 1);
+            let row = &self.text[start..end];
+            let comment = row
+                .match_indices('#')
+                .find(|&(hash, _)| hash == 0 || row[..hash].ends_with([' ', '\t']))
+                .map_or(row.len(), |(hash, _)| hash);
+            let code = row[..comment].trim_end();
+            if let Some(before) = code.strip_suffix('-')
+                && (before.is_empty() || before.ends_with([' ', '\t']))
+            {
+                let col = before.chars().count().saturating_add(1);
+                return Some((line, u32::try_from(col).unwrap_or(u32::MAX)));
+            }
+            if !code.trim_start().is_empty() || start == 0 {
+                return None;
+            }
+            end = start - 1;
+            line = line.saturating_sub(1);
+        }
     }
 }
 
@@ -796,6 +841,48 @@ s:
                 Some((12, 4)),
                 None,
                 Some((15, 3)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_block_sequence_at_its_keys_indentation_starts_at_its_first_dash() {
+        let yaml = "\
+args:
+- --verbose
+p:
+- [a]
+q:
+- # c
+  - x
+r:
+- - y
+s:
+-
+  # note
+  name: z
+t:
+  - [b]
+";
+        assert_eq!(
+            resolve(
+                yaml,
+                &[
+                    "/args", "/p", "/p/0", "/q", "/q/0", "/r", "/r/0", "/s", "/s/0", "/t", "/t/0",
+                ]
+            ),
+            [
+                Some((2, 1)),
+                Some((4, 1)),
+                Some((4, 3)),
+                Some((6, 1)),
+                Some((7, 3)),
+                Some((9, 1)),
+                Some((9, 3)),
+                Some((11, 1)),
+                Some((13, 3)),
+                Some((15, 3)),
+                Some((15, 5)),
             ]
         );
     }
