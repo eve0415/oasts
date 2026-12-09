@@ -20,8 +20,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::client::{
     PartSender, collect_positional_part_import, field_payload, parenthesize_slot,
-    part_codec_schema, render_positional_part_input, repeated_item_type, schema_array_items,
-    write_part_headers, write_positional_part,
+    part_codec_schema, part_header_axis, render_positional_part_input, repeated_item_type,
+    schema_array_items, write_part_headers, write_positional_part,
 };
 use super::model::TextEventInt64;
 use super::paths::{TRANSFORM_SUBDIR, relative_import};
@@ -585,12 +585,6 @@ fn response_headers<'op>(
                         }
                         HeaderValue::Json(schema)
                     } else {
-                        // A part header's rule: `String` writes a bigint's digits, but a date/time transform's object would not be its wire text.
-                        let axis = if super::client::reaches_non_integer_transform(model, schema) {
-                            TypeAxis::Wire
-                        } else {
-                            TypeAxis::Application
-                        };
                         let items = projector.header_list_item_schema(schema);
                         let nullable = |schema| {
                             if projector.admits_null(schema) {
@@ -601,10 +595,18 @@ fn response_headers<'op>(
                         };
                         match items {
                             Some(items) if !projector.may_admit_collection(items) => {
-                                HeaderValue::List(schema, axis, nullable(items))
+                                HeaderValue::List(
+                                    schema,
+                                    part_header_axis(model, schema),
+                                    nullable(items),
+                                )
                             }
                             None if !projector.may_admit_collection(schema) => {
-                                HeaderValue::Scalar(schema, axis, nullable(schema))
+                                HeaderValue::Scalar(
+                                    schema,
+                                    part_header_axis(model, schema),
+                                    nullable(schema),
+                                )
                             }
                             _ => HeaderValue::Text,
                         }

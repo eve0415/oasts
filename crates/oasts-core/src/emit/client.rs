@@ -3258,16 +3258,16 @@ pub(super) fn collect_positional_part_import(
         renderer.collect_operation_imports(
             &header.schema,
             sender.position(),
-            part_header_axis(renderer.model, header),
+            part_header_axis(renderer.model, &header.schema),
             imports,
         );
     }
 }
 
-/// The surface a part header's value takes. No codec runs on a part header: the encoder writes the value with `String()`, which writes a bigint's digits exactly, so an int64 header takes its application type, as every other text position does.
+/// The surface a header value written with `String()` takes, a part header's or an MSW handler's schema-style response header's. No codec runs on such a header: `String()` writes a bigint's digits exactly, so an int64 header takes its application type, as every other text position does.
 /// A date/time transform would make that type an object the encoder refuses, so a header reaching one keeps its wire type.
-fn part_header_axis(model: &EmissionModel<'_>, header: &PartHeaderPlan) -> TypeAxis {
-    if reaches_non_integer_transform(model, &header.schema) {
+pub(super) fn part_header_axis(model: &EmissionModel<'_>, schema: &SchemaNode) -> TypeAxis {
+    if reaches_non_integer_transform(model, schema) {
         TypeAxis::Wire
     } else {
         TypeAxis::Application
@@ -4347,7 +4347,7 @@ fn render_part_headers_member(
                     renderer.render_type(
                         &header.schema,
                         sender.position(),
-                        part_header_axis(renderer.model, header),
+                        part_header_axis(renderer.model, &header.schema),
                         indent
                     )
                 )
