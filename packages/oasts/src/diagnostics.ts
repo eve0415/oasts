@@ -9,8 +9,9 @@
  * `render()` covers a single Node-owned diagnostic at a time — every call site
  * here passes exactly one. It never sorts (Rust's `render_to_string` always
  * does) and never prints a line/col (this `Diagnostic` carries none, so the
- * location line is always `sourceId:1:1`). Everything else renders in Rust
- * and passes through verbatim.
+ * location line is always the bare `sourceId`, as the core prints a source
+ * it has no position for). Everything else renders in Rust and passes through
+ * verbatim.
  */
 
 /** Config module evaluation failed (import error, missing/async/non-object default). */
@@ -38,7 +39,7 @@ export function render(diagnostics: readonly Diagnostic[]): string {
   for (const diagnostic of diagnostics) {
     rendered += `${diagnostic.severity}[${diagnostic.code}]: ${diagnostic.message}\n`;
     if (diagnostic.sourceId !== undefined) {
-      rendered += `  --> ${diagnostic.sourceId}:1:1\n`;
+      rendered += `  --> ${diagnostic.sourceId}\n`;
     }
   }
   return rendered;

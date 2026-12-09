@@ -838,7 +838,7 @@ components:
         );
         let rendered = crate::diag::render_to_string(sink.into_sorted_vec());
         assert!(rendered.contains(&format!(
-            "  --> {}:1:1 /naming/overrides/schemas/Missing\n",
+            "  --> {} /naming/overrides/schemas/Missing\n",
             config.config_path.display()
         )));
         assert!(!rendered.contains("<config>"));

@@ -348,9 +348,10 @@ pub fn render_to_string(mut diagnostics: Vec<Diagnostic>) -> String {
             diagnostic.code, diagnostic.message
         ));
         if let Some(source_id) = diagnostic.source_id {
-            let line = diagnostic.line.unwrap_or(1);
-            let col = diagnostic.col.unwrap_or(1);
-            rendered.push_str(&format!("  --> {source_id}:{line}:{col}"));
+            rendered.push_str(&format!("  --> {source_id}"));
+            if let (Some(line), Some(col)) = (diagnostic.line, diagnostic.col) {
+                rendered.push_str(&format!(":{line}:{col}"));
+            }
             if let Some(pointer) = diagnostic.json_pointer {
                 rendered.push_str(&format!(" {pointer}"));
             }
@@ -410,7 +411,7 @@ mod tests {
         let pointer_only = Diagnostic::config("OASTS9902", "config").with_json_pointer("/config");
         let rendered = render_to_string(vec![warning, pointer_only]);
         assert!(rendered.contains("warning[OASTS9906]"));
-        assert!(rendered.contains("source.yaml:1:1"));
+        assert!(rendered.contains("\n  --> source.yaml\n"));
         assert!(!rendered.contains("<config>"));
         assert!(!rendered.contains("/config"));
     }
@@ -462,8 +463,8 @@ mod tests {
         assert_eq!(
             rendered,
             "error[OASTS0011]: no spec\n\
-             error[OASTS2101]: spec 'billing': first\n  --> openapi.yaml:1:1\n\
-             error[OASTS2101]: spec 'users': second\n  --> openapi.yaml:1:1\n"
+             error[OASTS2101]: spec 'billing': first\n  --> openapi.yaml\n\
+             error[OASTS2101]: spec 'users': second\n  --> openapi.yaml\n"
         );
     }
 

@@ -16,14 +16,14 @@ test("render matches the core stderr dialect", () => {
   ]);
   assert.equal(
     rendered,
-    "error[OASTS0012]: boom\n  --> oasts.config.ts:1:1\nwarning[OASTS4202]: structural\n",
+    "error[OASTS0012]: boom\n  --> oasts.config.ts\nwarning[OASTS4202]: structural\n",
   );
 });
 
 test("configFailure carries exit code 2 with optional source", () => {
   const located = configFailure("OASTS0012", "boom", "config.ts");
   assert.equal(located.exitCode, 2);
-  assert.match(located.renderedStderr, /--> config.ts:1:1/);
+  assert.match(located.renderedStderr, /--> config\.ts\n/);
   const bare = configFailure("OASTS0012", "boom");
   assert.doesNotMatch(bare.renderedStderr, /-->/);
 });
