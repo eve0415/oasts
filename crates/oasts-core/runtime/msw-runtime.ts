@@ -137,8 +137,14 @@ export type ResponseHeaderDescriptors = Readonly<
   Record<string, readonly ResponseHeaderDescriptor[]>
 >;
 
-// An item the client splits back out of the list text must be non-empty, carry no comma and keep no surrounding whitespace, because the reader drops empty items and trims SP and HTAB.
-const UNLISTABLE_HEADER_ITEM = /^$|,|^[ \t]|[ \t]$/u;
+// An item the client splits back out of the list text must be non-empty and carry no comma, because the reader drops empty items; surrounding whitespace is refused for every text already.
+const UNLISTABLE_HEADER_ITEM = /^$|,/u;
+
+// `Headers` trims SP and HTAB around a value, so a text with either at an end would reach the client as another text.
+const UNTRIMMED_HEADER_TEXT = /^[ \t]|[ \t]$/u;
+
+// A header value is a byte sequence (RFC 9110 §5.5) that `Headers` refuses with CR, LF or NUL in it, and a code unit past U+00FF names no byte.
+const UNWRITABLE_HEADER_TEXT = /[\r\n]|[\u{100}-\u{10ffff}]/u;
 
 // Only the declared names are read, as own members, and in declaration order, as a multipart stream part's headers are, so nothing the resolver's object carries beyond them reaches the wire.
 function responseHeaderLines(
@@ -210,7 +216,16 @@ function scalarHeaderText(name: string, value: unknown): string {
   if (typeof value === "number" && !Number.isFinite(value)) {
     throw new TypeError(`response header ${name} must be a finite number`);
   }
-  return String(value);
+  const text = String(value);
+  if (UNTRIMMED_HEADER_TEXT.test(text)) {
+    throw new TypeError(`response header ${name} cannot start or end with a space or a tab`);
+  }
+  if (UNWRITABLE_HEADER_TEXT.test(text) || text.includes(SSE_NUL)) {
+    throw new TypeError(
+      `response header ${name} must not carry CR, LF, NUL or a character past U+00FF`,
+    );
+  }
+  return text;
 }
 
 /**
