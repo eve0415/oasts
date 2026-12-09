@@ -481,7 +481,13 @@ impl<'a> JsonScanner<'a> {
         (self.peek()? == byte).then(|| self.at += 1)
     }
 
-    fn newline(&mut self) {
+    /// Steps over the line break at the cursor: a line feed, a carriage return, or the two together, as yaml-rust2 counts them.
+    fn line_break(&mut self) {
+        let carriage_return = self.peek() == Some(b'\r');
+        self.at += 1;
+        if carriage_return && self.peek() == Some(b'\n') {
+            self.at += 1;
+        }
         self.line = self.line.saturating_add(1);
         self.line_start = self.at;
     }
@@ -489,11 +495,8 @@ impl<'a> JsonScanner<'a> {
     fn whitespace(&mut self) {
         while let Some(byte) = self.peek() {
             match byte {
-                b' ' | b'\t' | b'\r' => self.at += 1,
-                b'\n' => {
-                    self.at += 1;
-                    self.newline();
-                }
+                b' ' | b'\t' => self.at += 1,
+                b'\r' | b'\n' => self.line_break(),
                 _ => return,
             }
         }
@@ -560,10 +563,7 @@ impl<'a> JsonScanner<'a> {
                     open = open.checked_sub(1)?;
                     self.at += 1;
                 }
-                b'\n' => {
-                    self.at += 1;
-                    self.newline();
-                }
+                b'\r' | b'\n' => self.line_break(),
                 b',' if open == 0 => return Some(()),
                 _ => self.at += 1,
             }
@@ -718,6 +718,14 @@ paths:
         );
         assert_eq!(resolve("\"text\"", &["", "/0"]), [Some((1, 1)), None]);
         assert_eq!(resolve("{\"a\": 1}", &["/a/0"]), [None]);
+        // A carriage return breaks a line on its own, and once together with a line feed after it.
+        assert_eq!(
+            resolve(
+                "{\"a\": [1,\r2],\r\n\"b\": 2,\r\"c\": [\r3]}",
+                &["/b", "/c/0"]
+            ),
+            [Some((3, 6)), Some((5, 1))]
+        );
         // yaml-rust2 refuses a tab after a colon, which JSON allows.
         assert_eq!(resolve("{\"a\":\t1}", &["/a"]), [Some((1, 7))]);
     }
