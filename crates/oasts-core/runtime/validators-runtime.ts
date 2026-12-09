@@ -534,10 +534,10 @@ export function int64WireValue(value: unknown): bigint | null {
     isRawJson !== null &&
     isRawJson(value) &&
     isRecord(value) &&
-    typeof value.rawJSON === "string" &&
-    INT64_WIRE_INTEGER.test(value.rawJSON)
+    typeof value["rawJSON"] === "string" &&
+    INT64_WIRE_INTEGER.test(value["rawJSON"])
   ) {
-    return BigInt(value.rawJSON);
+    return BigInt(value["rawJSON"]);
   }
   return null;
 }

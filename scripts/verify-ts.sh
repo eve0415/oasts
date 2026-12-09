@@ -18,7 +18,7 @@ done
 
 shopt -s globstar
 
-# The consumer compiler-flag matrix. None of these five flags is part of `strict`, so
+# The consumer compiler-flag matrix. None of these ten flags is part of `strict`, so
 # output a consumer with a stricter tsconfig cannot compile passes a `--strict`-only gate. The claim
 # the artifacts make is that their output compiles in the consumer's project rather than in ours, so
 # the bar is checked where every other output contract in this repo is checked: over an emitted tree.
@@ -36,6 +36,8 @@ strict_flag_matrix() {
   pnpm exec tsc --strict --noEmit --skipLibCheck false --target es2022 --module esnext \
     --moduleResolution bundler --noUncheckedIndexedAccess --noUnusedLocals --noUnusedParameters \
     --exactOptionalPropertyTypes "$exact_optional" --noImplicitOverride \
+    --noPropertyAccessFromIndexSignature --noImplicitReturns --noFallthroughCasesInSwitch \
+    --allowUnusedLabels false --allowUnreachableCode false \
     "$@"
   echo "consumer flag matrix ok: $label (exactOptionalPropertyTypes=$exact_optional)"
 }
@@ -308,7 +310,7 @@ generate_and_verify() {
   assert_no_orphan_components "$d" "$cfg" "$f"
   # The consumer flag matrix over every emitted tree, exactOptionalPropertyTypes off and
   # on. `--strict` alone is the bar this gate used to hold, and it is a bar no consumer compiles at:
-  # none of these five flags is part of `strict`, so output that only passes `--strict` can still be
+  # none of these ten flags is part of `strict`, so output that only passes `--strict` can still be
   # uncompilable in the project it was generated into.
   for exact_optional in false true; do
     strict_flag_matrix "$message" "$exact_optional" "$d"/generated*/**/*.ts
