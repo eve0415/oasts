@@ -298,7 +298,7 @@ jobs:
           VERSION: ${{ needs.plan.outputs.version }}
         run: |
           set -euo pipefail
-          expected=$(grep -oE "bindingPackageVersion !== '[^']+'" packages/oasts/napi/index.js |
+          expected=$(grep -oE "\(bindingPackageVersion\) !== '[^']+'" packages/oasts/napi/index.js |
             grep -oE "'[^']+'" | tr -d "'" | sort -u)
           if [ "$expected" != "$VERSION" ]; then
             echo "::error::the loader expects '${expected:-<no version found>}', releasing $VERSION"
