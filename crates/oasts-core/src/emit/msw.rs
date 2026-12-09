@@ -90,6 +90,9 @@ const CODE_CONFLICTING_RESPONSE_FRAMING: &str = "OASTS6209";
 /// An OpenAPI 3.2 multipart response streamed by an `itemSchema` that admits no part, or only null, which the handler never sends as a part, so its handler can return no part and a multipart body carries at least one (RFC 2046 §5.1.1). The handler is still emitted.
 const CODE_EMPTY_RESPONSE_STREAM: &str = "OASTS6210";
 
+/// A response requires a header the handler never writes, so a client validating responses refuses every response the handler returns under it. The handler is still emitted.
+const CODE_UNWRITABLE_REQUIRED_HEADER: &str = "OASTS6211";
+
 const MAX_PARAMETER_SHAPE_DEPTH: usize = 10;
 
 /// How many shape nodes one parameter's projection descriptor may contain.
@@ -487,21 +490,47 @@ impl HeaderValue<'_> {
     }
 }
 
+/// Why the kernel never writes a declared response header, or `None` where it does.
+fn unwritten_header_reason(
+    name: &str,
+    header: &crate::ir::ResponseHeader,
+    projector: &PrimitiveDomainProjector<'_>,
+) -> Option<&'static str> {
+    if name.is_empty() || !name.bytes().all(crate::media::is_tchar) {
+        Some("its name is not an HTTP field name token (RFC 9110 §5.6.2)")
+    } else if ["content-encoding", "content-length", "transfer-encoding"]
+        .iter()
+        .any(|framing| name.eq_ignore_ascii_case(framing))
+    {
+        Some("it frames the response body, which the kernel and Fetch write themselves")
+    } else if header.content_media_type.is_none() && !projector.admits_non_null(&header.schema) {
+        Some("its schema admits no value but null, which no header text reads as")
+    } else {
+        None
+    }
+}
+
 /// The response headers a resolver supplies, index-aligned with the operation's responses, and the codecs their JSON values go through; empty without allocating when no response declares a header.
+/// A required header left out gets `OASTS6211`, because the client still requires it.
 /// Left out are a name that is not an HTTP field name token (RFC 9110 §5.6.2), which `Headers` refuses, Content-Encoding, Content-Length and Transfer-Encoding, whose framing the kernel owns, and a schema-style header whose schema admits no value but `null`; a JSON `content` header's `null` is the JSON text the client parses back.
 fn response_headers<'op>(
     model: &EmissionModel<'_>,
     operation: &'op Operation,
     projector: &PrimitiveDomainProjector<'_>,
     stem: &str,
-) -> (Vec<Vec<HandlerResponseHeader<'op>>>, Vec<PlannedCodec>) {
+) -> (
+    Vec<Vec<HandlerResponseHeader<'op>>>,
+    Vec<PlannedCodec>,
+    Vec<Diagnostic>,
+) {
     let mut codecs = Vec::new();
+    let mut diagnostics = Vec::new();
     if operation
         .responses
         .iter()
         .all(|response| response.headers.is_empty())
     {
-        return (Vec::new(), codecs);
+        return (Vec::new(), codecs, diagnostics);
     }
     let facts = model.transform_facts();
     let bigint = |schema: &SchemaNode| facts.reaches_kind(schema, TransformKind::IntegerBigInt);
@@ -513,13 +542,20 @@ fn response_headers<'op>(
                 .headers
                 .iter()
                 .filter(|(name, header)| {
-                    !name.is_empty()
-                        && name.bytes().all(crate::media::is_tchar)
-                        && !["content-encoding", "content-length", "transfer-encoding"]
-                            .iter()
-                            .any(|framing| name.eq_ignore_ascii_case(framing))
-                        && (header.content_media_type.is_some()
-                            || projector.admits_non_null(&header.schema))
+                    let Some(reason) = unwritten_header_reason(name, header, projector) else {
+                        return true;
+                    };
+                    if header.required {
+                        diagnostics.push(warning_diagnostic(
+                            CODE_UNWRITABLE_REQUIRED_HEADER,
+                            format!(
+                                "response '{}' requires header '{name}', which the handler never writes because {reason}, so a client validating responses refuses every response the handler returns under it; the handler is still emitted",
+                                response_status_key(&response.status)
+                            ),
+                            &header.source,
+                        ));
+                    }
+                    false
                 })
                 .map(|(name, header)| {
                     let schema = &header.schema;
@@ -569,7 +605,7 @@ fn response_headers<'op>(
                 .collect()
         })
         .collect();
-    (planned, codecs)
+    (planned, codecs, diagnostics)
 }
 
 /// The `; headers: { … }` member a response's arms carry, required when some header is, or nothing when the response has no header to supply.
@@ -1148,7 +1184,8 @@ fn emit_operation(
             return;
         }
     }
-    let (response_headers, header_codecs) = response_headers(model, operation, projector, &stem);
+    let (response_headers, header_codecs, header_diagnostics) =
+        response_headers(model, operation, projector, &stem);
     if !header_codecs.is_empty() {
         let renderer = factory.worker();
         let untyped = header_codecs
@@ -1172,6 +1209,7 @@ fn emit_operation(
             return;
         }
     }
+    emission.diagnostics.extend(header_diagnostics);
     let has_response_headers = response_headers.iter().any(|headers| !headers.is_empty());
     let request_codecs = projected_body
         .as_ref()
