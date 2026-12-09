@@ -12670,4 +12670,99 @@ paths:
                 .all(|file| file.relative_path != "msw/handlers/tupleheader.ts")
         );
     }
+
+    #[test]
+    fn a_required_header_the_handler_never_writes_is_named_and_an_optional_one_is_not() {
+        // The client still requires each of these, so every mocked response under that status fails its validation; an optional one left out the same way costs nothing.
+        let document = r#"
+openapi: 3.1.0
+info: { title: Unwritten headers, version: 1.0.0 }
+paths:
+  /unwritten:
+    get:
+      operationId: unwritten
+      responses:
+        "200":
+          description: ok
+          headers:
+            X Spaced: { required: true, schema: { type: string } }
+            Content-Length: { required: true, schema: { type: integer } }
+            X-Null: { required: true, schema: { type: "null" } }
+            Transfer-Encoding: { schema: { type: string } }
+            X-Optional-Null: { schema: { type: "null" } }
+            X-Json-Null: { required: true, content: { application/json: { schema: { type: "null" } } } }
+"#;
+        let (files, diagnostics) = generate_with_config(document, |_| {});
+        let warned = diagnostics
+            .iter()
+            .map(|diagnostic| {
+                (
+                    diagnostic.code,
+                    diagnostic.severity,
+                    diagnostic.json_pointer.as_deref(),
+                    diagnostic.message.as_str(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            warned,
+            [
+                (
+                    CODE_UNWRITABLE_REQUIRED_HEADER,
+                    Severity::Warning,
+                    Some("/paths/~1unwritten/get/responses/200/headers/Content-Length"),
+                    "response '200' requires header 'Content-Length', which the handler never writes because it frames the response body, which the kernel and Fetch write themselves, so a client validating responses refuses every response the handler returns under it; the handler is still emitted",
+                ),
+                (
+                    CODE_UNWRITABLE_REQUIRED_HEADER,
+                    Severity::Warning,
+                    Some("/paths/~1unwritten/get/responses/200/headers/X Spaced"),
+                    "response '200' requires header 'X Spaced', which the handler never writes because its name is not an HTTP field name token (RFC 9110 §5.6.2), so a client validating responses refuses every response the handler returns under it; the handler is still emitted",
+                ),
+                (
+                    CODE_UNWRITABLE_REQUIRED_HEADER,
+                    Severity::Warning,
+                    Some("/paths/~1unwritten/get/responses/200/headers/X-Null"),
+                    "response '200' requires header 'X-Null', which the handler never writes because its schema admits no value but null, which no header text reads as, so a client validating responses refuses every response the handler returns under it; the handler is still emitted",
+                ),
+            ]
+        );
+        // A JSON header's `null` is the JSON text `null`, which the client parses back, so it stays.
+        let handler = generated(&files, "msw/handlers/unwritten.ts");
+        assert!(
+            handler.contains("  | { match: 200; status: 200; headers: { \"X-Json-Null\": null } };\n")
+                && handler.contains("  const responseHeaders = { [\"200\"]: [{ name: \"X-Json-Null\", required: true, kind: \"json\" }] } as const;\n"),
+            "{handler}"
+        );
+    }
+
+    #[test]
+    fn a_header_type_drops_null_only_where_its_schema_admits_it() {
+        let document = r#"
+openapi: 3.1.0
+info: { title: Nullable headers, version: 1.0.0 }
+paths:
+  /nullable:
+    get:
+      operationId: nullable
+      responses:
+        "204":
+          description: ok
+          headers:
+            X-Count: { schema: { type: integer } }
+            X-Maybe: { schema: { type: [integer, "null"] } }
+            X-Words: { schema: { type: array, items: { type: [string, "null"] } } }
+            X-Mixed: { schema: { type: array, items: { type: [string, number] } } }
+            X-Refs: { schema: { $ref: '#/components/schemas/Refs' } }
+components:
+  schemas:
+    Refs: { type: array, items: { type: number } }
+"#;
+        let files = generate(document, MSW_CONFIG);
+        let handler = generated(&files, "msw/handlers/nullable.ts");
+        assert!(
+            handler.contains("  | { match: 204; status: 204; headers?: { \"X-Count\"?: number; \"X-Maybe\"?: NonNullable<number | null>; \"X-Words\"?: readonly NonNullable<string | null>[]; \"X-Mixed\"?: readonly (string | number)[]; \"X-Refs\"?: readonly NonNullable<Refs>[number][] } };\n"),
+            "{handler}"
+        );
+    }
 }
