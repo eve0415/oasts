@@ -655,16 +655,15 @@ fn render_response_headers_member(
     if headers.is_empty() {
         return String::new();
     }
+    let rendered =
+        |schema: &SchemaNode, axis| renderer.render_type(schema, TypePosition::Response, axis, 4);
+    let without_null = |rendered: String, nullable| match nullable {
+        Nullable::Admitted => format!("{NULL_EXCLUDING_GENERIC}<{rendered}>"),
+        Nullable::Excluded => rendered,
+    };
     let members = headers
         .iter()
         .map(|header| {
-            let rendered = |schema: &SchemaNode, axis| {
-                renderer.render_type(schema, TypePosition::Response, axis, 4)
-            };
-            let without_null = |rendered: String, nullable| match nullable {
-                Nullable::Admitted => format!("{NULL_EXCLUDING_GENERIC}<{rendered}>"),
-                Nullable::Excluded => rendered,
-            };
             let value = match &header.value {
                 HeaderValue::Text => "string".to_owned(),
                 HeaderValue::Scalar(schema, axis, nullable) => {
@@ -674,7 +673,7 @@ fn render_response_headers_member(
                     let item = repeated_item_type(schema, |schema| rendered(schema, *axis));
                     // `NonNullable<…>` is one type already; only a bare union or intersection needs parentheses before `[]`.
                     let item = match nullable {
-                        Nullable::Admitted => without_null(item, *nullable),
+                        Nullable::Admitted => format!("{NULL_EXCLUDING_GENERIC}<{item}>"),
                         Nullable::Excluded => parenthesize_slot(item),
                     };
                     format!("readonly {item}[]")
@@ -1670,10 +1669,12 @@ fn emit_operation(
     output.push_str(
         "        return respondWith(response.status, contentType, body, responsePayloads",
     );
-    if !response_codecs.is_empty() {
-        output.push_str(", responseEncoders, response.match");
-    } else if has_response_headers {
-        output.push_str(", undefined, response.match");
+    if !response_codecs.is_empty() || has_response_headers {
+        output.push_str(if response_codecs.is_empty() {
+            ", undefined, response.match"
+        } else {
+            ", responseEncoders, response.match"
+        });
     }
     if has_response_headers {
         output.push_str(", responseHeaders, headers");
