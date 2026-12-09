@@ -7,11 +7,9 @@
  * native module load failure (OASTS1023), and a directory `oasts watch`
  * cannot watch (OASTS1031, the same code the standalone binary reports).
  * `render()` covers a single Node-owned diagnostic at a time — every call site
- * here passes exactly one. It never sorts (Rust's `render_to_string` always
- * does) and never prints a line/col (this `Diagnostic` carries none, so the
- * location line is always the bare `sourceId`, as the core prints a source
- * it has no position for). Everything else renders in Rust and passes through
- * verbatim.
+ * here passes exactly one.
+ * It never sorts (Rust's `render_to_string` always does) and never prints a line/col (this `Diagnostic` carries none, so the location line is always the bare `sourceId`, as the core prints a source it has no position for).
+ * Everything else renders in Rust and passes through verbatim.
  */
 
 /** Config module evaluation failed (import error, missing/async/non-object default). */
