@@ -459,12 +459,19 @@ struct HandlerResponseHeader<'op> {
 enum HeaderValue<'op> {
     /// Raw text, written as given: an opaque `content` header, and a schema-style header whose schema may admit an object or an array, whose text no scalar or list reading covers.
     Text,
-    /// A scalar the client reads by its text grammar (`headerText`), written by `String`.
-    Scalar(&'op SchemaNode, TypeAxis),
-    /// A list the client splits on commas, each item written by `String`.
-    List(&'op SchemaNode, TypeAxis),
+    /// A scalar the client reads by its text grammar (`headerText`), written by `String`; typed without `null` where its schema admits it.
+    Scalar(&'op SchemaNode, TypeAxis, Nullable),
+    /// A list the client splits on commas, each item written by `String`; each item typed without `null` where the items schema admits it.
+    List(&'op SchemaNode, TypeAxis, Nullable),
     /// A JSON-family `content` header, written by `JSON.stringify`.
     Json(&'op SchemaNode),
+}
+
+/// Whether a header's scalar or list item schema admits `null`, which no header text is, so its type drops it.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Nullable {
+    Admitted,
+    Excluded,
 }
 
 impl HeaderValue<'_> {
@@ -480,13 +487,17 @@ impl HeaderValue<'_> {
     fn rendered(&self) -> Option<(&SchemaNode, TypeAxis)> {
         match self {
             Self::Text => None,
-            Self::Scalar(schema, axis) | Self::List(schema, axis) => Some((schema, *axis)),
+            Self::Scalar(schema, axis, _) | Self::List(schema, axis, _) => Some((schema, *axis)),
             Self::Json(schema) => Some((schema, TypeAxis::Application)),
         }
     }
 
-    fn excludes_null(&self) -> bool {
-        matches!(self, Self::Scalar(..) | Self::List(..))
+    /// Whether the type names `NonNullable`: a nullable scalar, and a list, whose item type indexes a referenced array through it (`repeated_item_type`).
+    fn names_non_nullable(&self) -> bool {
+        matches!(
+            self,
+            Self::Scalar(_, _, Nullable::Admitted) | Self::List(..)
+        )
     }
 }
 
@@ -585,12 +596,19 @@ fn response_headers<'op>(
                             .is_some_and(|text| text.items.is_some())
                             .then(|| projector.header_list_items(schema))
                             .flatten();
+                        let nullable = |schema| {
+                            if projector.admits_null(schema) {
+                                Nullable::Admitted
+                            } else {
+                                Nullable::Excluded
+                            }
+                        };
                         match items {
                             Some(items) if !projector.may_admit_collection(items) => {
-                                HeaderValue::List(schema, axis)
+                                HeaderValue::List(schema, axis, nullable(items))
                             }
                             None if !projector.may_admit_collection(schema) => {
-                                HeaderValue::Scalar(schema, axis)
+                                HeaderValue::Scalar(schema, axis, nullable(schema))
                             }
                             _ => HeaderValue::Text,
                         }
@@ -622,14 +640,21 @@ fn render_response_headers_member(
             let rendered = |schema: &SchemaNode, axis| {
                 renderer.render_type(schema, TypePosition::Response, axis, 4)
             };
+            let without_null = |rendered: String, nullable| match nullable {
+                Nullable::Admitted => format!("{NULL_EXCLUDING_GENERIC}<{rendered}>"),
+                Nullable::Excluded => rendered,
+            };
             let value = match &header.value {
                 HeaderValue::Text => "string".to_owned(),
-                HeaderValue::Scalar(schema, axis) => {
-                    format!("{NULL_EXCLUDING_GENERIC}<{}>", rendered(schema, *axis))
+                HeaderValue::Scalar(schema, axis, nullable) => {
+                    without_null(rendered(schema, *axis), *nullable)
                 }
-                HeaderValue::List(schema, axis) => format!(
-                    "readonly {NULL_EXCLUDING_GENERIC}<{}>[]",
-                    repeated_item_type(schema, |schema| rendered(schema, *axis))
+                HeaderValue::List(schema, axis, nullable) => format!(
+                    "readonly {}[]",
+                    parenthesize_slot(without_null(
+                        repeated_item_type(schema, |schema| rendered(schema, *axis)),
+                        *nullable
+                    ))
                 ),
                 HeaderValue::Json(schema) => rendered(schema, TypeAxis::Application),
             };
@@ -1275,7 +1300,7 @@ fn emit_operation(
         if response_headers
             .iter()
             .flatten()
-            .any(|header| header.value.excludes_null())
+            .any(|header| header.value.names_non_nullable())
         {
             reserved.insert(NULL_EXCLUDING_GENERIC);
         }
@@ -12456,8 +12481,8 @@ components:
         assert!(
             report.contains(concat!(
                 "export type GetReportResponse =\n",
-                "  | { match: 200; status: 200; contentType: \"application/json\"; body: Report; headers: { \"X-Rate-Limit\": NonNullable<number>; \"X-Next\"?: NonNullable<string | null>; \"X-Tags\"?: readonly NonNullable<string>[]; \"X-Total\"?: NonNullable<bigint>; \"X-Generated-At\"?: NonNullable<string>; \"X-Signature\"?: string; \"X-Meta\"?: Meta } }\n",
-                "  | { match: \"4XX\"; status: number; contentType: \"application/json\"; body: Problem; headers?: { \"X-Reason\"?: NonNullable<string> } };\n",
+                "  | { match: 200; status: 200; contentType: \"application/json\"; body: Report; headers: { \"X-Rate-Limit\": number; \"X-Next\"?: NonNullable<string | null>; \"X-Tags\"?: readonly string[]; \"X-Total\"?: bigint; \"X-Generated-At\"?: string; \"X-Signature\"?: string; \"X-Meta\"?: Meta } }\n",
+                "  | { match: \"4XX\"; status: number; contentType: \"application/json\"; body: Problem; headers?: { \"X-Reason\"?: string } };\n",
             )),
             "{report}"
         );
@@ -12467,7 +12492,7 @@ components:
         );
         let deleted = generated(&files, "msw/handlers/deletereport.ts");
         assert!(
-            deleted.contains("export type DeleteReportResponse =\n  | { match: 204; status: 204; headers: { \"X-Request-Id\": NonNullable<string> } };\n"),
+            deleted.contains("export type DeleteReportResponse =\n  | { match: 204; status: 204; headers: { \"X-Request-Id\": string } };\n"),
             "{deleted}"
         );
     }
@@ -12558,7 +12583,7 @@ paths:
         let files = generate_response_headers(LEFT_OUT_HEADERS);
         let left = generated(&files, "msw/handlers/leftout.ts");
         assert!(
-            left.contains("; headers?: { \"X-Object\"?: string; \"X-Rows\"?: string; \"X-Grid\"?: string; \"X-Labels\"?: string; \"X-Kept\"?: NonNullable<string> } }"),
+            left.contains("; headers?: { \"X-Object\"?: string; \"X-Rows\"?: string; \"X-Grid\"?: string; \"X-Labels\"?: string; \"X-Kept\"?: string } }"),
             "{left}"
         );
         assert!(
@@ -12586,8 +12611,8 @@ paths:
         let report = generated(&files, "msw/handlers/getreport.ts");
         assert!(
             report.contains("{ name: \"X-Meta\", required: false, kind: \"json\" }")
-                && report.contains("\"X-Total\"?: NonNullable<number>;")
-                && report.contains("\"X-Generated-At\"?: NonNullable<string>;"),
+                && report.contains("\"X-Total\"?: number;")
+                && report.contains("\"X-Generated-At\"?: string;"),
             "{report}"
         );
         assert!(

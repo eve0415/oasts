@@ -8707,6 +8707,14 @@ impl<'ir> PrimitiveDomainProjector<'ir> {
         projected_admits(schema, self) == PartAdmits::Value
     }
 
+    /// Whether the projection proves the value may be `null`; a schema the projection cannot read counts as one that does not, as a part's value type reads it.
+    pub(crate) fn admits_null(&self, schema: &SchemaNode) -> bool {
+        matches!(
+            self.project(schema),
+            Projection::Known(domain) if domain.contains(Domain::NULL)
+        )
+    }
+
     pub(crate) fn admits_collection(&self, schema: &SchemaNode) -> bool {
         matches!(
             self.project(schema),
