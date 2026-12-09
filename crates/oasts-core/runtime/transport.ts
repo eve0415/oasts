@@ -845,12 +845,12 @@ async function selectAuth(
 
 function isBasicCredential(value: unknown): value is BasicCredential {
   return isRecord(value) &&
-    typeof value["username"] === 'string' &&
-    typeof value["password"] === 'string';
+    typeof value['username'] === 'string' &&
+    typeof value['password'] === 'string';
 }
 
 function isHttpSchemeCredential(value: unknown): value is HttpSchemeCredential {
-  return isRecord(value) && typeof value["credentials"] === 'string';
+  return isRecord(value) && typeof value['credentials'] === 'string';
 }
 
 function utf8Base64(value: string): string {
@@ -1226,7 +1226,7 @@ function operationUrl(
   }
   // A querystring parameter is the whole query string (OAS 3.2 §4.12.1), and no query parameter can sit beside it. The `?` is written explicitly because the setter strips one leading `?` from the value itself.
   if (descriptor.querystring !== undefined) {
-    const value = input["querystring"];
+    const value = input['querystring'];
     if (value === undefined) {
       if (descriptor.querystring.required) {
         throw new TypeError('required querystring parameter is missing');
@@ -1482,7 +1482,7 @@ export function positionalPartValues(
       value = members.length === 1 ? members[0] : undefined;
     }
     if (read.wrapped) {
-      value = isRecord(value) ? value["body"] : undefined;
+      value = isRecord(value) ? value['body'] : undefined;
     }
     return value;
   });
@@ -1594,7 +1594,7 @@ function urlencodedWrapper(value: unknown): {
   if (!isRecord(value)) {
     throw new TypeError('urlencoded content wrapper must be an object');
   }
-  return { body: value["body"], contentType: value["contentType"] };
+  return { body: value['body'], contentType: value['contentType'] };
 }
 
 function multipartWrapper(value: unknown): MultipartWrapper {
@@ -1602,9 +1602,9 @@ function multipartWrapper(value: unknown): MultipartWrapper {
     throw new TypeError('multipart wrapper must be an object');
   }
   return {
-    body: value["body"],
-    contentType: value["contentType"],
-    filename: value["filename"],
+    body: value['body'],
+    contentType: value['contentType'],
+    filename: value['filename'],
   };
 }
 
@@ -1930,19 +1930,19 @@ async function positionalPartOf(
     }
     wrapper = value;
   }
-  const body = wrapper === undefined ? value : wrapper["body"];
+  const body = wrapper === undefined ? value : wrapper['body'];
   if (body === null || body === undefined) {
     throw new TypeError(`${label} has no body`);
   }
-  const rawFilename = wrapper?.["filename"];
+  const rawFilename = wrapper?.['filename'];
   if (rawFilename !== undefined && typeof rawFilename !== 'string') {
     throw new TypeError(`${label} filename must be a string`);
   }
   const content =
     plan.payload === 'multipart'
       ? await nestedMultipartContent(plan, body)
-      : await valueMultipartContent(plan.payloads, positionalMedia(plan, wrapper?.["contentType"], body, label), body, label, plan.encode);
-  const headers = positionalHeaders(plan, wrapper?.["headers"], label);
+      : await valueMultipartContent(plan.payloads, positionalMedia(plan, wrapper?.['contentType'], body, label), body, label, plan.encode);
+  const headers = positionalHeaders(plan, wrapper?.['headers'], label);
   const filename =
     plan.filename === true
       ? typeof rawFilename === 'string'
@@ -2335,8 +2335,8 @@ export function discriminatedBody(
     if (!isRecord(input)) {
       throw new TypeError('content-discriminated body requires a wrapper');
     }
-    const selected = selectedMediaType(input["contentType"], arms, ([contentType]) => contentType);
-    const encoded = await selected.entry[1](input["body"], selected.concrete);
+    const selected = selectedMediaType(input['contentType'], arms, ([contentType]) => contentType);
+    const encoded = await selected.entry[1](input['body'], selected.concrete);
     // The selected concrete type replaces the arm's declared one, but everything else the arm
     // decided about the body — `duplex` and `release` for a streaming arm — has to survive the swap.
     // A multipart arm frames its own bytes, so it built its Content-Type from the selected type plus a boundary the selected type does not carry, and that one stands.
@@ -2455,7 +2455,7 @@ function fetchOptions(
 } {
   const merged: Record<string, unknown> = { ...descriptor.fetchDefaults };
   if (transport.credentials !== undefined) {
-    merged["credentials"] = transport.credentials;
+    merged['credentials'] = transport.credentials;
   }
   Object.assign(merged, options?.fetchOptions);
 
@@ -3139,7 +3139,7 @@ async function executeHolding<S extends string = never>(
   try {
     const serialized: SerializedBody = descriptor.body === null
       ? { body: null, contentType: null }
-      : await descriptor.body(input["body"]);
+      : await descriptor.body(input['body']);
     body.release = serialized.release ?? NO_BODY_SOURCE;
     const headers = mergedHeaders(
       transport,
