@@ -121,6 +121,99 @@ function encodedValue(value: unknown, encode: ValueEncoder | undefined): unknown
 }
 
 /**
+ * How one declared response header the resolver supplies is written, as decided at generation time from the way the client reads it back.
+ *
+ * `text` is written as the string its value spells, `list` as its items' texts joined by commas (the `simple` style, RFC 6570 §3.2.2), and `json` as the JSON text of its value, through `encode` where an int64 reaches it.
+ */
+export type ResponseHeaderDescriptor = {
+  readonly name: string;
+  readonly required: boolean;
+  readonly kind: "text" | "list" | "json";
+  readonly encode?: ValueEncoder;
+};
+
+/** The headers each declared response writes, by the declared response key the resolver names as `match`. */
+export type ResponseHeaderDescriptors = Readonly<
+  Record<string, readonly ResponseHeaderDescriptor[]>
+>;
+
+// An item the client splits back out of the list text must be non-empty, carry no comma and keep no surrounding whitespace, because the reader drops empty items and trims SP and HTAB.
+const UNLISTABLE_HEADER_ITEM = /^$|,|^[ \t]|[ \t]$/u;
+
+// Only the declared names are read, as own members, and in declaration order, as a multipart stream part's headers are, so nothing the resolver's object carries beyond them reaches the wire.
+function responseHeaderLines(
+  descriptors: ResponseHeaderDescriptors | undefined,
+  match: number | string | undefined,
+  supplied: unknown,
+): [string, string][] {
+  const key = String(match);
+  const declared =
+    descriptors !== undefined && Object.hasOwn(descriptors, key) ? descriptors[key] : undefined;
+  if (declared === undefined) {
+    return [];
+  }
+  if (supplied !== undefined && !isObject(supplied)) {
+    throw new TypeError("response headers must be an object");
+  }
+  const values: Readonly<Record<PropertyKey, unknown>> = isObject(supplied) ? supplied : {};
+  const lines: [string, string][] = [];
+  for (const header of declared) {
+    const value = Object.hasOwn(values, header.name) ? values[header.name] : undefined;
+    if (value === undefined) {
+      if (header.required) {
+        throw new TypeError(`response is missing required header ${header.name}`);
+      }
+      continue;
+    }
+    lines.push([header.name, responseHeaderText(header, value)]);
+  }
+  return lines;
+}
+
+function responseHeaderText(header: ResponseHeaderDescriptor, value: unknown): string {
+  if (header.kind === "json") {
+    return jsonText(
+      encodedValue(value, header.encode),
+      `response header ${header.name} is not JSON-serializable`,
+    );
+  }
+  if (header.kind === "text") {
+    return scalarHeaderText(header.name, value);
+  }
+  if (!Array.isArray(value)) {
+    throw new TypeError(`response header ${header.name} must be an array`);
+  }
+  const items: readonly unknown[] = value;
+  return items
+    .map((item) => {
+      const text = scalarHeaderText(header.name, item);
+      if (UNLISTABLE_HEADER_ITEM.test(text)) {
+        throw new TypeError(
+          `response header ${header.name} item ${JSON.stringify(text)} cannot be read back from a comma-separated list`,
+        );
+      }
+      return text;
+    })
+    .join(",");
+}
+
+// No receiver reads `NaN` or an infinity back as the number it was, so neither is sent.
+function scalarHeaderText(name: string, value: unknown): string {
+  if (
+    typeof value !== "string" &&
+    typeof value !== "number" &&
+    typeof value !== "boolean" &&
+    typeof value !== "bigint"
+  ) {
+    throw new TypeError(`response header ${name} must be a string, number, boolean or bigint`);
+  }
+  if (typeof value === "number" && !Number.isFinite(value)) {
+    throw new TypeError(`response header ${name} must be a finite number`);
+  }
+  return String(value);
+}
+
+/**
  * Builds the response a resolver asked for.
  *
  * `payloads` maps each of the operation's declared content types onto how it is written. The kernel
@@ -130,6 +223,8 @@ function encodedValue(value: unknown, encode: ValueEncoder | undefined): unknown
  * deleting the copy is the fix, and it holds however the compiler's own rule changes.
  *
  * `encoders`, keyed by `match`, the declared response key the resolver named, converts what the resolver returned where an int64 reaches it, before it is written.
+ *
+ * `headers`, keyed by `match` too, lists the response headers that response declares, which are written from the resolver's `supplied` object beside the Content-Type the kernel sets.
  */
 export function respondWith(
   status: number,
@@ -138,6 +233,8 @@ export function respondWith(
   payloads: Readonly<Record<string, ResponsePayload>>,
   encoders?: ResponseEncoders,
   match?: number | string,
+  headers?: ResponseHeaderDescriptors,
+  supplied?: unknown,
 ): HttpResponse<never>;
 export function respondWith(
   status: number,
@@ -146,12 +243,15 @@ export function respondWith(
   payloads: Readonly<Record<string, ResponsePayload>>,
   encoders?: ResponseEncoders,
   match?: number | string,
+  headers?: ResponseHeaderDescriptors,
+  supplied?: unknown,
 ) {
   if (contentType === undefined || (contentType === null && body !== null)) {
     throw new TypeError("a no-payload response cannot carry contentType or body");
   }
+  const headerLines = responseHeaderLines(headers, match, supplied);
   if (contentType === null) {
-    return new HttpResponse(null, { status });
+    return new HttpResponse(null, { status, headers: headerLines });
   }
 
   const payload = Object.hasOwn(payloads, contentType) ? payloads[contentType] : undefined;
@@ -165,7 +265,7 @@ export function respondWith(
     const boundary = randomMultipartBoundary();
     return new HttpResponse(multipartStreamOf(body, payload.part, boundary, encode), {
       status,
-      headers: { "Content-Type": `${payload.media}; boundary=${boundary}` },
+      headers: [["Content-Type", `${payload.media}; boundary=${boundary}`], ...headerLines],
     });
   }
   // A stream is handed to the Response constructor as-is: the resolver owns the framing (the
@@ -183,7 +283,7 @@ export function respondWith(
             : sequenceOf(body, payload, encode);
   return new HttpResponse(responseBody, {
     status,
-    headers: { "Content-Type": contentType },
+    headers: [["Content-Type", contentType], ...headerLines],
   });
 }
 
