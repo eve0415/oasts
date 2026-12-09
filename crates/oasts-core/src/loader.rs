@@ -213,6 +213,8 @@ pub struct Document {
     /// Digest of the source bytes, taken at load; the bytes themselves are not
     /// retained — everything downstream needs only the parsed value and this hash.
     pub sha256: [u8; 32],
+    /// Length of the source bytes, taken at load beside the digest, so a later re-read can refuse a file that changed before opening it.
+    pub byte_len: u64,
     /// The OpenAPI line the root declares. `None` when the root is not an OpenAPI Object, and for an entry document whose `openapi` field is missing, not a string or unsupported, which the parser reports. A converted Swagger 2.0 document declares `3.0.4`, so it reads as 3.0.
     pub oas_version: Option<OasVersion>,
     /// The URI an OpenAPI 3.2 root's `$self` assigns the document, resolved against its retrieval URI. It replaces the retrieval URI as the base for every relative reference in the document, and names the document as a resource.
@@ -1503,6 +1505,7 @@ impl<'a> GraphBuilder<'a> {
             source_id,
             value,
             sha256,
+            byte_len: u64::try_from(raw.len()).unwrap_or(u64::MAX),
             oas_version,
             self_uri,
             origin,
@@ -2795,7 +2798,7 @@ fn resource_base_uri(url: &Url) -> String {
     resource.into()
 }
 
-fn document_byte_len(
+pub(crate) fn document_byte_len(
     source: &dyn DocumentSource,
     path: &Path,
     source_id: &str,
@@ -6829,6 +6832,7 @@ mod tests {
                 "components": { "schemas": { "Pet": { "type": "string" } } }
             }),
             sha256: [0; 32],
+            byte_len: 0,
             oas_version: Some(OasVersion::V3_0),
             self_uri: None,
             origin,
@@ -6949,6 +6953,7 @@ mod tests {
             source_id: "workspace/relative.yaml".to_owned(),
             value: json!({}),
             sha256: [0; 32],
+            byte_len: 0,
             oas_version: None,
             self_uri: None,
             origin: DocumentOrigin::OpenApi,

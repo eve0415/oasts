@@ -18,13 +18,13 @@ use yaml_rust2::parser::{Event, Parser};
 use yaml_rust2::scanner::{Marker, ScanError, TScalarStyle};
 
 use crate::diag::Diagnostic;
-use crate::loader::{Document, DocumentLocation};
+use crate::loader::{Document, DocumentLocation, document_byte_len};
 use crate::source::{DocumentSource, SourceHandle};
 
 /// A one-based line and column.
 type Position = (u32, u32);
 
-/// Where to read each local document of a graph again, and the digest its bytes had when it was loaded.
+/// Where to read each local document of a graph again, and the length and digest its bytes had when it was loaded.
 ///
 /// Holding the path rather than the bytes keeps a compile that reports nothing at the memory it had; a document whose bytes changed since it was loaded, or one that was retrieved over the network, gets no positions.
 #[derive(Debug)]
@@ -37,6 +37,7 @@ pub(crate) struct Locator {
 struct LocatedDocument {
     source_id: Box<str>,
     path: PathBuf,
+    byte_len: u64,
     sha256: [u8; 32],
 }
 
@@ -51,6 +52,7 @@ impl Locator {
                 DocumentLocation::File(path) => Some(LocatedDocument {
                     source_id: document.source_id.as_str().into(),
                     path: path.clone(),
+                    byte_len: document.byte_len,
                     sha256: document.sha256,
                 }),
                 DocumentLocation::Remote(_) => None,
@@ -82,7 +84,13 @@ impl Locator {
             if wanted.is_empty() {
                 continue;
             }
-            let raw = self.source.read(&document.path).ok();
+            // The loader's own gates again: only a regular file of the length that was loaded is read, so a file swapped for a pipe or for a larger one is never opened or buffered.
+            let unchanged = self.source.is_document(&document.path)
+                && document_byte_len(&self.source, &document.path, &document.source_id)
+                    .is_ok_and(|byte_len| byte_len == document.byte_len);
+            let raw = unchanged
+                .then(|| self.source.read(&document.path).ok())
+                .flatten();
             if let Some(raw) = raw.filter(|raw| Sha256::digest(raw).as_slice() == document.sha256) {
                 resolve(&raw, diagnostics, &wanted);
             }
@@ -1008,6 +1016,7 @@ t:
             source_id: source_id.to_owned(),
             value: serde_json::Value::Null,
             sha256: Sha256::digest(text).into(),
+            byte_len: u64::try_from(text.len()).expect("a test document fits"),
             oas_version: None,
             self_uri: None,
             origin: DocumentOrigin::OpenApi,
@@ -1032,6 +1041,7 @@ t:
         let mut source = MemorySource::new("/workspace");
         source.insert(ENTRY, b"a: 1\nb: 2\n".to_vec());
         source.insert("/workspace/edited.yaml", b"b: 2\n".to_vec());
+        source.insert("/workspace/swapped.yaml", b"c: 3\n".to_vec());
         let documents = [
             document(
                 "workspace/openapi.yaml",
@@ -1042,6 +1052,11 @@ t:
                 "workspace/edited.yaml",
                 DocumentLocation::File("/workspace/edited.yaml".into()),
                 "a: 1\nb: 2\n",
+            ),
+            document(
+                "workspace/swapped.yaml",
+                DocumentLocation::File("/workspace/swapped.yaml".into()),
+                "b: 2\n",
             ),
             document(
                 "workspace/gone.yaml",
@@ -1069,6 +1084,7 @@ t:
             [
                 "workspace/openapi.yaml",
                 "workspace/edited.yaml",
+                "workspace/swapped.yaml",
                 "workspace/gone.yaml",
                 "workspace/quiet.yaml",
             ]
@@ -1078,6 +1094,7 @@ t:
             unlocated("workspace/openapi.yaml", "/a").with_location(7, 7),
             Diagnostic::input("OASTS9907", "no pointer").with_source("workspace/openapi.yaml"),
             unlocated("workspace/edited.yaml", "/b"),
+            unlocated("workspace/swapped.yaml", "/b"),
             unlocated("workspace/gone.yaml", "/b"),
             unlocated("remote.yaml", "/b"),
         ];
@@ -1091,8 +1108,31 @@ t:
                 (None, None),
                 (None, None),
                 (None, None),
+                (None, None),
             ]
         );
+    }
+
+    #[test]
+    fn a_document_swapped_for_a_pipe_is_not_read() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("openapi.yaml");
+        std::fs::write(&path, "a: 1\n").expect("document");
+        let documents = [document(
+            "workspace/openapi.yaml",
+            DocumentLocation::File(path.clone()),
+            "a: 1\n",
+        )];
+        let locator = Locator::new(&SourceHandle::Fs, &documents);
+        std::fs::remove_file(&path).expect("document removed");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .expect("mkfifo runs");
+        assert!(status.success());
+        let mut diagnostics = [unlocated("workspace/openapi.yaml", "/a")];
+        locator.locate(&mut diagnostics);
+        assert_eq!(lines_and_cols(&diagnostics), [(None, None)]);
     }
 
     #[test]
@@ -1102,6 +1142,7 @@ t:
             .map(|index| LocatedDocument {
                 source_id: format!("workspace/{index}.yaml").into(),
                 path: format!("/workspace/{index}.yaml").into(),
+                byte_len: 0,
                 sha256: [0; 32],
             })
             .collect();
